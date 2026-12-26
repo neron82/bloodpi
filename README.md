@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/bloodpi-banner.png" alt="Bloodpi — Crimson terminal launch banner" width="100%">
+</p>
+
 # Bloodpi
 
 > **Blood work** for your coding agent: a fast, local-first agent harness rewritten in Blood — same practical workflows as Oh My Pi (OMP), with a much smaller body count and a stronger pulse.
@@ -170,12 +174,18 @@ bloodpi/
 ├── debug_broker.py         # Python DAP broker for the debug tool
 ├── config.json             # generic default config (copy to ~/.bloodpi/config.json)
 ├── config-examples/        # minimal-local + advanced-local examples, prompts/, instructions/
+├── assets/                 # README banner image
 ├── docs/                   # parity matrices, configuration guides, reports, verification
 ├── benchmarks/             # benchmark.py + results.json (OMP vs Bloodpi measurements)
+├── LICENSE                 # MITNC-1.0 (MIT + NO CLAUDE)
 └── tests/acceptance/       # CLI/PTY acceptance harnesses + parity integrity checker
 ```
 
 No credentials, private model names, or personal model URLs are committed; examples use generic local placeholders (`local-model`, `http://127.0.0.1:8080/v1`, `API_KEY`). The `.blood/` cache, `__pycache__`, `*.key`, `.env`, and built `/bloodpi` binary are git-ignored.
+
+## Blood type: MITNC-1.0 (Non-Claude)
+
+Released under the **MIT + NO CLAUDE License (MITNC-1.0)** — free to use, modify, distribute, and sell, except by Anthropic and its affiliates, agents, and Claude systems. See [LICENSE](LICENSE) for the complete license text and the [MITNC license guide](https://mitnc.com/#text) for the Non-Claude rationale. SPDX identifier: `LicenseRef-MITNC-1.0`.
 
 ## Blood donors: acknowledgements
 
