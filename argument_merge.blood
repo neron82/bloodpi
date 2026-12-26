@@ -1,0 +1,526 @@
+namespace bloodpi
+
+// Streaming tool-call argument merging for the harness.
+//
+// Mirrors the reference `mergeStreamingArgumentValues` / `mergeStreamingArgumentObjects`
+// pair used by OpenAI-compatible stream assemblers (see `agent.blood`, which feeds
+// `ToolCallObjectDelta` fragments through these helpers):
+//
+// - Objects and arrays are recursively cloned/sanitized; the prototype-pollution
+//   keys `__proto__`, `constructor`, and `prototype` never survive a clone, merge,
+//   or equality comparison.
+// - String fragments accumulate with prefix semantics: when the new fragment starts
+//   with what already accumulated, the fragment replaces it; otherwise the two are
+//   concatenated.
+// - Arrays use deep equality and prefix detection: when one side is a prefix of the
+//   other, the longer cumulative side wins; otherwise the two are concatenated.
+// - Nested objects deep-merge; duplicate keys collapse last-key-wins at their
+//   first-seen position (matching JS objects), and merged objects never carry
+//   duplicate keys.
+// - Every other value is replaced by a sanitized clone of the fragment.
+//
+// Recursion is bounded by `std.json.MAX_DEPTH`: containers nested deeper than the
+// limit pass through as deep clones. Documents parsed by `std.json` under the
+// default depth cap never reach that bound.
+
+/// Keys that never survive a merge: JS treats them as prototype machinery, and the
+/// reference drops them on every clone/merge/equality path.
+priv fn is_pollution_key(key: str) -> bool {
+    key == "__proto__" || key == "constructor" || key == "prototype"
+}
+
+/// Whether `i` is the first entry for its key. JSON documents preserve duplicate
+/// keys; JS objects (and so the reference merge) collapse them to the last value at
+/// the first-seen position.
+priv fn is_first_occurrence(keys: buf<str>, i: u64) -> bool {
+    let key: str = keys.get(i)
+    let j: u64 = 0
+    while j < i {
+        if keys.get(j) == key {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+/// The index of the last entry for the key at `i` within `keys[0..n]`.
+priv fn last_occurrence_index(keys: buf<str>, i: u64, n: u64) -> u64 {
+    let key: str = keys.get(i)
+    let j: u64 = n
+    while j > i + 1 {
+        j -= 1
+        if keys.get(j) == key {
+            return j
+        }
+    }
+    i
+}
+
+/// The number of distinct non-pollution keys in `keys[0..n]`.
+priv fn distinct_key_count(keys: buf<str>, n: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !is_pollution_key(keys.get(i)) && is_first_occurrence(keys, i) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Number equality with JSON semantics: identical text is equal; otherwise compare
+/// as f64 (JS numbers are all f64, so `1` equals `1.0` and `-0` equals `0`). Text
+/// that does not parse falls back to text inequality.
+priv fn numbers_equal(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    let fa: Option<f64> = try { .Some(std.json.decode<f64>(a)?) } catch { std.json.Bad { .. } => .None }
+    let fb: Option<f64> = try { .Some(std.json.decode<f64>(b)?) } catch { std.json.Bad { .. } => .None }
+    if fa is .Some(x) {
+        if fb is .Some(y) { x == y } else { false }
+    } else {
+        false
+    }
+}
+
+/// Deep equality following the reference `streamingArgumentValuesEqual`: both sides
+/// compare as unordered key sets — duplicates collapse to the last value, pollution
+/// keys are ignored, and every effective member of one side must exist on the other
+/// with a deep-equal value. At the depth bound, containers are never proven equal.
+priv fn objects_equal(
+    left_keys: buf<str>,
+    left_values: buf<std.json.Value>,
+    right_keys: buf<str>,
+    right_values: buf<std.json.Value>,
+    depth: u64,
+) -> bool {
+    let left_n: u64 = std.num.min<u64>(left_keys.len(), left_values.len())
+    let right_n: u64 = std.num.min<u64>(right_keys.len(), right_values.len())
+    // Count effective left members during the main scan instead of re-running a
+    // separate O(left^2) distinct_key_count pass over the same keys/condition.
+    let left_distinct: u64 = 0
+    let i: u64 = 0
+    while i < left_n {
+        let key: str = left_keys.get(i)
+        if !is_pollution_key(key) && is_first_occurrence(left_keys, i) {
+            left_distinct += 1
+            let left_at: u64 = last_occurrence_index(left_keys, i, left_n)
+            let matched: bool = false
+            let j: u64 = right_n
+            while j > 0 {
+                j -= 1
+                if right_keys.get(j) == key {
+                    matched = true
+                    if !values_equal(left_values.get(left_at), right_values.get(j), depth + 1) {
+                        return false
+                    }
+                    break
+                }
+            }
+            if !matched {
+                return false
+            }
+        }
+        i += 1
+    }
+    left_distinct == distinct_key_count(right_keys, right_n)
+}
+
+/// Value equality dispatch following the reference `streamingArgumentValuesEqual`.
+priv fn values_equal(left: std.json.Value, right: std.json.Value, depth: u64) -> bool {
+    if depth >= std.json.MAX_DEPTH {
+        return false
+    }
+    match (left, right) {
+        (.Null, .Null) => true,
+        (.Bool { value: a }, .Bool { value: b }) => a == b,
+        (.Number { value: a }, .Number { value: b }) => numbers_equal(a.text, b.text),
+        (.Str { value: a }, .Str { value: b }) => a == b,
+        (.List { items: a }, .List { items: b }) => {
+            if a.len() != b.len() {
+                false
+            } else {
+                let i: u64 = 0
+                let n: u64 = a.len()
+                while i < n {
+                    if !values_equal(a.get(i), b.get(i), depth + 1) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            }
+        },
+        (.Object { keys: left_keys, values: left_values }, .Object { keys: right_keys, values: right_values }) => {
+            objects_equal(left_keys, left_values, right_keys, right_values, depth)
+        },
+        _ => false,
+    }
+}
+
+/// Whether `prefix` is a deep-equal prefix of `value`.
+priv fn array_startsWith(value: buf<std.json.Value>, prefix: buf<std.json.Value>, depth: u64) -> bool {
+    let prefix_n: u64 = prefix.len()
+    if prefix_n > value.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix_n {
+        if !values_equal(value.get(i), prefix.get(i), depth + 1) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Recursively clone/sanitize `v`: arrays clone each element, objects are rebuilt
+/// through the merge path (dropping pollution keys and collapsing duplicates), and
+/// scalars are copied. At the depth bound, containers pass through as deep clones.
+priv fn clone_value(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth >= std.json.MAX_DEPTH {
+        return v.clone()
+    }
+    match v {
+        .List { items } => .List { items: clone_list_items(items, depth) },
+        .Object { .. } => merge_objects(v, false, v, depth),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => v.clone(),
+    }
+}
+
+priv fn clone_list_items(items: buf<std.json.Value>, depth: u64) -> buf<std.json.Value> {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let i: u64 = 0
+    let n: u64 = items.len()
+    while i < n {
+        out.push(clone_value(items.get(i), depth + 1))
+        i += 1
+    }
+    out
+}
+
+/// Array merge following the reference `mergeStreamingArgumentArrays`: when one side
+/// is a prefix of the other (deep equality), the longer cumulative side wins;
+/// otherwise the two are concatenated. Both inputs are arrays.
+priv fn merge_arrays(previous: std.json.Value, fragment: std.json.Value, depth: u64) -> std.json.Value {
+    if depth >= std.json.MAX_DEPTH {
+        return fragment.clone()
+    }
+    match (previous, fragment) {
+        (.List { items: prev_items }, .List { items: frag_items }) => {
+            if array_startsWith(frag_items, prev_items, depth) {
+                return .List { items: clone_list_items(frag_items, depth) }
+            }
+            if array_startsWith(prev_items, frag_items, depth) {
+                return .List { items: clone_list_items(prev_items, depth) }
+            }
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let i: u64 = 0
+            let prev_n: u64 = prev_items.len()
+            while i < prev_n {
+                out.push(clone_value(prev_items.get(i), depth + 1))
+                i += 1
+            }
+            i = 0
+            let frag_n: u64 = frag_items.len()
+            while i < frag_n {
+                out.push(clone_value(frag_items.get(i), depth + 1))
+                i += 1
+            }
+            .List { items: out }
+        },
+        _ => fragment.clone(),
+    }
+}
+
+/// The index of `key` in the builder's keys, if present.
+priv fn builder_find(merged: std.json.ObjectBuilder, key: str) -> Option<u64> {
+    let i: u64 = 0
+    let n: u64 = merged.keys.len()
+    while i < n {
+        if merged.keys.get(i) == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Object merge following the reference `mergeStreamingArgumentObjects`: start from a
+/// sanitized copy of `previous` (when `has_previous`), then apply `fragment`
+/// member-wise — a key already present deep-merges with the existing value, a new
+/// key is appended. Duplicate keys collapse last-key-wins at their first-seen
+/// position; pollution keys are dropped. At the depth bound, the fragment passes
+/// through as a deep clone.
+priv fn merge_objects(
+    previous: std.json.Value,
+    has_previous: bool,
+    fragment: std.json.Value,
+    depth: u64,
+) -> std.json.Value {
+    if depth >= std.json.MAX_DEPTH {
+        return fragment.clone()
+    }
+    let merged: std.json.ObjectBuilder = std.json.object()
+    if has_previous {
+        match previous {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                let i: u64 = 0
+                while i < n {
+                    let key: str = keys.get(i)
+                    if !is_pollution_key(key) && is_first_occurrence(keys, i) {
+                        let at: u64 = last_occurrence_index(keys, i, n)
+                        merged.push(key, clone_value(values.get(at), depth + 1))
+                    }
+                    i += 1
+                }
+            },
+            _ => (),
+        }
+    }
+    match fragment {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                if !is_pollution_key(key) && is_first_occurrence(keys, i) {
+                    let at: u64 = last_occurrence_index(keys, i, n)
+                    let fragment_value: std.json.Value = values.get(at)
+                    let existing: Option<u64> = builder_find(merged, key)
+                    if existing is .Some(j) {
+                        let current: std.json.Value = merged.values.get(j)
+                        let combined: std.json.Value = merge_values(current, fragment_value, depth + 1)
+                        merged.values[j] = combined
+                    } else {
+                        merged.push(key, clone_value(fragment_value, depth + 1))
+                    }
+                }
+                i += 1
+            }
+        },
+        _ => (),
+    }
+    merged.finish()
+}
+
+/// Value merge following the reference `mergeStreamingArgumentValues`: strings
+/// accumulate with prefix semantics, arrays use prefix/concatenate merge, objects
+/// deep-merge, and everything else is replaced by a sanitized clone of the fragment.
+priv fn merge_values(previous: std.json.Value, fragment: std.json.Value, depth: u64) -> std.json.Value {
+    if previous is .Str {
+        if fragment is .Str {
+            // Borrow the string bytes instead of copying them into owned `str`:
+            // `starts_with`/`concat` only read, and the accumulated string can be
+            // large, so a per-fragment copy would be O(size) work per fragment.
+            let prev_str: Option<view str> = previous.as_str_view()
+            let frag_str: Option<view str> = fragment.as_str_view()
+            if prev_str is .Some(p) {
+                if frag_str is .Some(f) {
+                    if std.text.starts_with(f, p) {
+                        return fragment.clone()
+                    }
+                    return .Str { value: std.text.concat(p, f) }
+                }
+            }
+        }
+    }
+    if previous is .List {
+        if fragment is .List {
+            return merge_arrays(previous, fragment, depth)
+        }
+    }
+    if previous is .Object {
+        if fragment is .Object {
+            return merge_objects(previous, true, fragment, depth)
+        }
+    }
+    clone_value(fragment, depth)
+}
+
+/// Merge one streamed argument fragment onto the accumulated value (reference
+/// `mergeStreamingArgumentValues`).
+pub fn merge_argument_value(previous: std.json.Value, fragment: std.json.Value) -> std.json.Value {
+    merge_values(previous, fragment, 0)
+}
+
+/// Merge a streamed argument fragment into an argument object (reference
+/// `mergeStreamingArgumentObjects`). Both inputs are expected to be objects; a
+/// non-object input contributes no members, so the result is always an object.
+pub fn merge_argument_object(previous: std.json.Value, fragment: std.json.Value) -> std.json.Value {
+    if fragment is .Object {
+        return merge_objects(previous, previous is .Object, fragment, 0)
+    }
+    if previous is .Object {
+        return clone_value(previous, 0)
+    }
+    std.json.object().finish()
+}
+
+test "cumulative string fragments" {
+    // A fragment that extends the accumulated string concatenates.
+    let prev: std.json.Value = std.json.Value.parse("\"hel\"")?
+    let frag: std.json.Value = std.json.Value.parse("\"lo\"")?
+    assert merge_argument_value(prev, frag).encode() == "\"hello\""
+    // A fragment that starts with the accumulated string replaces it.
+    let partial: std.json.Value = std.json.Value.parse("\"abc\"")?
+    let full: std.json.Value = std.json.Value.parse("\"abcdef\"")?
+    assert merge_argument_value(partial, full).encode() == "\"abcdef\""
+    // Neither is a prefix of the other: plain concatenation.
+    let left: std.json.Value = std.json.Value.parse("\"abc\"")?
+    let right: std.json.Value = std.json.Value.parse("\"bcd\"")?
+    assert merge_argument_value(left, right).encode() == "\"abcbcd\""
+}
+
+test "nested objects deep merge" {
+    let prev: std.json.Value = std.json.Value.parse("{\"a\":{\"b\":\"x\",\"c\":1},\"z\":true}")?
+    let frag: std.json.Value = std.json.Value.parse("{\"a\":{\"b\":\"xy\",\"d\":[1,2]},\"z\":false}")?
+    // "a" deep-merges: "b" accumulates, "c" survives, "d" is appended; "z" is
+    // replaced because booleans are not mergeable containers.
+    assert merge_argument_value(prev, frag).encode() == "{\"a\":{\"b\":\"xy\",\"c\":1,\"d\":[1,2]},\"z\":false}"
+}
+
+test "arrays use prefix detection and concatenation" {
+    // The fragment extends the accumulated array.
+    let prev: std.json.Value = std.json.Value.parse("[1,2]")?
+    let frag: std.json.Value = std.json.Value.parse("[1,2,3]")?
+    assert merge_argument_value(prev, frag).encode() == "[1,2,3]"
+    // The accumulated array extends the fragment: the longer side wins.
+    let long: std.json.Value = std.json.Value.parse("[1,2,3]")?
+    let short: std.json.Value = std.json.Value.parse("[1]")?
+    assert merge_argument_value(long, short).encode() == "[1,2,3]"
+    // Neither is a prefix: concatenate.
+    let left: std.json.Value = std.json.Value.parse("[1,2]")?
+    let right: std.json.Value = std.json.Value.parse("[3,4]")?
+    assert merge_argument_value(left, right).encode() == "[1,2,3,4]"
+    // Deep equality inside elements: objects compare by key set, not order.
+    let prev_obj: std.json.Value = std.json.Value.parse("[{\"a\":1,\"b\":2}]")?
+    let frag_obj: std.json.Value = std.json.Value.parse("[{\"b\":2,\"a\":1},{\"c\":3}]")?
+    assert merge_argument_value(prev_obj, frag_obj).encode() == "[{\"b\":2,\"a\":1},{\"c\":3}]"
+    // Numbers compare by value, not by text.
+    let prev_num: std.json.Value = std.json.Value.parse("[1]")?
+    let frag_num: std.json.Value = std.json.Value.parse("[1.0]")?
+    assert merge_argument_value(prev_num, frag_num).encode() == "[1.0]"
+}
+
+test "object equality counts distinct keys on both sides" {
+    // Key sets of different sizes are not deep-equal even when the shared keys
+    // match: the effective left count must equal the effective right count.
+    let prev_arr: std.json.Value = std.json.Value.parse("[{\"a\":1}]")?
+    let frag_arr: std.json.Value = std.json.Value.parse("[{\"a\":1,\"b\":2}]")?
+    // Not a prefix (objects differ in key-set size) -> concatenate.
+    assert merge_argument_value(prev_arr, frag_arr).encode() == "[{\"a\":1},{\"a\":1,\"b\":2}]"
+    // Duplicate keys collapse before counting: the effective left member is one,
+    // so it matches the single-key fragment (prefix -> fragment wins).
+    let dup_prev: std.json.Value = std.json.Value.parse("[{\"a\":1,\"a\":2}]")?
+    let plain_frag: std.json.Value = std.json.Value.parse("[{\"a\":2}]")?
+    assert merge_argument_value(dup_prev, plain_frag).encode() == "[{\"a\":2}]"
+}
+
+test "duplicate keys collapse last key wins" {
+    let prev: std.json.Value = std.json.Value.parse("{\"a\":\"x\",\"b\":1,\"a\":\"y\"}")?
+    let frag: std.json.Value = std.json.Value.parse("{\"a\":\"z\"}")?
+    // prev's effective "a" is the last value at the first-seen position; the
+    // fragment merges onto it.
+    assert merge_argument_value(prev, frag).encode() == "{\"a\":\"yz\",\"b\":1}"
+    // Duplicates inside the fragment also collapse to the last occurrence.
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    let dup: std.json.Value = std.json.Value.parse("{\"a\":\"p\",\"a\":\"q\"}")?
+    assert merge_argument_value(empty, dup).encode() == "{\"a\":\"q\"}"
+}
+
+test "pollution keys never survive" {
+    let prev: std.json.Value = std.json.Value.parse("{\"__proto__\":{\"x\":1},\"constructor\":2,\"prototype\":3,\"b\":4}")?
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    assert merge_argument_value(prev, empty).encode() == "{\"b\":4}"
+    // Pollution inside a nested fragment is dropped during sanitization.
+    let prev_nested: std.json.Value = std.json.Value.parse("{\"a\":{}}")?
+    let frag_nested: std.json.Value = std.json.Value.parse("{\"a\":{\"__proto__\":1,\"ok\":true}}")?
+    assert merge_argument_value(prev_nested, frag_nested).encode() == "{\"a\":{\"ok\":true}}"
+    // A pollution-only object compares equal to an empty object in arrays.
+    let prev_arr: std.json.Value = std.json.Value.parse("[{\"__proto__\":1}]")?
+    let frag_arr: std.json.Value = std.json.Value.parse("[{}]")?
+    assert merge_argument_value(prev_arr, frag_arr).encode() == "[{}]"
+}
+
+test "mismatched kinds replace with sanitized fragment" {
+    let prev: std.json.Value = std.json.Value.parse("{\"a\":[1,2],\"s\":\"keep\"}")?
+    let frag: std.json.Value = std.json.Value.parse("{\"a\":5,\"s\":7}")?
+    assert merge_argument_value(prev, frag).encode() == "{\"a\":5,\"s\":7}"
+    // A scalar fragment replaces the whole accumulated value.
+    let obj: std.json.Value = std.json.Value.parse("{\"a\":1}")?
+    let scalar: std.json.Value = std.json.Value.parse("null")?
+    assert merge_argument_value(obj, scalar).encode() == "null"
+    // Replacement still sanitizes the fragment.
+    let prev2: std.json.Value = std.json.Value.parse("{\"a\":1}")?
+    let frag2: std.json.Value = std.json.Value.parse("{\"a\":{\"__proto__\":1,\"b\":2}}")?
+    assert merge_argument_value(prev2, frag2).encode() == "{\"a\":{\"b\":2}}"
+}
+
+test "merge_argument_object merges into an object" {
+    let empty: std.json.Value = std.json.object().finish()
+    let frag: std.json.Value = std.json.Value.parse("{\"a\":[1,2]}")?
+    assert merge_argument_object(empty, frag).encode() == "{\"a\":[1,2]}"
+    // A non-object fragment contributes nothing; the result is still an object.
+    let prev: std.json.Value = std.json.Value.parse("{\"b\":1}")?
+    let scalar: std.json.Value = std.json.Value.parse("5")?
+    assert merge_argument_object(prev, scalar).encode() == "{\"b\":1}"
+    assert merge_argument_object(scalar, scalar).encode() == "{}"
+}
+
+test "recursion is bounded by the JSON depth limit" {
+    // A hand-crafted document far deeper than std.json.MAX_DEPTH must not recurse
+    // without bound: the merge passes deep containers through instead of trapping.
+    let deep: std.json.Value = .Null
+    let i: u64 = 0
+    while i < 400 {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(deep)
+        deep = .List { items }
+        i += 1
+    }
+    let merged: std.json.Value = merge_argument_value(deep, deep)
+    assert merged is .List
+}
+
+test "null and bool fragments replace containers" {
+    // A null fragment replaces an accumulated object.
+    let obj: std.json.Value = std.json.Value.parse("{\"a\":1}")?
+    let nothing: std.json.Value = std.json.Value.parse("null")?
+    assert merge_argument_value(obj, nothing).encode() == "null"
+    // A bool fragment replaces an accumulated array.
+    let arr: std.json.Value = std.json.Value.parse("[1,2]")?
+    let yes: std.json.Value = std.json.Value.parse("true")?
+    assert merge_argument_value(arr, yes).encode() == "true"
+    // merge_argument_object: a non-object fragment leaves the previous intact.
+    assert merge_argument_object(obj, nothing).encode() == "{\"a\":1}"
+}
+
+test "mixed-type arrays merge by deep equality" {
+    // Mixed element kinds compare by value; the fragment extends the prefix.
+    let prev: std.json.Value = std.json.Value.parse("[1,\"a\",null,true,{\"x\":1}]")?
+    let ext: std.json.Value = std.json.Value.parse("[1,\"a\",null,true,{\"x\":1},2]")?
+    assert merge_argument_value(prev, ext).encode() == "[1,\"a\",null,true,{\"x\":1},2]"
+    // A kind change inside the shared prefix breaks deep equality: concatenate.
+    let changed: std.json.Value = std.json.Value.parse("[1,\"a\",false]")?
+    assert merge_argument_value(prev, changed).encode() == "[1,\"a\",null,true,{\"x\":1},1,\"a\",false]"
+}
+
+test "objects at the depth bound pass through as clones" {
+    // A hand-crafted object chain far deeper than std.json.MAX_DEPTH must not
+    // trap: at the bound the fragment passes through as a clone.
+    let deep: std.json.Value = .Null
+    let i: u64 = 0
+    while i < 400 {
+        let wrapper: std.json.ObjectBuilder = std.json.object()
+        wrapper.push("n", deep)
+        deep = wrapper.finish()
+        i += 1
+    }
+    let merged: std.json.Value = merge_argument_value(deep, deep)
+    assert merged is .Object
+}

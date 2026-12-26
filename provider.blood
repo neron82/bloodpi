@@ -1,0 +1,1185 @@
+namespace bloodpi
+
+pub struct SseParser {
+    priv buffer: std.bytes.Bytes
+    priv max_event_bytes: u64
+    // Incremental framing state, as absolute offsets into `buffer`. Bytes in
+    // [0, frame_start) belong to frames already dispatched; frame_start is also
+    // the first byte of the frame currently being scanned. line_start is the
+    // first byte of the current unterminated line inside that frame, and scan
+    // is the first byte the framing scan has not classified yet. Invariant:
+    // frame_start <= line_start <= scan <= buffer.len().
+    priv frame_start: u64
+    priv line_start: u64
+    priv scan: u64
+}
+
+pub fn SseParser.new(max_event_bytes: u64) -> SseParser {
+    SseParser { buffer: std.bytes.Bytes.with_capacity(4096), max_event_bytes, frame_start: 0, line_start: 0, scan: 0 }
+}
+
+pub fn SseParser.push(mut p: SseParser, chunk: [u8]) {
+    p.buffer.push_bytes(chunk)
+}
+
+// Classifies buffered bytes starting at p.scan looking for the next empty line
+// (the frame terminator). Returns the absolute offset just past that
+// terminator, or .None when no complete frame is buffered yet. Advances
+// p.scan/p.line_start so the next scan resumes where the previous one stopped:
+// every buffered byte is classified at most once across pushes. The one
+// exception is a trailing CR at a non-eof position, which stays unclassified so
+// a later chunk can reveal whether it opens a CRLF; that byte alone is
+// re-examined. CR/LF/CRLF framing matches the SSE spec: a lone LF or CR ends a
+// line, an empty line dispatches the frame.
+priv fn SseParser.scan_frame_end(mut p: SseParser, eof: bool) -> Option<u64> {
+    let len = p.buffer.len()
+    let i = p.scan
+    let line_start = p.line_start
+    while i < len {
+        let b = p.buffer.byte(i)
+        if b == 13u8 {
+            if i + 1 >= len && !eof {
+                // May still become CRLF once the next chunk arrives.
+                break
+            }
+            let next = if i + 1 < len && p.buffer.byte(i + 1) == 10u8 { i + 2 } else { i + 1 }
+            if i == line_start {
+                p.scan = next
+                p.line_start = next
+                return .Some(next)
+            }
+            line_start = next
+            i = next
+        } else if b == 10u8 {
+            let next = i + 1
+            if i == line_start {
+                p.scan = next
+                p.line_start = next
+                return .Some(next)
+            }
+            line_start = next
+            i = next
+        } else {
+            i += 1
+        }
+    }
+    p.scan = i
+    p.line_start = line_start
+    .None
+}
+
+// Drops dispatched bytes once they are at least half the buffer. Dispatching
+// a frame stays O(1) instead of shifting the buffer per event, and the total
+// shifting stays O(stream length) amortized: frame_start is the potential, a
+// compaction moves pending <= frame_start bytes while lowering the potential
+// by frame_start, so its amortized cost is non-positive.
+priv fn SseParser.compact_consumed(mut p: SseParser) {
+    let prefix = p.frame_start
+    if prefix * 2 >= p.buffer.len() {
+        p.buffer.consume(prefix)
+        p.frame_start = 0
+        p.line_start -= prefix
+        p.scan -= prefix
+    }
+}
+
+// Decodes at most one complete frame. A later malformed frame therefore cannot
+// erase events that the caller has already received from earlier frames.
+pub fn SseParser.next_event(mut p: SseParser, eof: bool) -> Option<Vec<StreamEvent>> fails { std.Malformed, std.json.Bad } {
+    let pending = p.buffer.len() - p.frame_start
+    if pending > p.max_event_bytes {
+        fail std.Malformed { at: p.max_event_bytes }
+    }
+    let .Some(end) = p.scan_frame_end(eof) else {
+        if !eof || pending == 0 {
+            return .None
+        }
+        // EOF with an unterminated trailing frame: the remaining bytes are
+        // one final frame, decoded without a terminator.
+        let block = std.text.from_utf8_slice(p.buffer.view_range(p.frame_start, p.buffer.len()))?
+        let decoded = decode_sse_block(block)?
+        p.buffer.clear()
+        p.frame_start = 0
+        p.line_start = 0
+        p.scan = 0
+        return .Some(decoded)
+    }
+    if end - p.frame_start > p.max_event_bytes {
+        fail std.Malformed { at: p.max_event_bytes }
+    }
+    let block = std.text.from_utf8_slice(p.buffer.view_range(p.frame_start, end))?
+    let decoded = decode_sse_block(block)?
+    p.frame_start = end
+    p.line_start = end
+    p.scan = end
+    p.compact_consumed()
+    .Some(decoded)
+}
+
+pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<StreamEvent> fails { std.Malformed, std.json.Bad } {
+    p.push(chunk)
+    let events = []
+    while true {
+        let .Some(decoded) = p.next_event(false)? else { break }
+        decoded.drain_with { move event => events.push(move event) }
+    }
+    events
+}
+
+pub fn SseParser.finish(mut p: SseParser) -> Vec<StreamEvent> fails { std.Malformed, std.json.Bad } {
+    let events = []
+    while true {
+        let .Some(decoded) = p.next_event(true)? else { break }
+        decoded.drain_with { move event => events.push(move event) }
+    }
+    events
+}
+
+priv fn append_sse_line(mut data: std.bytes.Bytes, line: str) {
+    if line.starts_with("data:") {
+        let value = line[5..].trim()
+        if !data.is_empty() {
+            data.push_byte('\n')
+        }
+        data.push_str(value)
+    }
+}
+
+priv fn decode_sse_block(block: str) -> Vec<StreamEvent> fails { std.Malformed, std.json.Bad } {
+    let data = std.bytes.Bytes.new()
+    let raw: [u8] = block
+    let line_start = 0
+    let i = 0
+    while i < raw.len() {
+        if raw[i] == 13u8 || raw[i] == 10u8 {
+            append_sse_line(mut data, block[line_start..i])
+            if raw[i] == 13u8 && i + 1 < raw.len() && raw[i + 1] == 10u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+    if line_start < raw.len() {
+        append_sse_line(mut data, block[line_start..])
+    }
+    if data.is_empty() {
+        return []
+    }
+    let payload = data.to_str()?
+    if payload == "[DONE]" {
+        return [StreamEvent.Done]
+    }
+    // JSON first: decodable frames keep their existing handling. A frame that
+    // is not JSON may still be a proxy throttle page (`data: 429 Too Many
+    // Requests`); recognize those instead of failing the whole stream, while
+    // arbitrary non-error text keeps failing loudly as malformed JSON.
+    let decoded: Option<Vec<StreamEvent>> = try { .Some(decode_chunk(payload)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if decoded is .Some(events) {
+        return events
+    }
+    let in_band = in_band_text_error(payload)?
+    if in_band is .Some(message) {
+        return [StreamEvent.Error { message }]
+    }
+    // Arbitrary non-error text: replay the failed decode so the original
+    // std.json.Bad still fails the stream — malformed JSON stays loud.
+    decode_chunk(payload)?
+}
+
+/// Flatten a non-JSON SSE frame the way the reference `readInBandDetail` does:
+/// drop `<...>` tag spans, replace control characters and whitespace runs with
+/// a single space, and trim. SSE joins multi-line `data:` values with `\n` and
+/// proxy failures arrive as HTML, so the flattened line cannot smuggle markup
+/// or framing into the message. Frames are already bounded by the parser's
+/// `max_event_bytes`, so no extra length cap is needed.
+priv fn flatten_text_frame(payload: str) -> str fails { std.Malformed } {
+    let raw: [u8] = payload
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let pending_space = false
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 60u8 {
+            // '<' opens a tag only when a '>' closes it; otherwise keep it literal.
+            let j = i + 1u64
+            while j < raw.len() && raw[j] != 62u8 {
+                j += 1u64
+            }
+            if j < raw.len() {
+                i = j + 1u64
+                pending_space = true
+                continue
+            }
+        }
+        if b < 33u8 || b == 127u8 {
+            pending_space = true
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push_byte(32u8)
+            }
+            pending_space = false
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str()?
+}
+
+/// Classify a non-JSON SSE frame as an in-band provider error, mirroring the
+/// reference `createInBandProviderErrorFromText`: the flattened text must lead
+/// with a retryable HTTP status (429/5xx) or carry explicit throttle/overload
+/// wording. `.None` for anything else — the caller then keeps the loud
+/// malformed-JSON failure.
+priv fn in_band_text_error(payload: str) -> Option<str> fails { std.Malformed } {
+    let text = flatten_text_frame(payload)?
+    if text.is_empty() {
+        return .None
+    }
+    if message_leads_with_retryable_status(text) || is_throttle_error_text(text) {
+        return .Some(text)
+    }
+    .None
+}
+
+priv fn decode_delta(delta: std.json.Cursor, mut events: Vec<StreamEvent>) fails { std.json.Bad } {
+    let content = delta.opt_str("content")?
+    if content is .Some(text) {
+        if !text.is_empty() {
+            events.push(StreamEvent.Text { delta: text })
+        }
+    }
+    // Native reasoning channel: OpenAI-compatible hosts stream plain reasoning
+    // text in reasoning_content (DeepSeek/GLM/LiteLLM), reasoning
+    // (OpenRouter/OpenAI), and reasoning_text (some compat hosts). The
+    // reference reads these fields as thinking deltas (reasoning-source.ts
+    // ReasoningField). Encrypted/opaque replay material (reasoning_details,
+    // reasoning_opaque) is not plain text and stays undecoded: the harness
+    // does not replay it to the provider.
+    let reasoning_fields: [str; 3] = ["reasoning_content", "reasoning", "reasoning_text"]
+    let fi = 0u64
+    while fi < reasoning_fields.len() {
+        let field = delta.opt_field(reasoning_fields[fi])?
+        if field is .Some(value) && value.kind()? is .Str {
+            let text = value.as_str()?
+            if !text.is_empty() {
+                events.push(StreamEvent.Reasoning { delta: text })
+            }
+        }
+        fi += 1u64
+    }
+    let tool_calls = delta.opt_field("tool_calls")?
+    if tool_calls is .Some(list) {
+        let calls = list
+        let offset = 0u64
+        while true {
+            let .Some(call) = calls.next_elem()? else { break }
+            let index = (call.opt_u64("index")?) ?? offset
+            offset = offset + 1u64
+            let id = (call.opt_str("id")?) ?? ""
+            let function = call.opt_field("function")?
+            if function is .Some(f) {
+                let name = (f.opt_str("name")?) ?? ""
+                let argument_field = f.opt_field("arguments")?
+                if argument_field is .Some(value) && value.kind()? is .Object {
+                    let arguments: std.json.Value = value.decode()?
+                    events.push(StreamEvent.ToolCallObjectDelta { index, id, name, arguments: std.json.encode(arguments) })
+                } else {
+                    let arguments = if argument_field is .Some(value) && value.kind()? is .Str {
+                        value.as_str()?
+                    } else {
+                        ""
+                    }
+                    events.push(StreamEvent.ToolCallDelta { index, id, name, arguments })
+                }
+            } else if !id.is_empty() {
+                events.push(StreamEvent.ToolCallDelta { index, id, name: "", arguments: "" })
+            }
+        }
+    }
+}
+
+// Mirrors the reference provider's stop-reason mapping: recognized finish
+// reasons normalize to harness stop reasons; failure-class or unrecognized
+// reasons become "error" carrying provider wording for retry classification.
+priv fn map_finish_reason(reason: str) -> (str, Option<str>) {
+    let normalized = std.text.lower(reason)
+    if normalized == "stop" || normalized == "end" {
+        return ("stop", .None)
+    }
+    if normalized == "length" || normalized == "max_tokens" || normalized == "model_length" {
+        return ("length", .None)
+    }
+    if normalized == "function_call" || normalized == "tool_calls" {
+        return ("toolUse", .None)
+    }
+    if normalized == "content_filter" {
+        return ("error", .Some("Provider finish_reason: content_filter"))
+    }
+    if normalized == "network_error" {
+        return ("error", .Some("Provider finish_reason: network_error"))
+    }
+    if normalized == "error" {
+        return ("error", .Some("Provider returned error finish_reason"))
+    }
+    if normalized == "insufficient_system_resource" {
+        return ("error", .Some("Provider returned error finish_reason: insufficient_system_resource"))
+    }
+    if normalized == "unknown" || normalized == "other" || normalized == "unspecified" || normalized == "finish_reason_unspecified" {
+        return ("error", .Some("Provider returned error finish_reason: $normalized"))
+    }
+    ("error", .Some("Provider finish_reason: $reason"))
+}
+
+// Provider usage numbers are untrusted: absent, null, non-number, or
+// out-of-range values decode to zero instead of failing the stream.
+priv fn usage_optional_count(usage: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let field = usage.opt_field(key)?
+    if field is .Some(value) && value.kind()? is .Number {
+        let count: u64 = try {
+            value.as_u64()?
+        } catch {
+            std.json.Bad { .. } => 0u64,
+        }
+        return .Some(count)
+    }
+    .None
+}
+
+priv fn usage_count(usage: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let count = usage_optional_count(usage, key)?
+    count ?? 0
+}
+
+// First-positive precedence mirrors the reference cached-token resolution:
+// cached_tokens, prompt_cache_hit_tokens, prompt_tokens_details.cached_tokens,
+// then cachedContentTokenCount. Header-based fallbacks are out of scope.
+priv fn decode_cached_tokens(usage: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let direct = usage_count(usage, "cached_tokens")?
+    if direct > 0 {
+        return direct
+    }
+    let hit = usage_count(usage, "prompt_cache_hit_tokens")?
+    if hit > 0 {
+        return hit
+    }
+    let details = usage.opt_field("prompt_tokens_details")?
+    if details is .Some(d) && d.kind()? is .Object {
+        let nested = usage_count(d, "cached_tokens")?
+        if nested > 0 {
+            return nested
+        }
+    }
+    usage_count(usage, "cachedContentTokenCount")?
+}
+
+priv fn decode_usage(usage: std.json.Cursor) -> StreamUsage fails { std.json.Bad } {
+    let prompt_tokens = usage_count(usage, "prompt_tokens")?
+    let completion_tokens = usage_count(usage, "completion_tokens")?
+    let total_tokens = usage_optional_count(usage, "total_tokens")?
+    let cached_tokens = decode_cached_tokens(usage)?
+    StreamUsage { prompt_tokens, completion_tokens, total_tokens, cached_tokens }
+}
+
+priv fn decode_chunk(payload: str) -> Vec<StreamEvent> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(payload)
+    let events = []
+    let error = root.opt_field("error")?
+    if error is .Some(e) {
+        let kind = e.kind()?
+        let message = if kind is .Str {
+            e.as_str()?
+        } else if kind is .Object {
+            provider_error_message(e)?
+        } else {
+            "provider error"
+        }
+        return [StreamEvent.Error { message }]
+    }
+    let choices = root.opt_field("choices")?
+    if choices is .Some(list) {
+        let choice_list = list
+        while true {
+            let .Some(choice) = choice_list.next_elem()? else { break }
+            let delta = choice.opt_field("delta")?
+            if delta is .Some(d) {
+                decode_delta(d, mut events)?
+            } else {
+                let message = choice.opt_field("message")?
+                if message is .Some(m) {
+                    decode_delta(m, mut events)?
+                }
+            }
+            let finish = choice.opt_field("finish_reason")?
+            if finish is .Some(f) && f.kind()? is .Str {
+                let reason = f.as_str()?
+                let (stop_reason, error_message) = map_finish_reason(reason)
+                events.push(StreamEvent.Finish { stop_reason, error_message })
+            }
+        }
+    }
+    // Trailing usage-only chunks (no choices) still report token accounting;
+    // Done stays [DONE]-driven, so this never synthesizes a terminal frame.
+    let usage = root.opt_field("usage")?
+    if usage is .Some(u) && u.kind()? is .Object {
+        let decoded_usage = decode_usage(u)?
+        events.push(StreamEvent.Usage { usage: decoded_usage })
+    }
+    events
+}
+
+/// A 3-digit all-digit string: the form compat hosts send for a reported status.
+priv fn is_three_digit_status_text(text: str) -> bool {
+    if text.len() != 3 {
+        return false
+    }
+    let raw: [u8] = text
+    raw[0] >= 48u8 && raw[0] <= 57u8 && raw[1] >= 48u8 && raw[1] <= 57u8 && raw[2] >= 48u8 && raw[2] <= 57u8
+}
+
+/// A status-like field value: a number in 100..=599, or the 3-digit string form
+/// compat hosts send (mirrors the reference `readStatusField`).
+priv fn status_like_number(value: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if value.kind()? is .Number {
+        let n: u64 = try {
+            value.as_u64()?
+        } catch {
+            std.json.Bad { .. } => 0u64,
+        }
+        if n >= 100 && n <= 599 {
+            return .Some(n)
+        }
+        return .None
+    }
+    if value.kind()? is .Str {
+        let text = std.text.trim(value.as_str()?)
+        if text.len() == 3 {
+            let parsed = try {
+                std.text.parse_u64(text)?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if parsed >= 100 && parsed <= 599 {
+                return .Some(parsed)
+            }
+        }
+    }
+    .None
+}
+
+/// The status the upstream reported on an error object, read from the `status`
+/// field or its numeric/3-digit-string `code` field — the positions the
+/// reference reads reported statuses from. Only 429/5xx qualify: an in-band
+/// 400/401/403 field must not become a synthetic HTTP contract.
+priv fn reported_retryable_status(e: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    let status = e.opt_field("status")?
+    if status is .Some(value) {
+        let parsed = status_like_number(value)?
+        if parsed is .Some(n) && (n == 429 || (n >= 500 && n <= 599)) {
+            return .Some(n)
+        }
+    }
+    let code = e.opt_field("code")?
+    if code is .Some(value) {
+        let parsed = status_like_number(value)?
+        if parsed is .Some(n) && (n == 429 || (n >= 500 && n <= 599)) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// The string value of `field` when it is a string; `.None` otherwise — a
+/// non-string value is absent detail, not a malformed stream.
+priv fn opt_str_field(e: std.json.Cursor, field: str) -> Option<str> fails { std.json.Bad } {
+    let value = e.opt_field(field)?
+    if value is .Some(v) {
+        if v.kind()? is .Str {
+            return .Some(v.as_str()?)
+        }
+    }
+    .None
+}
+
+/// Message for an error object: the provider `message` wins when present; only
+/// when it is absent do machine fields stand in — a `code`/`type` token and a
+/// reported 429/5xx status. This never invents detail and never promotes a
+/// non-retryable status into the wording.
+priv fn provider_error_message(e: std.json.Cursor) -> str fails { std.json.Bad } {
+    let message = (opt_str_field(e, "message")?) ?? ""
+    if !message.is_empty() {
+        return message
+    }
+    let code = (opt_str_field(e, "code")?) ?? ""
+    let error_type = (opt_str_field(e, "type")?) ?? ""
+    // A 3-digit `code` is a reported status, not a machine-code token; `type`
+    // only stands in when `code` is absent.
+    let token = ""
+    if !code.is_empty() && !is_three_digit_status_text(code) {
+        token = code
+    } else if code.is_empty() {
+        token = error_type
+    }
+    let reported_status = reported_retryable_status(e)?
+    if reported_status is .Some(status_code) {
+        if token.is_empty() {
+            return "$status_code provider error"
+        }
+        return "$status_code provider error: $token"
+    }
+    if !token.is_empty() {
+        return "provider error: $token"
+    }
+    "provider error"
+}
+
+test "SSE framing handles split chunks and CRLF" {
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n"
+    let bytes = std.bytes.of_str(input)
+    let parser = SseParser.new(4096)
+    let first = parser.feed(bytes[0..11])?
+    assert first.len() == 0
+    let rest = parser.feed(bytes[11..])?
+    assert rest.len() == 2
+    assert match rest[0] {
+        .Text { delta } => delta == "hel",
+        _ => false,
+    }
+    assert rest[1] is .Done
+}
+
+/// Event trace for comparing parser outputs across delivery schedules.
+priv fn sse_event_trace(events: Vec<StreamEvent>) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for event in events {
+        match event {
+            .Text { delta } => out.push_str("T:$delta"),
+            .Reasoning { delta } => out.push_str("R:$delta"),
+            .ToolCallDelta { index, id, name, arguments } => out.push_str("C:$index:$id:$name:$arguments"),
+            .ToolCallObjectDelta { index, id, name, arguments } => out.push_str("O:$index:$id:$name:$arguments"),
+            .ToolCallEnd { index, .. } => out.push_str("X:$index"),
+            .Finish { stop_reason, .. } => out.push_str("F:$stop_reason"),
+            .Usage { .. } => out.push_str("U"),
+            .Done => out.push_str("D"),
+            .Error { message } => out.push_str("E:$message"),
+        }
+    }
+    out.to_str()?
+}
+
+test "byte-by-byte feeding matches whole-chunk decoding" {
+    // Mixes comments, CRLF, lone-CR line endings, joined frames, and an
+    // unterminated tail; every delivery schedule must decode identically.
+    let input = ": ping\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"he\"}}]}\r\rdata: {\"choices\":[{\"delta\":{\"content\":\"llo\"}}]}\n\ndata: [DONE]\r\r"
+    let whole = SseParser.new(4096)
+    let fed = whole.feed(input)?
+    let fin = whole.finish()?
+    let expected = std.bytes.Bytes.new()
+    expected.push_str(sse_event_trace(fed)?)
+    expected.push_str(sse_event_trace(fin)?)
+    let bytes = std.bytes.of_str(input)
+    let parser = SseParser.new(4096)
+    let incremental: Vec<StreamEvent> = []
+    let i = 0u64
+    while i < bytes.len() {
+        parser.push(bytes[i..i + 1])
+        while true {
+            let .Some(decoded) = parser.next_event(false)? else { break }
+            decoded.drain_with { move event => incremental.push(move event) }
+        }
+        i += 1
+    }
+    let tail = parser.finish()?
+    tail.drain_with { move event => incremental.push(move event) }
+    assert incremental.len() == 3
+    assert sse_event_trace(incremental)? == expected.to_str()?
+}
+
+test "chunk split between CR and LF holds the frame until LF arrives" {
+    let frame = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r\n\r\n")
+    let split = frame.len() - 1
+    let parser = SseParser.new(4096)
+    let first = parser.feed(frame[0..split])?
+    assert first.len() == 0
+    let second = parser.feed(frame[split..])?
+    assert second.len() == 1
+    assert match second[0] {
+        .Text { delta } => delta == "a",
+        _ => false,
+    }
+}
+
+test "comment split across chunks stays ignored" {
+    let parser = SseParser.new(4096)
+    assert parser.feed(": par")?.len() == 0
+    assert parser.feed("tial comment\n")?.len() == 0
+    let events = parser.feed(": second\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"z\"}}]}\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Text { delta } => delta == "z",
+        _ => false,
+    }
+}
+
+test "incremental scan resumes across many partial pushes" {
+    // A long unterminated comment line pushed in pieces: each feed re-enters
+    // the scan, which must resume from the previous position.
+    let parser = SseParser.new(64 * 1024)
+    let i = 0u64
+    while i < 2000 {
+        assert parser.feed(": x")?.len() == 0
+        i += 1
+    }
+    let events = parser.feed("\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"q\"}}]}\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Text { delta } => delta == "q",
+        _ => false,
+    }
+}
+
+test "multiple frames per chunk keep a trailing partial frame buffered" {
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"c\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"d\"}}]}\n"
+    let parser = SseParser.new(4096)
+    let events = parser.feed(input)?
+    assert events.len() == 3
+    let rest = parser.finish()?
+    assert rest.len() == 1
+    assert match rest[0] {
+        .Text { delta } => delta == "d",
+        _ => false,
+    }
+}
+
+test "oversized frame fails as malformed and exact-limit frame passes" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("data: ")
+    let i = 0u64
+    while i < 64 {
+        payload.push_byte(97u8)
+        i += 1
+    }
+    payload.push_str("\n\n")
+    let parser = SseParser.new(32)
+    let failed = try {
+        let _ = parser.feed(payload.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert failed
+    // "data: {\"a\":1}\n\n" is exactly 15 bytes: at the cap it decodes, one
+    // byte below it the buffer cap rejects the frame.
+    let exact = std.bytes.of_str("data: {\"a\":1}\n\n")
+    let at_cap = SseParser.new(15)
+    assert at_cap.feed(exact.view_of())?.len() == 0
+    let under_cap = SseParser.new(14)
+    let failed = try {
+        let _ = under_cap.feed(exact.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert failed
+    // The pending buffer as a whole is capped: two in-limit frames whose
+    // combined length exceeds the cap still fail the stream.
+    let pair = std.bytes.of_str("data: {\"a\":1}\n\ndata: {\"b\":2}\n\n")
+    let capped = SseParser.new(20)
+    let failed = try {
+        let _ = capped.feed(pair.view_of())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert failed
+}
+test "SSE data lines are joined and comments ignored" {
+    let input = ": keepalive\n\ndata: {\"choices\":[\ndata: {\"delta\":{\"content\":\"x\"}}]}\n\n"
+    let parser = SseParser.new(4096)
+    let events = parser.feed(input)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Text { delta } => delta == "x",
+        _ => false,
+    }
+}
+
+test "provider tool call deltas retain index and fragments" {
+    let payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}"
+    let events = decode_chunk(payload)?
+    assert events.len() == 1
+    assert match events[0] {
+        .ToolCallDelta { index, id, name, arguments } => index == 0 && id == "c1" && name == "bash" && arguments == "{}",
+        _ => false,
+    }
+}
+
+test "CR-only frames and trailing DONE are flushed at EOF" {
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\r\rdata: [DONE]\r\r"
+    let parser = SseParser.new(4096)
+    let first = parser.feed(input)?
+    assert first.len() == 1
+    let last = parser.finish()?
+    assert last.len() == 1 && last[0] is .Done
+}
+
+test "unterminated final event is decoded by finish" {
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}"
+    let parser = SseParser.new(4096)
+    assert parser.feed(input)?.len() == 0
+    let events = parser.finish()?
+    assert events.len() == 1
+    assert match events[0] {
+        .Text { delta } => delta == "tail",
+        _ => false,
+    }
+}
+
+test "content followed by DONE in one feed" {
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\ndata: [DONE]\n\n"
+    let parser = SseParser.new(4096)
+    let events = parser.feed(input)?
+    assert events.len() == 2
+    assert events[1] is .Done
+}
+
+test "null provider error does not suppress choices" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"content":"ok"}}],"error":null}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Text { delta } => delta == "ok",
+        _ => false,
+    }
+}
+
+test "string provider errors become stream errors" {
+    let events = decode_chunk(r#"{"error":"offline"}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "offline",
+        _ => false,
+    }
+}
+
+test "provider errors take precedence over empty choices" {
+    let events = decode_chunk(r#"{"choices":[],"error":{"message":"offline"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "offline",
+        _ => false,
+    }
+}
+
+test "error objects fall back to code and type when message is absent" {
+    let events = decode_chunk(r#"{"error":{"code":"rate_limit_exceeded"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "provider error: rate_limit_exceeded",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"error":{"type":"overloaded"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "provider error: overloaded",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"error":{"message":"","code":"rate_limit_exceeded"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "provider error: rate_limit_exceeded",
+        _ => false,
+    }
+}
+
+test "error message wins over code, type, and status fields" {
+    let events = decode_chunk(r#"{"error":{"message":"offline","code":"rate_limit_exceeded","status":429}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "offline",
+        _ => false,
+    }
+}
+
+test "error status fields lead the fallback message only when retryable" {
+    let events = decode_chunk(r#"{"error":{"status":429}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "429 provider error",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"error":{"code":503}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "503 provider error",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"error":{"code":"429"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "429 provider error",
+        _ => false,
+    }
+    // A 400/401/403 field is never promoted into a synthetic HTTP contract.
+    let events = decode_chunk(r#"{"error":{"status":401}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "provider error",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"error":{}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "provider error",
+        _ => false,
+    }
+}
+
+test "error takes precedence over non-empty choices" {
+    let events = decode_chunk(r#"{"error":{"message":"offline"},"choices":[{"delta":{"content":"x"}}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "offline",
+        _ => false,
+    }
+}
+
+test "plain text proxy frames become recognized stream errors" {
+    let parser = SseParser.new(4096)
+    let events = parser.feed("data: 429 Too Many Requests\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "429 Too Many Requests" && is_transient_error_text(message),
+        _ => false,
+    }
+    let parser = SseParser.new(4096)
+    let events = parser.feed("data: 503 Service Unavailable\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "503 Service Unavailable" && is_transient_error_text(message),
+        _ => false,
+    }
+}
+
+test "bare status and HTML proxy frames are recognized" {
+    let parser = SseParser.new(4096)
+    let events = parser.feed("data: 429\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "429" && is_transient_error_text(message),
+        _ => false,
+    }
+    let parser = SseParser.new(4096)
+    let events = parser.feed("data: <html><body>Throttling: please retry</body></html>\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "Throttling: please retry" && is_transient_error_text(message),
+        _ => false,
+    }
+}
+
+test "joined data lines flatten into one error message" {
+    let parser = SseParser.new(4096)
+    let events = parser.feed("data: 500\ndata: Internal Server Error\n\n")?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "500 Internal Server Error" && is_transient_error_text(message),
+        _ => false,
+    }
+}
+
+test "malformed non-error frames still fail the stream" {
+    let parser = SseParser.new(4096)
+    let failed = try {
+        let _ = parser.feed("data: {oops\n\n")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+        _ => ?,
+    }
+    assert failed
+    let parser = SseParser.new(4096)
+    let failed = try {
+        let _ = parser.feed("data: hello world\n\n")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+        _ => ?,
+    }
+    assert failed
+}
+
+test "malformed provider JSON is reported" {
+    let failed = try {
+        let _ = decode_chunk("{")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert failed
+}
+
+test "finish reason stop and end map to stop with case folding" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}"#)?
+    assert events.len() == 2
+    assert match events[0] {
+        .Text { delta } => delta == "x",
+        _ => false,
+    }
+    assert match events[1] {
+        .Finish { stop_reason, error_message } => stop_reason == "stop" && error_message is .None,
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"choices":[{"finish_reason":"END"}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Finish { stop_reason, .. } => stop_reason == "stop",
+        _ => false,
+    }
+}
+
+test "finish reason length and tool call aliases map correctly" {
+    let payloads = [
+        r#"{"choices":[{"finish_reason":"length"}]}"#,
+        r#"{"choices":[{"finish_reason":"max_tokens"}]}"#,
+        r#"{"choices":[{"finish_reason":"MODEL_LENGTH"}]}"#,
+    ]
+    for payload in payloads {
+        let events = decode_chunk(payload)?
+        assert events.len() == 1
+        assert match events[0] {
+            .Finish { stop_reason, error_message } => stop_reason == "length" && error_message is .None,
+            _ => false,
+        }
+    }
+    let events = decode_chunk(r#"{"choices":[{"finish_reason":"tool_calls"}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Finish { stop_reason, .. } => stop_reason == "toolUse",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"choices":[{"finish_reason":"Function_Call"}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Finish { stop_reason, .. } => stop_reason == "toolUse",
+        _ => false,
+    }
+}
+
+test "failure-class finish reasons carry provider wording" {
+    let reasons = [
+        "content_filter",
+        "network_error",
+        "error",
+        "insufficient_system_resource",
+        "unknown",
+        "Weird_Reason",
+    ]
+    let expecteds = [
+        "Provider finish_reason: content_filter",
+        "Provider finish_reason: network_error",
+        "Provider returned error finish_reason",
+        "Provider returned error finish_reason: insufficient_system_resource",
+        "Provider returned error finish_reason: unknown",
+        "Provider finish_reason: Weird_Reason",
+    ]
+    assert reasons.len() == expecteds.len()
+    for i in 0u64..reasons.len() {
+        let reason = reasons[i].clone()
+        let expected = expecteds[i].clone()
+        let payload = "{\"choices\":[{\"finish_reason\":\"$reason\"}]}"
+        let events = decode_chunk(payload)?
+        assert events.len() == 1
+        assert match events[0] {
+            .Finish { stop_reason, error_message } => stop_reason == "error" && error_message == .Some(expected),
+            _ => false,
+        }
+    }
+}
+
+test "null and non-string finish reasons are ignored" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"content":"x"},"finish_reason":null}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Text { delta } => delta == "x",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"choices":[{"finish_reason":42}]}"#)?
+    assert events.len() == 0
+}
+
+test "buffered message chunks decode finish reason" {
+    let events = decode_chunk(r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"tool_calls"}]}"#)?
+    assert events.len() == 2
+    assert match events[0] {
+        .Text { delta } => delta == "hi",
+        _ => false,
+    }
+    assert match events[1] {
+        .Finish { stop_reason, .. } => stop_reason == "toolUse",
+        _ => false,
+    }
+}
+
+test "usage payload decodes tokens and cache precedence" {
+    let events = decode_chunk(r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cached_tokens":3}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.prompt_tokens == 10 && usage.completion_tokens == 5 && usage.total_tokens == .Some(15) && usage.cached_tokens == 3,
+        _ => false,
+    }
+    // prompt_cache_hit_tokens is the second cache precedence slot.
+    let events = decode_chunk(r#"{"usage":{"prompt_cache_hit_tokens":7}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.cached_tokens == 7 && usage.total_tokens is .None,
+        _ => false,
+    }
+    // Nested prompt_tokens_details.cached_tokens is the third slot.
+    let events = decode_chunk(r#"{"usage":{"prompt_tokens_details":{"cached_tokens":9}}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.cached_tokens == 9,
+        _ => false,
+    }
+    // cachedContentTokenCount is the final slot.
+    let events = decode_chunk(r#"{"usage":{"cachedContentTokenCount":4}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.cached_tokens == 4,
+        _ => false,
+    }
+    // The first positive value wins across slots.
+    let events = decode_chunk(r#"{"usage":{"cached_tokens":2,"prompt_cache_hit_tokens":7,"cachedContentTokenCount":5}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.cached_tokens == 2,
+        _ => false,
+    }
+}
+
+test "usage with missing or wrong-typed fields defaults to zero" {
+    let events = decode_chunk(r#"{"usage":{}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.prompt_tokens == 0 && usage.completion_tokens == 0 && usage.cached_tokens == 0 && usage.total_tokens is .None,
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"usage":{"prompt_tokens":"twelve","completion_tokens":-3,"total_tokens":"15"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.prompt_tokens == 0 && usage.completion_tokens == 0 && usage.total_tokens is .None,
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"usage":"not-an-object"}"#)?
+    assert events.len() == 0
+    let events = decode_chunk(r#"{"usage":null}"#)?
+    assert events.len() == 0
+}
+
+test "trailing usage-only chunk emits usage without synthesizing done" {
+    let events = decode_chunk(r#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { usage } => usage.prompt_tokens == 1 && usage.completion_tokens == 2,
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"usage":{"prompt_tokens":3}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Usage { .. } => true,
+        _ => false,
+    }
+    let input = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n"
+    let parser = SseParser.new(4096)
+    let fed = parser.feed(input)?
+    assert fed.len() == 4
+    assert match fed[0] {
+        .Text { delta } => delta == "x",
+        _ => false,
+    }
+    assert match fed[1] {
+        .Finish { stop_reason, .. } => stop_reason == "stop",
+        _ => false,
+    }
+    assert match fed[2] {
+        .Usage { usage } => usage.prompt_tokens == 4 && usage.completion_tokens == 6,
+        _ => false,
+    }
+    assert fed[3] is .Done
+}
+
+test "native reasoning delta fields decode to reasoning events" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Reasoning { delta } => delta == "hmm",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"choices":[{"delta":{"reasoning":"think"}}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Reasoning { delta } => delta == "think",
+        _ => false,
+    }
+    let events = decode_chunk(r#"{"choices":[{"delta":{"reasoning_text":"trace"}}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Reasoning { delta } => delta == "trace",
+        _ => false,
+    }
+}
+
+test "reasoning fields keep arrival order with content" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"content":"c","reasoning_content":"r"}}]}"#)?
+    assert events.len() == 2
+    assert match events[0] {
+        .Text { delta } => delta == "c",
+        _ => false,
+    }
+    assert match events[1] {
+        .Reasoning { delta } => delta == "r",
+        _ => false,
+    }
+}
+
+test "empty, wrong-typed, and opaque reasoning fields are ignored" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"reasoning_content":""}}]}"#)?
+    assert events.len() == 0
+    let events = decode_chunk(r#"{"choices":[{"delta":{"reasoning_content":42}}]}"#)?
+    assert events.len() == 0
+    // Encrypted/opaque replay material is not plain reasoning text.
+    let events = decode_chunk(r#"{"choices":[{"delta":{"reasoning_opaque":"abc","reasoning_details":[]}}]}"#)?
+    assert events.len() == 0
+}
+
+test "message payload reasoning fields decode like deltas" {
+    let events = decode_chunk(r#"{"choices":[{"message":{"reasoning_content":"m"}}]}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Reasoning { delta } => delta == "m",
+        _ => false,
+    }
+}
+
+test "sse stream carries reasoning and content interleaved" {
+    let parser = SseParser.new(4096)
+    let events = parser.feed("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r1\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")?
+    assert events.len() == 2
+    assert match events[0] {
+        .Reasoning { delta } => delta == "r1",
+        _ => false,
+    }
+    assert match events[1] {
+        .Text { delta } => delta == "a",
+        _ => false,
+    }
+}

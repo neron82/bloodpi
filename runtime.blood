@@ -1,0 +1,268 @@
+namespace bloodpi
+
+pub fn execute_tools_parallel(calls: Vec<ToolCall>, config: RunConfig) -> Vec<ToolResult> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    // The no-op emitter cannot fail delivery, so the observed executor only ever
+    // returns results here.
+    match execute_tools_observed(calls, config, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }) {
+        .Ok(values) => values,
+        .Err(_) => [],
+    }
+}
+
+// Workers publish lifecycle events as they happen; the parent remains the only
+// observer caller. Ordered results travel back through the task handle, avoiding
+// output clones, and the growable channel cannot block workers on a slow observer.
+pub fn execute_tools_observed(
+    calls: Vec<ToolCall>,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {}
+) -> std.Result<Vec<ToolResult>, AgentError> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    execute_tools_observed_with_artifacts(calls, config, emit, mut ArtifactContext.disabled())
+}
+
+pub fn execute_tools_observed_with_artifacts(
+    calls: Vec<ToolCall>,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    mut artifacts: ArtifactContext
+) -> std.Result<Vec<ToolResult>, AgentError> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let batch = execute_tools_batch_observed_with_artifacts(calls, config, emit, mut artifacts)
+    let ToolBatch { results, error } = batch
+    match error {
+        .Some(error) => .Err(error),
+        .None => .Ok(results),
+    }
+}
+
+
+pub fn execute_tools_batch_observed_with_artifacts(
+    calls: Vec<ToolCall>,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    mut artifacts: ArtifactContext
+) -> ToolBatch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let env = std.sys.Env.snapshot()
+    let workers = if config.workers == 0 { 1u64 } else { config.workers }
+    scope {
+    let call_count = calls.len()
+    let channel = std.sync.Channel.unbounded<Event>()
+    let sink = channel.sink()
+    let task: std.tasks.Task<Vec<ToolResult>, std.tasks.NoError> = fork {
+        let borrowed = calls.view_of()
+        let worker_sink = sink.share()
+        let results = std.tasks.for_n_bounded(call_count, workers, { (i: u64) -> ToolResult =>
+            let _ = worker_sink.send(Event.ToolCall { call: borrowed[i].clone() })
+            let _ = worker_sink.send(Event.ToolCallStarted { call_id: borrowed[i].id.clone(), name: borrowed[i].name.clone() })
+            let started_ns = std.sys.Clock.now()
+            let result = execute_tool_with_artifact_dir_env_notify(borrowed[i], config, artifacts.dir, env, { (move text: str) -> std.Result<(), AgentError> => {
+                let _ = worker_sink.send(Event.Status { text })
+                .Ok(())
+            } })
+            let finished_ns = std.sys.Clock.now()
+            let duration_ms = if finished_ns >= started_ns { (finished_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+            let _ = worker_sink.send(Event.ToolCallEnded { call_id: result.call_id.clone(), name: borrowed[i].name.clone(), ok: result.ok, duration_ms })
+            result
+        })
+        std.sync.Sink.close(worker_sink)
+        std.sync.Sink.release(worker_sink)
+        results
+    }
+    let failure: Option<AgentError> = .None
+    let closed = false
+    while !closed {
+        let next: Option<Event> = try {
+            .Some(channel.recv()?)
+        } catch {
+            std.sync.ChannelClosed {} => .None,
+        }
+        match next {
+            .None => closed = true,
+            .Some(event) => {
+                if failure is .None {
+                    match emit(event) {
+                        .Ok(()) => {},
+                        .Err(error) => { failure = .Some(error) },
+                    }
+                }
+            },
+        }
+    }
+    let results = std.tasks.Task.join_ok(move task)
+    std.sync.Sink.release(sink)
+    std.sync.Channel.release(channel)
+    let settled = apply_spills(results, SpillConfig {}, mut artifacts)
+    ToolBatch { results: settled, error: failure }
+    }
+}
+
+test "parallel tools preserve order and correlation ids" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "a", name: "missing-a", arguments: "{}" },
+            ToolCall { id: "b", name: "missing-b", arguments: "{}" },
+            ToolCall { id: "c", name: "missing-c", arguments: "{}" },
+        ]
+        let results = execute_tools_parallel(calls, RunConfig { workers: 2 })
+        assert results.len() == 3
+        assert results[0].call_id == "a"
+        assert results[1].call_id == "b"
+        assert results[2].call_id == "c"
+        assert !results[0].ok && !results[1].ok && !results[2].ok
+    }
+}
+
+test "zero workers are clamped and empty batches are valid" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let empty: Vec<ToolCall> = []
+        assert execute_tools_parallel(empty, RunConfig { workers: 0 }).len() == 0
+        let calls: Vec<ToolCall> = [ToolCall { id: "one", name: "missing", arguments: "{}" }]
+        let results = execute_tools_parallel(calls, RunConfig { workers: 0 })
+        assert results.len() == 1 && results[0].call_id == "one"
+    }
+}
+
+test "observed execution emits rich lifecycle events per parallel call and keeps result order" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "a", name: "missing-a", arguments: "{\"path\":\"/a.txt\"}" },
+            ToolCall { id: "b", name: "missing-b", arguments: "{\"path\":\"/b.txt\"}" },
+            ToolCall { id: "c", name: "missing-c", arguments: "{\"path\":\"/c.txt\"}" },
+        ]
+        let seen: Vec<Event> = []
+        let results = execute_tools_observed(calls, RunConfig { workers: 2 }, { (move event: Event) -> std.Result<(), AgentError> => {
+            seen.push(event)
+            .Ok(())
+        } })?
+        assert results.len() == 3
+        assert results[0].call_id == "a"
+        assert results[1].call_id == "b"
+        assert results[2].call_id == "c"
+        assert !results[0].ok && !results[1].ok && !results[2].ok
+        // Per call: ToolCall, ToolCallStarted, ToolCallEnded from the worker.
+        // Settled ToolResult events are emitted by the agent loop after spilling.
+        assert seen.len() == 9
+        let a_call = false
+        let b_call = false
+        let c_call = false
+        let a_open = false
+        let b_open = false
+        let c_open = false
+        let violations = 0u64
+        let started = 0u64
+        let ended = 0u64
+        let call_events = 0u64
+        seen.drain_with { move event => {
+            match event {
+                .ToolCall { call } => {
+                    call_events += 1
+                    if call.id == "a" {
+                        assert call.name == "missing-a" && call.arguments == "{\"path\":\"/a.txt\"}"
+                        a_call = true
+                    } else if call.id == "b" {
+                        assert call.name == "missing-b" && call.arguments == "{\"path\":\"/b.txt\"}"
+                        b_call = true
+                    } else if call.id == "c" {
+                        assert call.name == "missing-c" && call.arguments == "{\"path\":\"/c.txt\"}"
+                        c_call = true
+                    } else {
+                        violations += 1
+                    }
+                },
+                .ToolCallStarted { call_id, .. } => {
+                    started += 1
+                    if call_id == "a" {
+                        if a_call { a_open = true } else { violations += 1 }
+                    } else if call_id == "b" {
+                        if b_call { b_open = true } else { violations += 1 }
+                    } else if call_id == "c" {
+                        if c_call { c_open = true } else { violations += 1 }
+                    }
+                },
+                .ToolCallEnded { call_id, ok } => {
+                    ended += 1
+                    assert !ok
+                    if call_id == "a" {
+                        if a_open { a_open = false } else { violations += 1 }
+                    } else if call_id == "b" {
+                        if b_open { b_open = false } else { violations += 1 }
+                    } else if call_id == "c" {
+                        if c_open { c_open = false } else { violations += 1 }
+                    }
+                },
+                _ => { violations += 1 },
+            }
+        } }
+        assert started == 3 && ended == 3
+        assert call_events == 3
+        assert violations == 0
+        assert !a_open && !b_open && !c_open
+        assert a_call && b_call && c_call
+    }
+}
+
+test "observed execution propagates emission failure" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "a", name: "missing-a", arguments: "{}" },
+            ToolCall { id: "b", name: "missing-b", arguments: "{}" },
+        ]
+        let failed = try {
+            let _ = execute_tools_observed(calls, RunConfig { workers: 2 }, { (move _: Event) -> std.Result<(), AgentError> =>
+                .Err(AgentError.Provider { message: "observer gone" })
+            })?
+            false
+        } catch {
+            AgentError.Provider { message } => message == "observer gone",
+            AgentError.Cancelled => false,
+        }
+        assert failed
+    }
+}
+
+
+test "pre-cancelled scopes still settle bounded tool results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let results = scope {
+            std.tasks.scope_token().cancel()
+            execute_tools_parallel([
+                ToolCall { id: "cancelled", name: "missing", arguments: "{}" },
+            ], RunConfig { workers: 1 })
+        }
+        assert results.len() == 1
+        assert results[0].call_id == "cancelled"
+        assert !results[0].ok && results[0].error == "cancelled"
+    }
+}
+
+test "session artifacts spill ordered output and remain readable" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let big = std.text.repeat("x", 60000)
+        std.sys.Fs.write_atomic("/big.txt", big.clone())?
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "big", name: "read", arguments: "{\"path\":\"/big.txt\"}" },
+        ]
+        let seen: Vec<Event> = []
+        let results = execute_tools_observed_with_artifacts(calls, RunConfig { workers: 1, max_output_bytes: 100000 }, { (move event: Event) -> std.Result<(), AgentError> => {
+            seen.push(event)
+            .Ok(())
+        } }, mut ArtifactContext.for_session("/session.json"))?
+        assert results.len() == 1
+        assert results[0].output.contains("local://0.log")
+        // Observed lifecycle events must carry the real arguments.
+        let arguments_seen = false
+        seen.drain_with { move event => {
+            match event {
+                .ToolCall { call } => {
+                    arguments_seen = true
+                    assert call.id == "big" && call.arguments == "{\"path\":\"/big.txt\"}"
+                },
+                _ => {},
+            }
+        } }
+        assert arguments_seen
+        let recovered = execute_tool_with_artifact_dir(ToolCall { id: "recover", name: "read", arguments: "{\"path\":\"local://0.log\"}" }, RunConfig { max_output_bytes: 100000 }, "/session.json.artifacts")
+        assert recovered.ok && recovered.output == big
+    }
+}
+
+

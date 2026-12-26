@@ -1,0 +1,782 @@
+namespace bloodpi
+
+// custom_tools — user-defined local executable tools declared in the config
+// file. A user adds `custom_tools` entries to config.json; each entry
+// declares one local tool the harness runs through `sh -c`, with no change
+// to the Blood harness source:
+//
+//   {
+//     "custom_tools": [
+//       {
+//         "name": "git_status_short",
+//         "description": "Print a one-line git status summary",
+//         "command": "git status --short | head -20",
+//         "parameters": {
+//           "type": "object",
+//           "properties": { "path": { "type": "string" } },
+//           "required": ["path"]
+//         },
+//         "timeout_ms": 10000,
+//         "cwd": "",
+//         "enabled": true
+//       }
+//     ]
+//   }
+//
+// Design (prefix stability first):
+//   * `name` must be a safe tool name `[A-Za-z][A-Za-z0-9_-]{0,63}` and may
+//     not collide with a builtin name, hidden control name, or any Claude
+//     alias, nor repeat another entry's name. Bad defs fail closed at config
+//     load (`std.Malformed`), so a broken entry never reaches dispatch.
+//   * Specs advertise only valid, enabled defs, appended after the built-in
+//     and gated specs: an empty `custom_tools` list leaves the advertised
+//     tool set byte-for-byte unchanged and never shifts a cached prefix.
+//   * Dispatch matches the exact name only (no case folding, no alias
+//     mapping): an `enabled: false` entry is never advertised and answers a
+//     stray call with an honest disabled error instead of running.
+//   * Execution runs the command through `sh -c` with the call arguments as
+//     compact JSON on stdin (never interpolated into the command text), the
+//     filtered child environment (secrets and git pins stripped, like bash),
+//     `def.cwd` when set (else `PWD`, else "."), the def timeout when set
+//     (else `RunConfig.tool_timeout_ms`), the run output cap, and full
+//     cancellation support. A nonzero exit reports `exit <code>` with the
+//     captured output tail.
+//   * Approval: custom names are not in any tier table, so `tool_tier`
+//     classifies them as exec (fail closed): custom tools prompt or deny
+//     under the `always-ask`/`write` modes like `bash`, and a per-tool
+//     policy (`{"approval": {"<name>": "deny"}}`) applies by exact name.
+//   * Pre/PostToolUse hooks wrap custom dispatch exactly like every other
+//     tool (they live around dispatch in execute_tool_internal), matching on
+//     the custom tool name.
+//
+// Limitations: argument values are never interpolated into the command (the
+// command sees the raw JSON on stdin and must parse it itself); validation
+// beyond declared top-level types (`string`/`number`/`integer`/`boolean`/
+// `array`/`object`) is not performed; the command runs with the filtered
+// child environment, not the caller's full environment; and `timeout_ms` is
+// clamped to CUSTOM_TOOL_TIMEOUT_MAX_MS.
+
+/// Maximum length of a custom tool name (`[A-Za-z][A-Za-z0-9_-]{0,63}`).
+pub const CUSTOM_TOOL_NAME_MAX_LEN: u64 = 64
+/// Maximum byte length of one custom tool command string.
+pub const CUSTOM_TOOL_COMMAND_MAX_BYTES: u64 = 16 * 1024
+/// Ceiling for a custom tool's `timeout_ms`: 24 hours. The value feeds
+/// `timeout_ns = ms * 1_000_000`, so it stays far below the u64 bound.
+pub const CUSTOM_TOOL_TIMEOUT_MAX_MS: u64 = 86_400_000
+
+/// One user-defined local tool declaration from the config file. `parameters`
+/// is the advertised JSON-schema object (default: an empty object schema);
+/// `timeout_ms`/`cwd` fall back to the run config / project dir when absent
+/// or empty; `enabled` defaults to true, and `enabled: false` keeps the tool
+/// out of the advertised specs while answering dispatch with an honest
+/// disabled error.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CustomToolDef {
+    pub name: str
+    pub description: str
+    pub command: str
+    @std.Json(omit_empty: true)
+    pub parameters: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub timeout_ms: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub cwd: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub enabled: Option<bool> = .None
+}
+
+/// True when `name` is a safe custom tool name: `[A-Za-z][A-Za-z0-9_-]{0,63}`.
+pub fn is_safe_custom_tool_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > CUSTOM_TOOL_NAME_MAX_LEN {
+        return false
+    }
+    if !std.text.is_ascii_alpha(name.byte(0u64)) {
+        return false
+    }
+    let i = 1u64
+    while i < name.len() {
+        let byte = name.byte(i)
+        if !(std.text.is_ascii_alpha(byte) || std.text.is_ascii_digit(byte) || byte == 45u8 || byte == 95u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True when `name` is reserved: it matches a builtin or hidden control name
+/// (case-insensitive), or canonicalization folds it onto another name (the
+/// legacy `search` alias, Claude Code aliases, builtin casing variants).
+/// Custom tools dispatch on exact names only, so a name that canonicalizes
+/// away would be shadowed by the built-in registry.
+pub fn custom_tool_name_collides(name: str) -> bool {
+    let lower = std.text.lower(name)
+    for builtin in BUILTIN_TOOL_NAMES {
+        if builtin == lower {
+            return true
+        }
+    }
+    for hidden in HIDDEN_TOOL_NAMES {
+        if hidden == lower {
+            return true
+        }
+    }
+    normalize_claude_code_tool_name(name) != name
+}
+
+/// True when the def is enabled: `enabled` absent or true. A false entry is
+/// never advertised and answers dispatch with an honest disabled error.
+pub fn custom_tool_enabled(def: view CustomToolDef) -> bool {
+    match def.enabled {
+        .Some(false) => false,
+        _ => true,
+    }
+}
+
+/// The default advertised schema: an empty object schema
+/// (`{"type":"object","properties":{}}`), used when the def declares no
+/// `parameters`.
+priv fn custom_tool_default_schema() -> std.json.Value {
+    let properties = std.json.ObjectBuilder.finish(std.json.object())
+    let root = std.json.object()
+    root.push("type", .Str { value: "object" })
+    root.push("properties", properties)
+    std.json.ObjectBuilder.finish(root)
+}
+
+/// The advertised schema for one def: its declared `parameters` object when
+/// present, else the default empty object schema.
+pub fn custom_tool_schema(def: view CustomToolDef) -> std.json.Value {
+    if def.parameters is .Some(value) {
+        if value.is_object() {
+            return value.clone()
+        }
+    }
+    custom_tool_default_schema()
+}
+
+/// Validation errors for one def (empty when the def is valid): name shape,
+/// builtin/alias collisions, empty or oversized command, and the `parameters`
+/// object shape (`properties` an object, `required` an array of strings).
+pub fn custom_tool_def_errors(def: view CustomToolDef) -> Vec<str> {
+    let errors: Vec<str> = []
+    let name = def.name
+    if !is_safe_custom_tool_name(name) {
+        errors.push("custom tool name '${name}' is invalid: names must match [A-Za-z][A-Za-z0-9_-]{0,63}")
+    } else if custom_tool_name_collides(name) {
+        errors.push("custom tool name '${name}' is reserved by a built-in tool name or alias")
+    }
+    if def.command.len() == 0u64 {
+        errors.push("custom tool '${name}' must declare a non-empty command")
+    } else if def.command.len() > CUSTOM_TOOL_COMMAND_MAX_BYTES {
+        errors.push("custom tool '${name}' command exceeds ${CUSTOM_TOOL_COMMAND_MAX_BYTES} bytes")
+    }
+    if def.parameters is .Some(value) {
+        if !value.is_object() {
+            errors.push("custom tool '${name}' parameters must be a JSON object")
+        } else {
+            if value.get_view("properties") is .Some(properties) && !properties.is_object() {
+                errors.push("custom tool '${name}' parameters 'properties' must be a JSON object")
+            }
+            if value.get_view("required") is .Some(required) {
+                if !required.is_array() {
+                    errors.push("custom tool '${name}' parameters 'required' must be an array of strings")
+                } else {
+                    let i = 0u64
+                    let malformed = false
+                    while i < required.len() {
+                        if required.at_view(i) is .Some(item) {
+                            if !item.is_str() {
+                                malformed = true
+                                break
+                            }
+                        } else {
+                            malformed = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                    if malformed {
+                        errors.push("custom tool '${name}' parameters 'required' must be an array of strings")
+                    }
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Validation errors for a whole `custom_tools` list: every per-def error
+/// plus duplicate names. The config loader fails closed (`std.Malformed`)
+/// when this is non-empty; advertising and dispatch consult the per-def view.
+pub fn custom_tool_validation_errors(defs: [CustomToolDef]) -> Vec<str> {
+    let errors: Vec<str> = []
+    let seen: Vec<str> = []
+    for def in defs {
+        for error in custom_tool_def_errors(def) {
+            errors.push(error.clone())
+        }
+        let name = def.name.clone()
+        let duplicate = false
+        for existing in seen {
+            if existing == name {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            errors.push("duplicate custom tool name '${name}'")
+        } else {
+            seen.push(name)
+        }
+    }
+    errors
+}
+
+/// The def whose name matches `name` exactly. Custom dispatch is exact-match
+/// only: no case folding, no alias mapping, so a near-miss never reaches a
+/// def meant for a different tool.
+pub fn find_custom_tool(defs: [CustomToolDef], name: str) -> Option<view CustomToolDef> {
+    for def in defs {
+        if def.name == name {
+            return .Some(def)
+        }
+    }
+    .None
+}
+
+/// True when the def is advertised: enabled and valid. Invalid or disabled
+/// defs never reach the provider spec list.
+pub fn custom_tool_advertised(def: view CustomToolDef) -> bool {
+    custom_tool_enabled(def) && custom_tool_def_errors(def).is_empty()
+}
+
+/// Honest disabled error for a listed-but-disabled def: the entry exists, so
+/// the call learns exactly which knob to flip instead of a not-found.
+pub fn custom_tool_disabled_message(name: str) -> str {
+    "custom tool '${name}' is disabled in this run; set enabled to true in its custom_tools config entry to use it"
+}
+
+/// Honest error for a def that cannot run: the reason names the broken
+/// field(s) so the config entry can be fixed.
+pub fn custom_tool_invalid_message(name: str, reason: str) -> str {
+    "custom tool '${name}' is invalid: ${reason}"
+}
+
+/// One declared property of a custom tool schema: its name and the plain
+/// string `"type"` it declares ("" when the property declares no plain type,
+/// which constrains nothing).
+priv struct CustomToolPropertyType {
+    pub name: str,
+    pub type_name: str,
+}
+
+/// The schema facts argument validation needs: the `required` names and the
+/// declared top-level type of every property. A malformed schema contributes
+/// nothing (validation is lenient; the config loader rejects malformed
+/// schemas before they can be saved).
+priv struct CustomToolSchemaFacts {
+    pub required: Vec<str>,
+    pub declared: Vec<CustomToolPropertyType>,
+}
+
+priv fn custom_tool_schema_facts(schema: view std.json.Value) -> CustomToolSchemaFacts {
+    let facts = CustomToolSchemaFacts { required: [], declared: [] }
+    let text = std.json.Value.encode(schema)
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let _ = try {
+        if root.kind()? is .Object {
+            loop {
+                let .Some(field) = root.next_field()? else {
+                    break
+                }
+                if field.key_eq("required") {
+                    let list = field.value
+                    if list.kind()? is .Array {
+                        loop {
+                            let .Some(elem) = list.next_elem()? else {
+                                break
+                            }
+                            if elem.kind()? is .Str {
+                                facts.required.push(elem.as_str()?)
+                            } else {
+                                facts.required.clear()
+                            }
+                        }
+                    }
+                } else if field.key_eq("properties") {
+                    let properties = field.value
+                    if properties.kind()? is .Object {
+                        loop {
+                            let .Some(prop) = properties.next_field()? else {
+                                break
+                            }
+                            let prop_name = prop.key_str()?
+                            let type_name: str = prop.value.opt_str("type")? ?? ""
+                            facts.declared.push(CustomToolPropertyType { name: prop_name, type_name: type_name })
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    facts
+}
+
+/// The declared type name for `key`, or "" when the schema declares none.
+priv fn custom_tool_declared_type(facts: view CustomToolSchemaFacts, key: str) -> str {
+    for entry in facts.declared {
+        if entry.name == key {
+            return entry.type_name.clone()
+        }
+    }
+    "".clone()
+}
+
+/// The "must be ..." noun for one declared type name.
+priv fn custom_tool_type_noun(type_name: str) -> str {
+    if type_name == "integer" {
+        "an integer"
+    } else if type_name == "number" {
+        "a number"
+    } else if type_name == "boolean" {
+        "a boolean"
+    } else if type_name == "array" {
+        "an array"
+    } else if type_name == "object" {
+        "an object"
+    } else {
+        "a ${type_name}"
+    }
+}
+
+/// Validates parsed call arguments against the def's schema: the root must be
+/// a JSON object, every `required` name must be present, and every present
+/// argument whose property declares a plain top-level type must match it
+/// (`string`/`number`/`integer`/`boolean`/`array`/`object`; a property with
+/// no plain string type constrains nothing). .Some(message) is the specific
+/// failure; .None means valid.
+pub fn custom_tool_validate_arguments(def: view CustomToolDef, arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let facts = custom_tool_schema_facts(custom_tool_schema(def))
+    for name in facts.required {
+        if arguments.get_view(name) is .None {
+            return .Some("missing required argument: ${name}")
+        }
+    }
+    let text = std.json.Value.encode(arguments)
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let failure: Option<str> = .None
+    let _ = try {
+        if cursor.kind()? is .Object {
+            loop {
+                let .Some(field) = cursor.next_field()? else {
+                    break
+                }
+                let key = field.key_str()?
+                let type_name = custom_tool_declared_type(facts, key)
+                if !type_name.is_empty() {
+                    let kind = field.value.kind()?
+                    let mismatch = false
+                    if type_name == "string" {
+                        mismatch = !(kind is .Str)
+                    } else if type_name == "number" {
+                        mismatch = !(kind is .Number)
+                    } else if type_name == "boolean" {
+                        mismatch = !(kind is .Bool)
+                    } else if type_name == "array" {
+                        mismatch = !(kind is .Array)
+                    } else if type_name == "object" {
+                        mismatch = !(kind is .Object)
+                    } else if type_name == "integer" {
+                        if !(kind is .Number) {
+                            mismatch = true
+                        } else {
+                            let integral = try {
+                                field.value.as_i64()?
+                                false
+                            } catch {
+                                std.json.Bad { .. } => true,
+                            }
+                            mismatch = integral
+                        }
+                    }
+                    if mismatch {
+                        failure = .Some("argument '${key}' must be ${custom_tool_type_noun(type_name)}")
+                        break
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    failure
+}
+
+priv fn custom_tool_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id, ok: false, output: "".clone(), error: message }
+}
+
+priv fn custom_tool_output_failure(move call_id: str, move message: str, move stdout: std.bytes.Bytes, move stderr: std.bytes.Bytes, cap: u64) -> ToolResult {
+    let text = std.text.join([stdout.into_str_lossy(), stderr.into_str_lossy()], "")
+    let capped = cap_output_text(text, cap)
+    ToolResult { call_id, ok: false, output: capped, error: message }
+}
+
+priv fn custom_tool_exit_result(move call_id: str, status: std.sys.Exit, move stdout: str, move stderr: str, cap: u64) -> ToolResult {
+    let (status_ok, status_error) = match status {
+        .Code { code } => {
+            let ok = code == 0u8
+            (ok, if ok { "".clone() } else { "exit $code" })
+        },
+        .Signal { number } => (false, "signal $number"),
+        .Unknown => (false, "unknown exit status"),
+    }
+    let text = std.text.join([stdout, stderr], "")
+    let capped = cap_output_text(text, cap)
+    ToolResult { call_id, ok: status_ok, output: capped, error: status_error }
+}
+
+/// True when `path` names an existing directory.
+priv fn custom_tool_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let inspected: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if inspected is .Some(info) {
+        return info.kind is std.sys.FileKind.Dir
+    }
+    false
+}
+
+/// Runs one custom tool call: `sh -c <command>` with the call arguments as
+/// compact JSON on stdin, the filtered child environment, the resolved cwd,
+/// the def timeout (clamped, else the run tool budget), the run output cap,
+/// and full cancellation support. Mirrors the eval runner's spawn loop: own
+/// process group, stdin written first, interleaved output drains, abort on
+/// every exit path. The caller has already validated the def (enabled,
+/// valid) and the arguments against the declared schema.
+pub fn custom_tool_run(
+    move call_id: str,
+    def: view CustomToolDef,
+    args: view std.json.Value,
+    config: RunConfig,
+    env: view std.sys.EnvMap,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if std.tasks.scope_cancelled() {
+        return custom_tool_failure(call_id, "cancelled")
+    }
+    let name = def.name.clone()
+    // Resolve the working directory: the def's `cwd` when set (validated to
+    // name an existing directory), else `PWD` when it names an existing
+    // directory, else "." (the process working directory).
+    let configured_cwd: str = if def.cwd is .Some(value) { value.clone() } else { "".clone() }
+    let cwd: str = if !configured_cwd.is_empty() {
+        if !custom_tool_dir_exists(configured_cwd) {
+            return custom_tool_failure(call_id, "custom tool '${name}' cwd '${configured_cwd}' does not exist")
+        }
+        configured_cwd
+    } else {
+        let pwd: str = memory_project_dir(env.get("PWD"))
+        if pwd != "." && !custom_tool_dir_exists(pwd) {
+            ".".clone()
+        } else {
+            pwd
+        }
+    };
+    let configured_timeout: u64 = if def.timeout_ms is .Some(value) { value } else { 0u64 }
+    let budget_ms = if configured_timeout > 0u64 {
+        std.num.min<u64>(configured_timeout, CUSTOM_TOOL_TIMEOUT_MAX_MS)
+    } else {
+        std.num.min<u64>(config.tool_timeout_ms, CUSTOM_TOOL_TIMEOUT_MAX_MS)
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, def.command.clone())
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.timeout_ns = budget_ms * 1000000u64
+    // The same filtered child environment the bash tool uses: provider
+    // secrets, the configured secret name, and git repo-location pins never
+    // reach a user-defined command.
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return custom_tool_failure(call_id.clone(), "could not start custom tool '${name}': ${message}")
+        }
+    }
+    // The call arguments travel as compact JSON on stdin: the command never
+    // sees them interpolated into shell text.
+    let payload = std.bytes.of_str(std.json.Value.encode(args))
+    let write_error: Option<std.sys.IoError> = try {
+        child.write_all(payload.view_of())?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if write_error is .Some(error) {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return custom_tool_failure(call_id.clone(), "cancelled")
+        }
+        if error.kind is .TimedOut {
+            child.abort()
+            return custom_tool_failure(call_id.clone(), "timed out")
+        }
+        if !(error.kind is .BrokenPipe) {
+            child.abort()
+            fail error
+        }
+        // BrokenPipe: the child exited before consuming stdin; the loop
+        // below collects its exit status and any buffered output.
+    }
+    child.close_stdin()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return custom_tool_failure(call_id.clone(), "cancelled")
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return custom_tool_output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 { stdout_eof = true }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 { stderr_eof = true }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return custom_tool_failure(call_id.clone(), "cancelled")
+            }
+            fail error
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return custom_tool_output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return custom_tool_failure(call_id.clone(), "cancelled")
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return custom_tool_failure(call_id.clone(), "cancelled")
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return custom_tool_output_failure(call_id.clone(), "output limit reached", move stdout, move stderr, cap)
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof { break }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return custom_tool_failure(call_id.clone(), "cancelled")
+    }
+    let exit = child.close_exit()?
+    custom_tool_exit_result(move call_id, exit, stdout.into_str_lossy(), stderr.into_str_lossy(), cap)
+}
+
+test "custom tool names validate the safe tool-name shape" {
+    assert is_safe_custom_tool_name("my_tool")
+    assert is_safe_custom_tool_name("Git-Status2")
+    assert is_safe_custom_tool_name("a")
+    assert !is_safe_custom_tool_name("")
+    assert !is_safe_custom_tool_name("9bad")
+    assert !is_safe_custom_tool_name("-dash")
+    assert !is_safe_custom_tool_name("_underscore")
+    assert !is_safe_custom_tool_name("has space")
+    assert !is_safe_custom_tool_name("dot.name")
+    assert !is_safe_custom_tool_name("semi;colon")
+    let max_name = ""
+    for _ in 0..CUSTOM_TOOL_NAME_MAX_LEN {
+        max_name.push("x")
+    }
+    assert is_safe_custom_tool_name(max_name)
+    let too_long = "${max_name}x"
+    assert !is_safe_custom_tool_name(too_long)
+}
+
+test "custom tool names reject builtin, alias, and hidden collisions" {
+    assert custom_tool_name_collides("read")
+    assert custom_tool_name_collides("Read")
+    assert custom_tool_name_collides("search")
+    assert custom_tool_name_collides("Agent")
+    assert custom_tool_name_collides("TodoWrite")
+    assert custom_tool_name_collides("think")
+    assert custom_tool_name_collides("yield")
+    assert !custom_tool_name_collides("my_tool")
+    assert !custom_tool_name_collides("readme_helper")
+    assert !custom_tool_name_collides("grep_helper")
+    assert !custom_tool_name_collides("git_status_short")
+}
+
+test "custom tool defs validate name, command, and parameters shape" {
+    let valid = CustomToolDef { name: "git_status", description: "Git status", command: "git status" }
+    assert custom_tool_def_errors(valid).is_empty()
+    let bad_name = CustomToolDef { name: "9bad", description: "", command: "x" }
+    assert custom_tool_def_errors(bad_name).len() == 1u64
+    let collision = CustomToolDef { name: "read", description: "", command: "x" }
+    assert custom_tool_def_errors(collision).len() == 1u64
+    let empty_command = CustomToolDef { name: "ok_name", description: "", command: "" }
+    assert custom_tool_def_errors(empty_command).len() == 1u64
+    let huge = ""
+    for _ in 0..CUSTOM_TOOL_COMMAND_MAX_BYTES + 1 {
+        huge.push("x")
+    }
+    let long_command = CustomToolDef { name: "ok_name", description: "", command: huge }
+    assert custom_tool_def_errors(long_command).len() == 1u64
+    let non_object: std.json.Value = std.json.Value.parse("[1]")?
+    let bad_parameters = CustomToolDef { name: "ok_name", description: "", command: "x", parameters: .Some(non_object) }
+    assert custom_tool_def_errors(bad_parameters).len() == 1u64
+    let bad_props: std.json.Value = std.json.Value.parse(r#"{"properties":[]}"#)?
+    let bad_properties = CustomToolDef { name: "ok_name", description: "", command: "x", parameters: .Some(bad_props) }
+    assert custom_tool_def_errors(bad_properties).len() == 1u64
+    let bad_required: std.json.Value = std.json.Value.parse(r#"{"required":"path"}"#)?
+    let bad_required_shape = CustomToolDef { name: "ok_name", description: "", command: "x", parameters: .Some(bad_required) }
+    assert custom_tool_def_errors(bad_required_shape).len() == 1u64
+    let bad_required_item: std.json.Value = std.json.Value.parse(r#"{"required":[42]}"#)?
+    let bad_required_items = CustomToolDef { name: "ok_name", description: "", command: "x", parameters: .Some(bad_required_item) }
+    assert custom_tool_def_errors(bad_required_items).len() == 1u64
+    let good: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let good_def = CustomToolDef { name: "ok_name", description: "", command: "x", parameters: .Some(good) }
+    assert custom_tool_def_errors(good_def).is_empty()
+}
+
+test "custom tool validation reports duplicates and per-def errors" {
+    let first = CustomToolDef { name: "dup_tool", description: "", command: "a" }
+    let second = CustomToolDef { name: "dup_tool", description: "", command: "b" }
+    let errors = custom_tool_validation_errors([first.clone(), second])
+    assert errors.len() == 1u64
+    assert errors[0] == "duplicate custom tool name 'dup_tool'"
+    let mixed = custom_tool_validation_errors([CustomToolDef { name: "read", description: "", command: "x" }, CustomToolDef { name: "9bad", description: "", command: "x" }])
+    assert mixed.len() == 2u64
+    let clean = custom_tool_validation_errors([first])
+    assert clean.is_empty()
+    assert custom_tool_validation_errors([]).is_empty()
+}
+
+test "custom tool schema defaults to the empty object schema" {
+    let def = CustomToolDef { name: "t", description: "", command: "x" }
+    assert std.json.Value.encode(custom_tool_schema(def)) == r#"{"type":"object","properties":{}}"#
+    let declared: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let with_params = CustomToolDef { name: "t", description: "", command: "x", parameters: .Some(declared.clone()) }
+    assert std.json.Value.encode(custom_tool_schema(with_params)) == std.json.Value.encode(declared)
+    assert custom_tool_advertised(def)
+    let disabled = CustomToolDef { name: "t", description: "", command: "x", enabled: .Some(false) }
+    assert !custom_tool_advertised(disabled)
+    let invalid = CustomToolDef { name: "9bad", description: "", command: "x" }
+    assert !custom_tool_advertised(invalid)
+}
+
+test "custom tool argument validation checks required fields and declared types" {
+    let schema: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"count":{"type":"integer"},"ratio":{"type":"number"},"flag":{"type":"boolean"},"items":{"type":"array"},"meta":{"type":"object"},"loose":{}},"required":["path","count"]}"#)?
+    let def = CustomToolDef { name: "t", description: "", command: "x", parameters: .Some(schema) }
+    let missing: std.json.Value = std.json.Value.parse("{}")?
+    assert custom_tool_validate_arguments(def, missing) is .Some("missing required argument: path")
+    let missing_count: std.json.Value = std.json.Value.parse(r#"{"path":"a"}"#)?
+    assert custom_tool_validate_arguments(def, missing_count) is .Some("missing required argument: count")
+    let ok_call: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1}"#)?
+    assert custom_tool_validate_arguments(def, ok_call) is .None
+    let wrong_path: std.json.Value = std.json.Value.parse(r#"{"path":42,"count":1}"#)?
+    assert custom_tool_validate_arguments(def, wrong_path) is .Some("argument 'path' must be a string")
+    let fractional_count: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1.5}"#)?
+    assert custom_tool_validate_arguments(def, fractional_count) is .Some("argument 'count' must be an integer")
+    let string_count: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":"3"}"#)?
+    assert custom_tool_validate_arguments(def, string_count) is .Some("argument 'count' must be an integer")
+    let wrong_ratio: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1,"ratio":"x"}"#)?
+    assert custom_tool_validate_arguments(def, wrong_ratio) is .Some("argument 'ratio' must be a number")
+    let wrong_flag: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1,"flag":1}"#)?
+    assert custom_tool_validate_arguments(def, wrong_flag) is .Some("argument 'flag' must be a boolean")
+    let wrong_items: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1,"items":{}}"#)?
+    assert custom_tool_validate_arguments(def, wrong_items) is .Some("argument 'items' must be an array")
+    let wrong_meta: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1,"meta":[]}"#)?
+    assert custom_tool_validate_arguments(def, wrong_meta) is .Some("argument 'meta' must be an object")
+    let unconstrained: std.json.Value = std.json.Value.parse(r#"{"path":"a","count":1,"ratio":1.5,"flag":true,"items":[],"meta":{},"loose":[1,2,null]}"#)?
+    assert custom_tool_validate_arguments(def, unconstrained) is .None
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert custom_tool_validate_arguments(def, not_object) is .Some("tool arguments must be a JSON object")
+}
+
+test "custom tool defs round trip through JSON" {
+    let declared: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let def = CustomToolDef { name: "git_status", description: "One-line git status", command: "git status --short", parameters: .Some(declared), timeout_ms: .Some(5000), cwd: .Some("/tmp"), enabled: .Some(false) }
+    let encoded = std.json.encode(def)
+    let decoded: CustomToolDef = std.json.decode(encoded)?
+    assert decoded.name == "git_status"
+    assert decoded.command == "git status --short"
+    assert decoded.timeout_ms == .Some(5000)
+    assert decoded.cwd == .Some("/tmp")
+    assert decoded.enabled == .Some(false)
+    // Omitted optional fields decode to defaults and re-encode without the keys.
+    let bare = CustomToolDef { name: "t", description: "d", command: "c" }
+    let bare_json = std.json.encode(bare)
+    assert !bare_json.contains("parameters")
+    assert !bare_json.contains("timeout_ms")
+    assert !bare_json.contains("cwd")
+    assert !bare_json.contains("enabled")
+    let bare_decoded: CustomToolDef = std.json.decode(bare_json)?
+    assert bare_decoded.parameters is .None
+    assert bare_decoded.enabled is .None
+    assert custom_tool_enabled(bare_decoded)
+}

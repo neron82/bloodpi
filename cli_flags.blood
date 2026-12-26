@@ -1,0 +1,576 @@
+namespace bloodpi
+
+// Typed CLI argument parser for the `bloodpi` launcher. Pure: no IO,
+// no effects — `parse_cli_args` turns argv (program name excluded) into a
+// structured `CliLaunch` or a `CliFlagError` the dispatcher maps to the usage
+// exit code (2).
+//
+// Parsing rules:
+//   * Flag tokens (leading dash, more than one character) are recognized
+//     until `--` or until the first positional token that names a command.
+//     Flags may also follow prompt tokens (`harness hello --print`); a lone
+//     `-` is a positional token, never a flag.
+//   * The first positional token that names a command switches to command
+//     mode: every remaining token is collected raw into `command_args`
+//     (commands own their subcommand flags), except `--help`/`-h` among them,
+//     which also sets `help` for per-command help.
+//   * `--` ends option parsing: every remaining token is prompt text.
+//   * Any other leading-dash token is an `UnknownFlag` error; value flags
+//     without a value token are `MissingValue` errors. Nothing is silently
+//     dropped.
+
+/// Failure modes of `parse_cli_args`. The dispatcher prints a `harness:`
+/// diagnostic per variant and exits with the usage code (2).
+pub enum CliFlagError {
+    /// A leading-dash token is not a known flag.
+    UnknownFlag { flag: str },
+    /// A value-carrying flag had no value token after it.
+    MissingValue { flag: str },
+    /// `--output` received a value outside text|json|ndjson.
+    InvalidOutputFormat { value: str },
+    /// A numeric launch flag received a non-positive or non-numeric value.
+    InvalidValue { flag: str, value: str },
+}
+
+/// Top-level commands recognized in the first positional slot. Anything else
+/// in that slot is prompt text.
+@derive(Copy)
+pub enum CliCommand {
+    None,
+    Help,
+    Tool,
+    Stream,
+    Turn,
+    Bench,
+    Session,
+    Config,
+    Settings,
+    SettingsTui,
+    Advisor,
+    ReplaceModel,
+    Providers,
+    Agent,
+    Tui,
+    Profile,
+    Agents,
+    Prompt,
+    MigrateOmp,
+}
+
+/// Maps one token onto a command, or `.None` for prompt text.
+priv fn cli_command_from_token(token: str) -> Option<CliCommand> {
+    if token == "help" { return .Some(CliCommand.Help) }
+    if token == "tool" { return .Some(CliCommand.Tool) }
+    if token == "stream" { return .Some(CliCommand.Stream) }
+    if token == "turn" { return .Some(CliCommand.Turn) }
+    if token == "bench" { return .Some(CliCommand.Bench) }
+    if token == "session" { return .Some(CliCommand.Session) }
+    if token == "config" { return .Some(CliCommand.Config) }
+    if token == "settings" { return .Some(CliCommand.Settings) }
+    if token == "settings-tui" { return .Some(CliCommand.SettingsTui) }
+    if token == "advisor" { return .Some(CliCommand.Advisor) }
+    if token == "replace-model" { return .Some(CliCommand.ReplaceModel) }
+    if token == "providers" { return .Some(CliCommand.Providers) }
+    if token == "profile" { return .Some(CliCommand.Profile) }
+    if token == "agents" { return .Some(CliCommand.Agents) }
+    if token == "prompt" { return .Some(CliCommand.Prompt) }
+    if token == "migrate-omp" { return .Some(CliCommand.MigrateOmp) }
+    if token == "agent" { return .Some(CliCommand.Agent) }
+    if token == "tui" { return .Some(CliCommand.Tui) }
+    .None
+}
+
+/// Structured parse result of argv (program name excluded).
+pub struct CliLaunch {
+    pub help: bool,
+    pub version: bool,
+    /// `--config PATH` override for the launch.
+    pub config_path: Option<str>,
+    /// `--model ID` override (headless runs only).
+    pub model: Option<str>,
+    /// `--provider ID` override (headless runs only).
+    pub provider: Option<str>,
+    /// `--print`/`-p`: headless one-shot run.
+    pub print_mode: bool,
+    /// `--output`/`-o` validated value: text|json|ndjson.
+    pub output_format: Option<str>,
+    /// `--continue`/`-c`: resume the newest saved session.
+    pub continue_mode: bool,
+    /// `--resume`/`-r` appeared at all.
+    pub resume_requested: bool,
+    /// Optional `--resume` selector (session path, listing id, or file name);
+    /// `.None` resumes the newest session.
+    pub resume_session: Option<str>,
+    /// `--fork SESSION`: fork the session, then launch on the fork.
+    pub fork_session: Option<str>,
+    /// `--export SESSION`: export saved session Markdown and exit.
+    pub export_session: Option<str>,
+    /// `--max-turns N`: override config max_turns for this launch.
+    pub max_turns: Option<u64>,
+    /// `--system-prompt TEXT`: override the base system prompt for this launch.
+    pub system_prompt: Option<str>,
+    /// `--append-system-prompt TEXT`: append to the base system prompt for this launch.
+    pub append_system_prompt: Option<str>,
+    /// `--profile NAME`: override the default task profile for this launch.
+    pub profile: Option<str>,
+    /// `--yolo`: bypass approval prompts for this launch (tool_approval empty).
+    pub yolo: bool,
+    pub command: CliCommand,
+    /// Raw tokens after the command token (the command owns them).
+    pub command_args: Vec<str>,
+    /// Positional prompt tokens, joined with spaces by the launcher.
+    pub prompt_tokens: Vec<str>,
+}
+
+/// True for flag tokens: leading dash, more than one character. A lone `-`
+/// is the conventional stdin marker and stays positional.
+priv fn is_flag_token(token: str) -> bool {
+    token.starts_with("-") && token.len() > 1u64
+}
+
+/// True when `token` may be consumed as a flag value: anything that is not
+/// itself a flag token.
+priv fn is_value_token(token: str) -> bool {
+    !is_flag_token(token)
+}
+
+/// Parses argv into launch options. Returns `.Err` for unknown leading-dash
+/// flags, missing flag values, and invalid `--output` values; the dispatcher
+/// maps every error to exit code 2.
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliLaunch, CliFlagError> {
+    let launch = CliLaunch {
+        help: false,
+        version: false,
+        config_path: .None,
+        model: .None,
+        provider: .None,
+        print_mode: false,
+        output_format: .None,
+        continue_mode: false,
+        resume_requested: false,
+        resume_session: .None,
+        fork_session: .None,
+        export_session: .None,
+        max_turns: .None,
+        system_prompt: .None,
+        append_system_prompt: .None,
+        profile: .None,
+        yolo: false,
+        command: CliCommand.None,
+        command_args: Vec.new<str>(),
+        prompt_tokens: Vec.new<str>(),
+    }
+    let options_done = false
+    let index = 0u64
+    while index < args.len() {
+        let token = args[index].clone()
+        if !options_done && token == "--" {
+            options_done = true
+            index = index + 1u64
+            continue()
+        }
+        if !options_done && is_flag_token(token.clone()) {
+            if token == "--config" || token == "--model" || token == "--provider" || token == "--fork" || token == "--export" || token == "--max-turns" || token == "--system-prompt" || token == "--append-system-prompt" || token == "--profile" {
+                let next: u64 = index + 1u64
+                if next >= args.len() || !is_value_token(args[next].clone()) {
+                    return .Err(CliFlagError.MissingValue { flag: token })
+                }
+                let value = args[next].clone()
+                if token == "--config" {
+                    launch.config_path = .Some(value)
+                } else if token == "--model" {
+                    launch.model = .Some(value)
+                } else if token == "--provider" {
+                    launch.provider = .Some(value)
+                } else if token == "--fork" {
+                    launch.fork_session = .Some(value)
+                } else if token == "--export" {
+                    launch.export_session = .Some(value)
+                } else if token == "--max-turns" {
+                    let parsed: Option<u64> = try {
+                        .Some(std.text.parse_u64(value.clone())?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    let .Some(turns) = parsed else {
+                        return .Err(CliFlagError.InvalidValue { flag: token, value: value })
+                    }
+                    if turns == 0u64 {
+                        return .Err(CliFlagError.InvalidValue { flag: token, value: value })
+                    }
+                    launch.max_turns = .Some(turns)
+                } else if token == "--system-prompt" {
+                    launch.system_prompt = .Some(value)
+                } else if token == "--append-system-prompt" {
+                    launch.append_system_prompt = .Some(value)
+                } else {
+                    launch.profile = .Some(value)
+                }
+                index = next + 1u64
+                continue()
+            }
+            if token == "--output" || token == "-o" {
+                let next: u64 = index + 1u64
+                if next >= args.len() || !is_value_token(args[next].clone()) {
+                    return .Err(CliFlagError.MissingValue { flag: token })
+                }
+                let value = args[next].clone()
+                if parse_cli_output_format(value.clone()).is_none() {
+                    return .Err(CliFlagError.InvalidOutputFormat { value })
+                }
+                launch.output_format = .Some(value)
+                index = next + 1u64
+                continue()
+            }
+            if token == "--resume" || token == "-r" {
+                launch.resume_requested = true
+                let next: u64 = index + 1u64
+                if next < args.len() && is_value_token(args[next].clone()) {
+                    launch.resume_session = .Some(args[next].clone())
+                    index = next + 1u64
+                } else {
+                    index = index + 1u64
+                }
+                continue()
+            }
+            if token == "--help" || token == "-h" {
+                launch.help = true
+                index = index + 1u64
+                continue()
+            }
+            if token == "--version" || token == "-v" {
+                launch.version = true
+                index = index + 1u64
+                continue()
+            }
+            if token == "--print" || token == "-p" {
+                launch.print_mode = true
+                index = index + 1u64
+                continue()
+            }
+            if token == "--continue" || token == "-c" {
+                launch.continue_mode = true
+                index = index + 1u64
+                continue()
+            }
+            if token == "--yolo" {
+                launch.yolo = true
+                index = index + 1u64
+                continue()
+            }
+            return .Err(CliFlagError.UnknownFlag { flag: token })
+        }
+        // Positional token: the first one that names a command switches to
+        // command mode; everything else (and everything after `--`) is prompt.
+        if !options_done && launch.command is .None {
+            let command = cli_command_from_token(token.clone())
+            if command is .Some(found) {
+                launch.command = found
+                let cursor = index + 1u64
+                while cursor < args.len() {
+                    let rest = args[cursor].clone()
+                    if rest == "--help" || rest == "-h" {
+                        launch.help = true
+                    }
+                    launch.command_args.push(rest)
+                    cursor = cursor + 1u64
+                }
+                return .Ok(launch)
+            }
+        }
+        launch.prompt_tokens.push(token)
+        index = index + 1u64
+    }
+    .Ok(launch)
+}
+
+/// Launch-only overrides carried into a headless or TUI run without writing
+/// them back to any config layer.
+pub struct LaunchOverrides {
+    pub max_turns: Option<u64>,
+    pub system_prompt: Option<str>,
+    pub append_system_prompt: Option<str>,
+    pub profile: Option<str>,
+    pub yolo: bool,
+}
+
+pub fn LaunchOverrides.empty() -> LaunchOverrides {
+    LaunchOverrides {
+        max_turns: .None,
+        system_prompt: .None,
+        append_system_prompt: .None,
+        profile: .None,
+        yolo: false,
+    }
+}
+
+/// Apply launch-only overrides to a loaded config in memory (never written to
+/// any file). Used by headless and TUI starts after every config reload.
+pub fn apply_launch_overrides(mut config: Config, overrides: view LaunchOverrides) {
+    if overrides.max_turns is .Some(turns) {
+        config.max_turns = turns.clone()
+    }
+    if overrides.system_prompt is .Some(text) {
+        config.system_prompt_override = text.clone()
+    }
+    if overrides.append_system_prompt is .Some(text) {
+        config.system_prompt_append = text.clone()
+    }
+    if overrides.profile is .Some(name) {
+        // First-class user profile when the name exists in `profiles`; legacy
+        // fallback keeps setting the default task profile for configs that do
+        // not define user profiles yet.
+        let user_profile_exists = false
+        for profile in config.profiles {
+            if profile.name == name {
+                user_profile_exists = true
+                break()
+            }
+        }
+        if user_profile_exists {
+            match resolve_profile_chain(config.profiles.clone(), name.clone()) {
+                .Ok(chain) => {
+                    for item in chain {
+                        match apply_profile_settings(config.clone(), item.name.clone(), item.settings.clone()) {
+                            .Ok(value) => config = value,
+                            .Err(_) => {},
+                        }
+                    }
+                    config.active_profile = name.clone()
+                },
+                .Err(_) => {},
+            }
+        } else {
+            // Legacy fallback: no first-class user profile with this name, so
+            // route it as the default task profile. A matched user profile must
+            // not hijack default task-profile routing.
+            config.default_profile = name.clone()
+        }
+    }
+    if overrides.yolo {
+        config.tool_approval = "".clone()
+    }
+}
+
+pub fn launch_overrides(launch: view CliLaunch) -> LaunchOverrides {
+    LaunchOverrides {
+        max_turns: launch.max_turns.clone(),
+        system_prompt: launch.system_prompt.clone(),
+        append_system_prompt: launch.append_system_prompt.clone(),
+        profile: launch.profile.clone(),
+        yolo: launch.yolo,
+    }
+}
+
+test "empty argv parses to defaults" {
+    let launch = parse_cli_args(Vec.new<str>())?
+    assert !launch.help && !launch.version && !launch.print_mode && !launch.continue_mode
+    assert !launch.resume_requested
+    assert launch.config_path.is_none() && launch.model.is_none() && launch.provider.is_none()
+    assert launch.output_format.is_none() && launch.resume_session.is_none() && launch.fork_session.is_none()
+    assert launch.command is .None
+    assert launch.command_args.len() == 0u64 && launch.prompt_tokens.len() == 0u64
+}
+
+test "version and help flags parse" {
+    let launch = parse_cli_args(["--version"])?
+    assert launch.version && !launch.help
+    let short = parse_cli_args(["-v"])?
+    assert short.version
+    let help = parse_cli_args(["--help"])?
+    assert help.help && !help.version
+    let short_help = parse_cli_args(["-h"])?
+    assert short_help.help
+    let help_command = parse_cli_args(["help"])?
+    assert help_command.command is .Help
+}
+
+test "value flags require a value token" {
+    for flag in ["--config", "--model", "--provider", "--fork", "--output", "-o"] {
+        match parse_cli_args([flag.clone()]) {
+            .Err(CliFlagError.MissingValue { flag: missing }) => assert missing == flag,
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+        // A following flag token is not consumed as the value.
+        match parse_cli_args([flag.clone(), "--print"]) {
+            .Err(CliFlagError.MissingValue { flag: missing }) => assert missing == flag,
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "value flags parse their values" {
+    let launch = parse_cli_args(["--config", "/tmp/c.json", "--model", "m1", "--provider", "ollama", "--fork", "sess-1"])?
+    assert (launch.config_path ?? "") == "/tmp/c.json"
+    assert (launch.model ?? "") == "m1"
+    assert (launch.provider ?? "") == "ollama"
+    assert (launch.fork_session ?? "") == "sess-1"
+}
+
+test "output format validates against text json ndjson" {
+    for value in ["text", "json", "ndjson"] {
+        let launch = parse_cli_args(["--output", value.clone()])?
+        assert (launch.output_format ?? "") == value
+        let short = parse_cli_args(["-o", value.clone()])?
+        assert (short.output_format ?? "") == value
+    }
+    match parse_cli_args(["--output", "xml"]) {
+        .Err(CliFlagError.InvalidOutputFormat { value }) => assert value == "xml",
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+test "print continue and resume flags parse" {
+    let launch = parse_cli_args(["--print", "--continue"])?
+    assert launch.print_mode && launch.continue_mode
+    let short = parse_cli_args(["-p", "-c"])?
+    assert short.print_mode && short.continue_mode
+    // --resume with a selector consumes it.
+    let resumed = parse_cli_args(["--resume", "sess-9"])?
+    assert resumed.resume_requested && (resumed.resume_session ?? "") == "sess-9"
+    // --resume without a selector resumes the newest session.
+    let latest = parse_cli_args(["-r"])?
+    assert latest.resume_requested && latest.resume_session.is_none()
+    // A following flag is not consumed as the optional selector.
+    let guarded = parse_cli_args(["--resume", "--print"])?
+    assert guarded.resume_requested && guarded.resume_session.is_none() && guarded.print_mode
+}
+
+test "unknown leading-dash flags are errors" {
+    match parse_cli_args(["--nope"]) {
+        .Err(CliFlagError.UnknownFlag { flag }) => assert flag == "--nope",
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+    match parse_cli_args(["-x"]) {
+        .Err(CliFlagError.UnknownFlag { flag }) => assert flag == "-x",
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+    // Unknown flags are caught even after prompt tokens.
+    match parse_cli_args(["hello", "--bogus"]) {
+        .Err(CliFlagError.UnknownFlag { flag }) => assert flag == "--bogus",
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+test "prompt tokens collect in order" {
+    let launch = parse_cli_args(["hello", "world"])?
+    assert launch.command is .None
+    assert launch.prompt_tokens == ["hello", "world"]
+    // Flags after prompt tokens still parse.
+    let mixed = parse_cli_args(["hello", "--print"])?
+    assert mixed.print_mode
+    assert mixed.prompt_tokens == ["hello"]
+    // A lone dash is positional prompt text, not a flag.
+    let dash = parse_cli_args(["-"])?
+    assert dash.prompt_tokens == ["-"]
+}
+
+test "double dash ends option parsing" {
+    let launch = parse_cli_args(["--", "--print", "hello"])?
+    assert !launch.print_mode
+    assert launch.prompt_tokens == ["--print", "hello"]
+    // Before the separator, flags parse normally.
+    let mixed = parse_cli_args(["--print", "--", "--weird"])?
+    assert mixed.print_mode
+    assert mixed.prompt_tokens == ["--weird"]
+}
+
+test "command tokens switch to raw command args" {
+    let launch = parse_cli_args(["agent", "/tmp/c.json", "hello"])?
+    assert launch.command is .Agent
+    assert launch.command_args == ["/tmp/c.json", "hello"]
+    assert launch.prompt_tokens.len() == 0u64
+    let bench = parse_cli_args(["bench", "--samples", "10"])?
+    assert bench.command is .Bench
+    assert bench.command_args == ["--samples", "10"]
+    let session = parse_cli_args(["session", "list", "/sessions"])?
+    assert session.command is .Session
+    assert session.command_args == ["list", "/sessions"]
+    // Command args stay raw: command-owned flags are not parsed globally.
+    let raw = parse_cli_args(["replace-model", "/c", "old", "new", "--yes"])?
+    assert raw.command is .ReplaceModel
+    assert raw.command_args == ["/c", "old", "new", "--yes"]
+}
+
+test "per-command help is detected in command args" {
+    let launch = parse_cli_args(["session", "--help"])?
+    assert launch.help && launch.command is .Session
+    let bench_help = parse_cli_args(["bench", "--help"])?
+    assert bench_help.help && bench_help.command is .Bench
+    let deep = parse_cli_args(["settings", "/c", "list", "-h"])?
+    assert deep.help && deep.command is .Settings
+    // Global help before the command still marks help; the command stays set.
+    let global = parse_cli_args(["--help", "tui"])?
+    assert global.help && global.command is .Tui
+}
+
+test "flags before a command parse globally" {
+    let launch = parse_cli_args(["--print", "--model", "m", "agent", "/c", "p"])?
+    assert launch.print_mode
+    assert (launch.model ?? "") == "m"
+    assert launch.command is .Agent
+    assert launch.command_args == ["/c", "p"]
+}
+test "runtime launch overrides parse and validate" {
+    let launch = parse_cli_args(["--max-turns", "7", "--yolo", "--system-prompt", "sys", "--append-system-prompt", "more", "--profile", "fast"])?
+    assert launch.max_turns is .Some(7u64)
+    assert launch.yolo
+    assert (launch.system_prompt ?? "") == "sys"
+    assert (launch.append_system_prompt ?? "") == "more"
+    assert (launch.profile ?? "") == "fast"
+    let overrides = launch_overrides(launch)
+    assert overrides.max_turns is .Some(7u64)
+    assert overrides.yolo
+    assert (overrides.system_prompt ?? "") == "sys"
+    let empty = parse_cli_args(Vec.new<str>())?
+    assert !launch_overrides(empty).yolo
+    let bad_zero = parse_cli_args(["--max-turns", "0"])
+    assert bad_zero is .Err { .. }
+    let bad_text = parse_cli_args(["--max-turns", "abc"])
+    assert bad_text is .Err { .. }
+    let missing = parse_cli_args(["--profile"])
+    assert missing is .Err { .. }
+}
+
+test "profile override selects user profile without hijacking default task profile" {
+    let config = Config {
+        profiles: [UserProfile { name: "fast".clone(), settings: "{}".clone() }],
+        task_profiles: [TaskProfile { name: "fast".clone(), model: .Some("task-fast") }],
+        default_profile: "slow".clone(),
+        ..Config.default()
+    }
+    let overrides = LaunchOverrides { profile: .Some("fast".clone()), ..LaunchOverrides.empty() }
+    apply_launch_overrides(mut config, overrides)
+    assert config.active_profile == "fast"
+    assert config.default_profile == "slow"
+}
+
+test "profile override legacy fallback still sets default task profile" {
+    let config = Config {
+        task_profiles: [TaskProfile { name: "fast".clone() }],
+        ..Config.default()
+    }
+    let overrides = LaunchOverrides { profile: .Some("fast".clone()), ..LaunchOverrides.empty() }
+    apply_launch_overrides(mut config, overrides)
+    assert config.default_profile == "fast"
+    assert config.active_profile == ""
+}
+test "new configuration commands parse as commands" {
+    let profile = parse_cli_args(["profile", "list"])?
+    assert profile.command is .Profile && profile.command_args[0u64] == "list"
+    let agents = parse_cli_args(["agents", "validate"])?
+    assert agents.command is .Agents
+    let prompt = parse_cli_args(["prompt", "--sections"])?
+    assert prompt.command is .Prompt
+    let migrate = parse_cli_args(["migrate-omp", "--apply"])?
+    assert migrate.command is .MigrateOmp
+    let config = parse_cli_args(["config", "--provenance"])?
+    assert config.command is .Config
+}

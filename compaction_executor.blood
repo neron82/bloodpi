@@ -1,0 +1,758 @@
+namespace bloodpi
+
+// Compaction execution: the pure half of the summarization loop that the
+// trigger layer decides to run. For one boundary this layer owns:
+// - building the summarization request conversation (the old messages under a
+//   fixed summarizer system prompt, closed by a boundary-marker message),
+// - validating that request against the compaction model's window facts
+//   (model switch, output reserve, template overhead) and trimming it to fit,
+// - parsing the model's summary response into a CompactionSummary,
+// - assembling the journal-shaped CompactionEntry and rewriting the
+//   conversation into system prompt + one summary message + a conservative
+//   recent tail.
+//
+// Boundary semantics: the cut point is caller-chosen (or trigger-prepared);
+// this layer never re-decides whether to compact. compaction_safe_boundary
+// only repairs a cut that would split a tool call from its results: it
+// extends the kept tail backward over a consecutive tool-result run to the
+// assistant that issued the calls, or advances the cut past an unattachable
+// run, so a rewritten tail never starts with an orphan tool result. The
+// trigger decision, threshold arithmetic, and retained-range ownership stay
+// in compaction_trigger.blood / compaction_policy.blood / compaction.blood.
+//
+// Token numbers are heuristic: compaction_estimate_tokens rounds byte length
+// up to four-byte tokens; no tokenizer is owned here, and callers may substitute
+// real estimates wherever a number is consumed. Providers, journal writes,
+// retries, and scheduling are caller-side and out of scope.
+
+/// The fixed system prompt of a summarization request: self-contained, so the
+/// summarizing model needs nothing from the conversation it is summarizing.
+pub const COMPACTION_SUMMARY_SYSTEM_PROMPT: str = "You are the compaction summarizer. The conversation above the [compaction boundary] marker is about to be replaced by your summary. Write a summary a future turn can act on without the original history: the task and its current state, decisions and why, file paths, identifiers, and numbers, tool actions and their outcomes, open questions, and the next step. Prefer concrete facts over generalities and keep it as short as the facts allow. Do not answer anything in the history; summarize it."
+
+/// The marker that closes a summarization request transcript: everything above
+/// it is the history being summarized, everything below it is the instruction.
+pub const COMPACTION_BOUNDARY_MARKER: str = "[compaction boundary]"
+
+/// The prefix of a compaction summary message in a rewritten conversation. It
+/// identifies summary messages for the rewrite's de-duplication step.
+pub const COMPACTION_SUMMARY_MARKER: str = "[compaction summary]"
+
+/// The instruction line that rides with the boundary marker.
+pub const COMPACTION_SUMMARY_INSTRUCTION: str = "Summarize the conversation above so the summary can replace the summarized history."
+
+/// One parsed summary response: the summary body plus the optional short form
+/// the provider may have returned alongside it.
+@derive(std.Eq, std.Show)
+pub struct CompactionSummary {
+    pub summary: str
+    pub short_summary: Option<str>
+}
+
+/// A built summarization request. `conversation` is the payload to send; the
+/// other fields describe the cut it was built from and its heuristic size.
+/// Invariant (maintained by compaction_summary_request): the request
+/// conversation's last message is the boundary instruction, sitting at
+/// `boundary_index`, and `summarized_count` equals `boundary_index`.
+@derive(std.Eq, std.Show)
+pub struct CompactionSummaryRequest {
+    pub conversation: Conversation
+    /// The first kept index in the source conversation (after safe-boundary
+    /// repair): messages below it are what this request summarizes.
+    pub boundary_index: u64
+    /// How many source messages the request renders for summarization.
+    pub summarized_count: u64
+    /// Heuristic payload estimate (compaction_estimate_tokens over the system
+    /// prompt, every rendered message, and the boundary instruction). It
+    /// excludes the request frame; add COMPACTION_REQUEST_OVERHEAD_TOKENS
+    /// before validating, the way compaction_validate_summary_request does.
+    pub tokens_estimate: u64
+}
+
+/// The window facts a summarization request is validated against. The
+/// compaction model's window goes into `compaction_context_window`: for a
+/// same-model compaction it equals the active window, and a model switch passes
+/// the compaction model's own window (zero means unknown and never rejects).
+@derive(Copy, std.Eq, std.Show)
+pub struct CompactionBudgetFacts {
+    pub compaction_context_window: u64
+    pub output_reserve: u64
+    pub template_overhead: u64
+}
+
+/// The outcome of one conversation rewrite. `Rewritten` carries the new
+/// conversation plus what happened at the cut; the other variants refuse the
+/// rewrite (nothing to summarize, or an empty summary).
+@derive(std.Eq, std.Show)
+pub enum CompactionRewriteResult {
+    Rewritten {
+        conversation: Conversation
+        summarized_count: u64
+        kept_count: u64
+        dropped_summaries: u64
+    },
+    NothingToSummarize,
+    EmptySummary,
+}
+
+/// The byte-length heuristic the executor prices everything with: four bytes
+/// per token, rounded up. Deterministic, tokenizer-free, and conservative for
+/// ASCII; callers with a real tokenizer may substitute their own numbers.
+pub fn compaction_estimate_tokens(text: str) -> u64 {
+    (text.len() + 3) / 4
+}
+
+/// Renders one message the way the request transcript presents it: a
+/// `role: content` line, the correlating id on tool results, and one line per
+/// tool call. The rendering is deterministic and exists so the estimate and
+/// any caller-side prompt text agree.
+priv fn executor_render_message(message: Message) -> str {
+    let rendered: str = match message.tool_call_id {
+        .Some(id) => "${message.role} [${id}]: ${message.content}",
+        .None => "${message.role}: ${message.content}",
+    }
+    let out: str = rendered
+    for call in message.tool_calls {
+        out.push("\n${message.role}: tool_call ${call.name}(${call.arguments}) [${call.id}]")
+    }
+    out
+}
+
+/// The heuristic estimate of one rendered message.
+priv fn executor_message_estimate(message: Message) -> u64 {
+    compaction_estimate_tokens(executor_render_message(message))
+}
+
+/// The public per-message heuristic estimate: the rendered form of `message`
+/// priced the way the request builder prices it. Callers that walk a
+/// conversation tail (kept-recent sizing) use this to stay consistent with
+/// `CompactionSummaryRequest.tokens_estimate`.
+pub fn compaction_message_estimate_tokens(message: Message) -> u64 {
+    executor_message_estimate(message)
+}
+
+/// Picks the kept-recent cut for a summarization request: walking backward
+/// from the last message, the largest suffix whose rendered estimates fit
+/// `tail_budget` is kept, and its first index is the boundary. The last
+/// message is always kept (the boundary never exceeds `len - 1` for a
+/// non-empty conversation), so a rewrite always leaves a non-empty tail even
+/// when the budget fits nothing. An empty conversation returns 0. The cut is
+/// still pair-repaired downstream by `compaction_safe_boundary`; this walk
+/// only sizes the tail.
+pub fn compaction_recent_tail_boundary(messages: Vec<Message>, tail_budget: u64) -> u64 {
+    let total = messages.len()
+    if total == 0 {
+        return 0
+    }
+    let .Some(last) = messages.get_cloned(total - 1) else { return total }
+    let boundary = total - 1
+    let tokens: u64 = compaction_message_estimate_tokens(last)
+    while boundary > 0 {
+        let .Some(message) = messages.get_cloned(boundary - 1) else { break }
+        let estimate = compaction_message_estimate_tokens(message)
+        if tokens + estimate > tail_budget {
+            break
+        }
+        tokens += estimate
+        boundary -= 1
+    }
+    boundary
+}
+
+/// Whether a message is a compaction summary message in a conversation: the
+/// assistant role carrying the summary marker prefix.
+priv fn executor_is_summary_message(message: Message) -> bool {
+    message.role == "assistant" && message.content.starts_with(COMPACTION_SUMMARY_MARKER)
+}
+
+/// Repairs a desired cut point so the kept tail never splits a tool call from
+/// its results. A cut landing on a tool result extends the tail backward over
+/// the whole consecutive tool-result run to the assistant that issued the
+/// calls (the conservative direction: it keeps more recent context, never
+/// less). When no assistant precedes the run -- tool results at the very head
+/// of the conversation, or a run fronted by a non-assistant -- there is no
+/// pair-safe tail that keeps the run: the head case keeps nothing (returns 0,
+/// nothing to summarize), and a stranded run advances the cut past it so the
+/// tail still starts clean. A cut that is already pair-safe, 0, or past the
+/// end (clamped to the length) comes back unchanged; the repair is idempotent.
+pub fn compaction_safe_boundary(messages: Vec<Message>, desired: u64) -> u64 {
+    let total = messages.len()
+    if desired == 0 {
+        return 0
+    }
+    if desired >= total {
+        return total
+    }
+    let .Some(cut_message) = messages.get_view(desired) else { return desired }
+    if cut_message.role != "tool" {
+        return desired
+    }
+    let run_start = desired
+    while run_start > 0 {
+        let .Some(previous) = messages.get_view(run_start - 1) else { break }
+        if previous.role != "tool" {
+            break
+        }
+        run_start -= 1
+    }
+    if run_start == 0 {
+        return 0
+    }
+    let .Some(pre_run) = messages.get_view(run_start - 1) else { return 0 }
+    if pre_run.role == "assistant" {
+        return run_start - 1
+    }
+    let run_end = run_start
+    while run_end < total {
+        let .Some(member) = messages.get_view(run_end) else { break }
+        if member.role != "tool" {
+            break
+        }
+        run_end += 1
+    }
+    run_end
+}
+
+/// Builds the summarization request for one boundary: the safe cut of the
+/// source conversation's messages under the fixed summarizer system prompt,
+/// closed by the boundary-marker instruction message. A boundary landing on a
+/// tool result is repaired first (compaction_safe_boundary), so the rendered
+/// head never ends mid tool-call group and the request's `boundary_index` is
+/// the cut that will actually be used. A boundary of 0 renders an
+/// instruction-only request: callers gate on the safe cut (or the trigger
+/// decision) before issuing it. The estimate covers the system prompt, every
+/// rendered message, and the instruction; the request frame is not included.
+pub fn compaction_summary_request(conversation: Conversation, boundary: u64) -> CompactionSummaryRequest {
+    let safe = compaction_safe_boundary(conversation.messages, boundary)
+    let head: Vec<Message> = []
+    let estimate: u64 = compaction_estimate_tokens(COMPACTION_SUMMARY_SYSTEM_PROMPT)
+    let index: u64 = 0
+    while index < safe {
+        let .Some(message) = conversation.messages.get_cloned(index) else { break }
+        estimate += executor_message_estimate(message)
+        head.push(message)
+        index += 1
+    }
+    let instruction = Message {
+        role: "user",
+        content: "${COMPACTION_BOUNDARY_MARKER}\n${COMPACTION_SUMMARY_INSTRUCTION}",
+        tool_calls: [],
+        tool_call_id: .None,
+    }
+    estimate += executor_message_estimate(instruction)
+    let request_messages: Vec<Message> = head
+    request_messages.push(instruction)
+    CompactionSummaryRequest {
+        conversation: Conversation {
+            system_prompt: COMPACTION_SUMMARY_SYSTEM_PROMPT.clone(),
+            messages: request_messages,
+            turns: 0,
+            max_turns: conversation.max_turns,
+        },
+        boundary_index: safe,
+        summarized_count: safe,
+        tokens_estimate: estimate,
+    }
+}
+
+/// Validates one built request against the compaction model's window facts:
+/// the payload estimate plus the request frame (COMPACTION_REQUEST_OVERHEAD_TOKENS)
+/// against the compaction window minus the output reserve and template
+/// overhead. A model switch changes the verdict through
+/// `facts.compaction_context_window`; a zero window is unknown and never
+/// rejects (the policy layer's rule, preserved here).
+pub fn compaction_validate_summary_request(request: CompactionSummaryRequest, facts: CompactionBudgetFacts) -> CompactionRequestValidation {
+    validate_compaction_request(request.tokens_estimate + COMPACTION_REQUEST_OVERHEAD_TOKENS, facts.compaction_context_window, facts.output_reserve, facts.template_overhead)
+}
+
+/// Trims a request down to `max_estimate` by dropping the oldest head
+/// messages, pair-aware: an assistant carrying tool calls drops its whole
+/// consecutive tool-result run with it, so the trimmed head never starts with
+/// an orphan tool result. The cut point (`boundary_index`) is preserved --
+/// dropped messages are neither summarized nor kept, they leave the
+/// compaction entirely (the reference's trim-remote-compaction-input loss),
+/// and the caller decides whether to accept that. `summarized_count` drops by
+/// the number of dropped messages. Returns `.None` when the request does not
+/// fit even after the whole head is dropped (the system prompt plus boundary
+/// instruction alone overflow the budget), or when the request violates the
+/// builder's shape invariant. Consumes the request; a request already inside
+/// the budget comes back unchanged.
+pub fn compaction_trim_summary_request(move request: CompactionSummaryRequest, max_estimate: u64) -> Option<CompactionSummaryRequest> {
+    if request.tokens_estimate <= max_estimate {
+        return .Some(request)
+    }
+    let CompactionSummaryRequest { conversation, boundary_index, summarized_count, tokens_estimate } = request
+    let Conversation { system_prompt, messages, turns, max_turns } = conversation
+    if boundary_index >= messages.len() {
+        return .None
+    }
+    let estimates: Vec<u64> = []
+    let index: u64 = 0
+    while index < messages.len() {
+        let .Some(message) = messages.get_view(index) else { break }
+        estimates.push(executor_message_estimate(message))
+        index += 1
+    }
+    let total: u64 = tokens_estimate
+    let drop_count: u64 = 0
+    while total > max_estimate && drop_count < boundary_index {
+        let group_end: u64 = drop_count + 1
+        let .Some(leader) = messages.get_view(drop_count) else { break }
+        if leader.role == "assistant" && leader.tool_calls.len() > 0 {
+            let candidate: u64 = drop_count + 1
+            while candidate < boundary_index {
+                let .Some(member) = messages.get_view(candidate) else { break }
+                if member.role != "tool" {
+                    break
+                }
+                candidate += 1
+            }
+            group_end = candidate
+        }
+        let k: u64 = drop_count
+        while k < group_end {
+            total -= estimates[k]
+            k += 1
+        }
+        drop_count = group_end
+    }
+    if total > max_estimate {
+        return .None
+    }
+    let kept: Vec<Message> = messages.slice(drop_count, boundary_index)
+    let .Some(instruction) = messages.get_cloned(boundary_index) else { return .None }
+    let kept_messages: Vec<Message> = kept
+    kept_messages.push(instruction)
+    let kept_summarized: u64 = if drop_count > summarized_count { 0 } else { summarized_count - drop_count }
+    .Some(CompactionSummaryRequest {
+        conversation: Conversation {
+            system_prompt,
+            messages: kept_messages,
+            turns,
+            max_turns,
+        },
+        boundary_index,
+        summarized_count: kept_summarized,
+        tokens_estimate: total,
+    })
+}
+
+/// One optional field of a parsed JSON record, as a non-blank string.
+priv fn executor_json_trimmed_str(record: std.json.Value, key: str) -> Option<str> {
+    let field: Option<std.json.Value> = try { .Some(std.json.Value.get(record, key)?) } catch { NotFound {} => .None }
+    let text: Option<str> = match field {
+        .Some(.Str { value }) => .Some(value.trim()),
+        _ => .None,
+    }
+    match text {
+        .Some(trimmed) => {
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Parses one summary response into a CompactionSummary. Plain text is the
+/// summary as-is (trimmed); a response that looks like a JSON object is read
+/// for its `summary` field (plus an optional `shortSummary` or `short_summary`
+/// short form), and any envelope that is malformed, missing, or blank falls
+/// back to the raw response text as the summary -- lenient, never losing a
+/// non-empty answer. Only an empty (or whitespace-only) response is `.None`.
+pub fn compaction_parse_summary_response(response: str) -> Option<CompactionSummary> {
+    let trimmed = response.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if !trimmed.starts_with("{") {
+        return .Some(CompactionSummary { summary: trimmed, short_summary: .None })
+    }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(record) = parsed else {
+        return .Some(CompactionSummary { summary: trimmed, short_summary: .None })
+    }
+    let .Some(body) = executor_json_trimmed_str(record, "summary") else {
+        return .Some(CompactionSummary { summary: trimmed, short_summary: .None })
+    }
+    let camel = executor_json_trimmed_str(record, "shortSummary")
+    let short_summary: Option<str> = match camel {
+        .Some(value) => .Some(value),
+        .None => executor_json_trimmed_str(record, "short_summary"),
+    }
+    .Some(CompactionSummary { summary: body, short_summary })
+}
+
+/// The summary message a rewritten conversation carries: the assistant-role
+/// message prefixed with the summary marker, so a later rewrite can recognize
+/// and de-duplicate it.
+pub fn compaction_summary_message(summary: CompactionSummary) -> Message {
+    Message {
+        role: "assistant",
+        content: "${COMPACTION_SUMMARY_MARKER}\n${summary.summary}",
+        tool_calls: [],
+        tool_call_id: .None,
+    }
+}
+
+/// Rewrites one conversation into system prompt + one summary message + the
+/// conservative recent tail. The cut is repaired first (compaction_safe_boundary),
+/// so the tail never starts with an orphan tool result; the summarized head
+/// and the kept tail are disjoint by construction, so no message is duplicated.
+/// A stale leading summary message at the head of the tail (an earlier
+/// compaction's summary that the new cut did not fold into the head) is
+/// dropped: the new head covers everything before it, so keeping it would
+/// summarize a summary twice. Only the leading run is dropped; summary-shaped
+/// messages further into the tail stay. Turn bookkeeping (`turns`,
+/// `max_turns`) and the system prompt carry over unchanged. Refusals: an
+/// empty summary (EmptySummary) or a cut of 0 after repair (NothingToSummarize).
+pub fn compaction_rewrite_conversation(conversation: Conversation, boundary: u64, summary: CompactionSummary) -> CompactionRewriteResult {
+    if summary.summary.trim().is_empty() {
+        return CompactionRewriteResult.EmptySummary
+    }
+    let safe = compaction_safe_boundary(conversation.messages, boundary)
+    if safe == 0 {
+        return CompactionRewriteResult.NothingToSummarize
+    }
+    let total = conversation.messages.len()
+    let messages: Vec<Message> = []
+    messages.push(compaction_summary_message(summary))
+    let dropped: u64 = 0
+    let index: u64 = safe
+    while index < total {
+        let .Some(message) = conversation.messages.get_cloned(index) else { break }
+        if dropped == 0 && executor_is_summary_message(message) {
+            dropped += 1
+            index += 1
+            continue()
+        }
+        messages.push(message)
+        index += 1
+    }
+    let kept_count: u64 = messages.len() - 1
+    CompactionRewriteResult.Rewritten {
+        conversation: Conversation {
+            system_prompt: conversation.system_prompt.clone(),
+            messages,
+            turns: conversation.turns,
+            max_turns: conversation.max_turns,
+        },
+        summarized_count: safe,
+        kept_count,
+        dropped_summaries: dropped,
+    }
+}
+
+/// Assembles the journal-shaped CompactionEntry for one executed compaction.
+/// The caller owns the journal facts (ids, parent link, timestamp, token
+/// counts) and the method choice; the entry's `summary`/`short_summary` come
+/// from the parsed response, and the wire shape (type, omitted optionals,
+/// camelCase keys) is compaction.blood's.
+pub fn compaction_entry_from_summary(summary: CompactionSummary, move id: str, move parent_id: Option<str>, move timestamp: str, move first_kept_entry_id: str, tokens_before: u64, move tokens_after: Option<u64>, move method: Option<CompactionMethod>) -> CompactionEntry {
+    let short_summary: Option<str> = match summary.short_summary {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+    CompactionEntry {
+        id,
+        parent_id,
+        timestamp,
+        summary: summary.summary.clone(),
+        short_summary,
+        first_kept_entry_id,
+        tokens_before,
+        tokens_after,
+        method,
+    }
+}
+
+priv fn executor_test_message(move role: str, move content: str) -> Message {
+    Message { role, content, tool_calls: [], tool_call_id: .None }
+}
+
+priv fn executor_test_tool_call_message(move call_id: str) -> Message {
+    Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: call_id, name: "exec", arguments: "{}" }],
+        tool_call_id: .None,
+    }
+}
+
+priv fn executor_test_tool_result_message(move call_id: str, move content: str) -> Message {
+    Message { role: "tool", content, tool_calls: [], tool_call_id: .Some(call_id) }
+}
+
+priv fn executor_test_summary_message(move body: str) -> Message {
+    Message { role: "assistant", content: "${COMPACTION_SUMMARY_MARKER}\n${body}", tool_calls: [], tool_call_id: .None }
+}
+
+priv fn executor_test_conversation(move messages: Vec<Message>) -> Conversation {
+    Conversation { system_prompt: "sys", messages, turns: 2, max_turns: 8 }
+}
+
+test "estimate tokens round four bytes up to one token" {
+    assert compaction_estimate_tokens("") == 0
+    assert compaction_estimate_tokens("abc") == 1
+    assert compaction_estimate_tokens("abcd") == 1
+    assert compaction_estimate_tokens("abcde") == 2
+    assert compaction_estimate_tokens("wxyzabcd") == 2
+}
+
+test "per-message estimate prices the rendered form" {
+    let plain = executor_test_message("user", "abcd")
+    assert compaction_message_estimate_tokens(plain) == compaction_estimate_tokens("user: abcd")
+    let with_call = executor_test_tool_call_message("c1")
+    assert compaction_message_estimate_tokens(with_call) > compaction_message_estimate_tokens(plain)
+}
+
+test "recent tail boundary keeps the largest suffix that fits the budget" {
+    let messages: Vec<Message> = [
+        executor_test_message("user", "aaaaaaaa"),
+        executor_test_message("assistant", "bbbbbbbb"),
+        executor_test_message("user", "cccccccc"),
+        executor_test_message("assistant", "dddddddd"),
+    ]
+    // Rendered estimates: "user: aaaaaaaa" 14B -> 4 tokens, "assistant: ..."
+    // 18B -> 5 tokens. A 9-token budget keeps the last two (4+5), boundary 2.
+    assert compaction_recent_tail_boundary(messages, 9) == 2
+    // A 13-token budget stops before the first assistant (5+4+5=14 > 13), so
+    // the boundary stays at 2; 14 tokens keeps the last three; 18 keeps all.
+    assert compaction_recent_tail_boundary(messages, 13) == 2
+    assert compaction_recent_tail_boundary(messages, 14) == 1
+    assert compaction_recent_tail_boundary(messages, 18) == 0
+    // A budget below one message still keeps the last message (boundary 3).
+    assert compaction_recent_tail_boundary(messages, 0) == 3
+    // An empty conversation has no boundary.
+    let empty: Vec<Message> = []
+    assert compaction_recent_tail_boundary(empty, 100) == 0
+}
+
+test "safe boundary keeps tool calls paired with their results" {
+    let messages: Vec<Message> = [
+        executor_test_message("user", "start"),
+        executor_test_tool_call_message("c1"),
+        executor_test_tool_result_message("c1", "done"),
+        executor_test_message("user", "next"),
+    ]
+    assert compaction_safe_boundary(messages, 0) == 0
+    // A cut on the assistant itself is already pair-safe.
+    assert compaction_safe_boundary(messages, 1) == 1
+    // A cut on the tool result extends back to the assistant that issued it.
+    assert compaction_safe_boundary(messages, 2) == 1
+    // A clean cut is untouched; a past-the-end cut clamps to the length.
+    assert compaction_safe_boundary(messages, 3) == 3
+    assert compaction_safe_boundary(messages, 99) == 4
+    // The repair is idempotent.
+    let repaired = compaction_safe_boundary(messages, 2)
+    assert compaction_safe_boundary(messages, repaired) == repaired
+}
+
+test "safe boundary repairs multi-result runs and refuses unattachable heads" {
+    let messages: Vec<Message> = [
+        executor_test_message("user", "start"),
+        executor_test_tool_call_message("c1"),
+        executor_test_tool_result_message("c1", "one"),
+        executor_test_tool_result_message("c1", "two"),
+        executor_test_message("user", "next"),
+    ]
+    // A cut on either result extends back over the whole run to the assistant.
+    assert compaction_safe_boundary(messages, 3) == 1
+    assert compaction_safe_boundary(messages, 2) == 1
+    // Tool results at the very head have no assistant to attach to: nothing
+    // pair-safe can be kept as a tail.
+    let orphan_head: Vec<Message> = [
+        executor_test_tool_result_message("c0", "orphan"),
+        executor_test_tool_result_message("c0", "orphan"),
+        executor_test_message("user", "after"),
+    ]
+    assert compaction_safe_boundary(orphan_head, 1) == 0
+    // A run with no assistant in front of it advances the cut past the run.
+    let unattached: Vec<Message> = [
+        executor_test_message("user", "start"),
+        executor_test_tool_result_message("c9", "orphan"),
+        executor_test_message("user", "after"),
+    ]
+    assert compaction_safe_boundary(unattached, 1) == 2
+}
+
+test "summary request carries the head, the boundary marker, and the estimate" {
+    let conversation = executor_test_conversation([
+        executor_test_message("user", "hello"),
+        executor_test_message("assistant", "hi"),
+        executor_test_message("user", "work"),
+    ])
+    let request = compaction_summary_request(conversation, 2)
+    assert request.boundary_index == 2
+    assert request.summarized_count == 2
+    assert request.conversation.system_prompt == COMPACTION_SUMMARY_SYSTEM_PROMPT
+    assert request.conversation.messages.len() == 3
+    assert request.conversation.messages[0].content == "hello"
+    assert request.conversation.messages[1].content == "hi"
+    let instruction = request.conversation.messages[2]
+    assert instruction.role == "user"
+    assert instruction.content.contains(COMPACTION_BOUNDARY_MARKER)
+    assert instruction.content.contains(COMPACTION_SUMMARY_INSTRUCTION)
+    let expected = compaction_estimate_tokens(COMPACTION_SUMMARY_SYSTEM_PROMPT) + compaction_estimate_tokens("user: hello") + compaction_estimate_tokens("assistant: hi") + compaction_estimate_tokens("user: ${COMPACTION_BOUNDARY_MARKER}\n${COMPACTION_SUMMARY_INSTRUCTION}")
+    assert request.tokens_estimate == expected
+    // A cut landing on a tool result moves the whole request boundary back.
+    let paired = executor_test_conversation([
+        executor_test_message("user", "q"),
+        executor_test_tool_call_message("c1"),
+        executor_test_tool_result_message("c1", "a"),
+        executor_test_message("user", "after"),
+    ])
+    let adjusted = compaction_summary_request(paired, 2)
+    assert adjusted.boundary_index == 1
+    assert adjusted.summarized_count == 1
+    assert adjusted.conversation.messages.len() == 2
+    assert adjusted.conversation.messages[0].content == "q"
+}
+
+test "request validation models the compaction window, overhead, and unknown windows" {
+    let conversation = executor_test_conversation([executor_test_message("user", "hello")])
+    let request = compaction_summary_request(conversation, 1)
+    let roomy = CompactionBudgetFacts { compaction_context_window: 1000, output_reserve: 0, template_overhead: 0 }
+    let small = compaction_validate_summary_request(request, roomy)
+    assert small.fits == true && small.excess == 0
+    // A model switch to a window exactly the payload size overflows by the frame.
+    let narrow = CompactionBudgetFacts { compaction_context_window: request.tokens_estimate, output_reserve: 0, template_overhead: 0 }
+    let overflow = compaction_validate_summary_request(request, narrow)
+    assert overflow.fits == false && overflow.excess == COMPACTION_REQUEST_OVERHEAD_TOKENS
+    // Reserve and template overhead consume the window like the trigger prices them.
+    let heavy = CompactionBudgetFacts { compaction_context_window: 1000, output_reserve: 16384, template_overhead: 256 }
+    let rejected = compaction_validate_summary_request(request, heavy)
+    assert rejected.fits == false && rejected.effective_limit == 0
+    // A zero window is unknown and never rejects.
+    let unknown = CompactionBudgetFacts { compaction_context_window: 0, output_reserve: 0, template_overhead: 0 }
+    let passing = compaction_validate_summary_request(request, unknown)
+    assert passing.fits == true && passing.excess == 0
+}
+
+test "trim drops oldest groups pair-aware until the request fits" {
+    let conversation = executor_test_conversation([
+        executor_test_message("user", "old question"),
+        executor_test_tool_call_message("c1"),
+        executor_test_tool_result_message("c1", "old result"),
+        executor_test_message("user", "new question"),
+        executor_test_message("assistant", "new answer"),
+    ])
+    let request = compaction_summary_request(conversation, 4)
+    let frame = compaction_estimate_tokens(COMPACTION_SUMMARY_SYSTEM_PROMPT) + compaction_estimate_tokens("user: ${COMPACTION_BOUNDARY_MARKER}\n${COMPACTION_SUMMARY_INSTRUCTION}")
+    let budget = frame + compaction_estimate_tokens("user: new question")
+    let original_estimate = request.tokens_estimate
+    assert original_estimate > budget
+    let trimmed = compaction_trim_summary_request(request, budget)
+    // The assistant plus its result leave together; only the last head message
+    // and the boundary instruction remain.
+    assert trimmed is .Some(fitted) && fitted.boundary_index == 4 && fitted.summarized_count == 1 && fitted.tokens_estimate == budget && fitted.conversation.messages.len() == 2 && fitted.conversation.messages[0].content == "new question" && fitted.conversation.messages[1].content.contains(COMPACTION_BOUNDARY_MARKER)
+    // A request already inside the budget comes back untouched.
+    let wide = compaction_trim_summary_request(compaction_summary_request(conversation, 4), u64.MAX)
+    assert wide is .Some(preserved) && preserved.boundary_index == 4 && preserved.summarized_count == 4 && preserved.tokens_estimate == original_estimate
+    // Nothing fits below the frame itself.
+    let starved = compaction_trim_summary_request(compaction_summary_request(conversation, 4), 1)
+    assert starved is .None
+}
+
+test "summary response parses plain text, envelopes, and rejects blanks" {
+    let plain = compaction_parse_summary_response("  All quiet.  ")
+    assert plain is .Some(parsed) && parsed.summary == "All quiet." && parsed.short_summary is .None
+    assert compaction_parse_summary_response("") is .None
+    assert compaction_parse_summary_response("   \n  ") is .None
+    let envelope = compaction_parse_summary_response(r#"{"summary":"Done.","shortSummary":"short"}"#)
+    assert envelope is .Some(summarized) && summarized.summary == "Done." && summarized.short_summary is .Some(short) && short == "short"
+    let snake = compaction_parse_summary_response(r#"{"summary":"Done.","short_summary":"snack"}"#)
+    assert snake is .Some(snaked) && snaked.short_summary is .Some(snack) && snack == "snack"
+    // An envelope without a usable summary falls back to the raw text.
+    let bare = compaction_parse_summary_response(r#"{"note":"x"}"#)
+    assert bare is .Some(raw) && raw.summary == r#"{"note":"x"}"#
+    // Malformed JSON starting with a brace also falls back to the raw text.
+    let broken = compaction_parse_summary_response("{not json")
+    assert broken is .Some(fragment) && fragment.summary == "{not json"
+    // A blank summary field falls back to the raw envelope.
+    let blank = compaction_parse_summary_response(r#"{"summary":"   "}"#)
+    assert blank is .Some(fallback) && fallback.summary == r#"{"summary":"   "}"#
+}
+
+test "rewrite preserves the system prompt and keeps tool pairs intact" {
+    let conversation = executor_test_conversation([
+        executor_test_message("user", "q1"),
+        executor_test_tool_call_message("c1"),
+        executor_test_tool_result_message("c1", "r1"),
+        executor_test_message("user", "q2"),
+        executor_test_message("assistant", "a2"),
+    ])
+    let summary = CompactionSummary { summary: "the tail matters", short_summary: .None }
+    let result = compaction_rewrite_conversation(conversation, 2, summary)
+    // The cut on the tool result moved back to the assistant: the tail keeps
+    // call and result together, and nothing is duplicated.
+    let expected_conversation = Conversation {
+        system_prompt: "sys",
+        messages: [
+            executor_test_summary_message("the tail matters"),
+            executor_test_tool_call_message("c1"),
+            executor_test_tool_result_message("c1", "r1"),
+            executor_test_message("user", "q2"),
+            executor_test_message("assistant", "a2"),
+        ],
+        turns: 2,
+        max_turns: 8,
+    }
+    let expected = CompactionRewriteResult.Rewritten { conversation: expected_conversation, summarized_count: 1, kept_count: 4, dropped_summaries: 0 }
+    assert result == expected
+}
+
+test "rewrite refuses empty summaries and empty heads" {
+    let conversation = executor_test_conversation([executor_test_message("user", "q1")])
+    let blank = CompactionSummary { summary: "   ", short_summary: .None }
+    assert compaction_rewrite_conversation(conversation, 1, blank) == CompactionRewriteResult.EmptySummary
+    let summary = CompactionSummary { summary: "ok", short_summary: .None }
+    assert compaction_rewrite_conversation(conversation, 0, summary) == CompactionRewriteResult.NothingToSummarize
+    // An empty conversation has nothing to summarize either.
+    let empty = executor_test_conversation([])
+    assert compaction_rewrite_conversation(empty, 0, summary) == CompactionRewriteResult.NothingToSummarize
+}
+
+test "rewrite drops only a stale leading summary from the kept tail" {
+    let conversation = executor_test_conversation([
+        executor_test_message("user", "q1"),
+        executor_test_summary_message("old recap"),
+        executor_test_message("user", "q2"),
+        executor_test_summary_message("not leading"),
+    ])
+    let summary = CompactionSummary { summary: "fresh", short_summary: .None }
+    let result = compaction_rewrite_conversation(conversation, 1, summary)
+    // The stale summary at the head of the tail is subsumed by the new head
+    // and dropped; the summary-shaped message further in stays.
+    let expected_conversation = Conversation {
+        system_prompt: "sys",
+        messages: [
+            executor_test_summary_message("fresh"),
+            executor_test_message("user", "q2"),
+            executor_test_summary_message("not leading"),
+        ],
+        turns: 2,
+        max_turns: 8,
+    }
+    let expected = CompactionRewriteResult.Rewritten { conversation: expected_conversation, summarized_count: 1, kept_count: 2, dropped_summaries: 1 }
+    assert result == expected
+}
+
+test "entry assembly round-trips through the journal wire" {
+    let summary = CompactionSummary { summary: "the task moved on", short_summary: .Some("brief") }
+    let entry = compaction_entry_from_summary(summary, "c-1", .Some("p-0"), "2026-12-25T00:00:00.000Z", "e-9", 175004, .Some(1200), .Some(CompactionMethod.Remote))
+    let encoded = std.json.encode(entry)
+    assert encoded.contains(r#""type":"compaction""#)
+    assert encoded.contains(r#""id":"c-1""#)
+    assert encoded.contains(r#""parentId":"p-0""#)
+    assert encoded.contains(r#""summary":"the task moved on""#)
+    assert encoded.contains(r#""shortSummary":"brief""#)
+    assert encoded.contains(r#""firstKeptEntryId":"e-9""#)
+    assert encoded.contains(r#""tokensBefore":175004"#)
+    assert encoded.contains(r#""tokensAfter":1200"#)
+    assert encoded.contains(r#""method":"remote""#)
+    let record: std.json.Value = std.json.decode<std.json.Value>(encoded)?
+    let parsed = compaction_entry_from_record(record)
+    assert parsed is .Some(decoded) && decoded == entry
+}

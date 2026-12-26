@@ -1,0 +1,378 @@
+namespace bloodpi
+
+// Model roles and model-reference syntax, ported from the oh-my-pi
+// reference (model-roles.ts / model-resolver.ts) as far as this build's
+// provider model allows. Pure module: no IO, no env, no network.
+//
+// Wire reality: this build speaks the OpenAI-compatible chat-completions
+// shape only, which carries no thinking-level or service-tier controls.
+// Parsed `:level` / `:speed` qualifiers are therefore resolution metadata
+// only: they never change the request body. `@role` selectors and the
+// task-profile inheritance chain ARE actionable: they pick which configured
+// profile/model runs.
+
+/// Canonical chat roles from the reference role map.
+pub fn model_roles() -> Vec<str> {
+    ["default", "smol", "fast", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget"]
+}
+
+/// Kind roles: non-chat workloads. Only `judge` has a routing counterpart
+/// here (advisor/compaction); image/web/speech/dictation have no wire in
+/// this build and stay documented-only.
+pub fn model_kind_roles() -> Vec<str> {
+    ["image", "web", "speech", "dictation", "judge"]
+}
+
+/// Thinking-level suffix vocabulary (reference splitThinkingSuffix).
+pub fn thinking_levels() -> Vec<str> {
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent", "auto", "inherit"]
+}
+
+/// Speed suffix vocabulary (reference splitSpeedSuffix).
+pub fn model_speeds() -> Vec<str> {
+    ["fast", "ultrafast", "slow", "std"]
+}
+
+pub fn is_model_role(name: str) -> bool {
+    model_roles().contains(name)
+}
+
+pub fn is_model_kind_role(name: str) -> bool {
+    model_kind_roles().contains(name)
+}
+
+/// Role inheritance chain, most specific first, mirroring the reference:
+/// smol/slow inherit default; tiny falls through smol; memory through tiny;
+/// widget through smol. Advisor stays explicit-only (its own resolution
+/// handles fallback), so it never inherits.
+pub fn role_inheritance_chain(role: str) -> Vec<str> {
+    if role == "smol" {
+        let chain: Vec<str> = ["smol", "default"]
+        return chain
+    }
+    if role == "slow" {
+        let chain: Vec<str> = ["slow", "default"]
+        return chain
+    }
+    if role == "tiny" {
+        let chain: Vec<str> = ["tiny", "smol", "default"]
+        return chain
+    }
+    if role == "memory" {
+        let chain: Vec<str> = ["memory", "tiny", "smol", "default"]
+        return chain
+    }
+    if role == "widget" {
+        let chain: Vec<str> = ["widget", "smol", "default"]
+        return chain
+    }
+    let chain: Vec<str> = [role.clone()]
+    chain
+}
+
+/// Resolve a profile name with role inheritance. An exact profile hit that
+/// carries a model wins immediately. Otherwise, when the name is a known
+/// role, the inheritance chain is walked for the first profile carrying a
+/// model (smol/slow inherit default, tiny through smol, memory through
+/// tiny, widget through smol). Finally the plain exact/default resolution
+/// applies, so non-role names and role-less configs behave exactly as
+/// before.
+pub fn resolve_profile_with_roles(profiles: Vec<TaskProfile>, requested: Option<str>, default_name: str) -> Option<TaskProfile> {
+    let exact = resolve_profile(profiles.clone(), requested.clone(), default_name.clone())
+    let wanted = requested ?? ""
+    if wanted.is_empty() {
+        return exact
+    }
+    if !is_model_role(wanted) && !is_model_kind_role(wanted) {
+        return exact
+    }
+    let exact_has_model = false
+    if exact is .Some(exact_profile) {
+        let model_text = exact_profile.model ?? ""
+        exact_has_model = !model_text.is_empty()
+    }
+    if exact_has_model {
+        return exact
+    }
+    let chain = role_inheritance_chain(wanted)
+    let ci = 0u64
+    while ci < chain.len() {
+        let chain_name = chain.get_cloned(ci).unwrap_or("")
+        if chain_name != wanted {
+            let pi = 0u64
+            while pi < profiles.len() {
+                let profile = profiles.get_cloned(pi).unwrap_or(TaskProfile { name: "" })
+                if profile.name == chain_name {
+                    let model_text = profile.model ?? ""
+                    if !model_text.is_empty() {
+                        return .Some(profile)
+                    }
+                }
+                pi = pi + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    exact
+}
+
+/// Parse a role selector: `@role` (canonical), bare `*` (alias for
+/// `@default`), or the legacy `pi/role` form. `.None` for anything else,
+/// including unknown role names.
+pub fn parse_role_selector(selector: str) -> Option<str> {
+    let trimmed = selector.trim()
+    if trimmed == "*" {
+        return .Some("default")
+    }
+    let role: Option<str> = .None
+    if trimmed.starts_with("@") {
+        role = .Some(trimmed[1..trimmed.len()].clone())
+    } else if trimmed.starts_with("pi/") {
+        role = .Some(trimmed[3..trimmed.len()].clone())
+    }
+    if role is .None {
+        return .None
+    }
+    let name = role.unwrap_or("")
+    if name.is_empty() || (!is_model_role(name) && !is_model_kind_role(name)) {
+        return .None
+    }
+    .Some(name)
+}
+
+/// A parsed model reference: `provider/modelId:level:speed@upstream`, or a
+/// `@role` alias selector. Qualifiers are resolution metadata; `model` holds
+/// the id as it would be sent on the wire (provider prefixes kept: Blood
+/// sends configured model strings verbatim, and OpenRouter-style ids carry
+/// the provider path in the id itself).
+@derive(std.Eq, std.Show)
+pub struct ModelRef {
+    pub provider: Option<str>,
+    pub model: str,
+    pub level: Option<str>,
+    pub speed: Option<str>,
+    pub upstream: Option<str>,
+    pub role: Option<str>,
+}
+
+/// The model id as it would be sent on the wire: the reference minus the
+/// `:level`/`:speed`/`@upstream` qualifiers, provider prefix kept.
+pub fn ModelRef.wire_model(reference: ModelRef) -> str {
+    if reference.provider is .Some(prefix) {
+        return "${prefix}/${reference.model}"
+    }
+    reference.model.clone()
+}
+
+/// Parse a model reference into its parts. Role selectors (`@role`, bare
+/// `*` = @default, legacy `pi/role`) come back with `role` set. Otherwise
+/// the reference splits into `provider/modelId` (provider = text before the
+/// first `/`), a trailing `@upstream` routing pin, and trailing `:level` /
+/// `:speed` qualifiers in the reference vocabulary (either order, one each).
+/// Only a contiguous *suffix* of known qualifier tokens is stripped; an
+/// unknown trailing token stops stripping entirely, so ids that merely
+/// contain `:` survive intact. NOTE: this is purely syntactic - an id that
+/// genuinely ends in a vocabulary token (e.g. a model named `glm-4.7:max`)
+/// must be gated by callers through `resolve_wire_model_id`.
+pub fn parse_model_ref(reference: str) -> ModelRef {
+    let trimmed = reference.trim()
+    if trimmed.is_empty() {
+        return ModelRef { provider: .None, model: "", level: .None, speed: .None, upstream: .None, role: .None }
+    }
+    if trimmed.starts_with("@") || trimmed.starts_with("pi/") || trimmed == "*" {
+        if parse_role_selector(trimmed) is .Some(role) {
+            return ModelRef { provider: .None, model: "", level: .None, speed: .None, upstream: .None, role: .Some(role) }
+        }
+        // Not a known role: keep the literal text and parse on as an id.
+    }
+    let segments: Vec<str> = trimmed.split(":")
+    let base = segments.get_cloned(0).unwrap_or("")
+    let qualifier_tokens: Vec<str> = []
+    let qi = 1u64
+    while qi < segments.len() {
+        qualifier_tokens.push(segments.get_cloned(qi).unwrap_or(""))
+        qi = qi + 1u64
+    }
+    // Find where the known-qualifier suffix starts: walk from the end, stop
+    // at the first token outside both vocabularies.
+    let count = qualifier_tokens.len()
+    let strip_from = count
+    let walking = true
+    let bi = 0u64
+    while bi < count && walking {
+        let idx = count - 1u64 - bi
+        let token = qualifier_tokens.get_cloned(idx).unwrap_or("")
+        if thinking_levels().contains(token.clone()) || model_speeds().contains(token.clone()) {
+            strip_from = idx
+        } else {
+            walking = false
+        }
+        bi = bi + 1u64
+    }
+    let level: Option<str> = .None
+    let speed: Option<str> = .None
+    let ai = strip_from
+    while ai < count {
+        let token = qualifier_tokens.get_cloned(ai).unwrap_or("")
+        if level.is_none() && thinking_levels().contains(token.clone()) {
+            level = .Some(token)
+        } else if speed.is_none() && model_speeds().contains(token.clone()) {
+            speed = .Some(token)
+        }
+        ai = ai + 1u64
+    }
+    let base_id = base
+    if strip_from > 0u64 {
+        let kept: Vec<str> = []
+        let ki = 0u64
+        while ki < strip_from {
+            kept.push(qualifier_tokens.get_cloned(ki).unwrap_or(""))
+            ki = ki + 1u64
+        }
+        let rejoined = std.text.join(kept, ":")
+        base_id = "${base}:${rejoined}"
+    }
+    // Trailing `@upstream` routing pin (OpenRouter/Vercel style). A leading
+    // `@` was already handled as a role selector above.
+    let upstream: Option<str> = .None
+    let model_part = base_id.clone()
+    let at_segments: Vec<str> = base_id.split("@")
+    if at_segments.len() > 1u64 && !base_id.starts_with("@") {
+        let ui = at_segments.len() - 1u64
+        upstream = .Some(at_segments.get_cloned(ui).unwrap_or(""))
+        let head: Vec<str> = []
+        let hi = 0u64
+        while hi < ui {
+            head.push(at_segments.get_cloned(hi).unwrap_or(""))
+            hi = hi + 1u64
+        }
+        model_part = std.text.join(head, "@")
+    }
+    let provider: Option<str> = .None
+    let wire_id = model_part.clone()
+    let slash: Option<u64> = try { .Some(model_part.find("/")?) } catch { std.NotFound { .. } => .None }
+    if slash is .Some(pos) {
+        provider = .Some(model_part[0..pos].clone())
+        wire_id = model_part[pos + 1u64..model_part.len()].clone()
+    }
+    ModelRef { provider, model: wire_id, level, speed, upstream, role: .None }
+}
+
+/// Gate qualifier stripping against a known-model catalog: when the full
+/// reference exactly matches a configured model id it is literal (e.g. a
+/// model genuinely named `glm-4.7:max`) and must not be decomposed. Role
+/// selectors pass through untouched; callers resolve those separately.
+pub fn resolve_wire_model_id(reference: str, known_ids: Vec<str>) -> str {
+    let trimmed = reference.trim()
+    if known_ids.contains(trimmed.clone()) {
+        return trimmed
+    }
+    let parsed = parse_model_ref(trimmed)
+    if parsed.role is .Some(_) {
+        return trimmed
+    }
+    parsed.wire_model()
+}
+
+test "role inheritance chains match the reference" {
+    let smol = role_inheritance_chain("smol")
+    assert smol.len() == 2u64
+    assert smol.get_cloned(0).unwrap_or("") == "smol"
+    assert smol.get_cloned(1).unwrap_or("") == "default"
+    let memory = role_inheritance_chain("memory")
+    assert memory.len() == 4u64
+    assert memory.get_cloned(0).unwrap_or("") == "memory"
+    assert memory.get_cloned(3).unwrap_or("") == "default"
+    assert role_inheritance_chain("advisor").len() == 1u64
+    assert role_inheritance_chain("fast").get_cloned(0).unwrap_or("") == "fast"
+    assert is_model_role("smol")
+    assert is_model_role("task")
+    assert !is_model_role("nonexistent")
+    assert is_model_kind_role("judge")
+    assert !is_model_kind_role("smol")
+}
+
+test "profile resolution inherits through the role chain" {
+    let profiles: Vec<TaskProfile> = [
+        TaskProfile { name: "default", model: .Some("default-model") },
+        TaskProfile { name: "tiny", model: .None },
+    ]
+    // an exact hit carrying a model wins over inheritance
+    let with_model: Vec<TaskProfile> = [
+        TaskProfile { name: "tiny", model: .Some("tiny-model") },
+        TaskProfile { name: "default", model: .Some("default-model") },
+    ]
+    let exact = resolve_profile_with_roles(with_model, .Some("tiny"), "")
+    let exact_name = match exact { .Some(profile) => profile.name, .None => "" }
+    assert exact_name == "tiny"
+    // an exact hit without a model inherits down the chain (tiny -> smol -> default)
+    let inherited = resolve_profile_with_roles(profiles.clone(), .Some("tiny"), "")
+    let inherited_name = match inherited { .Some(profile) => profile.name, .None => "" }
+    assert inherited_name == "default"
+    // a missing role inherits the default role's model
+    let missing = resolve_profile_with_roles(profiles.clone(), .Some("smol"), "")
+    let missing_name = match missing { .Some(profile) => profile.name, .None => "" }
+    assert missing_name == "default"
+    // with no chain hit at all, the empty exact hit stands so downstream
+    // resolution falls through to the config default as before
+    let lonely = resolve_profile_with_roles([TaskProfile { name: "tiny", model: .None }], .Some("tiny"), "")
+    let lonely_name = match lonely { .Some(profile) => profile.name, .None => "" }
+    assert lonely_name == "tiny"
+    // non-role names keep the plain exact/default resolution
+    let plain: Vec<TaskProfile> = [
+        TaskProfile { name: "custom", model: .Some("custom-model") },
+        TaskProfile { name: "default", model: .Some("default-model") },
+    ]
+    let non_role = resolve_profile_with_roles(plain, .Some("nonexistent"), "default")
+    let non_role_name = match non_role { .Some(profile) => profile.name, .None => "" }
+    assert non_role_name == "default"
+}
+
+test "role selectors parse the canonical, star, and legacy forms" {
+    assert parse_role_selector("@smol").unwrap_or("") == "smol"
+    assert parse_role_selector("*").unwrap_or("") == "default"
+    assert parse_role_selector("pi/tiny").unwrap_or("") == "tiny"
+    assert parse_role_selector("@judge").unwrap_or("") == "judge"
+    assert parse_role_selector("@bogus").is_none()
+    assert parse_role_selector("smol").is_none()
+    assert parse_role_selector("@").is_none()
+}
+
+test "model reference parsing splits provider, qualifiers, and upstream" {
+    let plain = parse_model_ref("local-model")
+    assert plain.model == "local-model"
+    assert plain.provider.is_none()
+    assert plain.level.is_none()
+    assert plain.speed.is_none()
+    assert plain.upstream.is_none()
+    assert plain.wire_model() == "local-model"
+
+    let qualified = parse_model_ref("openrouter/anthropic/claude-sonnet-5@anthropic:high:fast")
+    assert qualified.provider.clone().unwrap_or("") == "openrouter"
+    assert qualified.model == "anthropic/claude-sonnet-5"
+    assert qualified.level.clone().unwrap_or("") == "high"
+    assert qualified.speed.clone().unwrap_or("") == "fast"
+    assert qualified.upstream.clone().unwrap_or("") == "anthropic"
+    assert qualified.wire_model() == "openrouter/anthropic/claude-sonnet-5"
+
+    let reordered = parse_model_ref("opus:fast:high")
+    assert reordered.model == "opus"
+    assert reordered.level.unwrap_or("") == "high"
+    assert reordered.speed.unwrap_or("") == "fast"
+
+    // an unknown trailing token stops stripping: the id survives intact
+    let unknown_tail = parse_model_ref("opus:high:xyz")
+    assert unknown_tail.model == "opus:high:xyz"
+    assert unknown_tail.level.is_none()
+    assert unknown_tail.speed.is_none()
+
+    let role = parse_model_ref("@smol")
+    assert role.role.unwrap_or("") == "smol"
+    let star = parse_model_ref("*")
+    assert star.role.unwrap_or("") == "default"
+
+    let known: Vec<str> = ["glm-4.7:max"]
+    assert resolve_wire_model_id("glm-4.7:max", known) == "glm-4.7:max"
+    assert resolve_wire_model_id("glm-4.7:max", []) == "glm-4.7"
+    assert resolve_wire_model_id("@smol", []) == "@smol"
+}

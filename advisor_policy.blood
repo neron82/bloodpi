@@ -1,0 +1,480 @@
+namespace bloodpi
+
+// Pure persistent advisor master-switch policy, ported from the oh-my-pi
+// advisor settings/reference behavior:
+// - `advisor.enabled` defaults to false and is an opt-in master switch;
+//   protocol hosts and subagents only get an advisor when it is explicitly
+//   enabled (reference: cfgAdvisorEnabled default false; subagents opt in
+//   per agent via frontmatter/override, never inherit implicitly).
+// - Model precedence mirrors the reference advisor-role resolution: an
+//   explicitly assigned model wins, then the configured `advisor` role
+//   model, then the default role model; no model means no advisor.
+//
+// This module is string-only and side-effect free: every layer arrives as an
+// explicit input, and resolution is deterministic. No filesystem,
+// environment, or network access happens here.
+
+/// Environment variable documented as the explicit advisor override.
+/// Setting it to a truthy on-toggle explicitly enables the advisor even
+/// when the persisted master switch is off; an explicit off-toggle
+/// explicitly disables it even when the master switch is on. Any other
+/// value is ignored (never an implicit enable). Config.with_env applies
+/// this same on/off/ignored vocabulary to the persisted master switch, so
+/// the flag and the runtime env layer never disagree about a value.
+pub const ADVISOR_ENV_OVERRIDE_NAME: str = "HARNESS_ADVISOR_ENABLED"
+
+/// Result of parsing an explicit on/off toggle value.
+/// `Unset` means the value was absent, empty, or not a recognized
+/// toggle token; callers must treat `Unset` as "no explicit decision"
+/// and fall through to the next layer, never as an implicit enable.
+pub enum ToggleSetting {
+    On,
+    Off,
+    Unset,
+}
+
+/// Parse an explicit on/off toggle: trimmed, case-insensitive `on`/`true`
+/// yield `.On`, `off`/`false` yield `.Off`; everything else (including the
+/// empty string) is `.Unset`. Mirrors the reference subagent override
+/// vocabulary ("on"/"true" enable, "off"/"false" disable, anything else is
+/// not a toggle) without the reference's model-pattern fallback.
+pub fn parse_advisor_toggle(text: str) -> ToggleSetting {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Unset
+    }
+    let lowered = ascii_lower_str(trimmed)
+    if lowered == "on" || lowered == "true" {
+        return .On
+    }
+    if lowered == "off" || lowered == "false" {
+        return .Off
+    }
+    .Unset
+}
+
+/// Every explicit input to advisor resolution. All fields default to
+/// "no decision from this layer" (`.None` / empty), so an absent input can
+/// never enable the advisor.
+///
+/// Layering contract:
+/// - `master_switch` is the global persisted switch. It defaults to off:
+///   only `Some(true)` enables. `Some(false)` disables explicitly.
+/// - `env_override` is the raw value of `ADVISOR_ENV_OVERRIDE_NAME`. Only a
+///   parsed `.On`/`.Off` counts; `.Unset` defers to `master_switch`.
+/// - `profile_override`, `session_default`, `resume_state`, and
+///   `assigned_model` are lower layers. None of them may enable the advisor
+///   on their own; they are only consulted once the master switch (or an
+///   explicit env override) has turned it on.
+pub struct AdvisorInputs {
+    pub master_switch: Option<bool> = .None
+    pub env_override: Option<str> = .None
+    pub profile_override: Option<bool> = .None
+    pub session_default: Option<bool> = .None
+    pub resume_state: Option<bool> = .None
+    pub assigned_model: Option<str> = .None
+    pub role_model: Option<str> = .None
+    pub default_model: Option<str> = .None
+}
+
+pub fn AdvisorInputs.default() -> AdvisorInputs {
+    AdvisorInputs {}
+}
+
+/// Origin of an advisor resolution outcome.
+///
+/// - `MasterOff`: the master switch is off (unset defaults to off) and no
+///   explicit env override enabled the advisor. Every lower layer was
+///   rejected.
+/// - `EnvOverride`: an explicit env override decided the outcome.
+/// - `MasterSwitch`: the persisted master switch is explicitly `true`.
+/// - `AssignedModel` / `RoleModel` / `DefaultModel`: enabled, with the
+///   advisor model taken from that layer (assigned wins outright).
+/// - `NoAdvisorModel`: enabled, but no advisor model is available in any
+///   layer, so no advisor call may happen.
+@derive(std.Eq, std.Show)
+pub enum AdvisorSource {
+    MasterOff,
+    EnvOverride,
+    MasterSwitch,
+    AssignedModel,
+    RoleModel,
+    DefaultModel,
+    NoAdvisorModel,
+}
+
+/// Deterministic outcome of `resolve_advisor`.
+///
+/// `active` is true only when the advisor is both enabled AND a model
+/// resolved. `reason` always explains the decision in full, including
+/// which lower layers were rejected under an off switch.
+@derive(std.Eq, std.Show)
+pub struct AdvisorResolution {
+    pub active: bool
+    pub model: Option<str>
+    pub source: AdvisorSource
+    pub reason: str
+}
+
+/// Resolve the advisor from explicit inputs. Pure and total: the same
+/// inputs always produce the same resolution.
+///
+/// Invariants enforced here:
+/// - The global master switch defaults OFF. Profiles, saved assignments,
+///   session defaults, and resume state can never implicitly enable it;
+///   under an off switch they are rejected and the rejection is reported
+///   in `reason`.
+/// - Only an explicit master-switch `true` or an explicit env override
+///   that parses to `.On` turns the advisor on; an explicit env `.Off`
+///   turns it off even when the master switch is on.
+/// - An assigned model wins the model choice only when the advisor is
+///   active; it is ignored (reported as rejected) otherwise.
+pub fn resolve_advisor(inputs: AdvisorInputs) -> AdvisorResolution {
+    let rejected_layers = rejected_layer_note(inputs)
+
+    // The env layer decides only on an explicit on/off token; absent or
+    // unrecognized values (`ToggleSetting.Unset`) defer to the master
+    // switch and never count as an implicit enable.
+    let env_toggle = match inputs.env_override {
+        .Some(text) => parse_advisor_toggle(text),
+        .None => ToggleSetting.Unset,
+    }
+    if env_toggle is .On {
+        return model_resolution(inputs, "explicit env override enabled advisor")
+    }
+    if env_toggle is .Off {
+        let off_reason = if rejected_layers.is_empty() {
+            "explicit env override disabled advisor"
+        } else {
+            "explicit env override disabled advisor; $rejected_layers"
+        }
+        return AdvisorResolution {
+            active: false,
+            model: .None,
+            source: .EnvOverride,
+            reason: off_reason,
+        }
+    }
+
+    let master_on = inputs.master_switch is .Some(true)
+    if !master_on {
+        let master_reason = if inputs.master_switch is .None {
+            "master switch unset; defaults to off"
+        } else {
+            "master switch explicitly false"
+        }
+        if rejected_layers.is_empty() {
+            return AdvisorResolution {
+                active: false,
+                model: .None,
+                source: .MasterOff,
+                reason: master_reason,
+            }
+        }
+        return AdvisorResolution {
+            active: false,
+            model: .None,
+            source: .MasterOff,
+            reason: "$master_reason: $rejected_layers",
+        }
+    }
+
+    model_resolution(inputs, "master switch enabled advisor")
+}
+
+/// Pick the advisor model from the enabled layers: assigned wins outright,
+/// then the advisor role model, then the default role model. With no model
+/// in any layer the advisor is not active (the reference requires a resolved
+/// model for a live advisor runtime).
+priv fn model_resolution(inputs: AdvisorInputs, enabled_reason: str) -> AdvisorResolution {
+    let assigned = inputs.assigned_model ?? ""
+    if !assigned.is_empty() {
+        return AdvisorResolution {
+            active: true,
+            model: .Some(assigned.clone()),
+            source: .AssignedModel,
+            reason: "$enabled_reason; advisor model: assigned model",
+        }
+    }
+    let role = inputs.role_model ?? ""
+    if !role.is_empty() {
+        return AdvisorResolution {
+            active: true,
+            model: .Some(role.clone()),
+            source: .RoleModel,
+            reason: "$enabled_reason; advisor model: advisor role",
+        }
+    }
+    let fallback = inputs.default_model ?? ""
+    if !fallback.is_empty() {
+        return AdvisorResolution {
+            active: true,
+            model: .Some(fallback.clone()),
+            source: .DefaultModel,
+            reason: "$enabled_reason; advisor model: default role",
+        }
+    }
+    AdvisorResolution {
+        active: false,
+        model: .None,
+        source: .NoAdvisorModel,
+        reason: "$enabled_reason; no advisor model available",
+    }
+}
+
+/// Names of lower layers that tried to enable or supply a model while the
+/// master switch is off. Empty when no layer attempted anything. The
+/// assigned model is only "rejected" when it is non-empty; an absent or
+/// empty assignment never counts as an attempt.
+priv fn rejected_layer_note(inputs: AdvisorInputs) -> str {
+    let parts: Vec<str> = []
+    if inputs.profile_override is .Some(true) {
+        parts.push("profile override")
+    }
+    if inputs.session_default is .Some(true) {
+        parts.push("session default")
+    }
+    if inputs.resume_state is .Some(true) {
+        parts.push("resume state")
+    }
+    if inputs.assigned_model is .Some(m) && !m.is_empty() {
+        parts.push("saved assignment")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// The advisor state worth persisting for a restart/resume snapshot. Only a
+/// genuinely active advisor persists `true`; an inactive resolution persists
+/// nothing (`.None`), so resume can never resurrect a disabled advisor. On
+/// restart the persisted value re-enters resolution as `resume_state`, which
+/// is still rejected under an off master switch.
+pub fn advisor_persisted_state(res: AdvisorResolution) -> Option<bool> {
+    if res.active {
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn ascii_lower_str(text: str) -> str {
+    let len = text.len()
+    let bytes = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < len {
+        let byte = text.byte(i)
+        if byte >= 65u8 && byte <= 90u8 {
+            bytes.push_byte(byte + 32u8)
+        } else {
+            bytes.push_byte(byte)
+        }
+        i = i + 1u64
+    }
+    // Safe: only ASCII bytes are touched, so lowering never changes the
+    // UTF-8 shape of the input.
+    bytes.to_str() ?? text
+}
+
+// --- tests ---------------------------------------------------------------
+
+test "advisor defaults to off with no inputs" {
+    let res = resolve_advisor(AdvisorInputs.default())
+    assert !res.active
+    assert res.model is .None
+    assert res.source is .MasterOff
+    assert res.reason.contains("defaults to off")
+}
+
+test "off master switch vetoes every lower layer" {
+    let res = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(false),
+        profile_override: .Some(true),
+        session_default: .Some(true),
+        resume_state: .Some(true),
+        assigned_model: .Some("assigned-model"),
+        role_model: .Some("role-model"),
+        default_model: .Some("default-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert !res.active
+    assert res.model is .None
+    assert res.source is .MasterOff
+    assert res.reason.contains("explicitly false")
+    assert res.reason.contains("profile override")
+    assert res.reason.contains("session default")
+    assert res.reason.contains("resume state")
+    assert res.reason.contains("saved assignment")
+}
+
+test "unset master switch vetoes lower layers even with a default model" {
+    let res = resolve_advisor(AdvisorInputs {
+        default_model: .Some("default-model"),
+        profile_override: .Some(true),
+        ..AdvisorInputs.default(),
+    })
+    assert !res.active
+    assert res.source is .MasterOff
+    assert res.reason.contains("profile override")
+}
+
+test "explicit master switch true enables with default role model" {
+    let res = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        default_model: .Some("default-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert res.active
+    assert res.model is .Some("default-model")
+    assert res.source is .DefaultModel
+    assert res.reason.contains("master switch enabled advisor")
+}
+
+test "explicit env override enables under an off master switch" {
+    let res = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(false),
+        env_override: .Some("on"),
+        role_model: .Some("role-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert res.active
+    assert res.model is .Some("role-model")
+    assert res.source is .RoleModel
+    assert res.reason.contains("explicit env override enabled advisor")
+}
+
+test "explicit env override off disables even under an on master switch" {
+    let res = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        env_override: .Some("off"),
+        assigned_model: .Some("assigned-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert !res.active
+    assert res.source is .EnvOverride
+    assert res.reason.contains("explicit env override disabled advisor")
+}
+
+test "unrecognized env override never implicitly enables" {
+    let res = resolve_advisor(AdvisorInputs {
+        env_override: .Some("garbage"),
+        default_model: .Some("default-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert !res.active
+    assert res.source is .MasterOff
+}
+
+test "restart persistence keeps advisor off until the master switch is on" {
+    // First run: master switch off -> nothing worth persisting.
+    let first = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(false),
+        session_default: .Some(true),
+        ..AdvisorInputs.default(),
+    })
+    assert advisor_persisted_state(first) is .None
+
+    // Restart with the persisted state re-entering as resume_state: still
+    // off, and the resume attempt is reported as rejected.
+    let restarted = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(false),
+        resume_state: .Some(true),
+        assigned_model: .Some("saved-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert !restarted.active
+    assert restarted.source is .MasterOff
+    assert restarted.reason.contains("resume state")
+
+    // Explicit enable, then restart: the persisted state now round-trips
+    // and the advisor stays active.
+    let enabled = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        role_model: .Some("role-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert enabled.active
+    let persisted = advisor_persisted_state(enabled)
+    assert persisted is .Some(true)
+    let after_restart = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        resume_state: persisted,
+        role_model: .Some("role-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert after_restart.active
+    assert after_restart.model is .Some("role-model")
+}
+
+test "resume state alone can never re-enable the advisor" {
+    let res = resolve_advisor(AdvisorInputs {
+        resume_state: .Some(true),
+        profile_override: .Some(true),
+        session_default: .Some(true),
+        assigned_model: .Some("saved-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert !res.active
+    assert res.model is .None
+}
+
+test "assigned model wins the model choice only when active" {
+    // Active: assigned beats role and default.
+    let active = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        assigned_model: .Some("assigned-model"),
+        role_model: .Some("role-model"),
+        default_model: .Some("default-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert active.active
+    assert active.model is .Some("assigned-model")
+    assert active.source is .AssignedModel
+
+    // Inactive: the assignment is ignored and reported as rejected.
+    let inactive = resolve_advisor(AdvisorInputs {
+        assigned_model: .Some("assigned-model"),
+        role_model: .Some("role-model"),
+        default_model: .Some("default-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert !inactive.active
+    assert inactive.model is .None
+    assert inactive.source is .MasterOff
+    assert inactive.reason.contains("saved assignment")
+
+    // Empty assignment never counts as a layer or an attempt.
+    let empty = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        assigned_model: .Some(""),
+        role_model: .Some("role-model"),
+        ..AdvisorInputs.default(),
+    })
+    assert empty.active
+    assert empty.model is .Some("role-model")
+    assert empty.source is .RoleModel
+}
+
+test "enabled without any model is not active" {
+    let res = resolve_advisor(AdvisorInputs {
+        master_switch: .Some(true),
+        ..AdvisorInputs.default(),
+    })
+    assert !res.active
+    assert res.model is .None
+    assert res.source is .NoAdvisorModel
+    assert res.reason.contains("no advisor model available")
+}
+
+test "toggle parsing accepts only explicit on/off tokens" {
+    assert parse_advisor_toggle("on") is .On
+    assert parse_advisor_toggle("ON") is .On
+    assert parse_advisor_toggle(" true ") is .On
+    assert parse_advisor_toggle("True") is .On
+    assert parse_advisor_toggle("off") is .Off
+    assert parse_advisor_toggle("OFF") is .Off
+    assert parse_advisor_toggle(" false") is .Off
+    assert parse_advisor_toggle("False") is .Off
+    assert parse_advisor_toggle("") is .Unset
+    assert parse_advisor_toggle("   ") is .Unset
+    assert parse_advisor_toggle("maybe") is .Unset
+    assert parse_advisor_toggle("1") is .Unset
+    assert parse_advisor_toggle("yes") is .Unset
+}

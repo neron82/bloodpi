@@ -1,0 +1,377 @@
+namespace bloodpi
+
+// Context-file discovery and system-prompt assembly for the harness agent.
+// Ported in the spirit of oh-my-pi's context-files capability, deliberately
+// minimal: the three instruction file names (AGENTS.md, CLAUDE.md, RULES.md),
+// a bounded ancestor walk, bounded UTF-8 reads, `@`-import expansion, and one
+// delimited project-context block appended to the base system prompt.
+//
+// Discovery starts from an explicit directory (the agent CLI derives it from
+// HARNESS_CONTEXT_DIR or the config file's directory) and walks upward:
+//
+// * at most CONTEXT_FILE_MAX_ANCESTORS directories are visited (the start
+//   directory counts as depth 0);
+// * within one directory CONTEXT_FILE_NAMES are looked up in order
+//   (AGENTS.md, then CLAUDE.md, then RULES.md);
+// * each file is read through std.sys.Fs.read_regular_bounded with at most
+//   CONTEXT_FILE_MAX_BYTES bytes; a file that is missing, unreadable, not a
+//   regular file, larger than the cap, or not valid UTF-8 is skipped without
+//   failing the run;
+// * each file's `@path` references are expanded via expand_at_imports (imported
+//   files go through the same bounded reader) before the hit is recorded, so
+//   expanded content counts toward the combined cap;
+// * hits are deduplicated by normalized path and by identical content, first
+//   (nearest) occurrence winning;
+// * the combined content is capped at CONTEXT_FILE_MAX_TOTAL_BYTES; files
+//   that no longer fit are skipped while the walk continues.
+//
+// The rendered block is deterministic: files appear nearest-first then
+// outward, and within one directory in CONTEXT_FILE_NAMES order.
+//
+// Deviation from oh-my-pi: RULES.md there is a sticky always-apply rule loaded
+// only from the nearest non-empty `.omp/` ancestor and the user agent
+// directory. This harness has no `.omp/` config-dir convention or user agent
+// directory, so RULES.md is folded into the per-directory ancestor walk as a
+// third instruction file name — a deliberate simplification, not a faithful
+// reproduction of oh-my-pi's RULES.md scoping.
+
+/// Maximum bytes read from a single context file.
+pub const CONTEXT_FILE_MAX_BYTES: u64 = 128 * 1024
+/// Maximum combined context-file content rendered into the prompt.
+pub const CONTEXT_FILE_MAX_TOTAL_BYTES: u64 = 256 * 1024
+/// Maximum number of directories walked upward from the start directory.
+pub const CONTEXT_FILE_MAX_ANCESTORS: u64 = 16
+/// Instruction file names looked for in each directory, in render order.
+pub const CONTEXT_FILE_NAMES: [str; 3] = ["AGENTS.md", "CLAUDE.md", "RULES.md"]
+/// Delimiter around the rendered project-context block.
+pub const CONTEXT_BLOCK_OPEN: str = "<project_context>"
+pub const CONTEXT_BLOCK_CLOSE: str = "</project_context>"
+
+/// One discovered context file: its normalized path, the file name that
+/// matched, and the bounded UTF-8 content that was read.
+@derive(std.Eq, std.Show)
+pub struct ContextFileHit {
+    pub path: str
+    pub name: str
+    pub content: str
+}
+
+priv fn fill_bytes(byte: u8, count: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < count {
+        bytes.push(byte)
+        i += 1
+    }
+    bytes
+}
+
+/// The directory to start context-file discovery from: the explicit
+/// HARNESS_CONTEXT_DIR override when set and non-empty, otherwise the
+/// directory containing the config file ("." when it has no directory
+/// component).
+pub fn context_search_dir(config_path: str) -> str needs { std.sys.Env } {
+    let override = std.sys.Env.var("HARNESS_CONTEXT_DIR")
+    if override is .Some(value) && !value.is_empty() {
+        return value
+    }
+    match std.path.parent_view(config_path) {
+        .Some(parent) => {
+            let dir: str = parent.to_owned()
+            if dir.is_empty() { "." } else { dir }
+        },
+        .None => ".",
+    }
+}
+
+priv fn context_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let probe: Result<bool, std.sys.IoError> = try {
+        Result<bool, std.sys.IoError>.Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        err => Result<bool, std.sys.IoError>.Err(err)
+    }
+    probe is .Ok(true)
+}
+
+/// Read one context file bounded and UTF-8-safe: `.None` when the file is
+/// missing, unreadable, not a regular file, larger than `max_bytes`, or not
+/// valid UTF-8.
+priv fn read_context_file(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes_attempt: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+    } catch {
+        err => Result<std.bytes.Bytes, std.sys.IoError>.Err(err)
+    }
+    let bytes = match bytes_attempt {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let text_attempt: Result<str, std.Malformed> = try {
+        Result<str, std.Malformed>.Ok(bytes.to_str()?)
+    } catch {
+        err => Result<str, std.Malformed>.Err(err)
+    }
+    match text_attempt {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// Discover context files walking upward from `start_dir`: nearest directory
+/// first, then outward; within one directory in CONTEXT_FILE_NAMES order.
+/// Each file's `@`-import references are expanded (see expand_at_imports)
+/// before the hit is recorded, so imported content counts toward the combined
+/// cap. `~` imports resolve against the HOME environment variable. Deduplicated
+/// by normalized path and by identical content (first occurrence wins). Bounded
+/// by CONTEXT_FILE_MAX_ANCESTORS directories, CONTEXT_FILE_MAX_BYTES per file,
+/// and CONTEXT_FILE_MAX_TOTAL_BYTES combined.
+pub fn discover_context_files(start_dir: str) -> Vec<ContextFileHit> needs { std.sys.Fs, std.sys.Env } {
+    let hits: Vec<ContextFileHit> = []
+    let seen_paths: Set<str> = []
+    let seen_contents: Vec<str> = []
+    let total_bytes: u64 = 0
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let dir: str = std.path.normalize(start_dir)
+    let depth: u64 = 0
+    while depth < CONTEXT_FILE_MAX_ANCESTORS {
+        for i in 0u64..CONTEXT_FILE_NAMES.len() {
+            let name = CONTEXT_FILE_NAMES[i]
+            let path = std.path.join(dir, name)
+            if !context_file_exists(path) {
+                continue()
+            }
+            let read = read_context_file(path, CONTEXT_FILE_MAX_BYTES)
+            if read.is_none() {
+                continue()
+            }
+            let content = read.unwrap_or("")
+            let normalized = std.path.normalize(path)
+            if seen_paths.contains(normalized) {
+                continue()
+            }
+            let expanded = expand_at_imports(content, normalized, home, CONTEXT_FILE_MAX_BYTES)
+            if seen_contents.contains(expanded) {
+                continue()
+            }
+            if total_bytes + expanded.len() > CONTEXT_FILE_MAX_TOTAL_BYTES {
+                continue()
+            }
+            seen_paths.insert(normalized.clone())
+            seen_contents.push(expanded.clone())
+            total_bytes += expanded.len()
+            hits.push(ContextFileHit { path: normalized, name: name.clone(), content: expanded })
+        }
+        let parent = std.path.parent_view(dir)
+        if parent is .Some(view) {
+            let owned: str = view.to_owned()
+            if owned.is_empty() || owned == dir {
+                break
+            }
+            dir = owned
+        } else {
+            break
+        }
+        depth += 1
+    }
+    hits
+}
+
+/// Render discovered context files into one delimited project-context block.
+/// Returns "" when there are no hits.
+pub fn render_context_block(hits: Vec<ContextFileHit>) -> str {
+    if hits.len() == 0u64 {
+        return ""
+    }
+    let block = "${CONTEXT_BLOCK_OPEN}\n"
+    block.push("Project instruction files discovered from the working directory upward. Follow them for this project.\n")
+    for hit in hits.view_of() {
+        block.push("\n--- ${hit.path} ---\n")
+        block.push(hit.content)
+        if !hit.content.ends_with("\n") {
+            block.push("\n")
+        }
+    }
+    block.push("\n${CONTEXT_BLOCK_CLOSE}")
+    block
+}
+
+/// Assemble the final system prompt: the base prompt (built-in or configured
+/// override), then the configured append text, then the project-context block.
+/// Empty parts contribute nothing.
+pub fn assemble_system_prompt(base: str, append: str, context_block: str) -> str {
+    let prompt = base.clone()
+    if !append.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push("\n\n")
+        }
+        prompt.push(append)
+    }
+    if !context_block.is_empty() {
+        if !prompt.is_empty() {
+            prompt.push("\n\n")
+        }
+        prompt.push(context_block)
+    }
+    prompt
+}
+
+test "discovery walks ancestors nearest-first in name order" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/root/child/deep")?
+        std.sys.Fs.write_atomic("/root/AGENTS.md", "root instructions")?
+        std.sys.Fs.write_atomic("/root/child/CLAUDE.md", "child instructions")?
+        std.sys.Fs.write_atomic("/root/child/deep/AGENTS.md", "deep instructions")?
+        let hits = discover_context_files("/root/child/deep")
+        assert hits.len() == 3u64
+        assert hits[0].path == "/root/child/deep/AGENTS.md"
+        assert hits[0].name == "AGENTS.md"
+        assert hits[1].path == "/root/child/CLAUDE.md"
+        assert hits[2].path == "/root/AGENTS.md"
+        assert hits[0].content == "deep instructions"
+        assert hits[1].content == "child instructions"
+        assert hits[2].content == "root instructions"
+    }
+}
+
+test "discovery dedupes identical content keeping the nearest file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/dup/a")?
+        std.sys.Fs.write_atomic("/dup/AGENTS.md", "same instructions")?
+        std.sys.Fs.write_atomic("/dup/a/AGENTS.md", "same instructions")?
+        std.sys.Fs.write_atomic("/dup/a/CLAUDE.md", "different instructions")?
+        let hits = discover_context_files("/dup/a")
+        assert hits.len() == 2u64
+        assert hits[0].path == "/dup/a/AGENTS.md"
+        assert hits[1].path == "/dup/a/CLAUDE.md"
+    }
+}
+
+test "missing files leave discovery empty without breaking" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/empty/project")?
+        let hits = discover_context_files("/empty/project")
+        assert hits.len() == 0u64
+        assert render_context_block(hits) == ""
+        std.sys.Fs.write_atomic("/empty/CLAUDE.md", "claude only")?
+        let partial = discover_context_files("/empty/project")
+        assert partial.len() == 1u64
+        assert partial[0].path == "/empty/CLAUDE.md"
+    }
+}
+
+test "oversized and non-UTF-8 files are skipped" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let big: Vec<u8> = fill_bytes(97u8, CONTEXT_FILE_MAX_BYTES + 1u64)
+        std.sys.Fs.make_dir_all("/limits")?
+        std.sys.Fs.write("/limits/AGENTS.md", big)?
+        std.sys.Fs.write("/limits/CLAUDE.md", [255u8, 254u8, 253u8])?
+        let hits = discover_context_files("/limits")
+        assert hits.len() == 0u64
+    }
+}
+
+test "the ancestor walk is bounded" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let chain: str = "/chain".clone()
+        let near_dir: str = "/chain"
+        let level = 0u64
+        while level < CONTEXT_FILE_MAX_ANCESTORS + 4u64 {
+            std.sys.Fs.make_dir_all(chain)?
+            near_dir = chain.clone()
+            chain = "${chain}/d${level}"
+            level += 1
+        }
+        // The deepest directory is CONTEXT_FILE_MAX_ANCESTORS + 4 levels above
+        // the chain root, so the root file is beyond the walk bound while a
+        // file two levels up is inside it.
+        std.sys.Fs.make_dir_all(chain)?
+        std.sys.Fs.write_atomic("/chain/AGENTS.md", "root marker")?
+        std.sys.Fs.write_atomic("${chain}/AGENTS.md", "deep marker")?
+        std.sys.Fs.write_atomic("${near_dir}/AGENTS.md", "near marker")?
+        let hits = discover_context_files(chain)
+        assert hits.len() == 2u64
+        assert hits[0].content == "deep marker"
+        assert hits[1].content == "near marker"
+    }
+}
+
+test "the combined content cap stops further files" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let chunk_a: Vec<u8> = fill_bytes(97u8, 100 * 1024u64)
+        let chunk_b: Vec<u8> = fill_bytes(98u8, 100 * 1024u64)
+        let chunk_c: Vec<u8> = fill_bytes(99u8, 100 * 1024u64)
+        std.sys.Fs.make_dir_all("/budget/skip")?
+        std.sys.Fs.write("/budget/AGENTS.md", chunk_a)?
+        std.sys.Fs.write("/budget/CLAUDE.md", chunk_b)?
+        std.sys.Fs.write("/budget/skip/AGENTS.md", chunk_c)?
+        let hits = discover_context_files("/budget/skip")
+        // The first two files fill 200 KiB of the 256 KiB budget; the third
+        // no longer fits and is skipped while the walk continues.
+        assert hits.len() == 2u64
+        assert hits[0].path == "/budget/skip/AGENTS.md"
+        assert hits[1].path == "/budget/AGENTS.md"
+    }
+}
+
+test "RULES.md is discovered in name order after CLAUDE.md" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/AGENTS.md", "agents")?
+        std.sys.Fs.write_atomic("/proj/CLAUDE.md", "claude")?
+        std.sys.Fs.write_atomic("/proj/RULES.md", "rules")?
+        let hits = discover_context_files("/proj")
+        assert hits.len() == 3u64
+        assert hits[0].name == "AGENTS.md"
+        assert hits[1].name == "CLAUDE.md"
+        assert hits[2].name == "RULES.md"
+        assert hits[2].content == "rules"
+    }
+}
+
+test "at-imports in a context file are expanded into the hit content" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/AGENTS.md", "base @./extra.md")?
+        std.sys.Fs.write_atomic("/proj/extra.md", "EXTRA")?
+        let hits = discover_context_files("/proj")
+        assert hits.len() == 1u64
+        assert hits[0].content == "base EXTRA"
+    }
+}
+
+test "the context block renders delimited sections deterministically" {
+    let hits: Vec<ContextFileHit> = [
+        ContextFileHit { path: "/p/AGENTS.md", name: "AGENTS.md", content: "one" },
+        ContextFileHit { path: "/p/CLAUDE.md", name: "CLAUDE.md", content: "two\n" },
+    ]
+    let block = render_context_block(hits)
+    assert block.starts_with(CONTEXT_BLOCK_OPEN)
+    assert block.ends_with(CONTEXT_BLOCK_CLOSE)
+    assert block.contains("--- /p/AGENTS.md ---")
+    assert block.contains("--- /p/CLAUDE.md ---")
+    assert block.contains("one") && block.contains("two")
+    assert render_context_block([]) == ""
+}
+
+test "assembly orders base, append, and context block" {
+    let block = render_context_block([ContextFileHit { path: "/p/AGENTS.md", name: "AGENTS.md", content: "ctx" }])
+    assert assemble_system_prompt("base", "append", block) == "base\n\nappend\n\n${block}"
+    assert assemble_system_prompt("base", "", "") == "base"
+    assert assemble_system_prompt("base", "append", "") == "base\n\nappend"
+    assert assemble_system_prompt("", "", block) == block
+}
+
+test "the search dir prefers the env override and falls back to the config directory" {
+    provide { std.sys.Env.Test } {
+        assert context_search_dir("/etc/harness/config.json") == "/etc/harness"
+        std.sys.Env.Test.set("HARNESS_CONTEXT_DIR", "/work/project")
+        assert context_search_dir("/etc/harness/config.json") == "/work/project"
+        std.sys.Env.Test.set("HARNESS_CONTEXT_DIR", "")
+        assert context_search_dir("/etc/harness/config.json") == "/etc/harness"
+        std.sys.Env.Test.unset("HARNESS_CONTEXT_DIR")
+        assert context_search_dir("config.json") == "."
+    }
+}

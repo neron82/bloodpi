@@ -1,0 +1,94 @@
+namespace bloodpi
+
+// mulberry32 PRNG ported from oh-my-pi/packages/utils/src/seeded-random.ts::seededRandom.
+// A small seeded generator yielding uniform floats in [0, 1); recorded seeds (ratchet
+// splits, stats bootstrap intervals) reproduce the same sequence everywhere. The
+// reference returns a closure; Blood closures cannot hold state, so the generator is
+// a struct whose methods advance `state` in place. All arithmetic is u32 with wrapping
+// add/multiply, matching JS `>>> 0`, `Math.imul`, and `^` coercion.
+
+@derive(Copy)
+pub struct SeededRandom {
+    priv state: u32
+}
+
+/// Creates a generator from `seed`, reduced to its low 32 bits like JS `seed >>> 0`.
+pub fn SeededRandom.new(seed: u64) -> SeededRandom {
+    SeededRandom { state: seed.to_u32() }
+}
+
+/// Advances the state by 0x6d2b79f5 and returns the next raw mulberry32 u32 output.
+pub fn SeededRandom.next_u32(mut rng: SeededRandom) -> u32 {
+    rng.state = rng.state.wrapping_add(0x6d2b79f5u32)
+    let t = rng.state
+    t = (t ^ (t >> 15u32)).wrapping_mul(t | 1u32)
+    let sum = t.wrapping_add((t ^ (t >> 7u32)).wrapping_mul(t | 61u32))
+    t = t ^ sum
+    t ^ (t >> 14u32)
+}
+
+/// Advances the state and returns the next uniform float in [0, 1).
+pub fn SeededRandom.next(mut rng: SeededRandom) -> f64 {
+    SeededRandom.next_u32(mut rng).to_f64() / 4294967296.0
+}
+
+test "seeded random seed zero reproduces the reference mulberry32 sequence" {
+    let rng = SeededRandom.new(0)
+    assert SeededRandom.next_u32(mut rng) == 1144304738u32
+    assert SeededRandom.next_u32(mut rng) == 1416247u32
+    assert SeededRandom.next_u32(mut rng) == 958946056u32
+    assert SeededRandom.next_u32(mut rng) == 627933444u32
+    let floats = SeededRandom.new(0)
+    assert SeededRandom.next(mut floats) == 0.26642920868471265
+    assert SeededRandom.next(mut floats) == 0.0003297457005828619
+    assert SeededRandom.next(mut floats) == 0.2232720274478197
+    assert SeededRandom.next(mut floats) == 0.1462021479383111
+}
+
+test "seeded random known seed forty-two matches the reference sequence" {
+    let raw = SeededRandom.new(42)
+    assert SeededRandom.next_u32(mut raw) == 2581720956u32
+    assert SeededRandom.next_u32(mut raw) == 1925393290u32
+    assert SeededRandom.next_u32(mut raw) == 3661312704u32
+    assert SeededRandom.next_u32(mut raw) == 2876485805u32
+    let floats = SeededRandom.new(42)
+    assert SeededRandom.next(mut floats) == 0.6011037519201636
+    assert SeededRandom.next(mut floats) == 0.44829055899754167
+    assert SeededRandom.next(mut floats) == 0.8524657934904099
+    assert SeededRandom.next(mut floats) == 0.6697340414393693
+}
+
+test "seeded random values stay in the half-open unit interval" {
+    for seed in [0u64, 1, 42, 123456789, 4294967295] {
+        let rng = SeededRandom.new(seed)
+        for _ in 0..200 {
+            let value = SeededRandom.next(mut rng)
+            assert value >= 0.0 && value < 1.0
+        }
+    }
+}
+
+test "seeded random is reproducible per seed and truncates seeds like >>> 0" {
+    let first = SeededRandom.new(123456789)
+    let second = SeededRandom.new(123456789)
+    for _ in 0..8 {
+        assert SeededRandom.next(mut first) == SeededRandom.next(mut second)
+    }
+    let low = SeededRandom.new(1)
+    let wide = SeededRandom.new(0x100000001u64)
+    assert SeededRandom.next(mut low) == SeededRandom.next(mut wide)
+    let zero = SeededRandom.new(0)
+    let one = SeededRandom.new(1)
+    assert SeededRandom.next(mut zero) != SeededRandom.next(mut one)
+}
+
+test "seeded random state advances by the mulberry32 increment per draw" {
+    let rng = SeededRandom.new(0)
+    assert rng.state == 0u32
+    let first = SeededRandom.next_u32(mut rng)
+    assert rng.state == 0x6d2b79f5u32
+    assert first == 1144304738u32
+    let second = SeededRandom.next_u32(mut rng)
+    assert rng.state == 3663131626u32
+    assert second == 1416247u32
+}

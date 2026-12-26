@@ -1,0 +1,401 @@
+namespace bloodpi
+
+// Pure read-output formatting helpers from
+// oh-my-pi/packages/coding-agent/src/tools/read-format.ts. Session-backed
+// snapshot recording, block context, and truncation notices stay in the read
+// tool; these helpers own line counting, slicing, numbering, and footer text.
+
+pub const READ_CHUNK_SIZE: u64 = 8192u64
+pub const DEFAULT_MAX_LINES: u64 = 3000u64
+pub const RANGE_LEADING_CONTEXT_LINES: u64 = 1u64
+pub const RANGE_TRAILING_CONTEXT_LINES: u64 = 3u64
+pub const BRACKET_CONTEXT_ELLIPSIS: str = "…"
+priv const FOOTER_RANGE_SAMPLES: u64 = 2u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ReadElidedRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ReadLineSpan {
+    pub start_line: u64,
+    pub end_line: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ReadRangeContext {
+    pub start_line: u64,
+    pub end_line: u64,
+}
+
+priv fn count_newlines(text: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+/// Line count of file content: 0 for empty text, otherwise N newlines => N+1 lines.
+priv fn count_text_lines(text: str) -> u64 {
+    if text.is_empty() {
+        0u64
+    } else {
+        count_newlines(text) + 1u64
+    }
+}
+
+/// Count addressable lines without splitting; a terminal LF closes the last line.
+pub fn count_split_lines(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    count_newlines(text) + if text.ends_with("\n") { 0u64 } else { 1u64 }
+}
+
+/// Raw reads retain the addressable empty line of an empty source, as disk reads do.
+pub fn count_raw_lines(text: str) -> u64 {
+    if text.is_empty() {
+        1u64
+    } else {
+        count_split_lines(text)
+    }
+}
+
+/// `lines.slice(start, end).join("\n")` as a substring of `text` that `lines`
+/// was split from.
+priv fn slice_line_range(text: str, lines: [str], start: u64, end: u64) -> str {
+    let from = 0u64
+    let i = 0u64
+    while i < start && i < lines.len() {
+        from = from + lines[i].len() + 1u64
+        i = i + 1u64
+    }
+    let to = from
+    while i < end && i < lines.len() {
+        to = to + lines[i].len() + 1u64
+        i = i + 1u64
+    }
+    let start_at = if from < text.len() { from } else { text.len() }
+    let stop_at = if to > from {
+        let candidate = to - 1u64
+        if candidate < text.len() { candidate } else { text.len() }
+    } else {
+        start_at
+    }
+    if stop_at <= start_at {
+        return ""
+    }
+    text[start_at..stop_at].clone()
+}
+
+priv fn next_lf(text: str, from: u64) -> u64 {
+    if from >= text.len() {
+        return text.len() + 1u64
+    }
+    let .Some(at) = std.text.find_sub_in(text, from, text.len(), "\n") else {
+        return text.len() + 1u64
+    }
+    at + 1u64
+}
+
+/// Slice a raw range without splitting the whole text, keeping its last line's
+/// terminator so consecutive ranges concatenate to the source.
+priv fn slice_raw_line_range(text: str, start: u64, end: u64) -> str {
+    let from = 0u64
+    let i = 0u64
+    while i < start {
+        from = next_lf(text, from)
+        i = i + 1u64
+    }
+    let to = from
+    while i < end {
+        to = next_lf(text, to)
+        i = i + 1u64
+    }
+    let start_at = if from < text.len() { from } else { text.len() }
+    let stop_at = if to < text.len() { to } else { text.len() }
+    if stop_at <= start_at {
+        return ""
+    }
+    text[start_at..stop_at].clone()
+}
+
+priv fn contiguous_line_numbers(start_line: u64, count: u64) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    let offset = 0u64
+    while offset < count {
+        lines.push(start_line + offset)
+        offset = offset + 1u64
+    }
+    lines
+}
+
+priv fn line_numbers_from_spans(spans: [ReadLineSpan]) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    let i = 0u64
+    while i < spans.len() {
+        let span = spans[i]
+        let line = span.start_line
+        while line <= span.end_line {
+            lines.push(line)
+            line = line + 1u64
+        }
+        i = i + 1u64
+    }
+    lines
+}
+
+/// Footer appended to summarized reads telling the model how to recover the
+/// elided body with concrete sample ranges drawn from the actual elision.
+priv fn format_summary_elision_footer(read_path: str, elided_ranges: [ReadElidedRange], elided_lines: u64) -> str {
+    if elided_ranges.len() == 0u64 {
+        return ""
+    }
+    let sample_count = if elided_ranges.len() < FOOTER_RANGE_SAMPLES {
+        elided_ranges.len()
+    } else {
+        FOOTER_RANGE_SAMPLES
+    }
+    let selector = std.text.with_capacity(sample_count * 16u64)
+    let i = 0u64
+    while i < sample_count {
+        if i > 0u64 {
+            selector.push(",")
+        }
+        selector.push("${elided_ranges[i].start}-${elided_ranges[i].end}")
+        i = i + 1u64
+    }
+    let example = "${read_path}:${selector}"
+    let tail = if elided_ranges.len() > sample_count {
+        ", e.g. ${example}"
+    } else {
+        " with ${example}"
+    }
+    "[…${elided_lines}ln elided; re-read needed ranges${tail}]"
+}
+
+/// Expand a [start, end) range with leading/trailing context lines on the
+/// sides where the user actually constrained the range. A start of 0 gets no
+/// leading context.
+priv fn expand_range_with_context(
+    requested_start: u64,
+    requested_end: u64,
+    total_lines: u64,
+    expand_start: bool,
+    expand_end: bool,
+) -> ReadRangeContext {
+    let start_line = if expand_start && requested_start > 0u64 {
+        requested_start - RANGE_LEADING_CONTEXT_LINES
+    } else {
+        requested_start
+    }
+    let end_line = if expand_end && requested_end < total_lines {
+        let remaining = total_lines - requested_end
+        if remaining <= RANGE_TRAILING_CONTEXT_LINES {
+            total_lines
+        } else {
+            requested_end + RANGE_TRAILING_CONTEXT_LINES
+        }
+    } else {
+        requested_end
+    }
+    ReadRangeContext { start_line, end_line }
+}
+
+/// Take the first `max_lines` addressable lines and report the shown and total
+/// counts. The selected text joins addressable lines without a trailing LF, as
+/// the reference whole-file read does; `max_lines` is clamped to
+/// `[1, DEFAULT_MAX_LINES]`.
+pub fn head_read_lines(text: str, max_lines: u64) -> (str, u64, u64) {
+    let total = count_split_lines(text)
+    if total == 0u64 {
+        return ("", 0u64, 0u64)
+    }
+    let limit = if max_lines < 1u64 {
+        1u64
+    } else if max_lines > DEFAULT_MAX_LINES {
+        DEFAULT_MAX_LINES
+    } else {
+        max_lines
+    }
+    let shown = if total < limit { total } else { limit }
+    let end = if shown == total && text.ends_with("\n") {
+        text.len() - 1u64
+    } else if shown < total {
+        let pos = 0u64
+        let line = 0u64
+        while line < shown {
+            let .Some(at) = std.text.find_sub_in(text, pos, text.len(), "\n") else {
+                pos = text.len()
+                break
+            }
+            if line + 1u64 == shown {
+                pos = at
+                break
+            }
+            pos = at + 1u64
+            line = line + 1u64
+        }
+        pos
+    } else {
+        text.len()
+    }
+    (text[0..end].clone(), shown, total)
+}
+
+priv fn prepend_line_numbers(text: str, start_num: u64) -> str {
+    let out = std.text.with_capacity(text.len() + 16u64)
+    let pieces = text.split("\n")
+    let i = 0u64
+    while i < pieces.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push("${start_num + i}|")
+        out.push(pieces[i])
+        i = i + 1u64
+    }
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ReadDisplayMode {
+    Plain,
+    LineNumbers,
+    HashLines,
+}
+
+pub fn format_text_with_mode(text: str, start_num: u64, mode: ReadDisplayMode) -> str {
+    match mode {
+        .HashLines => format_numbered_lines(text, start_num),
+        .LineNumbers => prepend_line_numbers(text, start_num),
+        .Plain => text.clone(),
+    }
+}
+
+priv fn decode_utf8_text(bytes: [u8]) -> Option<str> {
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 0u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn prepend_suffix_resolution_notice(text: str, from: Option<str>, to: Option<str>, raw: bool) -> str {
+    if raw {
+        return text.clone()
+    }
+    let .Some(original) = from else { return text.clone() }
+    let .Some(resolved) = to else { return text.clone() }
+    let notice = "[Path '${original}' not found; resolved to '${resolved}' via suffix match]"
+    if text.is_empty() {
+        notice
+    } else {
+        "${notice}\n${text}"
+    }
+}
+
+test "read format counts addressable and raw lines without splitting" {
+    assert count_split_lines("") == 0u64
+    assert count_split_lines("a") == 1u64
+    assert count_split_lines("a\n") == 1u64
+    assert count_split_lines("a\nb") == 2u64
+    assert count_split_lines("a\nb\n") == 2u64
+    assert count_raw_lines("") == 1u64
+    assert count_raw_lines("a\n") == 1u64
+    assert count_text_lines("") == 0u64
+    assert count_text_lines("a\nb") == 2u64
+}
+
+test "read format slices plain and raw line windows" {
+    let text = "a\nb\nc\n"
+    let lines: Vec<str> = ["a", "b", "c"]
+    assert slice_line_range(text, lines.view_of(), 1u64, 2u64) == "b"
+    assert slice_line_range(text, lines.view_of(), 0u64, 2u64) == "a\nb"
+    assert slice_line_range(text, lines.view_of(), 3u64, 4u64) == ""
+    assert slice_raw_line_range(text, 1u64, 2u64) == "b\n"
+    assert slice_raw_line_range(text, 0u64, 2u64) == "a\nb\n"
+    assert slice_raw_line_range(text, 3u64, 4u64) == ""
+    assert slice_raw_line_range("a\nb", 0u64, 2u64) == "a\nb"
+}
+
+test "read format numbers rows and selects hashline or plain prefixes" {
+    assert prepend_line_numbers("a\nb", 1u64) == "1|a\n2|b"
+    assert prepend_line_numbers("a\nb", 10u64) == "10|a\n11|b"
+    assert prepend_line_numbers("", 1u64) == "1|"
+    assert prepend_line_numbers("a\n", 1u64) == "1|a\n2|"
+    assert format_text_with_mode("a\nb", 1u64, .HashLines) == "1:a\n2:b"
+    assert format_text_with_mode("a\nb", 1u64, .LineNumbers) == "1|a\n2|b"
+    assert format_text_with_mode("a\nb", 1u64, .Plain) == "a\nb"
+}
+
+test "read format expands context only on constrained sides" {
+    let both = expand_range_with_context(5u64, 10u64, 20u64, true, true)
+    assert both.start_line == 4u64 && both.end_line == 13u64
+    let none = expand_range_with_context(0u64, 10u64, 20u64, false, false)
+    assert none.start_line == 0u64 && none.end_line == 10u64
+    let top = expand_range_with_context(0u64, 10u64, 20u64, true, true)
+    assert top.start_line == 0u64 && top.end_line == 13u64
+    let near_end = expand_range_with_context(5u64, 19u64, 20u64, true, true)
+    assert near_end.start_line == 4u64 && near_end.end_line == 20u64
+}
+
+test "read format footer samples elided ranges and demonstrates selectors" {
+    let empty: Vec<ReadElidedRange> = []
+    assert format_summary_elision_footer("path", empty.view_of(), 5u64) == ""
+    let one: Vec<ReadElidedRange> = [ReadElidedRange { start: 3u64, end: 4u64 }]
+    assert format_summary_elision_footer("path", one.view_of(), 5u64) == "[…5ln elided; re-read needed ranges with path:3-4]"
+    let many: Vec<ReadElidedRange> = [
+        ReadElidedRange { start: 1u64, end: 2u64 },
+        ReadElidedRange { start: 5u64, end: 6u64 },
+        ReadElidedRange { start: 9u64, end: 10u64 },
+    ]
+    assert format_summary_elision_footer("path", many.view_of(), 10u64) == "[…10ln elided; re-read needed ranges, e.g. path:1-2,5-6]"
+}
+
+test "read format contiguous and span line numbers preserve order" {
+    assert contiguous_line_numbers(4u64, 3u64) == [4u64, 5u64, 6u64]
+    let spans: Vec<ReadLineSpan> = [
+        ReadLineSpan { start_line: 2u64, end_line: 3u64 },
+        ReadLineSpan { start_line: 7u64, end_line: 7u64 },
+    ]
+    assert line_numbers_from_spans(spans.view_of()) == [2u64, 3u64, 7u64]
+}
+
+test "read format decodes UTF-8 and rejects NUL or malformed bytes" {
+    assert decode_utf8_text(b"hello") is .Some("hello")
+    assert decode_utf8_text(b"h\0i") is .None
+    assert decode_utf8_text(b"\xC3") is .None
+}
+
+test "read format whole-file window clamps lines and strips the terminal LF" {
+    let (empty, shown_empty, total_empty) = head_read_lines("", 300u64)
+    assert empty == "" && shown_empty == 0u64 && total_empty == 0u64
+    let (one, shown_one, total_one) = head_read_lines("a\n", 300u64)
+    assert one == "a" && shown_one == 1u64 && total_one == 1u64
+    let (all, shown_all, total_all) = head_read_lines("a\nb", 300u64)
+    assert all == "a\nb" && shown_all == 2u64 && total_all == 2u64
+    let (head, shown_head, total_head) = head_read_lines("a\nb\nc\nd\n", 2u64)
+    assert head == "a\nb" && shown_head == 2u64 && total_head == 4u64
+    let (clamped, shown_clamped, total_clamped) = head_read_lines("a\nb\nc", 0u64)
+    assert clamped == "a" && shown_clamped == 1u64 && total_clamped == 3u64
+    let (unterminated, shown_unterminated, total_unterminated) = head_read_lines("a\nb\nc", 2u64)
+    assert unterminated == "a\nb" && shown_unterminated == 2u64 && total_unterminated == 3u64
+}
+
+test "read format suffix resolution notice respects raw mode and empty bodies" {
+    assert prepend_suffix_resolution_notice("body", .None, .None, false) == "body"
+    assert prepend_suffix_resolution_notice("body", .Some("a"), .Some("b"), true) == "body"
+    assert prepend_suffix_resolution_notice("body", .Some("a"), .Some("b"), false) == "[Path 'a' not found; resolved to 'b' via suffix match]\nbody"
+    assert prepend_suffix_resolution_notice("", .Some("a"), .Some("b"), false) == "[Path 'a' not found; resolved to 'b' via suffix match]"
+}

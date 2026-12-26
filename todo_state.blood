@@ -1,0 +1,413 @@
+namespace bloodpi
+
+priv fn join_strings(items: [str], separator: str) -> str {
+    let out = std.text.with_capacity(0u64)
+    let first = true
+    for item in items {
+        if !first {
+            out.push(separator)
+        }
+        out.push(item)
+        first = false
+    }
+    out
+}
+
+// Pure todo state, summary, and persisted-shape helpers from
+// oh-my-pi/packages/coding-agent/src/tools/todo.ts.
+
+priv fn status_label(status: TodoStatus) -> str {
+    match status {
+        .Pending => "pending"
+        .InProgress => "in_progress"
+        .Completed => "completed"
+        .Abandoned => "abandoned"
+    }
+}
+
+priv fn todo_status_from_text(text: str) -> Option<TodoStatus> {
+    if text == "pending" {
+        .Some(TodoStatus.Pending)
+    } else if text == "in_progress" {
+        .Some(TodoStatus.InProgress)
+    } else if text == "completed" {
+        .Some(TodoStatus.Completed)
+    } else if text == "abandoned" {
+        .Some(TodoStatus.Abandoned)
+    } else {
+        .None
+    }
+}
+
+/// Whether an unknown JSON value is a persisted todo phase.
+priv fn is_todo_phase(value: view std.json.Value) -> bool {
+    if !value.is_object() {
+        return false
+    }
+    let .Some(name) = value.get_view("name") else { return false }
+    let .Some(tasks) = value.get_view("tasks") else { return false }
+    if !name.is_str() || !tasks.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < tasks.len() {
+        let .Some(task) = tasks.at_view(i) else { return false }
+        if !task.is_object() {
+            return false
+        }
+        let .Some(content) = task.get_view("content") else { return false }
+        let .Some(status) = task.get_view("status") else { return false }
+        if !content.is_str() {
+            return false
+        }
+        let .Some(status_text) = status.as_str() else { return false }
+        if todo_status_from_text(status_text) is .None {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Return the active todo task, preferring an in-progress item over the first
+/// pending item.
+pub fn next_actionable_task(phases: [TodoPhase]) -> Option<TodoItem> {
+    let first_pending: Option<TodoItem> = .None
+    for phase in phases {
+        for task in phase.tasks {
+            if task.status is .InProgress {
+                return .Some(task.clone())
+            }
+            if first_pending is .None && task.status is .Pending {
+                first_pending = .Some(task.clone())
+            }
+        }
+    }
+    first_pending
+}
+
+/// Normalize a phase list so at most one task is in progress; when none is
+/// marked, the first pending task becomes active.
+pub fn normalize_in_progress_task(mut phases: Vec<TodoPhase>) {
+    let seen_in_progress = false
+    let first_pending_phase = u64.MAX
+    let first_pending_task = u64.MAX
+    let phase_count = phases.len()
+    let i = 0u64
+    while i < phase_count {
+        let task_count = phases[i].tasks.len()
+        let j = 0u64
+        while j < task_count {
+            if phases[i].tasks[j].status is .InProgress {
+                if seen_in_progress {
+                    phases[i].tasks[j].status = TodoStatus.Pending
+                } else {
+                    seen_in_progress = true
+                }
+            } else if phases[i].tasks[j].status is .Pending && first_pending_phase == u64.MAX {
+                first_pending_phase = i
+                first_pending_task = j
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if !seen_in_progress && first_pending_phase != u64.MAX {
+        phases[first_pending_phase].tasks[first_pending_task].status = TodoStatus.InProgress
+    }
+}
+
+priv fn previous_status(previous: [TodoPhase], phase_name: str, content: str) -> Option<TodoStatus> {
+    for phase in previous {
+        if phase.name == phase_name {
+            for task in phase.tasks {
+                if task.content == content {
+                    return .Some(task.status)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Tasks that became complete in the latest update.
+pub fn todo_completion_transitions(previous: [TodoPhase], updated: [TodoPhase]) -> Vec<TodoCompletionTransition> {
+    let transitions: Vec<TodoCompletionTransition> = []
+    for phase in updated {
+        for task in phase.tasks {
+            if task.status is .Completed {
+                match previous_status(previous, phase.name, task.content) {
+                    .Some(old) => {
+                        if old is .Pending || old is .InProgress || old is .Abandoned {
+                            transitions.push(TodoCompletionTransition {
+                                phase: phase.name.clone(),
+                                content: task.content.clone(),
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    transitions
+}
+
+priv fn phase_has_open(phase: view TodoPhase) -> bool {
+    for task in phase.tasks {
+        if task.status is .Pending || task.status is .InProgress {
+            return true
+        }
+    }
+    false
+}
+
+priv fn phase_has_in_progress(phase: view TodoPhase) -> bool {
+    for task in phase.tasks {
+        if task.status is .InProgress {
+            return true
+        }
+    }
+    false
+}
+
+priv fn phase_has_pending(phase: view TodoPhase) -> bool {
+    for task in phase.tasks {
+        if task.status is .Pending {
+            return true
+        }
+    }
+    false
+}
+
+priv fn phase_closed_count(phase: view TodoPhase) -> u64 {
+    let count = 0u64
+    for task in phase.tasks {
+        if task.status is .Completed || task.status is .Abandoned {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn total_task_count(phases: [TodoPhase]) -> u64 {
+    let count = 0u64
+    for phase in phases {
+        count = count + phase.tasks.len()
+    }
+    count
+}
+
+priv fn closed_task_count(phases: [TodoPhase]) -> u64 {
+    let count = 0u64
+    for phase in phases {
+        count = count + phase_closed_count(phase)
+    }
+    count
+}
+
+priv fn open_task_count(phases: [TodoPhase]) -> u64 {
+    let count = 0u64
+    for phase in phases {
+        for task in phase.tasks {
+            if task.status is .Pending || task.status is .InProgress {
+                count = count + 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn worked_ahead(phases: [TodoPhase], current_idx: u64) -> bool {
+    let i = 0u64
+    while i < phases.len() {
+        if i > current_idx {
+            for task in phases[i].tasks {
+                if task.status is .Completed || task.status is .Abandoned {
+                    return true
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The model-facing summary of a todo list (remaining items, then progress).
+pub fn format_todo_summary(phases: [TodoPhase], errors: [str], read_only: bool) -> str {
+    let total = total_task_count(phases)
+    if total == 0u64 {
+        if errors.len() > 0u64 {
+            let joined = join_strings(errors, "; ")
+            return "Errors: ${joined}"
+        }
+        if read_only {
+            return "Todo list is empty."
+        }
+        return "Todo list cleared."
+    }
+    let lines: Vec<str> = []
+    if errors.len() > 0u64 {
+        let joined = join_strings(errors, "; ")
+        lines.push("Errors: ${joined}")
+    }
+    let open = open_task_count(phases)
+    if open == 0u64 {
+        lines.push("Remaining items: none.")
+    } else {
+        lines.push("Remaining items (${open}):")
+        for phase in phases {
+            for task in phase.tasks {
+                if task.status is .Pending || task.status is .InProgress {
+                    lines.push("  - ${task.content} [${status_label(task.status)}] (${phase.name})")
+                }
+            }
+        }
+    }
+    let closed = closed_task_count(phases)
+    lines.push("Overall: ${closed}/${total} done, ${open} open.")
+    let current_idx = u64.MAX
+    let i = 0u64
+    while i < phases.len() {
+        if phase_has_in_progress(phases[i]) {
+            current_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if current_idx == u64.MAX {
+        let i = 0u64
+        while i < phases.len() {
+            if phase_has_pending(phases[i]) {
+                current_idx = i
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if current_idx == u64.MAX {
+        current_idx = phases.len() - 1u64
+    }
+    let current = phases[current_idx]
+    let done = phase_closed_count(current)
+    let ahead = worked_ahead(phases, current_idx)
+    let suffix = if ahead {
+        " — the in-progress pointer auto-advances to the earliest open task on each completion, so it can sit behind out-of-order work (nothing was un-completed)."
+    } else {
+        "."
+    }
+    lines.push("Active phase ${current_idx + 1u64}/${phases.len()} \"${current.name}\" (${done}/${current.tasks.len()})${suffix}")
+    for phase in phases {
+        lines.push("  ${phase.name}:")
+        for task in phase.tasks {
+            let checkbox = "[ ]"
+            if task.status is .Completed {
+                checkbox = "[X]"
+            }
+            let tag = ""
+            if task.status is .InProgress {
+                tag = " (in progress)"
+            } else if task.status is .Abandoned {
+                tag = " (dropped)"
+            }
+            lines.push("    - ${checkbox} ${task.content}${tag}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+test "todo phase validation accepts persisted shapes and rejects bad status" {
+    let valid = std.json.Value.parse(r#"{"name":"Work","tasks":[{"content":"a","status":"pending"},{"content":"b","status":"abandoned"}]}"#)?
+    assert is_todo_phase(valid)
+    let bad = std.json.Value.parse(r#"{"name":"Work","tasks":[{"content":"a","status":"blocked"}]}"#)?
+    assert !is_todo_phase(bad)
+    let missing = std.json.Value.parse(r#"{"name":"Work","tasks":[{"content":1,"status":"pending"}]}"#)?
+    assert !is_todo_phase(missing)
+    let not_record = std.json.Value.parse(r#"[]"#)?
+    assert !is_todo_phase(not_record)
+}
+
+test "todo state normalizes active task and finds actionable work" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "A",
+            tasks: [
+                TodoItem { content: "one", status: TodoStatus.InProgress, details: .None, notes: .None },
+                TodoItem { content: "two", status: TodoStatus.InProgress, details: .None, notes: .None },
+                TodoItem { content: "three", status: TodoStatus.Pending, details: .None, notes: .None },
+            ],
+        },
+    ]
+    normalize_in_progress_task(mut phases)
+    assert phases[0].tasks[0].status is .InProgress
+    assert phases[0].tasks[1].status is .Pending
+    let next = next_actionable_task(phases.view_of())
+    let .Some(task) = next else { fail std.Malformed { at: 0u64 } }
+    assert task.content == "one"
+    let empty: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "A",
+            tasks: [
+                TodoItem { content: "one", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "two", status: TodoStatus.Pending, details: .None, notes: .None },
+            ],
+        },
+    ]
+    normalize_in_progress_task(mut empty)
+    assert empty[0].tasks[1].status is .InProgress
+    assert next_actionable_task(empty.view_of()) is .Some
+}
+
+test "todo completion transitions track only newly completed tasks" {
+    let previous: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "A",
+            tasks: [
+                TodoItem { content: "done", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "open", status: TodoStatus.Pending, details: .None, notes: .None },
+            ],
+        },
+    ]
+    let updated: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "A",
+            tasks: [
+                TodoItem { content: "done", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "open", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "new", status: TodoStatus.Completed, details: .None, notes: .None },
+            ],
+        },
+    ]
+    let transitions = todo_completion_transitions(previous.view_of(), updated.view_of())
+    assert transitions.len() == 1
+    assert transitions[0].phase == "A" && transitions[0].content == "open"
+}
+
+test "todo summary formats remaining items and active phase" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "One",
+            tasks: [
+                TodoItem { content: "a", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "b", status: TodoStatus.InProgress, details: .None, notes: .None },
+                TodoItem { content: "c", status: TodoStatus.Abandoned, details: .None, notes: .None },
+            ],
+        },
+        TodoPhase {
+            name: "Two",
+            tasks: [
+                TodoItem { content: "d", status: TodoStatus.Pending, details: .None, notes: .None },
+            ],
+        },
+    ]
+    let errors: [str] = ["warn"]
+    let text = format_todo_summary(phases.view_of(), errors, false)
+    assert text.starts_with("Errors: warn\nRemaining items (2):")
+    assert text.contains("  - b [in_progress] (One)")
+    assert text.contains("  - d [pending] (Two)")
+    assert text.contains("Overall: 2/4 done, 2 open.")
+    assert text.contains("Active phase 1/2 \"One\" (2/3).")
+    assert text.contains("    - [X] a\n    - [ ] b (in progress)\n    - [ ] c (dropped)")
+    assert format_todo_summary([], [], true) == "Todo list is empty."
+    assert format_todo_summary([], [], false) == "Todo list cleared."
+}

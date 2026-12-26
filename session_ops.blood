@@ -1,0 +1,1765 @@
+namespace bloodpi
+
+// Session operational primitives: the bounded, user-facing session workflows
+// built on the package's journal layers (`conversation_journal` bridge +
+// `session_journal` wire + `session_journal_io` IO + `session_listing` +
+// `session_store`). Everything here is composition over those layers; no wire
+// format or parsing logic of its own.
+//
+// Workflows:
+// - `new_session_path` / `create_session`: a unique session file path in a
+//   session directory from a caller-supplied stable suffix plus timestamp, and
+//   a header-only journal written there.
+// - `fork_session`: copy a journal into a new session file with a fresh header
+//   id and a `parent_session` link, preserving the entry history verbatim
+//   (messages, compaction boundaries, rename entries, metadata).
+// - `rename_session_title`: append-only title rename (one `session-title`
+//   custom entry; no historical line is ever rewritten).
+// - `delete_session`: safe removal (the file must exist and carry a valid
+//   session header first).
+// - `resolve_session`: selector lookup by full path, file name, session id, or
+//   path suffix.
+// - `export_session_markdown`: readable Markdown export of a session.
+//
+// Append-only invariants: `rename_session_title` and the append helpers never
+// rewrite historical entry lines. `fork_session` writes a new file (the source
+// is untouched); its entry lines are copied byte-for-byte. `delete_session`
+// removes the whole file and is the only destructive workflow. The deliberate
+// metadata behavior is the title design: the header `title` is initial
+// metadata that is never rewritten, and renames ride appended
+// `session-title` entries (see `conversation_journal_display_title` for the
+// resolution order: rename entry > header title > first user message > id).
+//
+// Boundedness: every journal read here is capped by
+// `SESSION_STORE_JOURNAL_MAX_BYTES` (16 MiB) or the caller's explicit cap, the
+// same ceiling the session-store layer uses. No clock or randomness: the
+// caller supplies ids, timestamps, and cwd.
+
+/// Failure modes of the session operational primitives.
+@derive(std.Show)
+pub enum SessionOpsError {
+    /// A caller-supplied name part (`suffix`, `timestamp`, or `session_id`) is
+    /// empty or carries a path separator.
+    InvalidNamePart,
+    /// The requested rename title is empty or whitespace-only.
+    InvalidTitle,
+    /// The target session journal does not exist.
+    SessionNotFound,
+    /// The target file exists but holds no valid session header.
+    NotAJournal,
+    /// The target path already exists; the operation refuses to overwrite it.
+    AlreadyExists,
+    /// Every candidate path within `SESSION_OPS_MAX_PATH_TRIES` exists.
+    PathExhausted,
+}
+
+/// Uniqueness budget for `new_session_path`: base name plus this many `-<k>`
+/// numbered candidates are tried before `PathExhausted`.
+pub const SESSION_OPS_MAX_PATH_TRIES: u64 = 1024u64
+
+/// Portable session bundle format tag (reference: oh-my-pi
+/// `session pack`/`unpack`). The OMP archive is a tar with `manifest.json`,
+/// `session.jsonl`, `artifacts/`, and `blobs/` members; this package has no
+/// tar/blob store, so the bundle is a single deterministic JSON envelope
+/// instead — same manifest semantics (format + version + session id + cwd +
+/// timestamp), with the journal embedded verbatim as one JSON string.
+pub const SESSION_BUNDLE_FORMAT: str = "blood-session-bundle"
+
+/// The only bundle version `unpack_session_bundle` reads.
+pub const SESSION_BUNDLE_VERSION: u64 = 1u64
+
+/// Read ceiling for a bundle file: the journal cap (16 MiB) plus envelope
+/// overhead, enforced before any allocation.
+pub const SESSION_BUNDLE_MAX_BYTES: u64 = 32 * 1024 * 1024u64
+
+/// Failure modes of the session transfer workflows (pack/unpack/move/import).
+/// Distinct from `SessionOpsError` so the journal-primitive error surface stays
+/// stable for existing callers.
+@derive(std.Show)
+pub enum SessionTransferError {
+    /// The bundle file is not a portable session bundle: bad JSON, wrong
+    /// `format` tag, ill-typed fields, a journal without a session header, or
+    /// a session id that does not match the bundle's `session_id`.
+    BadBundle,
+    /// The bundle carries a `version` this reader does not support.
+    UnsupportedBundleVersion,
+    /// The target directory for unpack/move/import does not exist or is not a
+    /// directory.
+    DirectoryNotFound,
+    /// The pack output path is a directory.
+    OutputIsDirectory,
+    /// A move label (`session moved`) is empty or whitespace-only.
+    EmptyLabel,
+}
+
+/// Result of `pack_session_bundle`: the written bundle path and the packed
+/// session id.
+@derive(std.Show)
+pub struct SessionBundlePackResult {
+    pub path: str
+    pub id: str
+}
+
+/// How `unpack_session_bundle` placed the session (reference `UnpackMode`):
+/// - `Created` — no local copy existed;
+/// - `Replaced` — local copies were prefixes of the incoming transcript and
+///   were replaced by it;
+/// - `Forked` — a local copy diverged, so the incoming transcript landed as a
+///   fork with a fresh id and a `parent_session` link, copies untouched.
+@derive(std.Show)
+pub enum SessionUnpackMode {
+    Created,
+    Replaced,
+    Forked,
+}
+
+/// Result of `unpack_session_bundle`: the placed session file, its id (a fresh
+/// id when `mode` is `Forked`), and the placement mode.
+@derive(std.Show)
+pub struct SessionUnpackResult {
+    pub path: str
+    pub id: str
+    pub mode: SessionUnpackMode
+}
+
+/// Result of `import_claude_session`: the created session journal path plus
+/// honest conversion counts.
+@derive(std.Show)
+pub struct ClaudeImportResult {
+    pub path: str
+    /// Messages mapped into the new journal.
+    pub messages: u64
+    /// Lines skipped because they were not valid JSON (bounded reads, never a
+    /// parse failure of the whole file).
+    pub malformed_lines: u64
+    /// Records parsed but not mapped: not `user`/`assistant`, sidechain, meta,
+    /// or carrying no usable content.
+    pub skipped_records: u64
+}
+
+/// True when `part` is a usable single path component: non-empty, not `.` or
+/// `..`, and free of path separators.
+priv fn session_ops_name_part_ok(part: str) -> bool {
+    if part.is_empty() {
+        return false
+    }
+    if part == "." || part == ".." {
+        return false
+    }
+    if part.contains("/") || part.contains("\\") {
+        return false
+    }
+    true
+}
+
+/// Builds a unique session file path inside `dir` from the caller's stable
+/// `suffix` (e.g. a session id or slug) and `timestamp`: the first candidate
+/// `<dir>/<timestamp>-<suffix>.jsonl` that does not exist, with `-2`, `-3`, ...
+/// appended while the base name is taken (up to `SESSION_OPS_MAX_PATH_TRIES`
+/// numbered candidates). Both parts must be non-empty, separator-free name
+/// parts; the path itself is not created here (see `create_session`).
+pub fn new_session_path(dir: str, suffix: str, timestamp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, SessionOpsError } {
+    if !session_ops_name_part_ok(suffix) || !session_ops_name_part_ok(timestamp) {
+        fail SessionOpsError.InvalidNamePart
+    }
+    let stem: str = "${timestamp}-${suffix}"
+    session_ops_unique_path(dir, stem)?
+}
+
+/// Builds a unique file path inside `dir` from the caller's `stem`: the first
+/// candidate `<dir>/<stem>.jsonl` that does not exist, with `-2`, `-3`, ...
+/// appended while the base name is taken (up to `SESSION_OPS_MAX_PATH_TRIES`
+/// numbered candidates). Fails `PathExhausted` when every candidate exists.
+pub fn session_ops_unique_path(dir: str, stem: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, SessionOpsError } {
+    let candidate: str = std.path.join(dir, "${stem}.jsonl")
+    if !std.sys.Fs.exists(candidate)? {
+        return candidate
+    }
+    let k: u64 = 2
+    while k <= SESSION_OPS_MAX_PATH_TRIES {
+        let next: str = std.path.join(dir, "${stem}-${k}.jsonl")
+        if !std.sys.Fs.exists(next)? {
+            return next
+        }
+        k += 1
+    }
+    fail SessionOpsError.PathExhausted
+}
+
+/// Creates a new session in `dir`: a unique journal path from
+/// `new_session_path`, then a header-only journal written there (`title` rides
+/// the header as explicit metadata; entries follow through the append
+/// helpers). The caller supplies the session id, timestamp, and cwd. Returns
+/// the created path; fails `AlreadyExists` only if the unique path was taken
+/// between the uniqueness check and the write.
+pub fn create_session(dir: str, suffix: str, move timestamp: str, move session_id: str, move cwd: str, move title: Option<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, SessionOpsError, JournalWireError } {
+    if !session_ops_name_part_ok(session_id) {
+        fail SessionOpsError.InvalidNamePart
+    }
+    let path: str = new_session_path(dir, suffix, timestamp)?
+    let header: JournalSessionHeader = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: session_id,
+        timestamp,
+        cwd,
+        title,
+        parent_session: .None,
+        generation: .None,
+    }
+    write_journal_file_atomic(path, header, [])?
+    path
+}
+
+/// Forks the journal at `src_path` into a new session file at `dest_path`: the
+/// new header carries `new_session_id` with `parent_session` pointing at the
+/// source's id, while the entry history is copied verbatim, line for line
+/// (messages, compaction boundaries, rename entries, and metadata all survive;
+/// `conversation_from_journal` replays them exactly as the source). The fork
+/// header keeps the source's version, cwd, title, and generation; `timestamp`
+/// is the fork time. `dest_path` must not exist. A missing source fails
+/// `SessionNotFound`; a source without a valid session header fails
+/// `NotAJournal`; the source file itself is never touched.
+pub fn fork_session(src_path: str, dest_path: str, move new_session_id: str, move timestamp: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, JournalWireError } {
+    if !session_ops_name_part_ok(new_session_id) {
+        fail SessionOpsError.InvalidNamePart
+    }
+    if std.sys.Fs.exists(dest_path)? {
+        fail SessionOpsError.AlreadyExists
+    }
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(src_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail SessionOpsError.SessionNotFound
+            } else {
+                fail std.sys.io(kind, src_path)
+            }
+        }
+    }
+    let text: str = std.text.from_utf8_slice(raw.view_of())?
+    let parsed: JournalLoadResult = journal_parse_lenient(text)
+    let .Some(source_header) = parsed.header else {
+        fail SessionOpsError.NotAJournal
+    }
+    // Every line after the header line is copied verbatim (the trailing empty
+    // line of a newline-terminated file preserves the trailing newline). Blank
+    // lines before the header are dropped: the new header takes the file's
+    // first line.
+    let lines: Vec<str> = text.split("\n")
+    let .Some(header_index) = session_ops_first_content_line(lines) else {
+        fail SessionOpsError.NotAJournal
+    }
+    let copied: Vec<str> = lines.slice(header_index + 1, lines.len())
+    let fork_header: JournalSessionHeader = JournalSessionHeader {
+        r#type: "session",
+        version: source_header.version,
+        id: new_session_id,
+        timestamp,
+        cwd: source_header.cwd,
+        title: source_header.title,
+        parent_session: .Some(source_header.id.clone()),
+        generation: source_header.generation,
+    }
+    let out_lines: Vec<str> = []
+    out_lines.push(journal_encode_header(fork_header))
+    for line in copied {
+        out_lines.push(line.clone())
+    }
+    std.sys.Fs.write_atomic(dest_path, std.text.join(out_lines, "\n"))?
+}
+
+/// The index of the first line carrying non-whitespace content, or `.None`
+/// when every line is blank.
+priv fn session_ops_first_content_line(lines: view Vec<str>) -> Option<u64> {
+    let count: u64 = lines.len()
+    let i: u64 = 0
+    while i < count {
+        if !lines[i].trim().is_empty() {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Renames a session's title append-only: one `session-title` custom entry is
+/// appended after the last entry on disk (id `session-title`, then
+/// `session-title-<k>` counting the title entries already on disk, well-formed
+/// or not; parent chained after the last entry, `.None` for an entry-less
+/// journal). No existing line is rewritten and the header's `title` stays
+/// untouched: effective title resolution reads the newest well-formed
+/// `session-title` entry first (`conversation_journal_display_title`). The
+/// trimmed title is recorded. The journal must exist and carry a valid session
+/// header; a missing file fails `SessionNotFound`, a header-less one
+/// `NotAJournal`, a blank title `InvalidTitle`.
+pub fn rename_session_title(path: str, title: str, timestamp: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, JournalWireError } {
+    let trimmed: str = title.trim()
+    if trimmed.is_empty() {
+        fail SessionOpsError.InvalidTitle
+    }
+    let loaded_opt: Option<JournalLoadResult> = load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let .Some(loaded) = loaded_opt else {
+        fail SessionOpsError.SessionNotFound
+    }
+    if loaded.invalid_header || loaded.header.is_none() {
+        fail SessionOpsError.NotAJournal
+    }
+    let title_count: u64 = conversation_journal_title_count(loaded.entries)
+    let entry_id: str = if title_count == 0u64 { "session-title" } else { "session-title-${title_count}" }
+    let parent: Option<str> = .None
+    let last_id: str = ""
+    let has_last: bool = false
+    for entry in loaded.entries {
+        last_id = entry.id.clone()
+        has_last = true
+    }
+    if has_last {
+        parent = .Some(last_id)
+    }
+    append_journal_entry_file(path, conversation_journal_title_entry(entry_id, parent, timestamp, trimmed))?
+}
+
+/// Deletes the session journal at `path`, safely: the file must exist and
+/// carry a valid session header (anything else is refused with `NotAJournal`
+/// rather than deleted), and the removal itself is a plain `Fs.remove`.
+/// Returns false when the file is already gone. `std.sys.IoError` and
+/// `std.Malformed` propagate honestly. Legacy pretty-JSON sessions are out of
+/// scope: a session here is a journal file.
+pub fn delete_session(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError } {
+    if !std.sys.Fs.exists(path)? {
+        return false
+    }
+    let loaded_opt: Option<JournalLoadResult> = load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let .Some(loaded) = loaded_opt else {
+        return false
+    }
+    if loaded.invalid_header || loaded.header.is_none() {
+        fail SessionOpsError.NotAJournal
+    }
+    std.sys.Fs.remove(path)?
+    true
+}
+
+/// Resolves a user-supplied session selector inside `dir` to a listed session.
+/// The selector may be a full path, a bare file name (basename), a session id,
+/// or a path suffix: a selector containing `/` matches any listed path ending
+/// with `/<selector>` (e.g. `sessions/b.jsonl` resolves `/sessions/b.jsonl`).
+/// Exact matches win over suffix matches; both report newest-first
+/// (`list_sessions` order). Only top-level `*.jsonl` files are listable, so a
+/// nested session file is not reachable. `.None` when nothing matches.
+pub fn resolve_session(dir: str, selector: str) -> Option<SessionListingRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<SessionListingRow> = list_sessions(dir)?
+    let exact_index: Option<u64> = .None
+    let suffix_index: Option<u64> = .None
+    let want_suffix: bool = selector.contains("/")
+    let suffix_pattern: str = "/${selector}"
+    let count: u64 = rows.len()
+    let i: u64 = 0
+    while i < count {
+        if exact_index.is_none() {
+            if rows[i].path == selector || rows[i].relative_path == selector || rows[i].id == selector {
+                exact_index = .Some(i)
+            }
+        }
+        if exact_index.is_none() && suffix_index.is_none() && want_suffix {
+            if rows[i].path.ends_with(suffix_pattern) {
+                suffix_index = .Some(i)
+            }
+        }
+        i += 1
+    }
+    if exact_index is .Some(found) {
+        let row: SessionListingRow = rows[found].clone()
+        return .Some(row)
+    }
+    if suffix_index is .Some(found) {
+        let row: SessionListingRow = rows[found].clone()
+        return .Some(row)
+    }
+    .None
+}
+
+/// Exports the session journal at `path` to readable Markdown: a title heading
+/// (resolved by `conversation_journal_display_title`), a metadata bullet list,
+/// and one section per message of the replayed conversation — compaction
+/// boundaries replay as their summary message exactly like
+/// `load_conversation_journal`, so the export shows the session as a reader
+/// would resume it. `.None` when the file is missing or carries no valid
+/// session header; an oversize file (`max_bytes` cap, enforced before any
+/// allocation) or invalid UTF-8 propagates honestly.
+pub fn export_session_markdown(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let loaded_opt: Option<JournalLoadResult> = load_journal_file(path, max_bytes)?
+    let .Some(loaded) = loaded_opt else {
+        return .None
+    }
+    let .Some(header) = loaded.header else {
+        return .None
+    }
+    let title: str = conversation_journal_display_title(header.title, loaded.entries, header.id.clone(), SESSION_TITLE_MAX_BYTES)
+    let entry_count: u64 = loaded.entries.len()
+    let compacted: Option<JournalCompactionState> = conversation_journal_latest_compaction(loaded.entries)
+    let conversation: Conversation = conversation_from_journal(loaded.entries)
+    let out: str = "# ${title}\n\n"
+    out.push("- Session: ${header.id}\n")
+    match header.parent_session {
+        .Some(parent) => out.push("- Parent session: ${parent}\n"),
+        .None => out.push("- Parent session: none\n"),
+    }
+    out.push("- Created: ${header.timestamp}\n")
+    out.push("- Working directory: ${header.cwd}\n")
+    out.push("- Messages: ${conversation.messages.len()}\n")
+    out.push("- Journal entries: ${entry_count}\n")
+    match compacted {
+        .Some(state) => out.push("- Compacted at entry `${state.entry.id}`\n"),
+        .None => (),
+    }
+    out.push("\n## Conversation\n")
+    let messages: Vec<Message> = conversation.messages
+    for message in messages {
+        out.push("\n### ${session_ops_role_label(message.role)}\n\n${message.content}\n")
+        match message.tool_call_id {
+            .Some(call_id) => out.push("\n*Tool result for* `${call_id}`\n"),
+            .None => (),
+        }
+        if !message.tool_calls.is_empty() {
+            out.push("\n**Tool calls:**\n")
+            for call in message.tool_calls {
+                out.push("- `${call.name}` `${call.arguments}`\n")
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Display label for a message role in exported Markdown.
+priv fn session_ops_role_label(role: str) -> str {
+    if role == "user" {
+        return "User"
+    }
+    if role == "assistant" {
+        return "Assistant"
+    }
+    if role == "tool" {
+        return "Tool"
+    }
+    role.clone()
+}
+
+// --- portable session bundles (reference: oh-my-pi session pack/unpack) ---
+
+/// Packs the session journal at `src_path` into a deterministic portable
+/// bundle at `out_path` (written atomically): a JSON envelope with
+/// `format`/`version`/`session_id`/`cwd`/`timestamp`/`journal`, the journal
+/// embedded verbatim as one JSON string, so two packs of the same journal
+/// produce identical bytes and unpack restores it byte for byte. The source
+/// journal must exist and carry a valid session header; its id must be a
+/// usable name part. The output path must not be a directory; an existing
+/// output file is replaced. No blob store or artifact tree exists in this
+/// package, so the bundle carries the journal alone (documented deviation
+/// from the OMP tar layout).
+pub fn pack_session_bundle(src_path: str, out_path: str) -> SessionBundlePackResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionTransferError } {
+    let out_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(out_path)?) } catch { std.sys.IoError { .. } => .None }
+    if out_stat is .Some(stat) && session_ops_stat_is_dir(stat) {
+        fail SessionTransferError.OutputIsDirectory
+    }
+    let text: str = session_ops_read_journal_text(src_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let loaded: JournalLoadResult = journal_parse_lenient(text)
+    let .Some(header) = loaded.header else {
+        fail SessionOpsError.NotAJournal
+    }
+    if !session_ops_name_part_ok(header.id) {
+        fail SessionOpsError.InvalidNamePart
+    }
+    let root: std.json.ObjectBuilder = std.json.object()
+    root.push("format", .Str { value: SESSION_BUNDLE_FORMAT.clone() })
+    root.push("version", .Number { value: std.json.Number { text: "${SESSION_BUNDLE_VERSION}" } })
+    root.push("session_id", .Str { value: header.id.clone() })
+    root.push("cwd", .Str { value: header.cwd.clone() })
+    root.push("timestamp", .Str { value: header.timestamp.clone() })
+    root.push("journal", .Str { value: text.clone() })
+    let envelope: str = std.json.Value.encode(std.json.ObjectBuilder.finish(root))
+    std.sys.Fs.write_atomic(out_path, "${envelope}\n")?
+    SessionBundlePackResult { path: out_path.clone(), id: header.id }
+}
+
+/// Unpacks a `pack_session_bundle` bundle into `dest_dir`, which must exist
+/// and be a directory. The bundle is validated in full before anything is
+/// written: envelope shape and version, the embedded journal's session header,
+/// and the id agreement between the two. The journal lands verbatim at
+/// `<dest_dir>/<timestamp>-<session_id>.jsonl` (the header timestamp with
+/// `:` replaced by `-`), followed by one appended `session-transfer` "arrived"
+/// marker — historical lines are never rewritten. Conflict handling mirrors
+/// the reference: top-level sessions in `dest_dir` sharing the id are local
+/// copies; when every copy's entries are a prefix of the incoming transcript
+/// (local "departed" markers skipped — they never travel), the incoming
+/// journal replaces them (`Replaced`, or `Created` with no copies, extra
+/// prefix copies removed); when any copy diverged, the incoming transcript
+/// lands as a fork under a fresh `<session_id>-fork[-<k>]` id with a
+/// `parent_session` link and the copies stay untouched (`Forked`). `timestamp`
+/// is the placement time recorded on the arrived marker and the fork header.
+pub fn unpack_session_bundle(bundle_path: str, dest_dir: str, timestamp: str) -> SessionUnpackResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionTransferError, JournalWireError } {
+    let bundle_text: str = session_ops_read_journal_text(bundle_path, SESSION_BUNDLE_MAX_BYTES)?
+    let bundle: (str, str, str, str) = session_bundle_parse(bundle_text)?
+    let journal_text: str = bundle.3
+    let parsed: JournalLoadResult = journal_parse_lenient(journal_text)
+    let .Some(header) = parsed.header else {
+        fail SessionTransferError.BadBundle
+    }
+    if header.id != bundle.0 || !session_ops_name_part_ok(header.id) {
+        fail SessionTransferError.BadBundle
+    }
+    if !session_ops_path_is_dir(dest_dir) {
+        fail SessionTransferError.DirectoryNotFound
+    }
+    let recorded_cwd: str = if header.cwd.is_empty() { bundle.1.clone() } else { header.cwd.clone() }
+    let stamp: str = std.text.replace(header.timestamp, ":", "-")
+    let stem: str = "${stamp}-${header.id}"
+    let copies: Vec<str> = session_ops_local_copies(dest_dir, header.id)?
+    // The canonical landing name is `<dest>/<stamp>-<id>.jsonl`. When a local
+    // copy already holds that name it is replaced in place; otherwise a free
+    // name is chosen (the canonical one when it is unoccupied, else a numbered
+    // variant so an unrelated file is never clobbered).
+    let canonical_base: str = std.path.join(dest_dir, "${stem}.jsonl")
+    let canonical_name: str = session_ops_basename(canonical_base)
+    let occupies_canonical: bool = false
+    for copy_path in copies {
+        if session_ops_basename(copy_path) == canonical_name {
+            occupies_canonical = true
+        }
+    }
+    let canonical: str = if occupies_canonical {
+        canonical_base
+    } else {
+        session_ops_unique_path(dest_dir, stem)?
+    }
+    // Divergence check: a local copy whose entries are not a prefix of the
+    // incoming transcript (departed markers on the local side skipped) forces
+    // the fork placement.
+    let diverged: bool = false
+    let ci: u64 = 0
+    while ci < copies.len() {
+        let copy_path: str = copies[ci].clone()
+        let copy_opt: Option<JournalLoadResult> = load_journal_file(copy_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+        let .Some(copy_loaded) = copy_opt else {
+            ci += 1
+            continue()
+        }
+        if !copy_loaded.invalid_header {
+            if !session_ops_transcript_prefix(copy_loaded.entries, parsed.entries)? {
+                diverged = true
+            }
+        }
+        ci += 1
+    }
+    if diverged {
+        let fork_id: str = session_ops_fork_id(dest_dir, header.id)?
+        let fork_path: str = std.path.join(dest_dir, "${fork_id}.jsonl")
+        let lines: Vec<str> = journal_text.split("\n")
+        let .Some(header_index) = session_ops_first_content_line(lines) else {
+            fail SessionTransferError.BadBundle
+        }
+        let copied: Vec<str> = lines.slice(header_index + 1, lines.len())
+        let fork_header: JournalSessionHeader = JournalSessionHeader {
+            r#type: "session",
+            version: header.version,
+            id: fork_id.clone(),
+            timestamp: timestamp.clone(),
+            cwd: recorded_cwd.clone(),
+            title: header.title,
+            parent_session: .Some(header.id.clone()),
+            generation: header.generation,
+        }
+        let out_lines: Vec<str> = []
+        out_lines.push(journal_encode_header(fork_header))
+        for line in copied {
+            out_lines.push(line.clone())
+        }
+        std.sys.Fs.write_atomic(fork_path, std.text.join(out_lines, "\n"))?
+        session_ops_append_arrived_marker(fork_path, parsed.entries, timestamp, recorded_cwd, dest_dir)?
+        return SessionUnpackResult { path: fork_path, id: fork_id, mode: SessionUnpackMode.Forked }
+    }
+    let mode: SessionUnpackMode = if copies.len() > 0 { .Replaced } else { .Created }
+    std.sys.Fs.write_atomic(canonical, journal_text)?
+    // Extra prefix copies are stale by definition (the incoming transcript
+    // extends them); remove them so the session lives under one name. The copy
+    // at `canonical` itself is the one just written, so it is kept.
+    let ri: u64 = 0
+    while ri < copies.len() {
+        let copy_path: str = copies[ri].clone()
+        if copy_path != canonical {
+            let _removed: bool = delete_session(copy_path)?
+        }
+        ri += 1
+    }
+    session_ops_append_arrived_marker(canonical, parsed.entries, timestamp, recorded_cwd, dest_dir)?
+    return SessionUnpackResult { path: canonical, id: header.id, mode }
+}
+
+/// Appends the `session-transfer` "arrived" marker for a just-placed session:
+/// id `session-transfer` (then `session-transfer-<k>` counting the markers the
+/// incoming journal already carries), parent chained after the last incoming
+/// entry, recording the recorded cwd the session arrived from and the
+/// destination directory. Append-only: no historical line is touched.
+priv fn session_ops_append_arrived_marker(path: str, entries: Vec<JournalEntry>, timestamp: str, from_cwd: str, dest_dir: str) -> () needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
+    let count: u64 = session_transfer_count(entries)
+    let marker_id: str = if count == 0 { "session-transfer" } else { "session-transfer-${count}" }
+    let parent: Option<str> = session_ops_last_entry_id(entries)
+    append_journal_entry_file(path, session_transfer_arrived_entry(marker_id, parent, timestamp, from_cwd, dest_dir))?
+}
+
+/// The top-level session journal paths in `dir` whose header id equals `id`,
+/// in listing order (newest first).
+priv fn session_ops_local_copies(dir: str, id: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<SessionListingRow> = list_sessions(dir)?
+    let copies: Vec<str> = []
+    for row in rows {
+        if row.id == id {
+            copies.push(row.path.clone())
+        }
+    }
+    copies
+}
+
+/// Whether `local` is a prefix of `incoming`. `departed` markers only `local`
+/// has are skipped: they are appended to the copy left behind after it was
+/// packed, so they never reach the copy that moved on (reference
+/// `isTranscriptPrefix`). The reference compares entry ids alone because its
+/// ids are unique per entry; this package's message ids are positional
+/// (`msg-<i>`), so a matching id additionally requires wire equality — two
+/// histories that reuse the same positional id with different content count
+/// as diverged.
+priv fn session_ops_transcript_prefix(local: Vec<JournalEntry>, incoming: Vec<JournalEntry>) -> bool fails { JournalWireError } {
+    let next: u64 = 0
+    for entry in local {
+        if next < incoming.len() {
+            let .Some(incoming_entry) = incoming.get_cloned(next) else { break }
+            if incoming_entry.id == entry.id {
+                if journal_encode_entry(entry)? == journal_encode_entry(incoming_entry)? {
+                    next += 1
+                    continue()
+                }
+            }
+        }
+        if session_transfer_is_departed(entry) {
+            continue()
+        }
+        return false
+    }
+    true
+}
+
+/// A fresh fork id for `dest_dir`: `<id>-fork`, then `<id>-fork-<k>` until the
+/// name is free (bounded by `SESSION_OPS_MAX_PATH_TRIES`).
+priv fn session_ops_fork_id(dir: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, SessionOpsError } {
+    let fork_id: str = "${id}-fork"
+    if !std.sys.Fs.exists(std.path.join(dir, "${fork_id}.jsonl"))? {
+        return fork_id
+    }
+    let k: u64 = 2
+    while k <= SESSION_OPS_MAX_PATH_TRIES {
+        let next: str = "${id}-fork-${k}"
+        if !std.sys.Fs.exists(std.path.join(dir, "${next}.jsonl"))? {
+            return next
+        }
+        k += 1
+    }
+    fail SessionOpsError.PathExhausted
+}
+
+/// The id of the last entry in `entries`, or `.None` when empty.
+priv fn session_ops_last_entry_id(entries: Vec<JournalEntry>) -> Option<str> {
+    let count: u64 = entries.len()
+    if count == 0 {
+        return .None
+    }
+    .Some(entries[count - 1].id.clone())
+}
+
+/// Parses a portable session bundle envelope into
+/// `(session_id, cwd, timestamp, journal)`. Every field must be present and
+/// well typed, `format` must be `SESSION_BUNDLE_FORMAT`, and `version` must be
+/// `SESSION_BUNDLE_VERSION`; anything else fails `BadBundle` or
+/// `UnsupportedBundleVersion`. The journal itself is not validated here (the
+/// caller parses it and checks the header/id agreement).
+priv fn session_bundle_parse(text: str) -> (str, str, str, str) fails { SessionTransferError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = parsed else {
+        fail SessionTransferError.BadBundle
+    }
+    let format: Option<str> = session_ops_str_at(root, "format")
+    let .Some(format) = format else {
+        fail SessionTransferError.BadBundle
+    }
+    if format != SESSION_BUNDLE_FORMAT {
+        fail SessionTransferError.BadBundle
+    }
+    let version_field: Option<std.json.Value> = session_ops_field(root, "version")
+    let .Some(.Number { value: number }) = version_field else {
+        fail SessionTransferError.BadBundle
+    }
+    let version: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(version) = version else {
+        fail SessionTransferError.BadBundle
+    }
+    if version != SESSION_BUNDLE_VERSION {
+        fail SessionTransferError.UnsupportedBundleVersion
+    }
+    let session_id: Option<str> = session_ops_str_at(root, "session_id")
+    let .Some(session_id) = session_id else {
+        fail SessionTransferError.BadBundle
+    }
+    let cwd: Option<str> = session_ops_str_at(root, "cwd")
+    let .Some(cwd) = cwd else {
+        fail SessionTransferError.BadBundle
+    }
+    let stamp: Option<str> = session_ops_str_at(root, "timestamp")
+    let .Some(stamp) = stamp else {
+        fail SessionTransferError.BadBundle
+    }
+    let journal: Option<str> = session_ops_str_at(root, "journal")
+    let .Some(journal) = journal else {
+        fail SessionTransferError.BadBundle
+    }
+    (session_id, cwd, stamp, journal)
+}
+
+/// Reads `path` as UTF-8 text, refusing anything larger than `max_bytes`
+/// before allocation. A missing file fails `SessionNotFound`; invalid UTF-8
+/// propagates `std.Malformed`.
+priv fn session_ops_read_journal_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail SessionOpsError.SessionNotFound
+            } else {
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+    std.text.from_utf8_slice(raw.view_of())?
+}
+
+/// True when `stat` describes a directory. `Stat.kind` is the reliable field:
+/// `Stat.mode` is the raw POSIX `st_mode` word and is `0` on virtual or
+/// in-memory layers that do not track permission bits.
+priv fn session_ops_stat_is_dir(stat: std.sys.Stat) -> bool {
+    stat.kind is std.sys.FileKind.Dir
+}
+
+/// True when `path` exists and is a directory.
+priv fn session_ops_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(stat) = stat_opt else {
+        return false
+    }
+    session_ops_stat_is_dir(stat)
+}
+
+/// The field at `key`, or `.None` when the key is missing or `value` is not an
+/// object.
+priv fn session_ops_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+/// The string at `key`, or `.None` when the key is missing or not a string.
+priv fn session_ops_str_at(value: std.json.Value, key: str) -> Option<str> {
+    match session_ops_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+/// The boolean at `key`, or `.None` when the key is missing or not a boolean.
+priv fn session_ops_bool_at(value: std.json.Value, key: str) -> Option<bool> {
+    match session_ops_field(value, key) {
+        .Some(.Bool { value: flag }) => .Some(flag),
+        _ => .None,
+    }
+}
+
+// --- session relocation (reference: oh-my-pi session moved / mv) ---
+
+/// Relocates the session journal at `src_path` into `dest_dir` by copying it
+/// byte for byte under its original file name: the source journal is never
+/// touched, and the destination must not exist yet (`AlreadyExists`). The
+/// destination directory must exist and be a directory. Returns the new path.
+/// This is a copy, not a rename: with no lock or lease layer in this package
+/// there is no safe in-place move, and the copy preserves the append-only
+/// journal exactly.
+pub fn move_session(src_path: str, dest_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionTransferError } {
+    let loaded_opt: Option<JournalLoadResult> = load_journal_file(src_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let .Some(loaded) = loaded_opt else {
+        fail SessionOpsError.SessionNotFound
+    }
+    if loaded.invalid_header || loaded.header.is_none() {
+        fail SessionOpsError.NotAJournal
+    }
+    if !session_ops_path_is_dir(dest_dir) {
+        fail SessionTransferError.DirectoryNotFound
+    }
+    let base: str = session_ops_basename(src_path)
+    let dest_path: str = std.path.join(dest_dir, base)
+    if std.sys.Fs.exists(dest_path)? {
+        fail SessionOpsError.AlreadyExists
+    }
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(src_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let text: str = std.text.from_utf8_slice(raw.view_of())?
+    std.sys.Fs.write_atomic(dest_path, text)?
+    dest_path
+}
+
+/// The path after the last `/` (the whole path when there is none).
+priv fn session_ops_basename(path: str) -> str {
+    let n: u64 = path.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if path.byte(i) == 47u8 {
+            start = i + 1
+        }
+        i += 1
+    }
+    path[start..n].clone()
+}
+
+/// Marks the session journal at `path` as moved to `label`: one
+/// `session-transfer` "departed" custom entry is appended after the last
+/// entry (id `session-transfer`, then `session-transfer-<k>` counting the
+/// markers already on disk, well-formed or not; parent chained after the last
+/// entry). Append-only: no historical line is rewritten, and the header stays
+/// untouched. The trimmed label is recorded; a blank label fails `EmptyLabel`.
+/// A missing file fails `SessionNotFound`, a header-less one `NotAJournal`.
+pub fn mark_session_moved(path: str, label: str, timestamp: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionTransferError, JournalWireError } {
+    let to: str = label.trim()
+    if to.is_empty() {
+        fail SessionTransferError.EmptyLabel
+    }
+    let loaded_opt: Option<JournalLoadResult> = load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let .Some(loaded) = loaded_opt else {
+        fail SessionOpsError.SessionNotFound
+    }
+    if loaded.invalid_header || loaded.header.is_none() {
+        fail SessionOpsError.NotAJournal
+    }
+    let count: u64 = session_transfer_count(loaded.entries)
+    let marker_id: str = if count == 0 { "session-transfer" } else { "session-transfer-${count}" }
+    let parent: Option<str> = session_ops_last_entry_id(loaded.entries)
+    append_journal_entry_file(path, session_transfer_departed_entry(marker_id, parent, timestamp, to))?
+}
+
+// --- Claude transcript import (reference: oh-my-pi session import-claude) ---
+
+/// Imports a Claude Code JSONL transcript (`~/.claude/projects/<project>/<id>.jsonl`
+/// shape) into a new session journal under `dest_dir`, which must exist and be
+/// a directory. `cwd` is recorded as the session's working directory,
+/// `session_id` and `timestamp` are caller-supplied (no clock here), and the
+/// read is capped at `max_bytes` before any allocation.
+///
+/// Supported subset (documented deviation from the reference's full importer):
+/// - `user`/`assistant` records only; `isSidechain` and `isMeta` records are
+///   skipped (counted in `skipped_records`);
+/// - user content: a string becomes one user message; a block list maps
+///   `text` blocks (joined with newlines) to one user message and each
+///   `tool_result` block to one `tool` message keyed by `tool_use_id`; other
+///   blocks (images and the like) are dropped;
+/// - assistant content: `text` blocks join into the message content,
+///   `thinking` blocks join into `reasoning`, `tool_use` blocks become
+///   `toolCalls` (the `input` object is re-encoded as compact JSON, `{}` when
+///   absent); `stop_reason` maps `tool_use`->`toolUse`, `max_tokens`->`length`,
+///   `end_turn`/`stop_sequence`/`pause_turn`->`stop`, anything else ->`error`;
+///   a record-level `error` string rides `errorMessage`;
+/// - usage, model, api, cache, and image fields have no harness counterpart
+///   and are not mapped.
+///
+/// Malformed lines are skipped and counted (`malformed_lines`); the import
+/// never fails on them. A file that is not valid UTF-8 or exceeds `max_bytes`
+/// propagates honestly. The new journal is written by `save_conversation_journal`,
+/// so it is a standard journal readable by every session helper.
+pub fn import_claude_session(jsonl_path: str, dest_dir: str, cwd: str, session_id: str, timestamp: str, max_bytes: u64) -> ClaudeImportResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionTransferError, JournalWireError } {
+    if !session_ops_name_part_ok(session_id) {
+        fail SessionOpsError.InvalidNamePart
+    }
+    if !session_ops_path_is_dir(dest_dir) {
+        fail SessionTransferError.DirectoryNotFound
+    }
+    let text: str = session_ops_read_journal_text(jsonl_path, max_bytes)?
+    let messages: Vec<Message> = []
+    let malformed_lines: u64 = 0
+    let skipped_records: u64 = 0
+    for line in text.split("\n") {
+        if line.trim().is_empty() {
+            continue()
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(record) = parsed else {
+            malformed_lines += 1
+            continue()
+        }
+        match claude_import_record_messages(record) {
+            .Some(converted) => {
+                for message in converted {
+                    messages.push(message.clone())
+                }
+            },
+            .None => skipped_records += 1,
+        }
+    }
+    let message_count: u64 = messages.len()
+    let conversation: Conversation = Conversation { system_prompt: "".clone(), messages, turns: 0, max_turns: 0 }
+    let stamp: str = std.text.replace(timestamp, ":", "-")
+    let path: str = session_ops_unique_path(dest_dir, "${stamp}-${session_id}")?
+    save_conversation_journal(path, conversation, session_id, timestamp, cwd)?
+    ClaudeImportResult { path, messages: message_count, malformed_lines, skipped_records }
+}
+
+/// Maps one Claude transcript record into zero or more harness messages, or
+/// `.None` when the record is skipped (not a conversation record, sidechain,
+/// meta, or carrying no usable content). See `import_claude_session` for the
+/// supported subset.
+priv fn claude_import_record_messages(record: std.json.Value) -> Option<Vec<Message>> {
+    let r#type: Option<str> = session_ops_str_at(record, "type")
+    let .Some(r#type) = r#type else {
+        return .None
+    }
+    if r#type != "user" && r#type != "assistant" {
+        return .None
+    }
+    if session_ops_bool_at(record, "isSidechain") == .Some(true) || session_ops_bool_at(record, "isMeta") == .Some(true) {
+        return .None
+    }
+    let message_field: Option<std.json.Value> = session_ops_field(record, "message")
+    let .Some(message) = message_field else {
+        return .None
+    }
+    let out: Vec<Message> = []
+    if r#type == "user" {
+        return claude_import_user_messages(message)
+    }
+    claude_import_assistant_message(record, message)
+}
+
+/// User records: a string content becomes one user message; a block list maps
+/// `text` blocks to one user message (flushed before each `tool_result` so
+/// block order survives) and each `tool_result` block to one `tool` message.
+priv fn claude_import_user_messages(message: std.json.Value) -> Option<Vec<Message>> {
+    let out: Vec<Message> = []
+    let content_field: Option<std.json.Value> = session_ops_field(message, "content")
+    let .Some(content) = content_field else {
+        return .None
+    }
+    match content {
+        .Str { value: text } => {
+            if text.trim().is_empty() {
+                return .None
+            }
+            out.push(Message { role: "user", content: text, tool_calls: [], tool_call_id: .None })
+            return .Some(out)
+        },
+        .List { items } => {
+            let pending_text: Vec<str> = []
+            let count: u64 = items.len()
+            let i: u64 = 0
+            while i < count {
+                let block: std.json.Value = items.get(i)
+                let block_type: Option<str> = session_ops_str_at(block, "type")
+                let .Some(block_type) = block_type else {
+                    i += 1
+                    continue()
+                }
+                if block_type == "text" {
+                    let .Some(text) = session_ops_str_at(block, "text") else {
+                        i += 1
+                        continue()
+                    }
+                    pending_text.push(text)
+                } else if block_type == "tool_result" {
+                    // Flush pending user text before the tool result so the
+                    // recorded order matches the transcript.
+                    if !pending_text.is_empty() {
+                        let joined: str = std.text.join(pending_text, "\n")
+                        if !joined.trim().is_empty() {
+                            out.push(Message { role: "user", content: joined, tool_calls: [], tool_call_id: .None })
+                        }
+                        pending_text.clear()
+                    }
+                    let call_id: str = session_ops_str_at(block, "tool_use_id") ?? "".clone()
+                    out.push(Message { role: "tool", content: claude_import_tool_result_text(block), tool_calls: [], tool_call_id: .Some(call_id) })
+                }
+                i += 1
+            }
+            if !pending_text.is_empty() {
+                let joined: str = std.text.join(pending_text, "\n")
+                if !joined.trim().is_empty() {
+                    out.push(Message { role: "user", content: joined, tool_calls: [], tool_call_id: .None })
+                }
+            }
+            if out.is_empty() {
+                return .None
+            }
+            return .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// One assistant record: `text` blocks join into the content, `thinking`
+/// blocks into `reasoning`, `tool_use` blocks into `toolCalls`; a record-level
+/// `error` string rides `errorMessage`. Skipped when nothing usable remains.
+priv fn claude_import_assistant_message(record: std.json.Value, message: std.json.Value) -> Option<Vec<Message>> {
+    let content_field: Option<std.json.Value> = session_ops_field(message, "content")
+    let .Some(.List { items }) = content_field else {
+        return .None
+    }
+    let text_parts: Vec<str> = []
+    let reasoning_parts: Vec<str> = []
+    let tool_calls: Vec<ToolCall> = []
+    let count: u64 = items.len()
+    let i: u64 = 0
+    while i < count {
+        let block: std.json.Value = items.get(i)
+        let block_type: Option<str> = session_ops_str_at(block, "type")
+        let .Some(block_type) = block_type else {
+            i += 1
+            continue()
+        }
+        if block_type == "text" {
+            let .Some(text) = session_ops_str_at(block, "text") else {
+                i += 1
+                continue()
+            }
+            text_parts.push(text)
+        } else if block_type == "thinking" {
+            let .Some(text) = session_ops_str_at(block, "thinking") else {
+                i += 1
+                continue()
+            }
+            reasoning_parts.push(text)
+        } else if block_type == "tool_use" {
+            let call_id: Option<str> = session_ops_str_at(block, "id")
+            let call_name: Option<str> = session_ops_str_at(block, "name")
+            let .Some(call_id) = call_id else {
+                i += 1
+                continue()
+            }
+            let .Some(call_name) = call_name else {
+                i += 1
+                continue()
+            }
+            let arguments: str = "{}".clone()
+            match session_ops_field(block, "input") {
+                .Some(input) => arguments = std.json.Value.encode(input),
+                .None => (),
+            }
+            tool_calls.push(ToolCall { id: call_id, name: call_name, arguments })
+        }
+        i += 1
+    }
+    let error_message: Option<str> = session_ops_str_at(record, "error")
+    let content_text: str = std.text.join(text_parts, "\n")
+    if content_text.trim().is_empty() && tool_calls.is_empty() && error_message.is_none() {
+        return .None
+    }
+    let reasoning: Option<str> = if reasoning_parts.is_empty() { .None } else { .Some(std.text.join(reasoning_parts, "\n")) }
+    let out: Vec<Message> = []
+    out.push(Message {
+        role: "assistant",
+        content: content_text,
+        tool_calls,
+        tool_call_id: .None,
+        stop_reason: claude_import_stop_reason(message),
+        error_message,
+        reasoning,
+    })
+    .Some(out)
+}
+
+/// Claude `stop_reason` -> harness stop reason string (reference
+/// `stopReason` mapping, minus the null case: an absent reason stays `.None`).
+priv fn claude_import_stop_reason(message: std.json.Value) -> Option<str> {
+    let raw: Option<std.json.Value> = session_ops_field(message, "stop_reason")
+    let .Some(raw) = raw else {
+        return .None
+    }
+    let text: Option<str> = match raw {
+        .Str { value: value_text } => .Some(value_text.clone()),
+        _ => .None,
+    }
+    let .Some(text) = text else {
+        // Null or ill-typed: no recorded stop reason.
+        return .None
+    }
+    if text == "tool_use" {
+        return .Some("toolUse".clone())
+    }
+    if text == "max_tokens" {
+        return .Some("length".clone())
+    }
+    if text == "end_turn" || text == "stop_sequence" || text == "pause_turn" {
+        return .Some("stop".clone())
+    }
+    .Some("error".clone())
+}
+
+/// The text of one `tool_result` block: a string content as-is, or the `text`
+/// blocks of a content list joined with newlines. Anything else is empty.
+priv fn claude_import_tool_result_text(block: std.json.Value) -> str {
+    match session_ops_field(block, "content") {
+        .None => "".clone(),
+        .Some(.Str { value: text }) => text.clone(),
+        .Some(.List { items }) => {
+            let parts: Vec<str> = []
+            let count: u64 = items.len()
+            let i: u64 = 0
+            while i < count {
+                let item: std.json.Value = items.get(i)
+                let item_type: Option<str> = session_ops_str_at(item, "type")
+                if item_type is .Some(t) {
+                    if t == "text" {
+                        let .Some(text) = session_ops_str_at(item, "text") else {
+                            i += 1
+                            continue()
+                        }
+                        parts.push(text)
+                    }
+                }
+                i += 1
+            }
+            std.text.join(parts, "\n")
+        },
+        .Some(_) => "".clone(),
+    }
+}
+
+// --- tests ---
+
+test "session ops creates unique session paths and header-only journals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let first: str = new_session_path("/sessions", "proj", "20261226-101500")?
+        assert first == "/sessions/20261226-101500-proj.jsonl"
+        std.sys.Fs.write_atomic(first, "taken")?
+        let second: str = new_session_path("/sessions", "proj", "20261226-101500")?
+        assert second == "/sessions/20261226-101500-proj-2.jsonl"
+        // Bad name parts are refused honestly.
+        let refused: bool = try {
+            let _path: str = new_session_path("/sessions", "a/b", "t")?
+            false
+        } catch {
+            SessionOpsError.InvalidNamePart => true,
+            _ => ?
+        }
+        assert refused
+        let empty_suffix: bool = try {
+            let _path: str = new_session_path("/sessions", "", "t")?
+            false
+        } catch {
+            SessionOpsError.InvalidNamePart => true,
+            _ => ?
+        }
+        assert empty_suffix
+        // create_session writes a header-only journal at a unique path.
+        let path: str = create_session("/sessions", "chat", "20261226-102000", "sess-9", "/work", .Some("My Chat"))?
+        assert path == "/sessions/20261226-102000-chat.jsonl"
+        let loaded_opt: Option<JournalLoadResult> = load_journal_file(path, 65_536)?
+        assert loaded_opt is .Some(loaded) && loaded.header is .Some(header) && header.id == "sess-9" && header.title is .Some(t) && t == "My Chat" && header.parent_session is .None && header.cwd == "/work" && loaded.entries.len() == 0
+        // The new session lists with its explicit title.
+        let row = find_session_by_path("/sessions", "20261226-102000-chat.jsonl")?
+        assert row is .Some(r) && r.id == "sess-9" && r.display_title == "My Chat"
+        // A bad session id is refused.
+        let bad_id: bool = try {
+            let _p: str = create_session("/sessions", "chat", "20261226-103000", "a/b", "/work", .None)?
+            false
+        } catch {
+            SessionOpsError.InvalidNamePart => true,
+            _ => ?
+        }
+        assert bad_id
+    }
+}
+
+test "session ops forks a journal with a new header id and parent link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let source = Conversation.new("sys", 3)
+        source.append_user("question")
+        source.append_assistant(Message { role: "assistant", content: "answer", tool_calls: [], tool_call_id: .None })
+        save_conversation_journal("/sessions/origin.jsonl", source, "origin-id", "2026-01-01T00:00:00.000Z", "/work")?
+        let before: str = std.sys.Fs.read_text("/sessions/origin.jsonl")?
+        fork_session("/sessions/origin.jsonl", "/sessions/fork.jsonl", "fork-id", "2026-01-02T00:00:00.000Z")?
+        // The source file is untouched.
+        assert std.sys.Fs.read_text("/sessions/origin.jsonl")? == before
+        // The fork replays the same conversation.
+        let forked_opt: Option<Conversation> = load_conversation_journal("/sessions/fork.jsonl", 65_536)?
+        assert forked_opt is .Some(forked) && forked.system_prompt == "sys" && forked.max_turns == 3 && forked.messages.len() == 2 && forked.messages[0].content == "question" && forked.messages[1].content == "answer"
+        // Header: new id, parent link, fork timestamp, preserved cwd.
+        let parsed: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text("/sessions/fork.jsonl")?)
+        assert parsed.header is .Some(header) && header.id == "fork-id" && header.parent_session is .Some(parent) && parent == "origin-id" && header.timestamp == "2026-01-02T00:00:00.000Z" && header.cwd == "/work"
+        // Entry history copied verbatim: same entry ids and count as the source.
+        let source_parsed: JournalLoadResult = journal_parse_lenient(before)
+        assert parsed.entries.len() == source_parsed.entries.len()
+        let i: u64 = 0
+        while i < parsed.entries.len() {
+            assert parsed.entries[i].id == source_parsed.entries[i].id
+            i += 1
+        }
+        // Compaction history survives the fork and replays identically.
+        let base = Conversation.new("sys", 2)
+        base.append_user("u1")
+        base.append_assistant(Message { role: "assistant", content: "a1", tool_calls: [], tool_call_id: .None })
+        base.append_user("u2")
+        save_conversation_journal("/sessions/compact-src.jsonl", base, "csrc", "2026-01-01T00:00:00.000Z", "/work")?
+        let compaction = compaction_entry_from_summary(CompactionSummary { summary: "kept", short_summary: .None }, "compaction-0", .Some("msg-2"), "2026-01-01T00:00:01.000Z", "msg-1", 100u64, .None, .None)
+        let compaction_journal_entry: JournalEntry = conversation_journal_compaction_entry(compaction, .Some("msg-2"))?
+        append_journal_entry_file("/sessions/compact-src.jsonl", compaction_journal_entry)?
+        fork_session("/sessions/compact-src.jsonl", "/sessions/compact-fork.jsonl", "cfork", "2026-01-02T00:00:00.000Z")?
+        let replayed_opt: Option<Conversation> = load_conversation_journal("/sessions/compact-fork.jsonl", 65_536)?
+        assert replayed_opt is .Some(replayed) && replayed.messages.len() == 3 && replayed.messages[0].content == "[compaction summary]\nkept" && replayed.messages[1].content == "a1" && replayed.messages[2].content == "u2"
+        // Refusals: an existing destination and a missing source.
+        let exists_refused: bool = try {
+            fork_session("/sessions/origin.jsonl", "/sessions/fork.jsonl", "fork-id-2", "t")?
+            false
+        } catch {
+            SessionOpsError.AlreadyExists => true,
+            _ => ?
+        }
+        assert exists_refused
+        let missing_refused: bool = try {
+            fork_session("/sessions/absent.jsonl", "/sessions/fork2.jsonl", "fork-id", "t")?
+            false
+        } catch {
+            SessionOpsError.SessionNotFound => true,
+            _ => ?
+        }
+        assert missing_refused
+        let headerless_refused: bool = try {
+            std.sys.Fs.write_atomic("/sessions/noheader.jsonl", "{\"type\":\"message\",\"id\":\"m0\",\"parentId\":null,\"timestamp\":\"t0\",\"role\":\"user\"}\n")?
+            fork_session("/sessions/noheader.jsonl", "/sessions/fork3.jsonl", "x", "t")?
+            false
+        } catch {
+            SessionOpsError.NotAJournal => true,
+            _ => ?
+        }
+        assert headerless_refused
+    }
+}
+
+test "session ops rename appends a title entry and leaves history untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let conversation = Conversation.new("sys", 5)
+        conversation.append_user("hello")
+        save_conversation_journal("/sessions/s.jsonl", conversation, "s1", "t0", "/work")?
+        let before: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        rename_session_title("/sessions/s.jsonl", "First Topic", "t1")?
+        let after: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        // Append-only: the original bytes remain an untouched prefix.
+        assert after.starts_with(before)
+        let parsed: JournalLoadResult = journal_parse_lenient(after)
+        assert parsed.entries.len() == 3
+        let title_entry: JournalEntry = parsed.entries[2]
+        assert title_entry.r#type == CUSTOM_ENTRY_TYPE
+        assert title_entry.id == "session-title"
+        assert title_entry.parent_id is .Some(parent) && parent == "msg-0"
+        assert title_entry.timestamp == "t1"
+        // A second rename gets a fresh id chained after the first title entry.
+        rename_session_title("/sessions/s.jsonl", "Second Topic", "t2")?
+        let parsed2: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text("/sessions/s.jsonl")?)
+        assert parsed2.entries.len() == 4
+        assert parsed2.entries[3].id == "session-title-1"
+        assert parsed2.entries[3].parent_id is .Some(parent) && parent == "session-title"
+        // Display resolution sees the newest rename; header title stays unset.
+        let row = find_session_by_path("/sessions", "s.jsonl")?
+        assert row is .Some(r) && r.display_title == "Second Topic" && r.title is .None
+        assert parsed2.header is .Some(header) && header.title is .None
+        // The trimmed title is recorded.
+        rename_session_title("/sessions/s.jsonl", "  Trimmed  ", "t3")?
+        let parsed3: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text("/sessions/s.jsonl")?)
+        assert conversation_journal_latest_title(parsed3.entries) is .Some(t) && t == "Trimmed"
+        // Refusals: blank title, missing journal, header-less file.
+        let blank_refused: bool = try {
+            rename_session_title("/sessions/s.jsonl", "   ", "t4")?
+            false
+        } catch {
+            SessionOpsError.InvalidTitle => true,
+            _ => ?
+        }
+        assert blank_refused
+        let missing_refused: bool = try {
+            rename_session_title("/sessions/absent.jsonl", "x", "t")?
+            false
+        } catch {
+            SessionOpsError.SessionNotFound => true,
+            _ => ?
+        }
+        assert missing_refused
+        std.sys.Fs.write_atomic("/sessions/noheader.jsonl", "{\"type\":\"message\",\"id\":\"m0\",\"parentId\":null,\"timestamp\":\"t0\",\"role\":\"user\"}\n")?
+        let headerless_refused: bool = try {
+            rename_session_title("/sessions/noheader.jsonl", "x", "t")?
+            false
+        } catch {
+            SessionOpsError.NotAJournal => true,
+            _ => ?
+        }
+        assert headerless_refused
+    }
+}
+
+test "session ops delete removes only valid session journals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let conversation = Conversation.new("sys", 5)
+        conversation.append_user("hello")
+        save_conversation_journal("/sessions/gone.jsonl", conversation, "g1", "t0", "/work")?
+        std.sys.Fs.write_atomic("/sessions/garbage.jsonl", "not a journal\n")?
+        assert delete_session("/sessions/gone.jsonl")?
+        let gone: bool = std.sys.Fs.exists("/sessions/gone.jsonl")?
+        assert !gone
+        // Already gone: false, not an error.
+        assert !delete_session("/sessions/gone.jsonl")?
+        // A non-journal file is refused, not deleted.
+        let refused: bool = try {
+            delete_session("/sessions/garbage.jsonl")?
+            false
+        } catch {
+            SessionOpsError.NotAJournal => true,
+            _ => ?
+        }
+        assert refused
+        let kept: bool = std.sys.Fs.exists("/sessions/garbage.jsonl")?
+        assert kept
+    }
+}
+
+test "session ops resolves selectors by path, name, id, and suffix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let conv_a = Conversation.new("sys", 1)
+        conv_a.append_user("a")
+        save_conversation_journal("/sessions/a.jsonl", conv_a, "sess-a", "2026-01-01T00:00:00.000Z", "/work")?
+        let conv_b = Conversation.new("sys", 1)
+        conv_b.append_user("b")
+        save_conversation_journal("/sessions/b.jsonl", conv_b, "sess-b", "2026-01-02T00:00:00.000Z", "/work")?
+        // Session id, basename, full path, and path suffix all resolve.
+        assert resolve_session("/sessions", "sess-b")? is .Some(row) && row.relative_path == "b.jsonl"
+        assert resolve_session("/sessions", "b.jsonl")? is .Some(row) && row.id == "sess-b"
+        assert resolve_session("/sessions", "/sessions/a.jsonl")? is .Some(row) && row.id == "sess-a"
+        assert resolve_session("/sessions", "sessions/a.jsonl")? is .Some(row) && row.id == "sess-a"
+        // Unknown selectors resolve to none.
+        assert resolve_session("/sessions", "nope")? is .None
+        assert resolve_session("/sessions", "nope.jsonl")? is .None
+    }
+}
+
+test "session ops exports a session journal as markdown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let conversation = Conversation.new("be helpful", 4)
+        conversation.append_user("how do I export?")
+        conversation.append_assistant(Message { role: "assistant", content: "With the export helper.", tool_calls: [ToolCall { id: "c1", name: "export", arguments: "{}" }], tool_call_id: .None, reasoning: .Some("planning the answer") })
+        save_conversation_journal("/sessions/s.jsonl", conversation, "s1", "2026-01-01T00:00:00.000Z", "/work")?
+        let markdown_opt: Option<str> = export_session_markdown("/sessions/s.jsonl", 65_536)?
+        let .Some(markdown) = markdown_opt else { assert false; return }
+        // The heading derives from the first user message (no title metadata).
+        assert markdown.starts_with("# how do I export?\n")
+        assert markdown.contains("- Session: s1")
+        assert markdown.contains("- Parent session: none")
+        assert markdown.contains("- Created: 2026-01-01T00:00:00.000Z")
+        assert markdown.contains("- Working directory: /work")
+        assert markdown.contains("- Messages: 2")
+        assert markdown.contains("- Journal entries: 3")
+        assert markdown.contains("## Conversation")
+        assert markdown.contains("### User")
+        assert markdown.contains("how do I export?")
+        assert markdown.contains("### Assistant")
+        assert markdown.contains("With the export helper.")
+        assert markdown.contains("`export`")
+        // Missing and header-less files export to none.
+        let missing: Option<str> = export_session_markdown("/sessions/absent.jsonl", 65_536)?
+        assert missing.is_none()
+        std.sys.Fs.write_atomic("/sessions/bad.jsonl", "garbage\n")?
+        let headerless: Option<str> = export_session_markdown("/sessions/bad.jsonl", 65_536)?
+        assert headerless.is_none()
+        // An explicit rename entry titles the export.
+        rename_session_title("/sessions/s.jsonl", "Export Topic", "t1")?
+        let renamed: Option<str> = export_session_markdown("/sessions/s.jsonl", 65_536)?
+        assert renamed is .Some(text) && text.starts_with("# Export Topic\n")
+        // The parent link shows on a fork.
+        fork_session("/sessions/s.jsonl", "/sessions/fork.jsonl", "s1-fork", "2026-01-02T00:00:00.000Z")?
+        let forked_markdown: Option<str> = export_session_markdown("/sessions/fork.jsonl", 65_536)?
+        assert forked_markdown is .Some(text) && text.contains("- Parent session: s1")
+    }
+}
+
+test "session ops pack and unpack round-trip a session bundle" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        std.sys.Fs.make_dir_all("/dest")?
+        let conversation = Conversation.new("sys", 5)
+        conversation.append_user("hello")
+        conversation.append_assistant(Message { role: "assistant", content: "hi", tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }], tool_call_id: .None, stop_reason: .Some("toolUse") })
+        save_conversation_journal("/sessions/s.jsonl", conversation, "sess-x", "2026-01-01T00:00:00.000Z", "/work")?
+        let source_text: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        // Pack: a deterministic envelope carrying the journal verbatim.
+        let packed = pack_session_bundle("/sessions/s.jsonl", "/bundle.json")?
+        assert packed.path == "/bundle.json" && packed.id == "sess-x"
+        let first_bytes: str = std.sys.Fs.read_text("/bundle.json")?
+        assert first_bytes.starts_with("{\"format\":\"blood-session-bundle\"")
+        pack_session_bundle("/sessions/s.jsonl", "/bundle.json")?
+        assert std.sys.Fs.read_text("/bundle.json")? == first_bytes
+        // Unpack into an empty directory: created, journal byte-faithful,
+        // followed by the appended arrived marker.
+        let placed = unpack_session_bundle("/bundle.json", "/dest", "2026-01-02T00:00:00.000Z")?
+        assert placed.mode is .Created
+        assert placed.id == "sess-x"
+        assert placed.path == "/dest/2026-01-01T00-00-00.000Z-sess-x.jsonl"
+        let placed_text: str = std.sys.Fs.read_text(placed.path)?
+        assert placed_text.starts_with(source_text)
+        let loaded_opt: Option<Conversation> = load_conversation_journal(placed.path, 65_536)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.messages.len() == 2
+        assert loaded.messages[0].content == "hello"
+        assert loaded.messages[1].role == "assistant"
+        let parsed: JournalLoadResult = journal_parse_lenient(placed_text)
+        assert session_transfer_latest(parsed.entries) is .Some(SessionTransferMarker.Arrived { from_cwd: "/work", cwd: "/dest" })
+        // Re-unpacking the same bundle forks: the local copy now carries the
+        // arrived marker, so it is no longer a prefix of the incoming one.
+        let refork = unpack_session_bundle("/bundle.json", "/dest", "2026-01-03T00:00:00.000Z")?
+        assert refork.mode is .Forked
+        assert refork.id == "sess-x-fork"
+        let fork_parsed: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text(refork.path)?)
+        assert fork_parsed.header is .Some(fork_header) && fork_header.id == "sess-x-fork" && fork_header.parent_session is .Some(parent) && parent == "sess-x"
+        // The first copy is untouched by the fork placement.
+        assert std.sys.Fs.read_text(placed.path)? == placed_text
+    }
+}
+
+test "session ops unpack replaces a moved-away prefix copy and forks a diverged one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/dest")?
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.Fs.make_dir_all("/build")?
+        // The laptop copy: one turn, packed, then marked moved (the departed
+        // marker stays on the copy left behind).
+        let laptop = Conversation.new("sys", 5)
+        laptop.append_user("first")
+        save_conversation_journal("/src/s.jsonl", laptop, "sess-x", "2026-01-01T00:00:00.000Z", "/work")?
+        pack_session_bundle("/src/s.jsonl", "/bundle1.json")?
+        mark_session_moved("/src/s.jsonl", "cloud", "2026-01-01T12:00:00.000Z")?
+        // The cloud side: unpack, add a turn, pack back.
+        let cloud = unpack_session_bundle("/bundle1.json", "/dest", "2026-01-01T06:00:00.000Z")?
+        assert cloud.mode is .Created
+        let extended = Conversation.new("sys", 5)
+        extended.append_user("first")
+        extended.append_user("cloud work")
+        append_conversation_message_journal(cloud.path, extended, "sess-x", "2026-01-01T07:00:00.000Z", "/work")?
+        pack_session_bundle(cloud.path, "/bundle2.json")?
+        // Back on the laptop: the left-behind copy (first + departed) is a
+        // prefix of the incoming transcript (departed markers skipped), so
+        // the incoming journal replaces it and the stale copy is removed.
+        let replaced = unpack_session_bundle("/bundle2.json", "/src", "2026-01-01T08:00:00.000Z")?
+        assert replaced.mode is .Replaced
+        assert replaced.id == "sess-x"
+        assert !std.sys.Fs.exists("/src/s.jsonl")?
+        let replaced_opt: Option<Conversation> = load_conversation_journal(replaced.path, 65_536)?
+        let .Some(replaced_conv) = replaced_opt else { assert false; return }
+        assert replaced_conv.messages.len() == 2
+        assert replaced_conv.messages[0].content == "first" && replaced_conv.messages[1].content == "cloud work"
+        let replaced_parsed: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text(replaced.path)?)
+        assert session_transfer_latest(replaced_parsed.entries) is .Some(SessionTransferMarker.Arrived { from_cwd: "/work", cwd: "/src" })
+        // A diverged local copy (same positional ids, different content)
+        // forces the fork placement; the local copy stays untouched.
+        let laptop_side = Conversation.new("sys", 5)
+        laptop_side.append_user("first")
+        laptop_side.append_user("laptop work")
+        save_conversation_journal("/other/s.jsonl", laptop_side, "sess-y", "2026-01-01T00:00:00.000Z", "/work")?
+        let other_before: str = std.sys.Fs.read_text("/other/s.jsonl")?
+        let cloud_side = Conversation.new("sys", 5)
+        cloud_side.append_user("first")
+        cloud_side.append_user("cloud work")
+        save_conversation_journal("/build/s.jsonl", cloud_side, "sess-y", "2026-01-01T00:00:00.000Z", "/work")?
+        pack_session_bundle("/build/s.jsonl", "/bundle3.json")?
+        let forked = unpack_session_bundle("/bundle3.json", "/other", "2026-01-01T09:00:00.000Z")?
+        assert forked.mode is .Forked
+        assert forked.id == "sess-y-fork"
+        assert forked.path == "/other/sess-y-fork.jsonl"
+        assert std.sys.Fs.read_text("/other/s.jsonl")? == other_before
+        let fork_conv_opt: Option<Conversation> = load_conversation_journal(forked.path, 65_536)?
+        let .Some(fork_conv) = fork_conv_opt else { assert false; return }
+        assert fork_conv.messages.len() == 2 && fork_conv.messages[1].content == "cloud work"
+        let fork_header_parsed: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text(forked.path)?)
+        assert fork_header_parsed.header is .Some(fh) && fh.parent_session is .Some(p) && p == "sess-y" && fh.cwd == "/work"
+    }
+}
+
+test "session ops unpack refuses malformed bundles and bad targets honestly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dest")?
+        std.sys.Fs.write_atomic("/garbage.json", "not json")?
+        let bad_garbage: bool = try {
+            let _ = unpack_session_bundle("/garbage.json", "/dest", "t")?
+            false
+        } catch {
+            SessionTransferError.BadBundle => true,
+            _ => ?
+        }
+        assert bad_garbage
+        // A foreign format tag is refused.
+        std.sys.Fs.write_atomic("/foreign.json", r#"{"format":"other","version":1,"session_id":"s","cwd":"/w","timestamp":"t","journal":"{}"}"#)?
+        let bad_format: bool = try {
+            let _ = unpack_session_bundle("/foreign.json", "/dest", "t")?
+            false
+        } catch {
+            SessionTransferError.BadBundle => true,
+            _ => ?
+        }
+        assert bad_format
+        // A future version is refused with its own error.
+        std.sys.Fs.write_atomic("/future.json", r#"{"format":"blood-session-bundle","version":2,"session_id":"s","cwd":"/w","timestamp":"t","journal":"{}"}"#)?
+        let bad_version: bool = try {
+            let _ = unpack_session_bundle("/future.json", "/dest", "t")?
+            false
+        } catch {
+            SessionTransferError.UnsupportedBundleVersion => true,
+            _ => ?
+        }
+        assert bad_version
+        // A valid envelope whose journal carries no session header, and one
+        // whose session id disagrees with the journal header, are refused.
+        let envelope: fn(str) -> str = { (journal: str) -> str => {
+            let root: std.json.ObjectBuilder = std.json.object()
+            root.push("format", .Str { value: "blood-session-bundle" })
+            root.push("version", .Number { value: std.json.Number { text: "1" } })
+            root.push("session_id", .Str { value: "sess-x" })
+            root.push("cwd", .Str { value: "/work" })
+            root.push("timestamp", .Str { value: "t0" })
+            root.push("journal", .Str { value: journal.clone() })
+            std.json.Value.encode(std.json.ObjectBuilder.finish(root))
+        } }
+        std.sys.Fs.write_atomic("/noheader.json", envelope("{\"type\":\"message\",\"id\":\"m0\",\"parentId\":null,\"timestamp\":\"t0\",\"role\":\"user\"}\n"))?
+        let bad_journal: bool = try {
+            let _ = unpack_session_bundle("/noheader.json", "/dest", "t")?
+            false
+        } catch {
+            SessionTransferError.BadBundle => true,
+            _ => ?
+        }
+        assert bad_journal
+        let header_line: str = journal_encode_header(JournalSessionHeader { r#type: "session", version: .Some(JOURNAL_CURRENT_VERSION), id: "other-id", timestamp: "t0", cwd: "/work", title: .None, parent_session: .None, generation: .None })
+        std.sys.Fs.write_atomic("/mismatch.json", envelope("${header_line}\n"))?
+        let bad_mismatch: bool = try {
+            let _ = unpack_session_bundle("/mismatch.json", "/dest", "t")?
+            false
+        } catch {
+            SessionTransferError.BadBundle => true,
+            _ => ?
+        }
+        assert bad_mismatch
+        // A missing bundle, a non-directory target, and a directory output
+        // path are all refused.
+        let missing: bool = try {
+            let _ = unpack_session_bundle("/absent.json", "/dest", "t")?
+            false
+        } catch {
+            SessionOpsError.SessionNotFound => true,
+            _ => ?
+        }
+        assert missing
+        std.sys.Fs.write_atomic("/afile.jsonl", "x")?
+        // A valid bundle unpacked into a non-directory target is refused: the
+        // bundle is read and validated first, the destination checked after.
+        std.sys.Fs.make_dir_all("/sessions")?
+        let ok_conversation = Conversation.new("sys", 5)
+        ok_conversation.append_user("hi")
+        save_conversation_journal("/sessions/ok.jsonl", ok_conversation, "sess-ok", "t0", "/work")?
+        pack_session_bundle("/sessions/ok.jsonl", "/ok-bundle.json")?
+        let bad_dir: bool = try {
+            let _ = unpack_session_bundle("/ok-bundle.json", "/afile.jsonl", "t")?
+            false
+        } catch {
+            SessionTransferError.DirectoryNotFound => true,
+            _ => ?
+        }
+        assert bad_dir
+    }
+}
+
+test "session ops move copies a journal byte for byte into a directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        std.sys.Fs.make_dir_all("/dest")?
+        let conversation = Conversation.new("sys", 5)
+        conversation.append_user("hello")
+        save_conversation_journal("/sessions/s.jsonl", conversation, "sess-m", "2026-01-01T00:00:00.000Z", "/work")?
+        let before: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        let moved = move_session("/sessions/s.jsonl", "/dest")?
+        assert moved == "/dest/s.jsonl"
+        // The copy is byte-identical and the source is untouched.
+        assert std.sys.Fs.read_text("/dest/s.jsonl")? == before
+        assert std.sys.Fs.read_text("/sessions/s.jsonl")? == before
+        // An existing destination is refused, not overwritten.
+        let exists_refused: bool = try {
+            let _ = move_session("/sessions/s.jsonl", "/dest")?
+            false
+        } catch {
+            SessionOpsError.AlreadyExists => true,
+            _ => ?
+        }
+        assert exists_refused
+        // A missing source, a header-less source, and a non-directory
+        // destination are all refused.
+        let missing_refused: bool = try {
+            let _ = move_session("/sessions/absent.jsonl", "/dest")?
+            false
+        } catch {
+            SessionOpsError.SessionNotFound => true,
+            _ => ?
+        }
+        assert missing_refused
+        std.sys.Fs.write_atomic("/sessions/garbage.jsonl", "not a journal\n")?
+        let headerless_refused: bool = try {
+            let _ = move_session("/sessions/garbage.jsonl", "/dest")?
+            false
+        } catch {
+            SessionOpsError.NotAJournal => true,
+            _ => ?
+        }
+        assert headerless_refused
+        let dir_refused: bool = try {
+            let _ = move_session("/sessions/s.jsonl", "/sessions/s.jsonl")?
+            false
+        } catch {
+            SessionTransferError.DirectoryNotFound => true,
+            _ => ?
+        }
+        assert dir_refused
+    }
+}
+
+test "session ops moved marker appends a departed entry without rewriting history" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let conversation = Conversation.new("sys", 5)
+        conversation.append_user("hello")
+        save_conversation_journal("/sessions/s.jsonl", conversation, "sess-m", "2026-01-01T00:00:00.000Z", "/work")?
+        let before: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        mark_session_moved("/sessions/s.jsonl", "cloud", "2026-01-01T12:00:00.000Z")?
+        let after: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        // Append-only: the original bytes remain an untouched prefix.
+        assert after.starts_with(before)
+        let parsed: JournalLoadResult = journal_parse_lenient(after)
+        // The saved journal carries the conversation-init entry plus one entry
+        // per message; the departed marker chains after the last of them.
+        assert parsed.entries.len() == 3
+        assert parsed.entries[0].id == CONVERSATION_INIT_ENTRY_ID
+        assert parsed.entries[2].id == "session-transfer"
+        assert parsed.entries[2].parent_id is .Some(parent) && parent == "msg-0"
+        assert session_transfer_latest(parsed.entries) is .Some(SessionTransferMarker.Departed { to: "cloud" })
+        // A second mark gets a fresh id chained after the first marker.
+        mark_session_moved("/sessions/s.jsonl", "backup", "2026-01-01T13:00:00.000Z")?
+        let parsed2: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text("/sessions/s.jsonl")?)
+        assert parsed2.entries.len() == 4
+        assert parsed2.entries[3].id == "session-transfer-1"
+        // The trimmed label is recorded.
+        mark_session_moved("/sessions/s.jsonl", "  spaced  ", "2026-01-01T14:00:00.000Z")?
+        let parsed3: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text("/sessions/s.jsonl")?)
+        assert session_transfer_latest(parsed3.entries) is .Some(SessionTransferMarker.Departed { to: "spaced" })
+        // Refusals: blank label, missing journal, header-less file.
+        let blank_refused: bool = try {
+            mark_session_moved("/sessions/s.jsonl", "   ", "t")?
+            false
+        } catch {
+            SessionTransferError.EmptyLabel => true,
+            _ => ?
+        }
+        assert blank_refused
+        let missing_refused: bool = try {
+            mark_session_moved("/sessions/absent.jsonl", "x", "t")?
+            false
+        } catch {
+            SessionOpsError.SessionNotFound => true,
+            _ => ?
+        }
+        assert missing_refused
+        std.sys.Fs.write_atomic("/sessions/noheader.jsonl", "{\"type\":\"message\",\"id\":\"m0\",\"parentId\":null,\"timestamp\":\"t0\",\"role\":\"user\"}\n")?
+        let headerless_refused: bool = try {
+            mark_session_moved("/sessions/noheader.jsonl", "x", "t")?
+            false
+        } catch {
+            SessionOpsError.NotAJournal => true,
+            _ => ?
+        }
+        assert headerless_refused
+    }
+}
+
+test "session ops imports a claude transcript into a session journal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dest")?
+        let fixture: str = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"},\"timestamp\":1700000000000}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plotting\"},{\"type\":\"text\",\"text\":\"reading the file\"},{\"type\":\"tool_use\",\"id\":\"tu-1\",\"name\":\"read\",\"input\":{\"path\":\"a.txt\"}}],\"stop_reason\":\"tool_use\"},\"timestamp\":1700000001000}\n{not json\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu-1\",\"content\":\"file contents\"}]},\"timestamp\":1700000002000}\n{\"type\":\"user\",\"isSidechain\":true,\"message\":{\"role\":\"user\",\"content\":\"sidechain\"}}\n{\"type\":\"summary\",\"summary\":\"compacted\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stop_reason\":\"end_turn\"},\"error\":\"boom\"}\n"
+        std.sys.Fs.write_atomic("/claude.jsonl", fixture)?
+        let imported = import_claude_session("/claude.jsonl", "/dest", "/work", "sess-claude", "2026-01-01T00:00:00.000Z", 65_536)?
+        assert imported.path == "/dest/2026-01-01T00-00-00.000Z-sess-claude.jsonl"
+        assert imported.messages == 4
+        assert imported.malformed_lines == 1
+        assert imported.skipped_records == 2
+        let loaded_opt: Option<Conversation> = load_conversation_journal(imported.path, 65_536)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.messages.len() == 4
+        assert loaded.messages[0].role == "user" && loaded.messages[0].content == "hello"
+        assert loaded.messages[1].role == "assistant" && loaded.messages[1].content == "reading the file"
+        assert loaded.messages[1].reasoning is .Some(reasoning) && reasoning == "plotting"
+        assert loaded.messages[1].tool_calls.len() == 1
+        assert loaded.messages[1].tool_calls[0].id == "tu-1" && loaded.messages[1].tool_calls[0].name == "read"
+        assert loaded.messages[1].tool_calls[0].arguments.contains("a.txt")
+        assert loaded.messages[1].stop_reason is .Some(reason) && reason == "toolUse"
+        assert loaded.messages[2].role == "tool" && loaded.messages[2].content == "file contents"
+        assert loaded.messages[2].tool_call_id is .Some(call_id) && call_id == "tu-1"
+        assert loaded.messages[3].role == "assistant" && loaded.messages[3].content == ""
+        assert loaded.messages[3].error_message is .Some(err) && err == "boom"
+        assert loaded.messages[3].stop_reason is .Some(reason2) && reason2 == "stop"
+        // The new journal is a standard session journal with the recorded cwd.
+        let parsed: JournalLoadResult = journal_parse_lenient(std.sys.Fs.read_text(imported.path)?)
+        assert parsed.header is .Some(header) && header.id == "sess-claude" && header.cwd == "/work"
+        // Refusals: missing file, oversize cap, bad id, missing destination.
+        let missing_refused: bool = try {
+            let _ = import_claude_session("/absent.jsonl", "/dest", "/work", "s2", "t", 65_536)?
+            false
+        } catch {
+            SessionOpsError.SessionNotFound => true,
+            _ => ?
+        }
+        assert missing_refused
+        let oversize: Option<std.sys.IoKind> = try {
+            let _ = import_claude_session("/claude.jsonl", "/dest", "/work", "s2", "t", 8)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+            _ => ?
+        }
+        assert oversize is .Some(kind) && kind is std.sys.IoKind.Invalid
+        let bad_id: bool = try {
+            let _ = import_claude_session("/claude.jsonl", "/dest", "/work", "bad/id", "t", 65_536)?
+            false
+        } catch {
+            SessionOpsError.InvalidNamePart => true,
+            _ => ?
+        }
+        assert bad_id
+        let bad_dir: bool = try {
+            let _ = import_claude_session("/claude.jsonl", "/absentdir", "/work", "s2", "t", 65_536)?
+            false
+        } catch {
+            SessionTransferError.DirectoryNotFound => true,
+            _ => ?
+        }
+        assert bad_dir
+    }
+}

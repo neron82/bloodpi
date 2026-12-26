@@ -1,0 +1,199 @@
+namespace bloodpi
+
+pub struct GroupedSection {
+    pub path: str,
+    pub lines: Vec<str>,
+    pub tag: Option<str> = .None,
+}
+
+pub struct GroupedSectionEnd {
+    pub path: str,
+    pub line_end: u64,
+}
+
+pub struct GroupedRendered {
+    pub text: str,
+    pub ends: Vec<GroupedSectionEnd>,
+}
+
+priv struct GroupedBucket {
+    name: str,
+    sections: Vec<GroupedSection>,
+}
+
+priv struct GroupedPartition {
+    direct: Vec<GroupedSection>,
+    buckets: Vec<GroupedBucket>,
+}
+
+priv fn grouped_is_url_like(path: str) -> bool {
+    match std.text.find_sub_in(path.clone(), 0u64, path.len(), "://") {
+        .Some(at) => at > 0u64,
+        .None => false,
+    }
+}
+
+priv fn grouped_normalize_path(path: str) -> str {
+    let normalized = std.text.replace(path, "\\", "/")
+    if normalized.starts_with("./") {
+        normalized[2u64..normalized.len()].clone()
+    } else {
+        normalized
+    }
+}
+
+priv fn grouped_partition(move sections: Vec<GroupedSection>) -> GroupedPartition {
+    let direct: Vec<GroupedSection> = []
+    let buckets: Vec<GroupedBucket> = []
+    sections.drain_with { move section =>
+        let GroupedSection { path, lines, tag } = move section
+        let slash: Option<u64> = if grouped_is_url_like(path.clone()) {
+            .None
+        } else {
+            std.text.find_sub_in(path.clone(), 0u64, path.len(), "/")
+        }
+        match slash {
+            .Some(at) => {
+                let segment = path[0u64..at].clone()
+                let rest = path[at + 1u64..path.len()].clone()
+                let child = GroupedSection { path: rest, lines, tag }
+                let found = u64.MAX
+                let i = 0u64
+                while i < buckets.len() {
+                    if buckets[i].name == segment {
+                        found = i
+                        break
+                    }
+                    i = i + 1u64
+                }
+                if found != u64.MAX {
+                    buckets[found].sections.push(child)
+                } else {
+                    let list: Vec<GroupedSection> = []
+                    list.push(child)
+                    buckets.push(GroupedBucket { name: segment, sections: list })
+                }
+            }
+            .None => {
+                direct.push(GroupedSection { path, lines, tag })
+            }
+        }
+    }
+    GroupedPartition { direct, buckets }
+}
+
+priv fn render_grouped_bucket(
+    name: str,
+    move sections: Vec<GroupedSection>,
+    depth: u64,
+    mut out: Vec<str>,
+    mut ends: Vec<GroupedSectionEnd>
+) {
+    let folded_name = name
+    let current = sections
+    let done = false
+    let final_direct: Vec<GroupedSection> = []
+    let final_buckets: Vec<GroupedBucket> = []
+    while !done {
+        let part = grouped_partition(current.clone())
+        if part.direct.is_empty() && part.buckets.len() == 1u64 {
+            let only = part.buckets.try_pop()
+            if only is .Some(child) {
+                folded_name = "${folded_name}/${child.name}"
+                current = child.sections
+                continue
+            }
+        }
+        final_direct = part.direct
+        final_buckets = part.buckets
+        done = true
+    }
+    if !out.is_empty() {
+        out.push("".clone())
+    }
+    out.push("${std.text.repeat("#", depth + 1u64)} ${folded_name}/")
+    render_grouped_partition(move final_direct, move final_buckets, depth + 1u64, mut out, mut ends)
+}
+
+priv fn render_grouped_partition(
+    move direct: Vec<GroupedSection>,
+    move buckets: Vec<GroupedBucket>,
+    depth: u64,
+    mut out: Vec<str>,
+    mut ends: Vec<GroupedSectionEnd>
+) {
+    let hashes = std.text.repeat("#", depth + 1u64)
+    direct.drain_with { move section =>
+        if depth == 0u64 && !out.is_empty() {
+            out.push("".clone())
+        }
+        let GroupedSection { path, lines, tag } = move section
+        let path_label = path.clone()
+        let label = if tag is .Some(value) { "${path}#${value}" } else { path.clone() }
+        out.push("${hashes} ${label}")
+        lines.drain_with { move line => out.push(line) }
+        ends.push(GroupedSectionEnd { path: path_label, line_end: out.len() })
+    }
+    buckets.drain_with { move bucket =>
+        render_grouped_bucket(bucket.name, move bucket.sections, depth, mut out, mut ends)
+    }
+}
+
+/// Render grep file sections as a prefix-folded directory tree. Root-level
+/// files get single-`#` headers, nested directories add one `#` per level, and
+/// single-child directory chains fold into one header.
+pub fn format_grouped_sections_meta(move sections: Vec<GroupedSection>, grouped: bool) -> GroupedRendered {
+    let lines: Vec<str> = []
+    let ends: Vec<GroupedSectionEnd> = []
+    if grouped {
+        let part = grouped_partition(move sections)
+        render_grouped_partition(move part.direct, move part.buckets, 0u64, mut lines, mut ends)
+    } else {
+        sections.drain_with { move section =>
+            if !lines.is_empty() {
+                lines.push("".clone())
+            }
+            let GroupedSection { path, lines: body, tag } = move section
+            let path_label = path.clone()
+            if tag is .Some(value) {
+                lines.push("[${path}#${value}]")
+            }
+            body.drain_with { move line => lines.push(line) }
+            ends.push(GroupedSectionEnd { path: path_label, line_end: lines.len() })
+        }
+    }
+    GroupedRendered { text: std.text.join(lines, "\n"), ends }
+}
+
+pub fn format_grouped_sections(move sections: Vec<GroupedSection>, grouped: bool) -> str {
+    format_grouped_sections_meta(move sections, grouped).text
+}
+
+pub fn grouped_match_line(line_number: u64, line: str) -> str {
+    "*${line_number}|${line}"
+}
+
+test "grouped output folds single-child directory chains and separates root files" {
+    let a_lines: Vec<str> = []
+    a_lines.push("*1|needle".clone())
+    let b_lines: Vec<str> = []
+    b_lines.push("*2|needle".clone())
+    let c_lines: Vec<str> = []
+    c_lines.push("*3|needle".clone())
+    let sections: Vec<GroupedSection> = []
+    sections.push(GroupedSection { path: "packages/ai/root.ts".clone(), lines: a_lines })
+    sections.push(GroupedSection { path: "packages/ai/nested/child.ts".clone(), lines: b_lines })
+    sections.push(GroupedSection { path: "outside.txt".clone(), lines: c_lines })
+    let rendered = format_grouped_sections(move sections, true)
+    assert rendered.starts_with("# outside.txt\n*3|needle\n\n# packages/ai/\n## root.ts\n*1|needle")
+    assert rendered.contains("\n\n## nested/\n### child.ts\n*2|needle")
+    assert !rendered.contains("# packages/\n")
+}
+
+test "grouped output leaves flat single-file sections headerless" {
+    let lines: Vec<str> = []
+    lines.push("*4|needle".clone())
+    let sections: Vec<GroupedSection> = []
+    sections.push(GroupedSection { path: "single.txt".clone(), lines })
+    assert format_grouped_sections(move sections, false) == "*4|needle"
+}

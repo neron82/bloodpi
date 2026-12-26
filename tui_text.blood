@@ -1,0 +1,865 @@
+namespace bloodpi
+
+// Pure TUI text layout and copy-selection model. No I/O, no framework state:
+// renderers feed raw transcript rows in and draw fixed-height DisplayRows; mouse
+// coordinates map to raw-row byte offsets; copy output is built from RawRows.
+
+@derive(std.Eq, std.Show)
+pub struct RawRow {
+    pub row_id: u64,
+    pub text: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct DisplayRow {
+    pub raw_pos: u64
+    pub row_id: u64
+    pub start_byte: u64
+    pub end_byte: u64
+    pub first: bool
+    pub last: bool
+    pub text: str
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SelectionPoint {
+    pub row_id: u64
+    pub byte_off: u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct TextSelection {
+    pub anchor: Option<SelectionPoint>
+    pub focus: Option<SelectionPoint>
+    pub active: bool
+}
+
+pub fn TextSelection.new() -> TextSelection {
+    TextSelection { anchor: .None, focus: .None, active: false }
+}
+
+pub fn TextSelection.clear(mut sel: TextSelection) {
+    sel.anchor = .None
+    sel.focus = .None
+    sel.active = false
+}
+
+pub fn TextSelection.start(mut sel: TextSelection, point: SelectionPoint) {
+    sel.anchor = .Some(point)
+    sel.focus = .Some(point)
+    sel.active = true
+}
+
+pub fn TextSelection.extend(mut sel: TextSelection, point: SelectionPoint) {
+    match sel.anchor {
+        .None => sel.start(point),
+        .Some(_) => {
+            sel.focus = .Some(point)
+            sel.active = true
+        },
+    }
+}
+
+pub fn TextSelection.is_active(sel: TextSelection) -> bool {
+    sel.active && sel.anchor is .Some && sel.focus is .Some
+}
+
+priv fn utf8_cont(b: u8) -> bool { (b & 0xc0u8) == 0x80u8 }
+
+priv fn floor_boundary(text: str, at: u64) -> u64 {
+    let len = text.len()
+    if at == 0u64 { return 0u64 }
+    if at >= len { return len }
+    let bytes: [u8] = text
+    let i = at
+    while i > 0u64 && utf8_cont(bytes[i]) { i -= 1u64 }
+    i
+}
+
+pub fn byte_offset_at_cell(text: str, cell: u64) -> u64 {
+    if cell == 0u64 || text.is_empty() { return 0u64 }
+    let total = ui.tokens.str_width_range_with(text, 0u64, text.len(), ui.tokens.WidthMethod.Wcwidth, 4u64)
+    if cell >= total { return text.len() }
+    let bytes: [u8] = text
+    let len = text.len()
+    let best = 0u64
+    let i = 0u64
+    while i < len {
+        let n = i + 1u64
+        let next = n
+        while next < len && utf8_cont(bytes[next]) { next += 1u64 }
+        let w = ui.tokens.str_width_range_with(text, 0u64, next, ui.tokens.WidthMethod.Wcwidth, 4u64)
+        if w <= cell {
+            best = next
+            i = next
+        } else {
+            break
+        }
+    }
+    best
+}
+
+/// Mirrors OMP `packages/coding-agent/src/ui/composer/attachments.ts` thresholds:
+/// a paste longer than this many characters collapses into a `📄 #N` chip.
+pub const TUI_PASTE_MAX_CHARS: u64 = 1000
+
+/// Mirrors OMP: a paste with more than this many lines collapses into a chip.
+pub const TUI_PASTE_MAX_LINES: u64 = 10
+
+/// True when bracketed-paste content exceeds the OMP collapse thresholds, so
+/// the composer should store the full text and insert a `📄 #N` chip instead.
+pub fn paste_collapses(text: str) -> bool {
+    if text.len() > TUI_PASTE_MAX_CHARS {
+        return true
+    }
+    let lines = std.text.count(text, "\n") + 1u64
+    lines > TUI_PASTE_MAX_LINES
+}
+
+/// The chip token inserted for a collapsed paste; `index` is 1-based.
+pub fn paste_chip(index: u64) -> str {
+    "📄 #${index}".clone()
+}
+
+/// Replace every `📄 #N` chip in `text` with the stored paste `N-1`. Unknown or
+/// out-of-range chips are left untouched so user-typed text survives a round trip.
+pub fn paste_expand_chips(text: str, pastes: Vec<str>) -> str {
+    if pastes.len() == 0u64 || !std.text.contains(text, "📄 #") {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(text.len())
+    let needle = "📄 #"
+    let cursor = 0u64
+    loop {
+        let found = try { std.text.find_from(text, needle, cursor)? } catch { std.NotFound { .. } => text.len() }
+        if found >= text.len() {
+            break
+        }
+        out.push(text[cursor..found])
+        let pos = found + needle.len()
+        let digits = 0u64
+        let saw_digit = false
+        while pos < text.len() {
+            let b = text.byte(pos)
+            if b >= 48u8 && b <= 57u8 {
+                digits = digits * 10u64 + (b - 48u8).to_u64()
+                saw_digit = true
+                pos = pos + 1u64
+            } else {
+                break
+            }
+        }
+        if saw_digit && digits >= 1u64 && digits <= pastes.len() {
+            out.push(pastes[digits - 1u64].clone())
+        } else {
+            out.push(text[found..pos])
+        }
+        cursor = pos
+    }
+    out.push(text[cursor..text.len()])
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Composer editing model: word/line boundaries and the kill ring.
+//
+// Mirrors the OMP composer chords (`tui.editor.*` in
+// packages/coding-agent/src/config/keybindings/tui-keybindings.ts): Ctrl+W /
+// Alt+Backspace delete the previous word, Ctrl+U to line start, Ctrl+K to
+// line end, Alt+D / Alt+Delete forward word, Ctrl+Y yank, Alt+Y yank-pop,
+// with consecutive kills merging into one 60-entry ring (KILL_RING_LIMIT).
+// All boundaries are byte offsets on character boundaries: word bytes are
+// ASCII alphanumerics, `_`, and every byte >= 0x80 (so UTF-8 letters stay
+// inside one word run and never split a character).
+// ---------------------------------------------------------------------------
+
+/// Kill-ring capacity, matching OMP `KILL_RING_LIMIT`.
+pub const KILL_RING_LIMIT: u64 = 60
+
+priv fn kill_is_word_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    b == 95u8 || b >= 128u8
+}
+
+priv fn kill_is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Start of the logical line holding `caret`.
+pub fn line_start_at(text: str, caret: u64) -> u64 {
+    let len = text.len()
+    let c = if caret > len { len } else { caret }
+    let i = c
+    while i > 0u64 && text.byte(i - 1u64) != 10u8 { i -= 1u64 }
+    i
+}
+
+/// End of the logical line holding `caret` (the newline itself excluded).
+pub fn line_end_at(text: str, caret: u64) -> u64 {
+    let len = text.len()
+    let c = if caret > len { len } else { caret }
+    let i = c
+    while i < len && text.byte(i) != 10u8 { i += 1u64 }
+    i
+}
+
+/// Byte offset where the word ending at/before `caret` starts. Skips trailing
+/// blanks, then extends over one word-class run; a hyphen or apostrophe glued
+/// between word bytes continues the run (OMP's hyphen rule, ASCII only). At
+/// column zero the boundary is one byte back so the newline itself is killed.
+pub fn word_start_before(text: str, caret: u64) -> u64 {
+    let len = text.len()
+    let c = if caret > len { len } else { caret }
+    if c == 0u64 { return 0u64 }
+    let ls = line_start_at(text, c)
+    if ls == c { return c - 1u64 }
+    let i = c
+    while i > ls && kill_is_space_byte(text.byte(i - 1u64)) { i -= 1u64 }
+    if i == ls { return ls }
+    let word_kind = kill_is_word_byte(text.byte(i - 1u64))
+    while i > ls {
+        let b = text.byte(i - 1u64)
+        if kill_is_word_byte(b) == word_kind {
+            i -= 1u64
+            continue()
+        }
+        // Hyphen glue (OMP rule, word runs only): an ASCII hyphen/apostrophe
+        // whose next byte back is a word byte keeps the run going.
+        if word_kind && (b == 45u8 || b == 39u8) && i >= 2u64 && kill_is_word_byte(text.byte(i - 2u64)) {
+            i -= 1u64
+            continue()
+        }
+        break()
+    }
+    i
+}
+
+/// Byte offset just past the word starting at/after `caret` (mirror of
+/// `word_start_before`). At end of line content the boundary is one byte
+/// forward so the newline itself is killed.
+pub fn word_end_after(text: str, caret: u64) -> u64 {
+    let len = text.len()
+    let c = if caret > len { len } else { caret }
+    if c >= len { return len }
+    let le = line_end_at(text, c)
+    if le == c { return if c + 1u64 < len { c + 1u64 } else { len } }
+    let i = c
+    while i < le && kill_is_space_byte(text.byte(i)) { i += 1u64 }
+    if i == le { return le }
+    let word_kind = kill_is_word_byte(text.byte(i))
+    while i < le {
+        let b = text.byte(i)
+        if kill_is_word_byte(b) == word_kind {
+            i += 1u64
+            continue()
+        }
+        // Hyphen glue (OMP rule, word runs only): a hyphen/apostrophe whose
+        // next byte forward is a word byte keeps the run going.
+        if word_kind && (b == 45u8 || b == 39u8) && i + 1u64 < le && kill_is_word_byte(text.byte(i + 1u64)) {
+            i += 1u64
+            continue()
+        }
+        break()
+    }
+    i
+}
+
+/// Composer kill ring: capped text entries plus the state needed to merge
+/// consecutive kills and to re-yank / yank-pop. `last_op_rev` / `last_op_caret`
+/// record the document revision and caret after the previous kill/yank, so a
+/// merge or re-yank only applies while nothing else edited the document
+/// (OMP's revision+cursor validity check).
+pub struct KillRing {
+    pub entries: Vec<str>,
+    pub last_was_yank: bool,
+    pub last_op_rev: u64,
+    pub last_op_caret: u64,
+    pub yank_from: u64,
+    pub yank_to: u64,
+    pub yank_index: u64,
+}
+
+pub fn KillRing.new() -> KillRing {
+    KillRing {
+        entries: [], last_was_yank: false, last_op_rev: 0u64, last_op_caret: 0u64,
+        yank_from: 0u64, yank_to: 0u64, yank_index: 0u64,
+    }
+}
+
+/// True when a new kill at `rev`/`caret` merges into the previous ring entry
+/// (previous op was a kill, not a yank, and nothing edited since).
+pub fn kill_ring_mergeable(ring: view KillRing, rev: u64, caret: u64) -> bool {
+    !ring.last_was_yank && ring.entries.len() > 0u64 && ring.last_op_rev == rev && ring.last_op_caret == caret
+}
+
+/// Record one killed chunk. `prepend` marks a backward kill (the new text sits
+/// left of the previous entry in the document); `mergeable` (computed by the
+/// caller with `kill_ring_mergeable` at chord time) combines consecutive kills
+/// into one entry. The ring is capped at KILL_RING_LIMIT, dropping the oldest
+/// entry. `rev_after` / `caret_after` are the document state right after the
+/// deletion, used for the next merge check.
+priv fn kill_ring_clone_entries(ring: view KillRing) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < ring.entries.len() {
+        out.push(ring.entries[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn kill_ring_push(ring: view KillRing, move text: str, prepend: bool, mergeable: bool, rev_after: u64, caret_after: u64) -> KillRing {
+    let entries = kill_ring_clone_entries(ring)
+    let last_was_yank = ring.last_was_yank
+    let last_op_rev = ring.last_op_rev
+    let last_op_caret = ring.last_op_caret
+    let yank_from = ring.yank_from
+    let yank_to = ring.yank_to
+    let yank_index = ring.yank_index
+    if !text.is_empty() {
+        if mergeable && entries.len() > 0u64 {
+            let last_i = entries.len() - 1u64
+            let prior = entries[last_i].clone()
+            let merged = if prepend { "${text}${prior}" } else { "${prior}${text}" }
+            entries[last_i] = merged
+        } else {
+            entries.push(text)
+            if entries.len() > KILL_RING_LIMIT {
+                let trimmed: Vec<str> = []
+                let i = 1u64
+                while i < entries.len() {
+                    trimmed.push(entries[i].clone())
+                    i += 1u64
+                }
+                entries = trimmed
+            }
+        }
+        last_was_yank = false
+        last_op_rev = rev_after
+        last_op_caret = caret_after
+    }
+    KillRing {
+        entries: entries, last_was_yank: last_was_yank, last_op_rev: last_op_rev,
+        last_op_caret: last_op_caret, yank_from: yank_from, yank_to: yank_to, yank_index: yank_index,
+    }
+}
+
+/// True when the previous yank is still active at `rev`/`caret` (Ctrl+Y re-yanks
+/// the same entry in place; Alt+Y pops only while active).
+pub fn kill_ring_yank_active(ring: view KillRing, rev: u64, caret: u64) -> bool {
+    ring.last_was_yank && ring.last_op_rev == rev && ring.last_op_caret == caret
+}
+
+/// The entry a yank inserts: the active yank's entry when still valid, else the
+/// newest entry. Returns (entry index, text).
+pub fn kill_ring_yank(ring: view KillRing, rev: u64, caret: u64) -> Option<(u64, str)> {
+    if ring.entries.len() == 0u64 { return .None }
+    if kill_ring_yank_active(ring, rev, caret) {
+        return .Some((ring.yank_index, ring.entries[ring.yank_index].clone()))
+    }
+    let last = ring.entries.len() - 1u64
+    .Some((last, ring.entries[last].clone()))
+}
+
+/// Alt+Y: cycle one entry back while the previous yank is still active.
+pub fn kill_ring_yank_pop(ring: view KillRing, rev: u64, caret: u64) -> Option<(u64, str)> {
+    if ring.entries.len() == 0u64 || !kill_ring_yank_active(ring, rev, caret) { return .None }
+    let n = ring.entries.len()
+    let next = (ring.yank_index + n - 1u64) % n
+    .Some((next, ring.entries[next].clone()))
+}
+
+/// Record a yank insertion of entry `index` over [from, to).
+pub fn kill_ring_record_yank(ring: view KillRing, index: u64, from: u64, to: u64, rev_after: u64, caret_after: u64) -> KillRing {
+    KillRing {
+        entries: kill_ring_clone_entries(ring), last_was_yank: true, yank_index: index,
+        yank_from: from, yank_to: to, last_op_rev: rev_after, last_op_caret: caret_after,
+    }
+}
+
+/// Any non-kill/non-yank edit releases the active yank (yank-pop stops cycling
+/// and the next kill starts a fresh entry). Callers should skip this while
+/// `last_was_yank` is already false to avoid cloning entries per keystroke.
+pub fn kill_ring_note_edit(ring: view KillRing) -> KillRing {
+    KillRing {
+        entries: kill_ring_clone_entries(ring), last_was_yank: false,
+        last_op_rev: ring.last_op_rev, last_op_caret: ring.last_op_caret,
+        yank_from: ring.yank_from, yank_to: ring.yank_to, yank_index: ring.yank_index,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// @file mentions: a scoped OMP-mention subset. A live mention is the
+// whitespace-delimited token starting with `@` that ends at the caret
+// (mirrors OMP `extractAtFilePrefix`); Tab completes it against directory
+// listings. Quoted `@"..."` forms and submit-time content expansion are out of
+// scope; ordinary `@` text (emails, `foo@bar`) never matches because the token
+// must start with `@`.
+// ---------------------------------------------------------------------------
+
+/// One live `@path` mention token ending at the caret. `start`..`end` index the
+/// raw draft; `query` is the path text after the `@` (possibly empty).
+@derive(std.Eq, std.Show)
+pub struct MentionToken {
+    pub start: u64,
+    pub end: u64,
+    pub query: str
+}
+
+/// Result of resolving an @mention query against directory candidates: how
+/// many matched and the text to complete to (`.None` when nothing extends the
+/// typed query).
+@derive(std.Eq, std.Show)
+pub struct MentionCompletion {
+    pub matched: u64,
+    pub completion: Option<str>
+}
+
+priv fn mention_is_delimiter(b: u8) -> bool {
+    kill_is_space_byte(b)
+}
+
+/// The whitespace-delimited token ending at `caret` when it starts with `@`.
+/// A bare `@` at the caret is a live mention with an empty query (completes
+/// the current directory); `email@host` and other non-`@`-initial tokens never
+/// match.
+pub fn mention_token_at(text: str, caret: u64) -> Option<MentionToken> {
+    let len = text.len()
+    let c = if caret > len { len } else { caret }
+    if c == 0u64 { return .None }
+    let start = c
+    while start > 0u64 && !mention_is_delimiter(text.byte(start - 1u64)) { start -= 1u64 }
+    if start >= c { return .None }
+    if text.byte(start) != 64u8 { return .None }
+    .Some(MentionToken { start: start, end: c, query: text[start + 1u64..c].clone() })
+}
+
+/// Resolve `query` against directory-listing candidates: prefix matches win,
+/// one match completes directly, several complete to the longest common prefix
+/// (`.None` when that adds nothing beyond the typed query).
+pub fn mention_resolve(query: str, candidates: Vec<str>) -> MentionCompletion {
+    let matched_list: Vec<str> = []
+    for cand in candidates {
+        if cand.starts_with(query.clone()) {
+            matched_list.push(cand.clone())
+        }
+    }
+    let matched = matched_list.len()
+    if matched == 0u64 {
+        return MentionCompletion { matched: 0u64, completion: .None }
+    }
+    if matched == 1u64 {
+        return MentionCompletion { matched: 1u64, completion: .Some(matched_list[0].clone()) }
+    }
+    let prefix = matched_list[0].clone()
+    let i = 1u64
+    while i < matched_list.len() {
+        let other = matched_list[i]
+        let j = 0u64
+        while j < prefix.len() && j < other.len() && prefix.byte(j) == other.byte(j) { j += 1u64 }
+        prefix = prefix[0..j].clone()
+        if prefix.is_empty() { break() }
+        i += 1u64
+    }
+    if prefix.len() <= query.len() {
+        return MentionCompletion { matched: matched, completion: .None }
+    }
+    MentionCompletion { matched: matched, completion: .Some(prefix) }
+}
+
+/// Word-wrap each raw transcript row to width cells. Explicit newlines split
+/// independent segments; wide/UTF-8 text uses ui.tokens width helpers.
+pub fn wrap_rows(rows: Vec<RawRow>, width: u64) -> Vec<DisplayRow> {
+    let out: Vec<DisplayRow> = []
+    let n = rows.len()
+    for ri in 0u64..n {
+        let row_id = rows[ri].row_id
+        let text = rows[ri].text.clone()
+        let start_out = out.len()
+        if width == 0u64 || text.len() == 0u64 {
+            out.push(DisplayRow {
+                raw_pos: ri, row_id, start_byte: 0u64, end_byte: text.len(),
+                first: true, last: true, text: text.clone(),
+            })
+            continue
+        }
+        let line_start = 0u64
+        let total = text.len()
+        while true {
+            let nl = std.text.find_sub_in(text, line_start, total, "\n")
+            let line_end = match nl {
+                .Some(pos) => pos,
+                .None => total,
+            }
+            let cursor = line_start
+            if cursor == line_end {
+                out.push(DisplayRow {
+                    raw_pos: ri, row_id, start_byte: cursor, end_byte: cursor,
+                    first: false, last: false, text: "",
+                })
+            } else {
+                while cursor < line_end {
+                    let lb = ui.tokens.wrap_break_with(text, cursor, line_end, width, ui.tokens.WidthMethod.Wcwidth)
+                    let end = lb.end
+                    let next = lb.next
+                    if end <= cursor { end = line_end }
+                    if end > line_end { end = line_end }
+                    if next <= cursor || next > line_end { next = end }
+                    let segment = text[cursor..end].clone()
+                    out.push(DisplayRow {
+                        raw_pos: ri, row_id, start_byte: cursor, end_byte: end,
+                        first: false, last: false, text: segment,
+                    })
+                    if next >= line_end { cursor = line_end } else { cursor = next }
+                }
+            }
+            match nl {
+                .Some(pos) => {
+                    line_start = pos + 1u64
+                    if line_start > total { break }
+                    if line_start == total {
+                        // trailing newline: final empty visual line
+                        out.push(DisplayRow {
+                            raw_pos: ri, row_id, start_byte: total, end_byte: total,
+                            first: false, last: false, text: "",
+                        })
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
+        if out.len() > start_out {
+            out[start_out].first = true
+            out[out.len() - 1u64].last = true
+        }
+    }
+    out
+}
+
+priv fn ordered_points(sel: TextSelection) -> Option<(SelectionPoint, SelectionPoint)> {
+    if !sel.active { return .None }
+    let .Some(a) = sel.anchor else { return .None }
+    let .Some(b) = sel.focus else { return .None }
+    if a.row_id < b.row_id || (a.row_id == b.row_id && a.byte_off <= b.byte_off) {
+        .Some((a, b))
+    } else {
+        .Some((b, a))
+    }
+}
+
+pub fn TextSelection.row_range(sel: TextSelection, row_id: u64, row_len: u64) -> Option<(u64, u64)> {
+    let .Some((start, end)) = ordered_points(sel) else { return .None }
+    if row_id < start.row_id || row_id > end.row_id { return .None }
+    let from = if row_id == start.row_id {
+        if start.byte_off > row_len { row_len } else { start.byte_off }
+    } else { 0u64 }
+    let to = if row_id == end.row_id {
+        if end.byte_off > row_len { row_len } else { end.byte_off }
+    } else { row_len }
+    if from < to { .Some((from, to)) } else { .None }
+}
+
+pub fn TextSelection.copy_text(sel: TextSelection, rows: Vec<RawRow>) -> str {
+    let .Some((start, end)) = ordered_points(sel) else { return "" }
+    let out = std.text.with_capacity(64u64)
+    let first_added = true
+    for row in rows {
+        if row.row_id < start.row_id || row.row_id > end.row_id { continue }
+        let text = row.text
+        let len = text.len()
+        let raw_from = if row.row_id == start.row_id { floor_boundary(text, start.byte_off) } else { 0u64 }
+        let raw_to = if row.row_id == end.row_id { floor_boundary(text, end.byte_off) } else { len }
+        let from = if raw_from > len { len } else { raw_from }
+        let to = if raw_to > len { len } else { raw_to }
+        if from >= to && start.row_id != end.row_id && row.row_id == start.row_id && row.row_id == end.row_id { continue }
+        if from >= to && start.row_id == end.row_id { continue }
+        if !first_added { out.push("\n") }
+        if from < to { out.push(text[from..to].clone()) }
+        first_added = false
+    }
+    out
+}
+
+pub fn osc52_copy_sequence(text: str) -> str {
+    terminal.clip_seq(text)
+}
+
+test "wrap rows splits words and overlong words deterministically" {
+    let rows: Vec<RawRow> = [
+        RawRow { row_id: 1u64, text: "alpha beta gamma delta" },
+        RawRow { row_id: 2u64, text: "abcdefghij" },
+        RawRow { row_id: 3u64, text: "" },
+    ]
+    let out = wrap_rows(rows, 10u64)
+    assert out.len() >= 4u64
+    assert out[0].row_id == 1u64 && out[0].first && out[0].start_byte == 0u64
+    assert out[0].text.len() > 0u64
+    assert out[0].row_id == 1u64
+    let empty_seen = false
+    for row in out {
+        assert row.text.len() <= 10u64
+        if row.row_id == 3u64 && row.text == "" && row.first && row.last { empty_seen = true }
+    }
+    assert empty_seen
+    assert out[out.len() - 1u64].row_id == 3u64
+    assert out[out.len() - 1u64].last
+}
+
+test "wrap rows handles explicit newlines, UTF-8, and width zero" {
+    let rows: Vec<RawRow> = [
+        RawRow { row_id: 1u64, text: "a\nb" },
+        RawRow { row_id: 2u64, text: "ééé" },
+        RawRow { row_id: 3u64, text: "long line" },
+    ]
+    let narrow = wrap_rows(rows.clone(), 2u64)
+    assert narrow.len() >= 4u64
+    let newline_rows = 0u64
+    for row in narrow {
+        if row.row_id == 1u64 { newline_rows += 1u64 }
+        // every segment slice is valid UTF-8 by construction
+        assert row.text.len() <= 8u64
+    }
+    assert newline_rows >= 2u64
+    let zero = wrap_rows(rows, 0u64)
+    assert zero.len() == 3u64
+    assert zero[0].text == "a\nb" && zero[0].first && zero[0].last
+}
+
+test "selection copies single-line and multi-line UTF-8 ranges" {
+    let rows: Vec<RawRow> = [
+        RawRow { row_id: 10u64, text: "hello world" },
+        RawRow { row_id: 11u64, text: "café latency" },
+        RawRow { row_id: 12u64, text: "third" },
+    ]
+    let sel = TextSelection.new()
+    sel.start(SelectionPoint { row_id: 10u64, byte_off: 6u64 })
+    sel.extend(SelectionPoint { row_id: 10u64, byte_off: 11u64 })
+    assert sel.is_active()
+    assert sel.copy_text(rows.clone()) == "world"
+    sel.start(SelectionPoint { row_id: 10u64, byte_off: 3u64 })
+    sel.extend(SelectionPoint { row_id: 12u64, byte_off: 3u64 })
+    assert sel.copy_text(rows.clone()) == "lo world\ncafé latency\nthi"
+    // reverse drag normalizes
+    sel.start(SelectionPoint { row_id: 12u64, byte_off: 3u64 })
+    sel.extend(SelectionPoint { row_id: 10u64, byte_off: 3u64 })
+    assert sel.copy_text(rows) == "lo world\ncafé latency\nthi"
+    sel.clear()
+    assert sel.copy_text([]) == ""
+}
+
+test "selection row_range highlights middle, endpoint, and single rows" {
+    let sel = TextSelection.new()
+    sel.start(SelectionPoint { row_id: 10u64, byte_off: 6u64 })
+    sel.extend(SelectionPoint { row_id: 12u64, byte_off: 2u64 })
+    assert sel.row_range(10u64, 11u64) == .Some((6u64, 11u64))
+    assert sel.row_range(11u64, 12u64) == .Some((0u64, 12u64))
+    assert sel.row_range(12u64, 5u64) == .Some((0u64, 2u64))
+    assert sel.row_range(9u64, 5u64) is .None
+    assert sel.row_range(13u64, 5u64) is .None
+    sel.start(SelectionPoint { row_id: 10u64, byte_off: 3u64 })
+    sel.extend(SelectionPoint { row_id: 10u64, byte_off: 3u64 })
+    assert sel.row_range(10u64, 11u64) is .None
+}
+
+test "byte_offset_at_cell snaps to UTF-8 and clamps at line end" {
+    assert byte_offset_at_cell("abcdef", 0u64) == 0u64
+    assert byte_offset_at_cell("abcdef", 1u64) == 1u64
+    assert byte_offset_at_cell("abcdef", 6u64) == 6u64
+    assert byte_offset_at_cell("abcdef", 99u64) == 6u64
+    let s = "aé中z"
+    let off = byte_offset_at_cell(s, 3u64)
+    assert off <= s.len()
+    assert s[0..off].len() == off
+    assert off > 0u64
+}
+
+test "osc52 copy sequence wraps plain text in OSC 52 with BEL" {
+    let seq = osc52_copy_sequence("hi")
+    assert seq.starts_with("\u{1b}]52;c;")
+    assert seq.ends_with("\u{07}")
+    assert seq.contains("aGk=")
+}
+
+test "paste_collapses mirrors OMP char and line thresholds" {
+    assert !paste_collapses("short paste")
+    // 9 newlines = 10 lines: exactly at the cap, does not collapse.
+    assert !paste_collapses(std.text.repeat("a\n", 9u64))
+    // 10 newlines = 11 lines: over the cap, collapses.
+    assert paste_collapses(std.text.repeat("a\n", 10u64))
+    assert paste_collapses(std.text.repeat("x", 1001u64))
+    assert !paste_collapses(std.text.repeat("x", 1000u64))
+}
+
+test "paste chip token format matches OMP" {
+    assert paste_chip(1u64) == "📄 #1"
+    assert paste_chip(12u64) == "📄 #12"
+}
+
+test "paste_expand_chips restores stored pastes and leaves unknown chips" {
+    let pastes: Vec<str> = ["first paste".clone(), std.text.repeat("line\n", 20u64)]
+    let expanded = paste_expand_chips("before 📄 #1 middle 📄 #2 after", pastes.clone())
+    assert expanded == "before first paste middle ${pastes[1]} after"
+    // Unknown index stays literal; chips without digits stay literal.
+    assert paste_expand_chips("keep 📄 #9 and 📄 # here", pastes.clone()) == "keep 📄 #9 and 📄 # here"
+    // No pastes stored: text passes through untouched.
+    assert paste_expand_chips("plain 📄 #1", []) == "plain 📄 #1"
+    // Round trip: chip inserted by collapse expands back to exact bytes.
+    let big = std.text.repeat("word ", 300u64)
+    assert paste_expand_chips(paste_chip(1u64), [big.clone()]) == big
+}
+
+test "word boundaries skip blanks and respect line edges" {
+    assert line_start_at("foo\nbarbaz", 7u64) == 4u64
+    assert line_start_at("foo\nbarbaz", 2u64) == 0u64
+    assert line_end_at("foo\nbarbaz", 1u64) == 3u64
+    assert line_end_at("foo\nbarbaz", 6u64) == 10u64
+    // Out-of-range carets clamp instead of trapping.
+    assert line_start_at("ab", 99u64) == 0u64
+    assert line_end_at("ab", 99u64) == 2u64
+
+    assert word_start_before("hello world", 11u64) == 6u64
+    assert word_start_before("hello   world", 13u64) == 8u64
+    assert word_start_before("hello", 0u64) == 0u64
+    // At column zero the boundary steps back one byte so the newline dies.
+    assert word_start_before("abc\ndef", 4u64) == 3u64
+    // OMP kills the trailing blank run together with the word before it.
+    assert word_start_before("ab   ", 5u64) == 0u64
+
+    assert word_end_after("hello world", 0u64) == 5u64
+    assert word_end_after("hello  world", 5u64) == 12u64
+    assert word_end_after("hello world", 11u64) == 11u64
+    // End of line content kills just the newline.
+    assert word_end_after("abc\ndef", 3u64) == 4u64
+    assert word_end_after("abc", 3u64) == 3u64
+}
+
+test "word boundaries glue hyphens and keep UTF-8 on character boundaries" {
+    // OMP hyphen rule: a hyphen between word bytes continues the word run.
+    assert word_start_before("a-b", 3u64) == 0u64
+    assert word_start_before("foo bar-baz", 11u64) == 4u64
+    assert word_end_after("foo bar-baz", 4u64) == 11u64
+    // Apostrophe glue keeps contractions together; a following word stops the run.
+    assert word_start_before("don't", 5u64) == 0u64
+    assert word_start_before("don't x", 7u64) == 6u64
+    // Punctuation runs are their own class.
+    assert word_start_before("ab!!", 4u64) == 2u64
+    assert word_end_after("!!ab", 0u64) == 2u64
+    // A double hyphen breaks the glue (the byte past the hyphen is not a word byte).
+    assert word_start_before("a--b", 4u64) == 3u64
+    // UTF-8 letters count as word bytes and never split a character.
+    let s = "x café"
+    assert word_start_before(s, s.len()) == 2u64
+    assert s.is_char_boundary(2u64)
+    assert s[2..s.len()].len() == 5u64
+}
+
+test "kill ring merges consecutive kills and caps at the limit" {
+    let ring = KillRing.new()
+    // First kill at rev 1, caret lands at 4.
+    ring = kill_ring_push(ring, "foo".clone(), true, true, 1u64, 4u64)
+    assert ring.entries.len() == 1u64 && ring.entries[0] == "foo"
+    // Backward kill at the same rev/caret prepends into one entry.
+    assert kill_ring_mergeable(ring, 1u64, 4u64)
+    ring = kill_ring_push(ring, "bar".clone(), true, true, 2u64, 0u64)
+    assert ring.entries.len() == 1u64 && ring.entries[0] == "barfoo"
+    // A different caret starts a fresh entry.
+    assert !kill_ring_mergeable(ring, 2u64, 9u64)
+    ring = kill_ring_push(ring, "baz".clone(), false, false, 3u64, 9u64)
+    assert ring.entries.len() == 2u64 && ring.entries[1] == "baz"
+    // Forward merge appends after the prior entry.
+    ring = kill_ring_push(ring, "qux".clone(), false, true, 4u64, 9u64)
+    assert ring.entries.len() == 2u64 && ring.entries[1] == "bazqux"
+    // Empty kills never enter the ring.
+    ring = kill_ring_push(ring, "".clone(), true, false, 5u64, 9u64)
+    assert ring.entries.len() == 2u64
+
+    let capped = KillRing.new()
+    let i = 0u64
+    while i < KILL_RING_LIMIT + 5u64 {
+        let chunk = "e${i}".clone()
+        capped = kill_ring_push(capped, chunk, false, false, i, i)
+        i += 1u64
+    }
+    assert capped.entries.len() == KILL_RING_LIMIT
+    // Oldest entries dropped, newest kept last.
+    assert capped.entries[0] == "e5"
+    assert capped.entries[KILL_RING_LIMIT - 1u64] == "e${i - 1u64}"
+}
+
+test "kill ring yank re-yanks while active and pops through entries" {
+    let ring = KillRing.new()
+    assert kill_ring_yank(ring, 0u64, 0u64) is .None
+    assert kill_ring_yank_pop(ring, 0u64, 0u64) is .None
+    ring = kill_ring_push(ring, "one".clone(), false, false, 1u64, 3u64)
+    ring = kill_ring_push(ring, "two".clone(), false, false, 2u64, 3u64)
+    // Fresh yank takes the newest entry at the caret.
+    let first = kill_ring_yank(ring, 2u64, 3u64)
+    let .Some((first_index, first_text)) = first else { assert false; return }
+    assert first_index == 1u64 && first_text == "two"
+    ring = kill_ring_record_yank(ring, first_index, 3u64, 6u64, 3u64, 6u64)
+    // Second yank at the same rev/caret re-yanks the same entry in place.
+    let again = kill_ring_yank(ring, 3u64, 6u64)
+    let .Some((again_index, again_text)) = again else { assert false; return }
+    assert again_index == 1u64 && again_text == "two"
+    // Yank-pop cycles to the previous entry while active.
+    let pop = kill_ring_yank_pop(ring, 3u64, 6u64)
+    let .Some((pop_index, pop_text)) = pop else { assert false; return }
+    assert pop_index == 0u64 && pop_text == "one"
+    // Any other edit releases the yank: pop stops, next yank is fresh.
+    ring = kill_ring_note_edit(ring)
+    assert kill_ring_yank_pop(ring, 3u64, 6u64) is .None
+    let fresh = kill_ring_yank(ring, 3u64, 6u64)
+    let .Some((fresh_index, fresh_text)) = fresh else { assert false; return }
+    assert fresh_index == 1u64 && fresh_text == "two"
+    // A caret move also invalidates the active yank.
+    ring = kill_ring_record_yank(ring, 1u64, 0u64, 3u64, 3u64, 3u64)
+    assert !kill_ring_yank_active(ring, 3u64, 9u64)
+}
+
+test "mention token tracks the live @ token and ignores ordinary @ text" {
+    let text = "look at @src/mai and email@host"
+    let tok = mention_token_at(text, 15u64)
+    let .Some(value) = tok else { assert false; return }
+    assert value.start == 8u64 && value.end == 15u64 && value.query == "src/ma"
+    // Caret mid-token extends the query.
+    let mid = mention_token_at(text, 12u64)
+    let .Some(mid_value) = mid else { assert false; return }
+    assert mid_value.query == "src"
+    // A bare @ is a live mention with an empty query (current-directory list).
+    let bare = mention_token_at("@", 1u64)
+    let .Some(bare_value) = bare else { assert false; return }
+    assert bare_value.start == 0u64 && bare_value.query == ""
+    // Words that merely contain @ never match.
+    assert mention_token_at("email@host.com", 14u64) is .None
+    assert mention_token_at("plain text", 5u64) is .None
+    assert mention_token_at("", 0u64) is .None
+    // A token after a delimiter starts fresh; caret at a delimiter is inert.
+    let after = mention_token_at("x @foo bar", 6u64)
+    let .Some(after_value) = after else { assert false; return }
+    assert after_value.start == 2u64 && after_value.query == "foo"
+    assert mention_token_at("x @foo bar", 7u64) is .None
+}
+
+test "mention resolve completes unique, common-prefix, and no-match queries" {
+    let candidates: Vec<str> = ["src/main.blood".clone(), "src/metrics.blood", "docs/readme.md"]
+    let unique = mention_resolve("src/main", candidates.clone())
+    assert unique.matched == 1u64
+    let .Some(completion) = unique.completion else { assert false; return }
+    assert completion == "src/main.blood"
+
+    let shared = mention_resolve("src/", candidates.clone())
+    assert shared.matched == 2u64
+    let .Some(shared_completion) = shared.completion else { assert false; return }
+    assert shared_completion == "src/m"
+
+    // Common prefix equal to the query adds nothing.
+    let stalled = mention_resolve("src/m", ["src/m".clone(), "src/mm".clone()])
+    assert stalled.matched == 2u64 && stalled.completion is .None
+
+    let none = mention_resolve("zzz", candidates)
+    assert none.matched == 0u64 && none.completion is .None
+    assert mention_resolve("x", []).matched == 0u64
+}

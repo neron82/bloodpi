@@ -1,0 +1,432 @@
+namespace bloodpi
+
+// Session directory listing / resume helpers over the package's session
+// journal store (`session_journal.blood` wire + `session_journal_io.blood` IO).
+//
+// A "session file" is a top-level `*.jsonl` journal in the given directory:
+// a leading session-header line followed by entry lines, exactly the shape
+// `write_journal_file_atomic` produces. Listing is metadata-only:
+//
+//   * Each candidate file is stat'ed and only its first
+//     `SESSION_LISTING_HEADER_WINDOW_BYTES` bytes are read, so a huge journal
+//     never loads its historical transcript for a listing.
+//   * The bounded prefix is decoded as UTF-8 (falling back to complete lines
+//     when the window cuts a multi-byte sequence) and parsed with the wire
+//     layer's lenient `journal_parse_lenient`. A file with no valid session
+//     header, an empty file, or an unreadable file is skipped silently.
+//   * `entry_count` counts the entries observed inside the bounded window;
+//     for files larger than the window it is a lower bound, never the full
+//     transcript.
+//   * `display_title` resolves the user-facing session title in one pass
+//     (`conversation_journal_display_title`): the newest well-formed
+//     `session-title` rename entry inside the window, else the header `title`,
+//     else the first non-blank user message (single line, truncated), else the
+//     session id — never a bare placeholder. `title` stays the explicit
+//     metadata slot only (header `title`, never rewritten by renames).
+//
+// Ordering is deterministic: newest `mtime` first (nanoseconds from `stat`),
+// ties broken by ascending path. At most `SESSION_LISTING_MAX_FILES`
+// candidate files are scanned per directory.
+//
+// The resume loader reuses `load_or_new_conversation`, so a resumed session
+// gets the same auto-detected journal/legacy handling and caller-config
+// override rules as a normal `session_path` resume.
+
+/// Maximum number of `*.jsonl` candidate files scanned per listing call.
+pub const SESSION_LISTING_MAX_FILES: u64 = 1024u64
+
+/// Bounded prefix window read from each session file for header metadata.
+pub const SESSION_LISTING_HEADER_WINDOW_BYTES: u64 = 64 * 1024u64
+
+/// One listed session: bounded header metadata plus the file's identity.
+/// `path` is the directory-joined path (absolute when `dir` was absolute);
+/// `relative_path` is the file name within the listed directory.
+@derive(std.Show, std.Eq)
+pub struct SessionListingRow {
+    pub id: str
+    /// Explicit title metadata only: the header `title`. Append-only renames
+    /// (see `rename_session_title`) do not touch it; they ride `session-title`
+    /// entries and surface through `display_title`.
+    pub title: Option<str>
+    /// Resolved user-facing title: newest `session-title` rename entry in the
+    /// bounded window > header `title` > first non-blank user message (single
+    /// line, truncated to `SESSION_TITLE_MAX_BYTES`) > the session id. Never
+    /// empty.
+    pub display_title: str
+    pub timestamp: str
+    pub cwd: str
+    /// Entries observed inside the bounded header window (a lower bound for
+    /// files larger than the window).
+    pub entry_count: u64
+    pub path: str
+    pub relative_path: str
+    pub size_bytes: u64
+    pub modified_ns: i64
+}
+
+/// Collects `*.jsonl` journals directly under `dir` plus one level of
+/// per-session folders (`<dir>/<timestamp>/session.jsonl`), bounded by
+/// `SESSION_LISTING_MAX_FILES`. Unreadable subfolders are skipped; failures
+/// to read `dir` itself propagate.
+priv fn session_listing_scan(mut rows: Vec<SessionListingRow>, mut scanned: u64, dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir.clone())?
+    for entry in entries {
+        if scanned >= SESSION_LISTING_MAX_FILES {
+            break
+        }
+        if entry.kind is std.sys.FileKind.File {
+            if !entry.name.ends_with(".jsonl") {
+                continue
+            }
+            scanned = scanned + 1
+            let full: str = std.path.join(dir.clone(), entry.name.clone())
+            let row: Option<SessionListingRow> = session_listing_row(full, entry.name)
+            let .Some(row) = row else { continue }
+            rows.push(row)
+        } else if entry.kind is std.sys.FileKind.Dir {
+            let sub: str = std.path.join(dir.clone(), entry.name.clone())
+            let children: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(sub.clone())?
+            } catch {
+                std.sys.IoError { .. } => [],
+            }
+            let child_index = 0u64
+            while child_index < children.len() && scanned < SESSION_LISTING_MAX_FILES {
+                let child = children[child_index].clone()
+                child_index = child_index + 1
+                if !(child.kind is std.sys.FileKind.File) || !child.name.ends_with(".jsonl") {
+                    continue
+                }
+                scanned = scanned + 1
+                let full: str = std.path.join(sub.clone(), child.name.clone())
+                let relative = "${entry.name}/${child.name}"
+                let row: Option<SessionListingRow> = session_listing_row(full, relative)
+                let .Some(row) = row else { continue }
+                rows.push(row)
+            }
+        }
+    }
+    scanned
+}
+
+/// Lists session files in `dir`, newest first (mtime desc, path asc). Accepts
+/// both legacy flat `*.jsonl` files and per-session timestamp folders
+/// (`<dir>/<timestamp>/session.jsonl`). Malformed, empty, unreadable, and
+/// non-`*.jsonl` entries are skipped; a missing `dir` propagates honestly.
+pub fn list_sessions(dir: str) -> Vec<SessionListingRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<SessionListingRow> = []
+    let scanned: u64 = 0
+    let scanned_out = session_listing_scan(mut rows, mut scanned, dir)?
+    let _ = scanned_out
+    rows.sort_by(|a: SessionListingRow, b: SessionListingRow| -> Ordering {
+        if a.modified_ns > b.modified_ns {
+            return Ordering.Less
+        }
+        if a.modified_ns < b.modified_ns {
+            return Ordering.Greater
+        }
+        a.path.cmp(b.path)
+    })
+    rows
+}
+
+/// Finds a listed session by its journal header id (newest-first order).
+pub fn find_session_by_id(dir: str, id: str) -> Option<SessionListingRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<SessionListingRow> = list_sessions(dir)?
+    for row in move rows {
+        if row.id == id {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+/// Finds a listed session by path: either the directory-joined `path` or the
+/// bare file name within `dir`.
+pub fn find_session_by_path(dir: str, path: str) -> Option<SessionListingRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows: Vec<SessionListingRow> = list_sessions(dir)?
+    for row in move rows {
+        if row.path == path || row.relative_path == path {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+/// Resumes the session described by `row` through `load_or_new_conversation`:
+/// the stored history is preserved while the caller's system prompt and
+/// turn cap win, exactly as a `session_path` resume behaves.
+pub fn resume_session(row: SessionListingRow, system_prompt: str, max_turns: u64) -> Conversation needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    load_or_new_conversation(row.path, system_prompt, max_turns)?
+}
+
+/// Resumes the newest listed session in `dir`, or `.None` when the directory
+/// holds no listable session files.
+pub fn resume_latest_session(dir: str, system_prompt: str, max_turns: u64) -> Option<Conversation> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let rows: Vec<SessionListingRow> = list_sessions(dir)?
+    for row in move rows {
+        return .Some(resume_session(row, system_prompt, max_turns)?)
+    }
+    .None
+}
+
+/// Builds one listing row for `path` (with `relative` as its listed name),
+/// or `.None` when the file is missing, unreadable, empty, or carries no
+/// valid session header. Only the bounded prefix window is read. Every I/O
+/// failure is absorbed here: a listing never fails on one bad file.
+priv fn session_listing_row(path: str, relative: str) -> Option<SessionListingRow> needs { std.sys.Fs } {
+    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(stat) = stat_opt else { return .None }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got_opt: Option<u64> = try { .Some(std.sys.Fs.read_at(fd, 0u64, SESSION_LISTING_HEADER_WINDOW_BYTES, mut buf)?) } catch { std.sys.IoError { .. } => .None }
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(got) = got_opt else { return .None }
+    if got == 0u64 {
+        return .None
+    }
+    let text_opt: Option<str> = decode_session_prefix(buf.view_of())
+    let .Some(text) = text_opt else { return .None }
+    let parsed: JournalLoadResult = journal_parse_lenient(text)
+    let .Some(header) = parsed.header else { return .None }
+    if header.id.is_empty() {
+        return .None
+    }
+    let entry_count: u64 = parsed.entries.len()
+    let display_title: str = conversation_journal_display_title(header.title, parsed.entries, header.id.clone(), SESSION_TITLE_MAX_BYTES)
+    .Some(SessionListingRow {
+        id: header.id,
+        title: header.title,
+        display_title,
+        timestamp: header.timestamp,
+        cwd: header.cwd,
+        entry_count,
+        path: path.clone(),
+        relative_path: relative.clone(),
+        size_bytes: stat.len,
+        modified_ns: stat.modified.ns,
+    })
+}
+
+/// Decodes the bounded prefix window as UTF-8. When the window cuts a
+/// multi-byte sequence, retries on the complete lines only (cutting at the
+/// last newline); `.None` when even that fails.
+priv fn decode_session_prefix(view: [u8]) -> Option<str> {
+    let direct: Option<str> = try { .Some(std.text.from_utf8_slice(view)?) } catch { std.Malformed { .. } => .None }
+    let .Some(text) = direct else {
+        let n: u64 = view.len()
+        let cut: u64 = n
+        let i: u64 = n
+        while i > 0 {
+            i = i - 1
+            if view[i] == 10u8 {
+                return try { .Some(std.text.from_utf8_slice(view[0..cut])?) } catch { std.Malformed { .. } => .None }
+            }
+        }
+        return .None
+    }
+    .Some(text)
+}
+
+// --- tests ---
+
+priv fn listing_test_session(path: str, session_id: str, title: Option<str>, message_count: u64) -> () needs { std.sys.Fs } fails { JournalWireError, std.json.Bad, std.sys.IoError } {
+    let header = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: session_id.clone(),
+        timestamp: "2026-01-01T00:00:00.000Z",
+        cwd: "/work",
+        title: title.clone(),
+        parent_session: .None,
+        generation: .None,
+    }
+    let entries: Vec<JournalEntry> = []
+    let i: u64 = 0
+    while i < message_count {
+        let message = Message { role: "user", content: "m${i}", tool_calls: [], tool_call_id: .None }
+        entries.push(conversation_journal_message_entry(message, "msg-${i}", .None, "2026-01-01T00:00:00.000Z"))
+        i = i + 1
+    }
+    write_journal_file_atomic(path, header, entries)?
+}
+
+priv fn listing_test_touch(path: str, ns: i64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: ns } })?
+}
+
+test "session listing orders newest first with deterministic path tie-break" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        listing_test_session("/sessions/a.jsonl", "sess-a", .None, 1)?
+        listing_test_session("/sessions/b.jsonl", "sess-b", .None, 1)?
+        listing_test_session("/sessions/c.jsonl", "sess-c", .None, 1)?
+        listing_test_touch("/sessions/a.jsonl", 100)?
+        listing_test_touch("/sessions/b.jsonl", 300)?
+        listing_test_touch("/sessions/c.jsonl", 200)?
+        let rows: Vec<SessionListingRow> = list_sessions("/sessions")?
+        assert rows.len() == 3
+        assert rows[0].relative_path == "b.jsonl"
+        assert rows[1].relative_path == "c.jsonl"
+        assert rows[2].relative_path == "a.jsonl"
+        // Equal mtimes fall back to ascending path.
+        listing_test_touch("/sessions/a.jsonl", 300)?
+        let tied: Vec<SessionListingRow> = list_sessions("/sessions")?
+        assert tied[0].relative_path == "a.jsonl"
+        assert tied[1].relative_path == "b.jsonl"
+    }
+}
+
+test "session listing extracts bounded header metadata" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        listing_test_session("/sessions/s1.jsonl", "sess-42", .Some("My Title"), 2)?
+        listing_test_touch("/sessions/s1.jsonl", 500)?
+        // Non-session files are ignored.
+        std.sys.Fs.write_atomic("/sessions/notes.txt", "hello")?
+        let rows: Vec<SessionListingRow> = list_sessions("/sessions")?
+        assert rows.len() == 1
+        assert rows[0].id == "sess-42"
+        assert rows[0].title is .Some(title) && title == "My Title"
+        assert rows[0].timestamp == "2026-01-01T00:00:00.000Z"
+        assert rows[0].cwd == "/work"
+        assert rows[0].entry_count == 2
+        assert rows[0].path == "/sessions/s1.jsonl"
+        assert rows[0].relative_path == "s1.jsonl"
+        assert rows[0].size_bytes == std.sys.Fs.stat("/sessions/s1.jsonl")?.len
+        assert rows[0].modified_ns == 500
+        // A header without a title lists as none.
+        listing_test_session("/sessions/s2.jsonl", "sess-plain", .None, 0)?
+        let plain = find_session_by_id("/sessions", "sess-plain")?
+        assert plain is .Some(row) && row.title is .None && row.entry_count == 0
+    }
+}
+
+test "session listing skips malformed and empty files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        std.sys.Fs.write_atomic("/sessions/empty.jsonl", "")?
+        std.sys.Fs.write_atomic("/sessions/garbage.jsonl", "this is not json\n")?
+        std.sys.Fs.write_atomic("/sessions/noheader.jsonl", "{\"type\":\"message\",\"id\":\"m0\",\"parentId\":null,\"timestamp\":\"t0\",\"role\":\"user\"}\n")?
+        listing_test_session("/sessions/ok.jsonl", "ok-1", .None, 1)?
+        let rows: Vec<SessionListingRow> = list_sessions("/sessions")?
+        assert rows.len() == 1
+        assert rows[0].id == "ok-1"
+        // A directory named like a session file is not listed.
+        std.sys.Fs.make_dir_all("/sessions/dir.jsonl")?
+        let rows2: Vec<SessionListingRow> = list_sessions("/sessions")?
+        assert rows2.len() == 1
+    }
+}
+
+test "session lookup finds sessions by id and by path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        listing_test_session("/sessions/a.jsonl", "sess-a", .None, 1)?
+        listing_test_session("/sessions/b.jsonl", "sess-b", .None, 1)?
+        let by_id = find_session_by_id("/sessions", "sess-b")?
+        assert by_id is .Some(row) && row.relative_path == "b.jsonl"
+        assert find_session_by_id("/sessions", "missing")? is .None
+        let by_full = find_session_by_path("/sessions", "/sessions/a.jsonl")?
+        assert by_full is .Some(row) && row.id == "sess-a"
+        let by_rel = find_session_by_path("/sessions", "b.jsonl")?
+        assert by_rel is .Some(row) && row.id == "sess-b"
+        assert find_session_by_path("/sessions", "nope.jsonl")? is .None
+    }
+}
+
+test "resume loader selects the newest session and preserves history" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let old = Conversation.new("old system", 3)
+        old.append_user("old hello")
+        save_conversation_journal("/sessions/old.jsonl", old, "old-id", "2026-01-01T00:00:00.000Z", "/work")?
+        let fresh = Conversation.new("fresh system", 5)
+        fresh.append_user("fresh hello")
+        save_conversation_journal("/sessions/new.jsonl", fresh, "new-id", "2026-01-02T00:00:00.000Z", "/work")?
+        listing_test_touch("/sessions/old.jsonl", 100)?
+        listing_test_touch("/sessions/new.jsonl", 200)?
+        let resumed_opt: Option<Conversation> = resume_latest_session("/sessions", "caller system", 7)?
+        let .Some(resumed) = resumed_opt else { assert false; return }
+        assert resumed.system_prompt == "caller system"
+        assert resumed.max_turns == 7
+        assert resumed.messages.len() == 1
+        assert resumed.messages[0].content == "fresh hello"
+        // Row-based resume loads the same history for any listed row.
+        let rows: Vec<SessionListingRow> = list_sessions("/sessions")?
+        let oldest = find_session_by_id("/sessions", "old-id")?
+        let .Some(oldest_row) = oldest else { assert false; return }
+        let resumed_old = resume_session(oldest_row, "caller system", 7)?
+        assert resumed_old.messages.len() == 1
+        assert resumed_old.messages[0].content == "old hello"
+        // An empty directory resumes to none.
+        std.sys.Fs.make_dir_all("/empty")?
+        assert resume_latest_session("/empty", "s", 1)? is .None
+    }
+}
+
+test "session listing discovers timestamped session folders alongside flat journals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/sessions")?
+        let stamp_path = "/home/u/.bloodpi/sessions/2026-12-26T14-38-00Z/session.jsonl"
+        listing_test_session(stamp_path.clone(), "stamp-1", .Some("Timestamped"), 1)?
+        listing_test_session("/home/u/.bloodpi/sessions/legacy.jsonl", "legacy-1", .Some("Legacy"), 1)?
+        let rows: Vec<SessionListingRow> = list_sessions("/home/u/.bloodpi/sessions")?
+        assert rows.len() == 2
+        let stamped = find_session_by_id("/home/u/.bloodpi/sessions", "stamp-1")?
+        assert stamped is .Some(row) && row.path == stamp_path && row.relative_path == "2026-12-26T14-38-00Z/session.jsonl"
+        let legacy = find_session_by_id("/home/u/.bloodpi/sessions", "legacy-1")?
+        assert legacy is .Some(row) && row.relative_path == "legacy.jsonl"
+    }
+}
+
+test "session listing resolves display titles from metadata or the first user message" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        // An explicit header title wins.
+        listing_test_session("/sessions/titled.jsonl", "t-1", .Some("Trip Home"), 1)?
+        // No title: derived from the first non-blank user message in the window.
+        let derived_header = JournalSessionHeader {
+            r#type: "session",
+            version: .Some(JOURNAL_CURRENT_VERSION),
+            id: "d-1",
+            timestamp: "2026-01-01T00:00:00.000Z",
+            cwd: "/work",
+            title: .None,
+            parent_session: .None,
+            generation: .None,
+        }
+        let derived_entries: Vec<JournalEntry> = [
+            conversation_journal_message_entry(Message { role: "assistant", content: "ignored", tool_calls: [], tool_call_id: .None }, "msg-0", .None, "2026-01-01T00:00:00.000Z"),
+            conversation_journal_message_entry(Message { role: "user", content: "help me refactor the parser", tool_calls: [], tool_call_id: .None }, "msg-1", .Some("msg-0"), "2026-01-01T00:00:00.000Z"),
+        ]
+        write_journal_file_atomic("/sessions/derived.jsonl", derived_header, derived_entries)?
+        // A rename entry inside the window overrides the header title slot.
+        let renamed_header = JournalSessionHeader {
+            r#type: "session",
+            version: .Some(JOURNAL_CURRENT_VERSION),
+            id: "r-1",
+            timestamp: "2026-01-01T00:00:00.000Z",
+            cwd: "/work",
+            title: .None,
+            parent_session: .None,
+            generation: .None,
+        }
+        let renamed_entries: Vec<JournalEntry> = [
+            conversation_journal_message_entry(Message { role: "user", content: "original ask", tool_calls: [], tool_call_id: .None }, "msg-0", .None, "2026-01-01T00:00:00.000Z"),
+            conversation_journal_title_entry("session-title", .Some("msg-0"), "2026-01-01T00:00:00.000Z", "Better Title"),
+        ]
+        write_journal_file_atomic("/sessions/renamed.jsonl", renamed_header, renamed_entries)?
+        // Nothing explicit and nothing to derive: the session id is the title.
+        listing_test_session("/sessions/empty.jsonl", "e-1", .None, 0)?
+        let titled = find_session_by_path("/sessions", "titled.jsonl")?
+        assert titled is .Some(row) && row.display_title == "Trip Home" && row.title is .Some(t) && t == "Trip Home"
+        let derived = find_session_by_path("/sessions", "derived.jsonl")?
+        assert derived is .Some(row) && row.display_title == "help me refactor the parser" && row.title is .None
+        let renamed = find_session_by_path("/sessions", "renamed.jsonl")?
+        assert renamed is .Some(row) && row.display_title == "Better Title" && row.title is .None
+        let empty = find_session_by_path("/sessions", "empty.jsonl")?
+        assert empty is .Some(row) && row.display_title == "e-1"
+    }
+}

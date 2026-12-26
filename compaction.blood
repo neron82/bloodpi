@@ -1,0 +1,853 @@
+namespace bloodpi
+
+// Compaction boundary wire/model layer ported from:
+// - oh-my-pi/packages/agent/src/compaction/entries.ts (CompactionEntry core shape)
+// - oh-my-pi/packages/coding-agent/src/session/session-entries.ts
+//   (tokensAfter/method/idle additions)
+// - oh-my-pi/packages/coding-agent/src/session/compaction/types.ts
+//   (CompactionMethod union)
+// - oh-my-pi/packages/coding-agent/src/session/session-context.ts
+//   (getLatestCompactionEntry, getReadableCompactionEntry, retainedStart)
+// - oh-my-pi/packages/agent/src/compaction/compaction.ts
+//   (canReplayRemoteCompaction)
+// - oh-my-pi/packages/agent/src/compaction/compaction-v2-streaming.ts
+//   (getCompactionV2PreserveData, isOpenAiRemoteCompactionApi)
+// - oh-my-pi/packages/agent/src/compaction/openai.ts
+//   (getPreservedOpenAiRemoteCompactionData, V1 preserve shape)
+// - oh-my-pi/packages/coding-agent/src/session/session-migrations.ts
+//   (firstKeptEntryIndex -> firstKeptEntryId load-time migration)
+//
+// Pure layer: no filesystem, no scheduling, no LLM summarization. The caller
+// owns reading journal lines and parsing them into `std.json.Value` records
+// (see session_journal.blood for the line-level layer); this module owns the
+// typed compaction shape, boundary selection, and retained-range computation.
+// Bounded: single-pass scans only, no recursion beyond fixed field nesting.
+//
+// Wire shape (one JSON object, camel-case keys):
+// `{"type":"compaction","id":...,"parentId":...,"timestamp":...,"summary":...,
+// "shortSummary":...,"firstKeptEntryId":...,"firstKeptEntryIndex":...,
+// "tokensBefore":...,"tokensAfter":...,"method":...,"providerReplayThroughEntryId":...,
+// "fromExtension":...,"warning":...,"details":...,"preserveData":...,"idle":...}`
+// - `type` is always `"compaction"`; `id`, `timestamp`, `summary`,
+//   `firstKeptEntryId`, and `tokensBefore` are required.
+// - `parentId` is `null` for root entries; a missing `parentId` key also
+//   decodes to `.None` (leniency the reference's typed shape does not have,
+//   matching session_journal's envelope rules).
+// - `firstKeptEntryIndex` is the v1 legacy marker; the reference migrates it
+//   to `firstKeptEntryId` at load time and deletes it. This layer tolerates it
+//   on read and carries it, but retention keys off `firstKeptEntryId` only.
+// - `method` is the closed `CompactionMethod` union; an unknown method string
+//   rejects the record.
+// - `details`, `preserveData`, and `idle` ride as opaque `std.json.Value`.
+//
+// Parse strictness (mirrors session_journal's envelope rules):
+// - A record that is not a JSON object, whose `type` is not `"compaction"`, or
+//   which is missing an ill-typed required field rejects (`.None`).
+// - Optional scalar fields: missing or `null` decode as absent; an occurrence
+//   with the wrong kind rejects the record.
+// - Numeric fields must be non-negative integer JSON numbers; fractional or
+//   exponent forms and out-of-range values reject.
+// - Unknown keys are dropped: this is a typed shape, not the opaque payload
+//   envelope session_journal keeps.
+//
+// Selection mirrors `getReadableCompactionEntry`: scan newest-first, skip
+// non-compaction records, return the first record that decodes and whose
+// preserve payload the reader can replay. Malformed compaction records are
+// skipped (the reference trusts its TypeScript types; this layer cannot hand
+// back a boundary it cannot decode).
+//
+// Omitted from the reference (out of scope for a pure wire/model layer):
+// - Scheduling, LLM summarization, and file IO.
+// - Model replay gating is reduced to `CompactionReader { provider, api }`;
+//   the `remoteCompaction.api` override resolution (`compactionV2Api`) is the
+//   caller's job.
+// - `replacementHistory`, `usedTokens`, and `compactionItem` contents are not
+//   modeled; only the shape checks that gate replay are ported.
+// - The `replaced` (remote replacement) and anthropic empty-`firstKeptEntryId`
+//   snapshot branches of `retainedStart` are omitted; they need context-building
+//   payload extraction. `providerReplayThroughEntryId` is carried but unused in
+//   retention.
+// - `idle` stays opaque (display-only metadata).
+
+/// The reference `CompactionMethod` union
+/// (`packages/coding-agent/src/session/compaction/types.ts`). Camel-case
+/// renaming of the single-word variants reproduces the wire names exactly.
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum CompactionMethod {
+    Remote,
+    Snapcompact,
+    Handoff,
+    Soft,
+    Spotlight,
+    Shake,
+    Smolscan,
+}
+
+/// One compaction record, decoded from a journal line. Mirrors the reference
+/// `CompactionEntry` (core + coding-agent additions). `parent_id` is the
+/// required-nullable envelope link (encoded as `null` for roots); all other
+/// optionals are omitted from the wire when absent.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct CompactionEntry {
+    pub r#type: str = "compaction"
+    pub id: str
+    pub parent_id: Option<str>
+    pub timestamp: str
+    pub summary: str
+    @std.Json(omit_empty: true) pub short_summary: Option<str> = .None
+    pub first_kept_entry_id: str
+    // v1 legacy marker; the reference migrates it to first_kept_entry_id.
+    @std.Json(omit_empty: true) pub first_kept_entry_index: Option<u64> = .None
+    pub tokens_before: u64
+    @std.Json(omit_empty: true) pub tokens_after: Option<u64> = .None
+    @std.Json(omit_empty: true) pub method: Option<CompactionMethod> = .None
+    @std.Json(omit_empty: true) pub provider_replay_through_entry_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub from_extension: Option<bool> = .None
+    @std.Json(omit_empty: true) pub warning: Option<str> = .None
+    @std.Json(omit_empty: true) pub details: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub preserve_data: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub idle: Option<std.json.Value> = .None
+}
+
+/// The two model facts `canReplayRemoteCompaction` consults: the provider id
+/// and the api id. Everything else about the model is irrelevant to boundary
+/// selection. The caller resolves the effective api (the reference prefers the
+/// `remoteCompaction.api` override over `model.api`).
+@derive(std.Eq, std.Show)
+pub struct CompactionReader {
+    pub provider: str
+    pub api: str
+}
+
+/// What a compaction entry's `preserveData` says about replay, ported from
+/// `getCompactionV2PreserveData(...) ?? getPreservedOpenAiRemoteCompactionData(...)`:
+/// - `.Local`: no provider-bound remote payload; the summary is readable by any
+///   reader (`!remote` in the reference).
+/// - `.Bound { provider }`: the payload is bound to this provider id; only a
+///   reader with the same provider and a Responses-family api can replay it.
+///   An empty provider string (v1 shape) is kept as-is: the reference compares
+///   it against the model provider, which never matches.
+/// - `.Unbound`: a v1 payload with a valid `compactionItem` but no string
+///   provider; the reference compares `undefined` against the model provider,
+///   which never matches, so no reader can replay it.
+@derive(std.Eq, std.Show)
+pub enum CompactionRemoteBinding {
+    Local,
+    Bound { provider: str },
+    Unbound,
+}
+
+/// The newest readable compaction in a record sequence: the record's position
+/// plus its decoded entry.
+@derive(std.Eq, std.Show)
+pub struct CompactionBoundary {
+    pub index: u64
+    pub entry: CompactionEntry
+}
+
+/// The retained window around a boundary, mirroring the reference's
+/// `firstKeptIdx`/`retainedStart` computation (simple branch only): the first
+/// record before the boundary whose `id` equals `firstKeptEntryId` starts the
+/// window; without a match the window collapses to empty at the boundary.
+/// `retained_end` is the boundary index, exclusive.
+@derive(Copy, std.Eq, std.Show)
+pub struct CompactionRetention {
+    pub boundary_index: u64
+    pub first_kept_index: Option<u64>
+    pub retained_start: u64
+    pub retained_end: u64
+}
+
+priv fn compaction_value_as_str(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn compaction_value_as_bool(value: std.json.Value) -> Option<bool> {
+    match value {
+        .Bool { value: flag } => .Some(flag),
+        _ => .None,
+    }
+}
+
+/// Numeric fields are u64 integers: fractional, exponent, negative, or
+/// out-of-range JSON numbers yield `.None` (callers treat that as an ill-typed
+/// field, mirroring the reference's integral token counts).
+priv fn compaction_value_as_u64(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number { value: number } => {
+            let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            parsed
+        }
+        _ => .None,
+    }
+}
+
+priv fn compaction_value_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+priv fn compaction_value_str(field: Option<std.json.Value>) -> Option<str> {
+    match field {
+        .Some(value) => compaction_value_as_str(value),
+        .None => .None,
+    }
+}
+
+priv fn compaction_record_str_field(record: std.json.Value, key: str) -> Option<str> {
+    compaction_value_str(compaction_value_field(record, key))
+}
+
+/// Decodes one parsed record into a `CompactionEntry`, or `.None` when the
+/// record is not a compaction object or any field is missing or ill-typed
+/// (rules in the module header). Duplicate keys resolve last-wins for required
+/// fields; any wrong-kind occurrence of an optional field rejects.
+pub fn compaction_entry_from_record(record: std.json.Value) -> Option<CompactionEntry> {
+    match record {
+        .Object { keys, values } => {
+            let r#type: Option<str> = .None
+            let id: Option<str> = .None
+            let parent_id: Option<str> = .None
+            let timestamp: Option<str> = .None
+            let summary: Option<str> = .None
+            let short_summary: Option<str> = .None
+            let first_kept_entry_id: Option<str> = .None
+            let first_kept_entry_index: Option<u64> = .None
+            let tokens_before: Option<u64> = .None
+            let tokens_after: Option<u64> = .None
+            let method: Option<CompactionMethod> = .None
+            let provider_replay_through_entry_id: Option<str> = .None
+            let from_extension: Option<bool> = .None
+            let warning: Option<str> = .None
+            let details: Option<std.json.Value> = .None
+            let preserve_data: Option<std.json.Value> = .None
+            let idle: Option<std.json.Value> = .None
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                let value: std.json.Value = values.get(i)
+                if key == "type" {
+                    r#type = compaction_value_as_str(value)
+                } else if key == "id" {
+                    id = compaction_value_as_str(value)
+                } else if key == "parentId" {
+                    if value.is_null() {
+                        parent_id = .None
+                    } else {
+                        parent_id = compaction_value_as_str(value)
+                        if parent_id is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "timestamp" {
+                    timestamp = compaction_value_as_str(value)
+                } else if key == "summary" {
+                    summary = compaction_value_as_str(value)
+                } else if key == "shortSummary" {
+                    if value.is_null() {
+                        short_summary = .None
+                    } else {
+                        short_summary = compaction_value_as_str(value)
+                        if short_summary is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "firstKeptEntryId" {
+                    first_kept_entry_id = compaction_value_as_str(value)
+                } else if key == "firstKeptEntryIndex" {
+                    if value.is_null() {
+                        first_kept_entry_index = .None
+                    } else {
+                        first_kept_entry_index = compaction_value_as_u64(value)
+                        if first_kept_entry_index is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "tokensBefore" {
+                    tokens_before = compaction_value_as_u64(value)
+                } else if key == "tokensAfter" {
+                    if value.is_null() {
+                        tokens_after = .None
+                    } else {
+                        tokens_after = compaction_value_as_u64(value)
+                        if tokens_after is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "method" {
+                    if value.is_null() {
+                        method = .None
+                    } else {
+                        let .Some(wire_name) = compaction_value_as_str(value) else {
+                            return .None
+                        }
+                        let .Some(parsed_method) = compaction_method_from_wire(wire_name) else {
+                            return .None
+                        }
+                        method = .Some(parsed_method)
+                    }
+                } else if key == "providerReplayThroughEntryId" {
+                    if value.is_null() {
+                        provider_replay_through_entry_id = .None
+                    } else {
+                        provider_replay_through_entry_id = compaction_value_as_str(value)
+                        if provider_replay_through_entry_id is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "fromExtension" {
+                    if value.is_null() {
+                        from_extension = .None
+                    } else {
+                        from_extension = compaction_value_as_bool(value)
+                        if from_extension is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "warning" {
+                    if value.is_null() {
+                        warning = .None
+                    } else {
+                        warning = compaction_value_as_str(value)
+                        if warning is .None {
+                            return .None
+                        }
+                    }
+                } else if key == "details" {
+                    if value.is_null() {
+                        details = .None
+                    } else {
+                        details = .Some(value.clone())
+                    }
+                } else if key == "preserveData" {
+                    if value.is_null() {
+                        preserve_data = .None
+                    } else {
+                        preserve_data = .Some(value.clone())
+                    }
+                } else if key == "idle" {
+                    if value.is_null() {
+                        idle = .None
+                    } else {
+                        idle = .Some(value.clone())
+                    }
+                }
+                i = i + 1
+            }
+            let .Some(type_value) = r#type else { return .None }
+            if type_value != "compaction" {
+                return .None
+            }
+            let .Some(id_value) = id else { return .None }
+            let .Some(timestamp_value) = timestamp else { return .None }
+            let .Some(summary_value) = summary else { return .None }
+            let .Some(first_kept_value) = first_kept_entry_id else { return .None }
+            let .Some(tokens_before_value) = tokens_before else { return .None }
+            .Some(CompactionEntry {
+                r#type: type_value,
+                id: id_value,
+                parent_id: parent_id,
+                timestamp: timestamp_value,
+                summary: summary_value,
+                short_summary: short_summary,
+                first_kept_entry_id: first_kept_value,
+                first_kept_entry_index: first_kept_entry_index,
+                tokens_before: tokens_before_value,
+                tokens_after: tokens_after,
+                method: method,
+                provider_replay_through_entry_id: provider_replay_through_entry_id,
+                from_extension: from_extension,
+                warning: warning,
+                details: details,
+                preserve_data: preserve_data,
+                idle: idle,
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn compaction_method_from_wire(wire_name: str) -> Option<CompactionMethod> {
+    if wire_name == "remote" {
+        return .Some(CompactionMethod.Remote)
+    }
+    if wire_name == "snapcompact" {
+        return .Some(CompactionMethod.Snapcompact)
+    }
+    if wire_name == "handoff" {
+        return .Some(CompactionMethod.Handoff)
+    }
+    if wire_name == "soft" {
+        return .Some(CompactionMethod.Soft)
+    }
+    if wire_name == "spotlight" {
+        return .Some(CompactionMethod.Spotlight)
+    }
+    if wire_name == "shake" {
+        return .Some(CompactionMethod.Shake)
+    }
+    if wire_name == "smolscan" {
+        return .Some(CompactionMethod.Smolscan)
+    }
+    .None
+}
+
+/// The reference `isOpenAiRemoteCompactionApi`: the APIs that speak the OpenAI
+/// Responses compaction protocol.
+pub fn compaction_is_openai_responses_api(api: str) -> bool {
+    api == "openai-responses" || api == "azure-openai-responses" || api == "openai-codex-responses"
+}
+
+priv fn compaction_field_is_list(field: Option<std.json.Value>) -> bool {
+    match field {
+        .Some(.List { .. }) => true,
+        _ => false,
+    }
+}
+
+/// The v1 preserve shape's `compactionItem` gate: `{"type":"compaction"}` with
+/// a string `encrypted_content`, or `{"type":"compaction_summary"}`.
+priv fn compaction_v1_item_valid(item: std.json.Value) -> bool {
+    let type_field = compaction_value_field(item, "type")
+    let .Some(item_type) = compaction_value_str(type_field) else {
+        return false
+    }
+    if item_type == "compaction_summary" {
+        return true
+    }
+    if item_type != "compaction" {
+        return false
+    }
+    match compaction_value_field(item, "encrypted_content") {
+        .Some(.Str { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Extracts the provider binding from a `preserveData` payload, ported from
+/// `getCompactionV2PreserveData(...) ?? getPreservedOpenAiRemoteCompactionData(...)`.
+/// Both shapes live under the `openaiRemoteCompaction` key and require an array
+/// `replacementHistory`; the v2 shape needs a non-empty string `provider`, the
+/// v1 shape needs a valid `compactionItem` (provider optional).
+pub fn compaction_remote_binding(preserve_data: Option<std.json.Value>) -> CompactionRemoteBinding {
+    let .Some(candidate) = compaction_preserve_candidate(preserve_data) else {
+        return .Local
+    }
+    match candidate {
+        .Object { .. } => compaction_binding_from_candidate(candidate),
+        _ => .Local,
+    }
+}
+
+priv fn compaction_preserve_candidate(preserve_data: Option<std.json.Value>) -> Option<std.json.Value> {
+    match preserve_data {
+        .None => .None,
+        .Some(data) => compaction_value_field(data, "openaiRemoteCompaction"),
+    }
+}
+
+priv fn compaction_binding_from_candidate(candidate: std.json.Value) -> CompactionRemoteBinding {
+    // Both preserve shapes require an array `replacementHistory`.
+    let history = compaction_value_field(candidate, "replacementHistory")
+    if compaction_field_is_list(history) == false {
+        return .Local
+    }
+    let provider: Option<str> = compaction_value_str(compaction_value_field(candidate, "provider"))
+    // v2 shape: a non-empty string provider binds the payload.
+    if provider is .Some(text) {
+        if !text.is_empty() {
+            return .Bound { provider: text.clone() }
+        }
+    }
+    // v1 shape: a valid `compactionItem` binds the payload; without a string
+    // provider the binding is unbound and no reader matches.
+    let item = compaction_value_field(candidate, "compactionItem")
+    match item {
+        .Some(found_item) => {
+            if compaction_v1_item_valid(found_item) == false {
+                return .Local
+            }
+            match provider {
+                .Some(text) => .Bound { provider: text.clone() },
+                .None => .Unbound,
+            }
+        },
+        .None => .Local,
+    }
+}
+
+/// Whether `reader` can replay a boundary whose preserve payload binds as
+/// `binding`, ported from `canReplayRemoteCompaction`: a local summary has no
+/// provider restriction; a bound payload needs the matching provider and a
+/// Responses-family api; an unbound payload matches nobody.
+pub fn compaction_binding_readable_by(binding: CompactionRemoteBinding, reader: CompactionReader) -> bool {
+    match binding {
+        .Local => true,
+        .Bound { provider: bound } => bound == reader.provider && compaction_is_openai_responses_api(reader.api),
+        .Unbound => false,
+    }
+}
+
+/// The newest readable compaction boundary, ported from
+/// `getReadableCompactionEntry`: scan newest-first, skip records that are not
+/// compaction entries or fail to decode, and stop at the first entry the
+/// reader can replay. `reader` as `.None` mirrors the reference's model-less
+/// path: the newest valid compaction is the boundary. Malformed compaction
+/// records are skipped rather than returned (the reference trusts its typed
+/// shape; this layer cannot hand back a boundary it cannot decode).
+pub fn compaction_readable_boundary(records: Vec<std.json.Value>, reader: Option<CompactionReader>) -> Option<CompactionBoundary> {
+    let count: u64 = records.len()
+    let i: u64 = count
+    while i > 0 {
+        i = i - 1
+        let record: std.json.Value = records[i].clone()
+        let .Some(entry) = compaction_entry_from_record(record) else {
+            continue
+        }
+        let readable: bool = match reader {
+            .None => true,
+            .Some(model_reader) => compaction_binding_readable_by(compaction_remote_binding(entry.preserve_data), model_reader),
+        }
+        if readable {
+            return .Some(CompactionBoundary { index: i, entry: entry })
+        }
+    }
+    .None
+}
+
+/// The retained window for a boundary found in the same record sequence: the
+/// first record before the boundary whose `id` equals `firstKeptEntryId` (the
+/// reference's `firstKeptIdx`), or the boundary index itself when there is no
+/// match (the reference's simple `retainedStart` branch). `retained_end` is the
+/// boundary index, exclusive. The remote-replacement and anthropic snapshot
+/// branches of `retainedStart` are omitted (module header).
+pub fn compaction_retained_range(records: Vec<std.json.Value>, boundary: CompactionBoundary) -> CompactionRetention {
+    let boundary_index: u64 = boundary.index
+    let limit: u64 = std.num.min<u64>(boundary_index, records.len())
+    let first_kept: Option<u64> = .None
+    let i: u64 = 0
+    while i < limit {
+        let record_id = compaction_record_str_field(records[i].clone(), "id")
+        if record_id is .Some(found) {
+            if found == boundary.entry.first_kept_entry_id {
+                first_kept = .Some(i)
+                break
+            }
+        }
+        i = i + 1
+    }
+    let retained_start: u64 = match first_kept {
+        .Some(index) => index,
+        .None => boundary_index,
+    }
+    CompactionRetention {
+        boundary_index: boundary_index,
+        first_kept_index: first_kept,
+        retained_start: retained_start,
+        retained_end: boundary_index,
+    }
+}
+
+/// Test-only record builder: a parsed `std.json.Value` from JSON text.
+priv fn compaction_test_record(json: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode<std.json.Value>(json)?
+}
+
+/// Test-only entry builder: a minimal valid compaction entry with the given id
+/// and first-kept id.
+priv fn compaction_test_entry(move id: str, move first_kept: str) -> CompactionEntry {
+    CompactionEntry {
+        r#type: "compaction",
+        id: id,
+        parent_id: .None,
+        timestamp: "t",
+        summary: "sum",
+        short_summary: .None,
+        first_kept_entry_id: first_kept,
+        first_kept_entry_index: .None,
+        tokens_before: 10,
+        tokens_after: .None,
+        method: .None,
+        provider_replay_through_entry_id: .None,
+        from_extension: .None,
+        warning: .None,
+        details: .None,
+        preserve_data: .None,
+        idle: .None,
+    }
+}
+
+test "compaction entry encodes camel-case fields and omits absent optionals" {
+    let minimal = compaction_test_entry("c1", "e0")
+    let encoded = std.json.encode(minimal)
+    assert encoded.contains(r#""type":"compaction""#)
+    assert encoded.contains(r#""id":"c1""#)
+    // Required-nullable envelope link encodes as null for roots.
+    assert encoded.contains(r#""parentId":null"#)
+    assert encoded.contains(r#""timestamp":"t""#)
+    assert encoded.contains(r#""summary":"sum""#)
+    assert encoded.contains(r#""firstKeptEntryId":"e0""#)
+    assert encoded.contains(r#""tokensBefore":10"#)
+    assert encoded.contains("shortSummary") == false
+    assert encoded.contains("firstKeptEntryIndex") == false
+    assert encoded.contains("tokensAfter") == false
+    assert encoded.contains("method") == false
+    assert encoded.contains("providerReplayThroughEntryId") == false
+    assert encoded.contains("fromExtension") == false
+    assert encoded.contains("warning") == false
+    assert encoded.contains("details") == false
+    assert encoded.contains("preserveData") == false
+    assert encoded.contains("idle") == false
+}
+
+test "compaction entry round-trips through encode and record parse" {
+    let entry = CompactionEntry {
+        r#type: "compaction",
+        id: "c1",
+        parent_id: .Some("p0"),
+        timestamp: "2026-12-25T00:00:00.000Z",
+        summary: "sum",
+        short_summary: .Some("short"),
+        first_kept_entry_id: "e0",
+        first_kept_entry_index: .Some(3),
+        tokens_before: 100,
+        tokens_after: .Some(80),
+        method: .Some(CompactionMethod.Handoff),
+        provider_replay_through_entry_id: .Some("e0"),
+        from_extension: .Some(true),
+        warning: .Some("warn"),
+        details: .Some(std.json.decode<std.json.Value>(r#"{"note":"x"}"#)?),
+        preserve_data: .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"provider":"openai","replacementHistory":[]}}"#)?),
+        idle: .Some(std.json.decode<std.json.Value>(r#"{"cause":"idle"}"#)?),
+    }
+    let encoded = std.json.encode(entry)
+    assert encoded.contains(r#""parentId":"p0""#)
+    assert encoded.contains(r#""shortSummary":"short""#)
+    assert encoded.contains(r#""firstKeptEntryIndex":3"#)
+    assert encoded.contains(r#""tokensAfter":80"#)
+    assert encoded.contains(r#""method":"handoff""#)
+    assert encoded.contains(r#""providerReplayThroughEntryId":"e0""#)
+    assert encoded.contains(r#""fromExtension":true"#)
+    assert encoded.contains(r#""warning":"warn""#)
+    assert encoded.contains(r#""details":{"note":"x"}"#)
+    assert encoded.contains(r#""preserveData":{"openaiRemoteCompaction":{"provider":"openai","replacementHistory":[]}}"#)
+    assert encoded.contains(r#""idle":{"cause":"idle"}"#)
+    let record: std.json.Value = std.json.decode<std.json.Value>(encoded)?
+    let parsed = compaction_entry_from_record(record)
+    assert parsed is .Some(decoded) && decoded == entry
+}
+
+test "compaction method wire names match the reference union" {
+    assert std.json.encode(CompactionMethod.Remote) == r#""remote""#
+    assert std.json.encode(CompactionMethod.Snapcompact) == r#""snapcompact""#
+    assert std.json.encode(CompactionMethod.Handoff) == r#""handoff""#
+    assert std.json.encode(CompactionMethod.Soft) == r#""soft""#
+    assert std.json.encode(CompactionMethod.Spotlight) == r#""spotlight""#
+    assert std.json.encode(CompactionMethod.Shake) == r#""shake""#
+    assert std.json.encode(CompactionMethod.Smolscan) == r#""smolscan""#
+    let decoded: CompactionMethod = std.json.decode(r#""handoff""#)?
+    assert decoded == CompactionMethod.Handoff
+    let unknown: Option<CompactionMethod> = try { .Some(std.json.decode<CompactionMethod>(r#""bogus""#)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    assert unknown is .None
+}
+
+test "compaction record parse accepts the reference shape" {
+    let record = compaction_test_record(r#"{"type":"compaction","id":"c1","parentId":null,"timestamp":"t","summary":"sum","firstKeptEntryId":"e0","tokensBefore":175004}"#)?
+    let parsed = compaction_entry_from_record(record)
+    assert parsed is .Some(entry) && entry.r#type == "compaction" && entry.id == "c1" && entry.parent_id is .None && entry.timestamp == "t" && entry.summary == "sum" && entry.first_kept_entry_id == "e0" && entry.tokens_before == 175004 && entry.method is .None
+    // The v1 legacy index marker is tolerated alongside the current shape.
+    let legacy = compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"sum","firstKeptEntryId":"e0","firstKeptEntryIndex":293,"tokensBefore":175004}"#)?
+    assert compaction_entry_from_record(legacy) is .Some(legacy_entry) && legacy_entry.first_kept_entry_index == .Some(293)
+    // Null optionals decode as absent.
+    let nulls = compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"sum","firstKeptEntryId":"e0","tokensBefore":1,"shortSummary":null,"tokensAfter":null,"warning":null,"details":null,"preserveData":null,"idle":null}"#)?
+    assert compaction_entry_from_record(nulls) is .Some(null_optional) && null_optional.short_summary is .None && null_optional.tokens_after is .None && null_optional.warning is .None && null_optional.details is .None && null_optional.preserve_data is .None && null_optional.idle is .None
+    // Opaque payloads ride untouched, any JSON kind.
+    let opaque = compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"sum","firstKeptEntryId":"e0","tokensBefore":1,"details":{"a":[1,2]},"preserveData":"bound","idle":42}"#)?
+    assert compaction_entry_from_record(opaque) is .Some(opaque_entry) && opaque_entry.details is .Some(details) && std.json.Value.encode(details) == r#"{"a":[1,2]}"# && opaque_entry.preserve_data is .Some(preserve) && std.json.Value.encode(preserve) == r#""bound""# && opaque_entry.idle is .Some(idle_value) && std.json.Value.encode(idle_value) == "42"
+}
+
+test "compaction record parse rejects malformed records" {
+    // Not an object.
+    assert compaction_entry_from_record(std.json.decode<std.json.Value>(r#""text""#)?) is .None
+    // Wrong entry type.
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"message","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1}"#)?) is .None
+    // Missing required fields.
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","firstKeptEntryId":"e0","tokensBefore":1}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","tokensBefore":1}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","summary":"s","firstKeptEntryId":"e0","tokensBefore":1}"#)?) is .None
+    // Ill-typed required fields.
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":"175004"}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":12.5}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":42,"timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1}"#)?) is .None
+    // Ill-typed optional fields reject the record.
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"parentId":42}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"shortSummary":42}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"firstKeptEntryIndex":"x"}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"tokensAfter":"80"}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"method":42}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"method":"bogus"}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"fromExtension":"yes"}"#)?) is .None
+    assert compaction_entry_from_record(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1,"warning":42}"#)?) is .None
+    // A later valid occurrence of a required field still wins (last-wins).
+    let duplicated = compaction_test_record(r#"{"type":"compaction","id":42,"id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1}"#)?
+    assert compaction_entry_from_record(duplicated) is .Some(dup_entry) && dup_entry.id == "c1"
+}
+
+test "compaction selection finds the newest valid boundary" {
+    let records: Vec<std.json.Value> = []
+    records.push(compaction_test_record(r#"{"type":"message","id":"m1"}"#)?)
+    records.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"old","firstKeptEntryId":"m1","tokensBefore":10}"#)?)
+    records.push(compaction_test_record(r#"{"type":"message","id":"m2"}"#)?)
+    records.push(compaction_test_record(r#"{"type":"compaction","id":"c2","timestamp":"t","summary":"new","firstKeptEntryId":"m2","tokensBefore":20}"#)?)
+    assert compaction_readable_boundary(records, .None) is .Some(boundary) && boundary.index == 3 && boundary.entry.id == "c2"
+    // No compaction at all.
+    let plain: Vec<std.json.Value> = []
+    plain.push(compaction_test_record(r#"{"type":"message","id":"m1"}"#)?)
+    assert compaction_readable_boundary(plain, .None) is .None
+    // Empty sequence.
+    let empty: Vec<std.json.Value> = []
+    assert compaction_readable_boundary(empty, .None) is .None
+    // A malformed newest compaction is skipped in favor of the older valid one.
+    let mixed: Vec<std.json.Value> = []
+    mixed.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"old","firstKeptEntryId":"m1","tokensBefore":10}"#)?)
+    mixed.push(compaction_test_record(r#"{"type":"compaction","id":"c2","timestamp":"t","summary":42,"firstKeptEntryId":"m2","tokensBefore":20}"#)?)
+    assert compaction_readable_boundary(mixed, .None) is .Some(fallback) && fallback.index == 0 && fallback.entry.id == "c1"
+}
+
+test "compaction selection applies the reader provider gate" {
+    let records: Vec<std.json.Value> = []
+    records.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"local","firstKeptEntryId":"m0","tokensBefore":10}"#)?)
+    records.push(compaction_test_record(r#"{"type":"compaction","id":"c2","timestamp":"t","summary":"remote","firstKeptEntryId":"m0","tokensBefore":10,"preserveData":{"openaiRemoteCompaction":{"provider":"openai","replacementHistory":[]}}}"#)?)
+    // No reader: the newest compaction is the boundary.
+    assert compaction_readable_boundary(records, .None) is .Some(any) && any.index == 1
+    // A matching reader replays the newest remote payload.
+    let openai_reader = CompactionReader { provider: "openai", api: "openai-responses" }
+    assert compaction_readable_boundary(records, .Some(openai_reader.clone())) is .Some(remote) && remote.index == 1 && remote.entry.id == "c2"
+    // Wrong api: the remote payload is not replayable, so the scan falls back
+    // to the older local summary.
+    let anthropic_reader = CompactionReader { provider: "openai", api: "anthropic-messages" }
+    assert compaction_readable_boundary(records, .Some(anthropic_reader)) is .Some(local) && local.index == 0 && local.entry.id == "c1"
+    // Wrong provider: same fallback to the local summary.
+    let other_reader = CompactionReader { provider: "anthropic", api: "openai-codex-responses" }
+    assert compaction_readable_boundary(records, .Some(other_reader)) is .Some(local_two) && local_two.index == 0
+    // An unbound v1 payload matches no reader, but the model-less path still
+    // reports it.
+    let v1: Vec<std.json.Value> = []
+    v1.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"v1","firstKeptEntryId":"m0","tokensBefore":10,"preserveData":{"openaiRemoteCompaction":{"replacementHistory":[],"compactionItem":{"type":"compaction_summary"}}}}"#)?)
+    assert compaction_readable_boundary(v1, .Some(openai_reader.clone())) is .None
+    assert compaction_readable_boundary(v1, .None) is .Some(v1_any) && v1_any.index == 0
+}
+
+test "compaction remote binding mirrors the reference preserve shapes" {
+    // No preserve data: local summary, readable by anyone.
+    assert compaction_remote_binding(.None) is .Local
+    // Non-object preserve data or candidate: no binding.
+    let not_object: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#""text""#)?)
+    assert compaction_remote_binding(not_object) is .Local
+    let not_object_candidate: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":42}"#)?)
+    assert compaction_remote_binding(not_object_candidate) is .Local
+    // Candidate without an array replacementHistory: no binding.
+    let no_history: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"provider":"openai"}}"#)?)
+    assert compaction_remote_binding(no_history) is .Local
+    // v2 shape binds the provider.
+    let v2: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"provider":"openai","replacementHistory":[]}}"#)?)
+    assert compaction_remote_binding(v2) is .Bound { provider: "openai" }
+    // v2 with an empty provider falls through to v1: a valid compactionItem
+    // binds with the empty provider string.
+    let v2_empty: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"provider":"","replacementHistory":[],"compactionItem":{"type":"compaction_summary"}}}"#)?)
+    assert compaction_remote_binding(v2_empty) is .Bound { provider: "" }
+    // v1 without a valid compactionItem: no binding.
+    let v1_bad_item: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"replacementHistory":[],"compactionItem":{"type":"bogus"}}}"#)?)
+    assert compaction_remote_binding(v1_bad_item) is .Local
+    // v1 classic item without encrypted_content: no binding.
+    let v1_classic_bad: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"replacementHistory":[],"compactionItem":{"type":"compaction"}}}"#)?)
+    assert compaction_remote_binding(v1_classic_bad) is .Local
+    // v1 classic item with encrypted_content, no provider: unbound.
+    let v1_classic: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"replacementHistory":[],"compactionItem":{"type":"compaction","encrypted_content":"blob"}}}"#)?)
+    assert compaction_remote_binding(v1_classic) is .Unbound
+    // v1 with provider and a valid item: bound.
+    let v1_bound: Option<std.json.Value> = .Some(std.json.decode<std.json.Value>(r#"{"openaiRemoteCompaction":{"provider":"openai","replacementHistory":[],"compactionItem":{"type":"compaction_summary"}}}"#)?)
+    assert compaction_remote_binding(v1_bound) is .Bound { provider: "openai" }
+}
+
+test "compaction binding readability follows the replay gate" {
+    let reader_openai = CompactionReader { provider: "openai", api: "openai-responses" }
+    let azure_reader = CompactionReader { provider: "openai", api: "azure-openai-responses" }
+    let codex_reader = CompactionReader { provider: "openai", api: "openai-codex-responses" }
+    let anthropic_reader = CompactionReader { provider: "openai", api: "anthropic-messages" }
+    // Local summaries have no provider restriction.
+    assert compaction_binding_readable_by(.Local, reader_openai) == true
+    assert compaction_binding_readable_by(.Local, anthropic_reader) == true
+    // Bound payloads need the matching provider and a Responses-family api.
+    assert compaction_binding_readable_by(.Bound { provider: "openai" }, reader_openai) == true
+    assert compaction_binding_readable_by(.Bound { provider: "openai" }, azure_reader) == true
+    assert compaction_binding_readable_by(.Bound { provider: "openai" }, codex_reader) == true
+    assert compaction_binding_readable_by(.Bound { provider: "openai" }, anthropic_reader) == false
+    assert compaction_binding_readable_by(.Bound { provider: "anthropic" }, reader_openai) == false
+    // Unbound payloads match nobody.
+    assert compaction_binding_readable_by(.Unbound, reader_openai) == false
+}
+
+test "compaction recognizes the responses-family apis" {
+    assert compaction_is_openai_responses_api("openai-responses") == true
+    assert compaction_is_openai_responses_api("azure-openai-responses") == true
+    assert compaction_is_openai_responses_api("openai-codex-responses") == true
+    assert compaction_is_openai_responses_api("anthropic-messages") == false
+    assert compaction_is_openai_responses_api("openai-chat") == false
+    assert compaction_is_openai_responses_api("") == false
+}
+
+test "compaction retained range spans first-kept through the boundary" {
+    let records: Vec<std.json.Value> = []
+    records.push(compaction_test_record(r#"{"type":"message","id":"e0"}"#)?)
+    records.push(compaction_test_record(r#"{"type":"message","id":"e1"}"#)?)
+    records.push(compaction_test_record(r#"{"type":"message","id":"e2"}"#)?)
+    records.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e1","tokensBefore":10}"#)?)
+    let boundary = CompactionBoundary { index: 3, entry: compaction_test_entry("c1", "e1") }
+    let retention = compaction_retained_range(records, boundary)
+    assert retention.boundary_index == 3
+    assert retention.first_kept_index == .Some(1)
+    assert retention.retained_start == 1
+    assert retention.retained_end == 3
+    // Unmatched first-kept id: the retained window collapses to empty.
+    let dangling = CompactionBoundary { index: 3, entry: compaction_test_entry("c1", "e9") }
+    let dangling_retention = compaction_retained_range(records, dangling)
+    assert dangling_retention.first_kept_index is .None
+    assert dangling_retention.retained_start == 3
+    assert dangling_retention.retained_end == 3
+    // A first-kept id matching a record after the boundary is ignored.
+    let late: Vec<std.json.Value> = []
+    late.push(compaction_test_record(r#"{"type":"message","id":"e0"}"#)?)
+    late.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e2","tokensBefore":10}"#)?)
+    late.push(compaction_test_record(r#"{"type":"message","id":"e2"}"#)?)
+    let late_boundary = CompactionBoundary { index: 1, entry: compaction_test_entry("c1", "e2") }
+    let late_retention = compaction_retained_range(late, late_boundary)
+    assert late_retention.first_kept_index is .None
+    assert late_retention.retained_start == 1
+    assert late_retention.retained_end == 1
+    // A boundary at index 0: empty window.
+    let head: Vec<std.json.Value> = []
+    head.push(compaction_test_record(r#"{"type":"compaction","id":"c1","timestamp":"t","summary":"s","firstKeptEntryId":"e0","tokensBefore":1}"#)?)
+    let head_boundary = CompactionBoundary { index: 0, entry: compaction_test_entry("c1", "e0") }
+    let head_retention = compaction_retained_range(head, head_boundary)
+    assert head_retention.retained_start == 0
+    assert head_retention.retained_end == 0
+    // The legacy firstKeptEntryIndex marker does not shift the window: the
+    // reference resolves it to an id at load time and retention keys off ids
+    // only.
+    let legacy_entry = compaction_test_entry("c1", "e9")
+    legacy_entry.first_kept_entry_index = .Some(2)
+    let legacy_retention = compaction_retained_range(records, CompactionBoundary { index: 3, entry: legacy_entry })
+    assert legacy_retention.retained_start == 3
+}

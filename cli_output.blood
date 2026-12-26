@@ -1,0 +1,260 @@
+namespace bloodpi
+
+// Headless output surface for `--print`/`agent` runs: NDJSON event lines and
+// the final JSON object for `--output json|ndjson`.
+//
+// The formatting is pure (encode + join); the CLI streams lines straight to
+// its Stdio sink while the agent loop runs, and `CliEventWriter` buffers the
+// same lines for consumers that want to hand them to any sink of their
+// choice. Events mirror what the agent loop's observer hook actually
+// reported (`Event` in `types.blood`): nothing is synthesized, and empty
+// optional fields are omitted from the JSON so a field is only present when
+// the loop observed a value for it.
+
+/// Headless output format selected by `--output`.
+@derive(Copy, std.Eq)
+pub enum CliOutputFormat {
+    /// Final assistant text only (default).
+    Text,
+    /// A single final JSON object on stdout.
+    Json,
+    /// One JSON event object per line (start/delta/tool/status/final/error).
+    Ndjson,
+}
+
+/// Parses an `--output` value; `.None` for anything outside the set.
+pub fn parse_cli_output_format(text: str) -> Option<CliOutputFormat> {
+    if text == "text" {
+        return .Some(CliOutputFormat.Text)
+    }
+    if text == "json" {
+        return .Some(CliOutputFormat.Json)
+    }
+    if text == "ndjson" {
+        return .Some(CliOutputFormat.Ndjson)
+    }
+    .None
+}
+
+/// Event kinds emitted by the headless CLI surface.
+pub const CLI_EVENT_START: str = "start"
+pub const CLI_EVENT_DELTA: str = "delta"
+pub const CLI_EVENT_TOOL: str = "tool"
+pub const CLI_EVENT_STATUS: str = "status"
+pub const CLI_EVENT_FINAL: str = "final"
+pub const CLI_EVENT_ERROR: str = "error"
+
+/// One structured headless event. `kind` selects the event; the optional
+/// fields carry only what was observed: `text` for the payload (delta text,
+/// final answer, error message, status), `name` for the tool name, `detail`
+/// for the tool call id or launch context, and `ok` for a tool outcome.
+@derive(std.Json)
+pub struct CliEvent {
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub detail: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub ok: Option<bool> = .None
+}
+
+pub fn cli_event_start(move model: str, move provider: str) -> CliEvent {
+    CliEvent {
+        kind: CLI_EVENT_START,
+        text: if model.is_empty() { .None } else { .Some(model) },
+        name: .None,
+        detail: if provider.is_empty() { .None } else { .Some(provider) },
+        ok: .None,
+    }
+}
+
+pub fn cli_event_delta(move text: str) -> CliEvent {
+    CliEvent { kind: CLI_EVENT_DELTA, text: .Some(text), name: .None, detail: .None, ok: .None }
+}
+
+pub fn cli_event_tool(move name: Option<str>, move detail: Option<str>, move ok: Option<bool>, move text: Option<str>) -> CliEvent {
+    CliEvent { kind: CLI_EVENT_TOOL, text, name, detail, ok }
+}
+
+pub fn cli_event_status(move text: str) -> CliEvent {
+    CliEvent { kind: CLI_EVENT_STATUS, text: .Some(text), name: .None, detail: .None, ok: .None }
+}
+
+pub fn cli_event_final(move text: str) -> CliEvent {
+    CliEvent { kind: CLI_EVENT_FINAL, text: .Some(text), name: .None, detail: .None, ok: .None }
+}
+
+pub fn cli_event_error(move message: str) -> CliEvent {
+    CliEvent { kind: CLI_EVENT_ERROR, text: .Some(message), name: .None, detail: .None, ok: .None }
+}
+
+/// Maps one agent-loop observer event onto the headless CLI event surface.
+/// Only fields the loop reported are carried over; `Done` surfaces as a
+/// status line because the launcher emits the `final` event separately with
+/// the final assistant text.
+pub fn cli_event_from_agent_event(move event: Event) -> CliEvent {
+    match event {
+        .Text { delta } => cli_event_delta(delta),
+        .ToolCall { call } => cli_event_tool(.Some(call.name), .Some(call.id), .None, .None),
+        .ToolCallStarted { call_id, name } => cli_event_tool(.Some(name), .Some(call_id), .None, .None),
+        .ToolCallEnded { call_id, name, ok, .. } => cli_event_tool(.Some(name), .Some(call_id), .Some(ok), .None),
+        .ToolResult { result } => cli_event_tool(
+            .None,
+            .Some(result.call_id),
+            .Some(result.ok),
+            if result.ok { .None } else { .Some(result.error) },
+        ),
+        .Status { text } => cli_event_status(text),
+        .Error { message } => cli_event_error(message),
+        .Done => cli_event_status("done"),
+    }
+}
+
+/// Formats one event as an NDJSON line: a compact JSON object plus newline.
+pub fn cli_event_ndjson_line(event: CliEvent) -> str {
+    "${std.json.encode(event)}\n"
+}
+
+/// The final JSON object for `--output json` on a successful run.
+@derive(std.Json)
+pub struct CliFinalResult {
+    pub result: str
+    pub turns: u64
+    @std.Json(omit_empty: true)
+    pub session_path: Option<str> = .None
+}
+
+/// Formats the successful final JSON object for `--output json`.
+pub fn cli_final_json_text(move result: str, turns: u64, move session_path: str) -> str {
+    let final_result = CliFinalResult {
+        result,
+        turns,
+        session_path: if session_path.is_empty() { .None } else { .Some(session_path) },
+    }
+    "${std.json.encode(final_result)}\n"
+}
+
+/// The error JSON object for `--output json` on a failed run.
+@derive(std.Json)
+pub struct CliErrorResult {
+    pub error: str
+}
+
+/// Formats the failed-run error JSON object for `--output json`.
+pub fn cli_error_json_text(move message: str) -> str {
+    "${std.json.encode(CliErrorResult { error: message })}\n"
+}
+
+/// Buffered headless event writer: the same NDJSON lines the CLI streams,
+/// collected for a caller-supplied sink. The CLI itself streams event lines
+/// straight to Stdio as the loop reports them; this buffer exists so tests
+/// and embedded consumers can collect the formatted lines and hand them to
+/// any sink.
+pub struct CliEventWriter {
+    lines: Vec<str>,
+}
+
+pub fn CliEventWriter.new() -> CliEventWriter {
+    CliEventWriter { lines: Vec.new<str>() }
+}
+
+pub fn CliEventWriter.push(mut writer: CliEventWriter, event: CliEvent) {
+    writer.lines.push(cli_event_ndjson_line(event))
+}
+
+pub fn CliEventWriter.text(move writer: CliEventWriter) -> str {
+    std.text.join(writer.lines, "")
+}
+
+test "output format parses the supported set only" {
+    match parse_cli_output_format("text") {
+        .Some(value) => assert value == CliOutputFormat.Text,
+        .None => assert false,
+    }
+    match parse_cli_output_format("json") {
+        .Some(value) => assert value == CliOutputFormat.Json,
+        .None => assert false,
+    }
+    match parse_cli_output_format("ndjson") {
+        .Some(value) => assert value == CliOutputFormat.Ndjson,
+        .None => assert false,
+    }
+    assert parse_cli_output_format("xml").is_none()
+    assert parse_cli_output_format("").is_none()
+    assert parse_cli_output_format("JSON").is_none()
+}
+
+test "event json omits unobserved fields" {
+    let delta = cli_event_delta("hello")
+    assert std.json.encode(delta) == r#"{"kind":"delta","text":"hello"}"#
+    let start = cli_event_start("", "")
+    assert std.json.encode(start) == r#"{"kind":"start"}"#
+    let started = cli_event_start("m1", "ollama")
+    assert std.json.encode(started) == r#"{"kind":"start","text":"m1","detail":"ollama"}"#
+}
+
+test "event json escapes payload text" {
+    let delta = cli_event_delta("line1\nline2 \"quoted\"")
+    assert std.json.encode(delta).contains(r#"\n"#)
+    assert std.json.encode(delta).contains(r#"\""#)
+}
+
+test "ndjson lines are newline-terminated json objects" {
+    let line = cli_event_ndjson_line(cli_event_final("done"))
+    assert line.ends_with("\n")
+    let body = line[0..line.len() - 1u64].clone()
+    assert body.starts_with(r#"{"kind":"final""#)
+    let _parsed = std.json.Value.parse(body)?
+}
+
+test "agent loop events map onto the cli event surface" {
+    let text = cli_event_from_agent_event(Event.Text { delta: "hi" })
+    assert text.kind == CLI_EVENT_DELTA && (text.text ?? "") == "hi"
+    let started = cli_event_from_agent_event(Event.ToolCallStarted { call_id: "c1", name: "read" })
+    assert started.kind == CLI_EVENT_TOOL && (started.name ?? "") == "read" && (started.detail ?? "") == "c1"
+    let ended = cli_event_from_agent_event(Event.ToolCallEnded { call_id: "c1", name: "read", ok: false, duration_ms: 0u64 })
+    assert ended.kind == CLI_EVENT_TOOL && (ended.ok ?? true) == false
+    let failed = cli_event_from_agent_event(Event.ToolResult {
+        result: ToolResult { call_id: "c1", ok: false, output: "", error: "boom" },
+    })
+    assert failed.kind == CLI_EVENT_TOOL && (failed.text ?? "") == "boom" && (failed.ok ?? true) == false
+    let succeeded = cli_event_from_agent_event(Event.ToolResult {
+        result: ToolResult { call_id: "c1", ok: true, output: "out", error: "" },
+    })
+    assert succeeded.text.is_none() && (succeeded.ok ?? false)
+    let status = cli_event_from_agent_event(Event.Status { text: "reviewing" })
+    assert status.kind == CLI_EVENT_STATUS && (status.text ?? "") == "reviewing"
+    let error = cli_event_from_agent_event(Event.Error { message: "offline" })
+    assert error.kind == CLI_EVENT_ERROR && (error.text ?? "") == "offline"
+    let done = cli_event_from_agent_event(Event.Done)
+    assert done.kind == CLI_EVENT_STATUS && (done.text ?? "") == "done"
+    let call = cli_event_from_agent_event(Event.ToolCall { call: ToolCall { id: "c9", name: "grep", arguments: "{}" } })
+    assert call.kind == CLI_EVENT_TOOL && (call.name ?? "") == "grep" && (call.detail ?? "") == "c9"
+}
+
+test "final and error json objects format correctly" {
+    let final_text = cli_final_json_text("answer", 2u64, "")
+    assert final_text == "{\"result\":\"answer\",\"turns\":2}\n"
+    let with_session = cli_final_json_text("answer", 1u64, "/s.jsonl")
+    assert with_session == "{\"result\":\"answer\",\"turns\":1,\"session_path\":\"/s.jsonl\"}\n"
+    let error_text = cli_error_json_text("cancelled")
+    assert error_text == "{\"error\":\"cancelled\"}\n"
+}
+
+test "event writer collects ndjson lines for any sink" {
+    let writer = CliEventWriter.new()
+    writer.push(cli_event_start("m", "ollama"))
+    writer.push(cli_event_delta("hi"))
+    writer.push(cli_event_final("hi"))
+    let text = CliEventWriter.text(move writer)
+    let lines: Vec<str> = text.split("\n")
+    // Three events plus the trailing empty piece of the final newline.
+    assert lines.len() == 4u64
+    assert lines[0] == r#"{"kind":"start","text":"m","detail":"ollama"}"#
+    assert lines[1] == r#"{"kind":"delta","text":"hi"}"#
+    assert lines[2] == r#"{"kind":"final","text":"hi"}"#
+    assert lines[3] == ""
+}

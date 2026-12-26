@@ -1,0 +1,1520 @@
+namespace bloodpi
+
+// Provider markup reasoning: pure defusing and leaked-text tool-call healing
+// ported in shape from oh-my-pi/packages/ai/src/utils/
+//   stream-markup-healing.ts and tool-markup-defuse.ts.
+//
+// The web-free harness keeps this layer deterministic: callers pass reply text
+// and get visible text plus structured leaked calls. Defusing inserts a ZWSP
+// after scanner-active openers so replayed prompts cannot teach a model to
+// repeat a live marker; restoring removes exactly the inserted ZWSP and is
+// lossless for previously defused text.
+
+pub const TEXT_TOOL_CALL_REFUSED: str =
+    "Nothing ran: this tool call was written as text, not made through the tool-calling interface. If you were quoting or producing text, carry on without calling anything. Only if you meant to use the tool yourself, call it again."
+pub const TEXT_TOOL_CALL_WITHOUT_INTENT: str =
+    "Nothing ran: this tool call was written as text and lacks the intent argument its tool asks for. If you were quoting or producing text, carry on without calling anything. Only if you meant to use the tool yourself, call it again with every argument it asks for."
+
+const ZWSP: str = "\u{200b}"
+const TOOL_CALL_OPEN: str = "<tool_call>"
+const TOOL_CALL_CLOSE: str = "</tool_call>"
+const KIMI_OPEN: str = "<|tool_call_begin|>"
+const KIMI_ARGS: str = "<|tool_call_argument_begin|>"
+const KIMI_CLOSE: str = "<|tool_call_end|>"
+const DSML_OPEN: str = "<\u{ff5c}\u{200b}DSML\u{ff5c}tool_calls>"
+const DSML_CLOSE: str = "</\u{ff5c}\u{200b}DSML\u{ff5c}tool_calls>"
+const DSML_INVOKE_OPEN: str = "<\u{ff5c}\u{200b}DSML\u{ff5c}invoke name=\""
+const DSML_INVOKE_CLOSE: str = "</\u{ff5c}\u{200b}DSML\u{ff5c}invoke>"
+const DSML_PARAM_OPEN: str = "<\u{ff5c}\u{200b}DSML\u{ff5c}parameter name=\""
+const DSML_PARAM_CLOSE: str = "</\u{ff5c}\u{200b}DSML\u{ff5c}parameter>"
+
+pub struct LeakedToolCall {
+    pub name: str
+    pub arguments: str
+}
+
+pub struct MarkupHealResult {
+    pub visible: str
+    pub calls: Vec<LeakedToolCall>
+    pub stripped_blocks: u64
+}
+
+/// Inserts ZWSP after each live opener unless one is already present. The
+/// operation is idempotent and leaves all other text unchanged.
+pub fn markup_defuse(text: str, openers: Vec<str>) -> str {
+    let out = text.clone()
+    for opener in openers {
+        if opener.len() == 0u64 {
+            continue()
+        }
+        let updated = std.text.with_capacity(out.len() + 8u64)
+        let position = 0u64
+        let copied = 0u64
+        loop {
+            let .Some(at) = std.text.find_sub_in(out, position, out.len(), opener) else {
+                updated.push(out[copied..])
+                break()
+            }
+            let after = at + opener.len()
+            updated.push(out[copied..after])
+            if after >= out.len() || !out[after..].starts_with(ZWSP) {
+                updated.push(ZWSP)
+            }
+            copied = after
+            position = after
+        }
+        out = updated
+    }
+    out
+}
+
+/// Removes one ZWSP inserted directly after each opener (restoring text that
+/// [[markup_defuse]] protected). Extra ZWSPs written by the model remain, so
+/// restoration cannot eat real content.
+pub fn markup_restore(text: str, openers: Vec<str>) -> str {
+    let out = text.clone()
+    for opener in openers {
+        if opener.len() == 0u64 {
+            continue()
+        }
+        let updated = std.text.with_capacity(out.len())
+        let position = 0u64
+        let copied = 0u64
+        loop {
+            let .Some(at) = std.text.find_sub_in(out, position, out.len(), opener) else {
+                updated.push(out[copied..])
+                break()
+            }
+            let after = at + opener.len()
+            updated.push(out[copied..after])
+            if after < out.len() && out[after..].starts_with(ZWSP) {
+                copied = after + ZWSP.len()
+            } else {
+                copied = after
+            }
+            position = copied
+        }
+        out = updated
+    }
+    out
+}
+
+/// The common active openers: Hermes/Qwen `<tool_call>`, Kimi section and
+/// call markers, and DeepSeek DSML tool section markers.
+pub fn default_markup_openers() -> Vec<str> {
+    let openers: Vec<str> = [
+        TOOL_CALL_OPEN.clone(),
+        KIMI_OPEN.clone(),
+        KIMI_ARGS.clone(),
+        KIMI_CLOSE.clone(),
+        DSML_OPEN.clone(),
+        DSML_INVOKE_OPEN.clone(),
+        DSML_PARAM_OPEN.clone(),
+    ]
+    openers
+}
+
+priv fn trim_text(text: str) -> str {
+    std.text.trim_matches(text, " \t\r\n")
+}
+
+priv fn is_digits(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// `functions.write:0` / `tools.read:2` -> `write` / `read`; unchanged names
+/// survive with surrounding whitespace trimmed.
+pub fn normalize_leaked_tool_name(raw: str) -> str {
+    let trimmed = trim_text(raw)
+    let unprefixed = if trimmed.starts_with("functions.") {
+        trimmed[10u64..].clone()
+    } else if trimmed.starts_with("tools.") {
+        trimmed[6u64..].clone()
+    } else {
+        trimmed.clone()
+    }
+    let colon = std.text.find_sub_in(unprefixed, 0u64, unprefixed.len(), ":")
+    match colon {
+        .Some(pos) => {
+            if is_digits(unprefixed[pos + 1u64..]) {
+                unprefixed[0..pos].clone()
+            } else {
+                unprefixed.clone()
+            }
+        },
+        .None => unprefixed.clone(),
+    }
+}
+
+priv fn json_arguments(raw: str) -> Option<str> {
+    let trimmed = trim_text(raw)
+    if trimmed.len() == 0u64 {
+        return .Some("{}".clone())
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if parsed is .Some(value) {
+        .Some(std.json.encode(value))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hermes_json(content: str) -> Option<LeakedToolCall> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(trim_text(content))?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !parsed.is_object() {
+        return .None
+    }
+    let .Some(name_value) = parsed.get_view("name") else { return .None }
+    let .Some(name_raw) = name_value.as_str() else { return .None }
+    let name = normalize_leaked_tool_name(name_raw)
+    if name.len() == 0u64 {
+        return .None
+    }
+    let args = ""
+    let .Some(arg_value) = parsed.get_view("arguments") else {
+        return .Some(LeakedToolCall { name: name.clone(), arguments: "{}".clone() })
+    }
+    if arg_value.is_object() || arg_value.is_array() {
+        args = std.json.encode(arg_value)
+    } else if arg_value.as_str() is .Some(text) {
+        args = match json_arguments(text) {
+            .Some(value) => value,
+            .None => std.json.encode(text),
+        }
+    } else {
+        args = std.json.encode(arg_value)
+    }
+    .Some(LeakedToolCall { name: name.clone(), arguments: args })
+}
+
+priv fn parse_qwen_xml(content: str) -> Option<LeakedToolCall> {
+    let trimmed = trim_text(content)
+    if !trimmed.starts_with("<function=") {
+        return .None
+    }
+    let .Some(open_end) = std.text.find_sub_in(trimmed, 0u64, trimmed.len(), ">") else { return .None }
+    let name = normalize_leaked_tool_name(trimmed[10u64..open_end].clone())
+    if name.len() == 0u64 {
+        return .None
+    }
+    let args = "{"
+    let cursor = open_end + 1u64
+    let first = true
+    let .Some(function_end) = std.text.find_sub_in(trimmed, cursor, trimmed.len(), "</function>") else {
+        return .None
+    }
+    let body = trimmed[cursor..function_end].clone()
+    let position = 0u64
+    while position < body.len() {
+        let .Some(param_at) = std.text.find_sub_in(body, position, body.len(), "<parameter=") else { break() }
+        let key_start = param_at + 11u64
+        let .Some(key_end) = std.text.find_sub_in(body, key_start, body.len(), ">") else { break() }
+        let key = trim_text(body[key_start..key_end].clone())
+        let value_start = key_end + 1u64
+        let .Some(value_end) = std.text.find_sub_in(body, value_start, body.len(), "</parameter>") else { break() }
+        let value = trim_text(body[value_start..value_end].clone())
+        if !first {
+            args.push(",")
+        }
+        args.push(std.json.encode(key))
+        args.push(":")
+        args.push(std.json.encode(value))
+        position = value_end + 12u64
+    }
+    args.push("}")
+    .Some(LeakedToolCall { name: name.clone(), arguments: args })
+}
+
+priv fn parse_tool_call_payload(content: str) -> Option<LeakedToolCall> {
+    match parse_qwen_xml(content) {
+        .Some(call) => .Some(call),
+        .None => parse_hermes_json(content),
+    }
+}
+
+priv fn parse_kimi_block(content: str) -> Option<LeakedToolCall> {
+    let .Some(args_at) = std.text.find_sub_in(content, 0u64, content.len(), KIMI_ARGS) else { return .None }
+    let name = normalize_leaked_tool_name(content[0..args_at].clone())
+    if name.len() == 0u64 {
+        return .None
+    }
+    let raw_args = content[args_at + KIMI_ARGS.len()..].clone()
+    let args = match json_arguments(raw_args) {
+        .Some(value) => value,
+        .None => "{}".clone(),
+    }
+    .Some(LeakedToolCall { name: name.clone(), arguments: args })
+}
+
+priv fn parse_dsml_payload(section: str) -> Vec<LeakedToolCall> {
+    let calls: Vec<LeakedToolCall> = []
+    let position = 0u64
+    while position < section.len() {
+        let .Some(invoke_at) = std.text.find_sub_in(section, position, section.len(), DSML_INVOKE_OPEN) else { break() }
+        let name_start = invoke_at + DSML_INVOKE_OPEN.len()
+        let .Some(name_quote) = std.text.find_sub_in(section, name_start, section.len(), "\"") else { break() }
+        let name = normalize_leaked_tool_name(section[name_start..name_quote].clone())
+        let .Some(invoke_tag_end) = std.text.find_sub_in(section, name_quote, section.len(), ">") else { break() }
+        let invoke_end = match std.text.find_sub_in(section, invoke_tag_end + 1u64, section.len(), DSML_INVOKE_CLOSE) {
+            .Some(at) => at,
+            .None => section.len(),
+        }
+        let args = "{"
+        let first = true
+        let cursor = invoke_tag_end + 1u64
+        while cursor < invoke_end {
+            let .Some(param_at) = std.text.find_sub_in(section, cursor, invoke_end, DSML_PARAM_OPEN) else { break() }
+            let key_start = param_at + DSML_PARAM_OPEN.len()
+            let .Some(key_quote) = std.text.find_sub_in(section, key_start, invoke_end, "\"") else { break() }
+            let key = section[key_start..key_quote].clone()
+            let .Some(value_start_after) = std.text.find_sub_in(section, key_quote, invoke_end, ">") else { break() }
+            let value_start = value_start_after + 1u64
+            let .Some(value_end) = std.text.find_sub_in(section, value_start, invoke_end, DSML_PARAM_CLOSE) else { break() }
+            let value = section[value_start..value_end].clone()
+            if !first {
+                args.push(",")
+            }
+            args.push(std.json.encode(key))
+            args.push(":")
+            args.push(std.json.encode(value))
+            cursor = value_end + DSML_PARAM_CLOSE.len()
+        }
+        args.push("}")
+        if name.len() > 0u64 {
+            calls.push(LeakedToolCall { name: name.clone(), arguments: args })
+        }
+        if invoke_end >= section.len() {
+            break()
+        }
+        position = invoke_end + DSML_INVOKE_CLOSE.len()
+    }
+    calls
+}
+
+priv fn parse_dsml(call_id: str, payload: str) -> Option<LeakedToolCall> {
+    if !payload.starts_with(DSML_INVOKE_OPEN) {
+        return .None
+    }
+    let .Some(invoke_at) = std.text.find_sub_in(payload, 0u64, payload.len(), DSML_INVOKE_OPEN) else { return .None }
+    let calls = parse_dsml_payload(payload[invoke_at..].clone())
+    if calls.len() == 0u64 {
+        return .None
+    }
+    .Some(calls[0].clone())
+}
+
+/// Heals one reply text, removing recognised leaked-call envelopes from the
+/// visible text while returning structured calls in order. Unrecognised
+/// malformed blocks are stripped from visible output (they are live markup),
+/// but produce no call rather than a fabricated one.
+pub fn heal_leaked_markup(text: str) -> MarkupHealResult {
+    let visible = std.text.with_capacity(text.len())
+    let calls: Vec<LeakedToolCall> = []
+    let stripped = 0u64
+    let position = 0u64
+    while position < text.len() {
+        let hermes = std.text.find_sub_in(text, position, text.len(), TOOL_CALL_OPEN)
+        let kimi = std.text.find_sub_in(text, position, text.len(), KIMI_OPEN)
+        let dsml = std.text.find_sub_in(text, position, text.len(), DSML_OPEN)
+        let next_start = match (hermes, kimi, dsml) {
+            (.Some(h), .Some(k), .Some(d)) => std.num.min<u64>(h, std.num.min<u64>(k, d)),
+            (.Some(h), .Some(k), .None) => std.num.min<u64>(h, k),
+            (.Some(h), .None, .Some(d)) => std.num.min<u64>(h, d),
+            (.None, .Some(k), .Some(d)) => std.num.min<u64>(k, d),
+            (.Some(h), .None, .None) => h,
+            (.None, .Some(k), .None) => k,
+            (.None, .None, .Some(d)) => d,
+            (.None, .None, .None) => text.len(),
+        }
+        visible.push(text[position..next_start])
+        if next_start >= text.len() {
+            break()
+        }
+        if hermes == .Some(next_start) {
+            let content_start = next_start + TOOL_CALL_OPEN.len()
+            if std.text.find_sub_in(text, content_start, text.len(), TOOL_CALL_CLOSE) is .Some(close_at) {
+                let payload = text[content_start..close_at].clone()
+                if parse_tool_call_payload(payload) is .Some(call) {
+                    calls.push(move call)
+                }
+                stripped += 1u64
+                position = close_at + TOOL_CALL_CLOSE.len()
+            } else {
+                stripped += 1u64
+                break()
+            }
+        } else if kimi == .Some(next_start) {
+            let content_start = next_start + KIMI_OPEN.len()
+            if std.text.find_sub_in(text, content_start, text.len(), KIMI_CLOSE) is .Some(close_at) {
+                let payload = text[content_start..close_at].clone()
+                if parse_kimi_block(payload) is .Some(call) {
+                    calls.push(move call)
+                }
+                stripped += 1u64
+                position = close_at + KIMI_CLOSE.len()
+            } else {
+                stripped += 1u64
+                break()
+            }
+        } else {
+            let content_start = next_start + DSML_OPEN.len()
+            if std.text.find_sub_in(text, content_start, text.len(), DSML_CLOSE) is .Some(close_at) {
+                let payload = text[content_start..close_at].clone()
+                for call in parse_dsml_payload(payload) {
+                    calls.push(call.clone())
+                }
+                stripped += 1u64
+                position = close_at + DSML_CLOSE.len()
+            } else {
+                stripped += 1u64
+                break()
+            }
+        }
+    }
+    MarkupHealResult { visible, calls, stripped_blocks: stripped }
+}
+
+/// Cheap pre-check for [[heal_leaked_markup]]: true only when the text contains
+/// a live envelope opener, so callers skip the full heal scan and its visible
+/// reconstruction for ordinary replies.
+pub fn markup_text_needs_heal(text: str) -> bool {
+    text.contains(TOOL_CALL_OPEN) || text.contains(KIMI_OPEN) || text.contains(DSML_OPEN)
+}
+
+/// Returns the refusal guidance for a leaked text call; a call missing intent
+/// gets the stronger `no-intent` explanation.
+pub fn refused_text_tool_call_reason(lacks_intent: bool) -> str {
+    if lacks_intent { TEXT_TOOL_CALL_WITHOUT_INTENT.clone() } else { TEXT_TOOL_CALL_REFUSED.clone() }
+}
+
+test "markup defuse is idempotent and restore is lossless" {
+    let openers = default_markup_openers()
+    let original = "before <tool_call>{\"name\":\"read\"}</tool_call> after <|tool_call_begin|>"
+    let defused = markup_defuse(original, openers.clone())
+    assert defused.contains("<tool_call>\u{200b}")
+    assert defused.contains("<|tool_call_begin|>\u{200b}")
+    assert markup_defuse(defused.clone(), openers.clone()) == defused
+    assert markup_restore(defused, openers) == original
+}
+
+test "hermes JSON tool call is healed to a structured call" {
+    let text = "Sure.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"}}</tool_call>\nDone."
+    let healed = heal_leaked_markup(text)
+    assert healed.visible == "Sure.\n\nDone."
+    assert healed.stripped_blocks == 1u64
+    assert healed.calls.len() == 1u64 && healed.calls[0].name == "read"
+    assert healed.calls[0].arguments == "{\"path\":\"a.ts\"}"
+}
+
+test "qwen function XML tool call is healed" {
+    let text = "<tool_call>\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>"
+    let healed = heal_leaked_markup(text)
+    assert healed.visible.len() == 0u64
+    assert healed.calls.len() == 1u64
+    assert healed.calls[0].name == "bash"
+    assert healed.calls[0].arguments == "{\"command\":\"echo hi\"}"
+}
+
+test "kimi prefixed call name and raw arguments are normalized" {
+    let text = "pre <|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>{\"path\":\"x\"}<|tool_call_end|> post"
+    let healed = heal_leaked_markup(text)
+    assert healed.visible == "pre  post"
+    assert healed.calls.len() == 1u64
+    assert healed.calls[0].name == "write"
+    assert healed.calls[0].arguments == "{\"path\":\"x\"}"
+}
+
+test "dsml envelope recovers invoke and parameter values" {
+    let text = "intro\n<｜\u{200b}DSML｜tool_calls>\n<｜\u{200b}DSML｜invoke name=\"read\">\n<｜\u{200b}DSML｜parameter name=\"path\" string=\"true\">src/a.ts</｜\u{200b}DSML｜parameter>\n</｜\u{200b}DSML｜invoke>\n</｜\u{200b}DSML｜tool_calls>\noutro"
+    let healed = heal_leaked_markup(text)
+    assert healed.visible == "intro\n\noutro"
+    assert healed.calls.len() == 1u64
+    assert healed.calls[0].name == "read"
+    assert healed.calls[0].arguments == "{\"path\":\"src/a.ts\"}"
+}
+
+test "unterminated leaked block is withheld without fabricating a call" {
+    let healed = heal_leaked_markup("answer <tool_call>{\"name\":\"read\"")
+    assert healed.visible == "answer "
+    assert healed.calls.len() == 0u64
+    assert healed.stripped_blocks == 1u64
+}
+
+test "refusal wording distinguishes missing intent" {
+    assert refused_text_tool_call_reason(false) == TEXT_TOOL_CALL_REFUSED
+    assert refused_text_tool_call_reason(true) == TEXT_TOOL_CALL_WITHOUT_INTENT
+}
+
+test "markup pre-check fires only on live openers" {
+    assert !markup_text_needs_heal("ordinary prose with <angle> brackets and 1 < 2")
+    assert !markup_text_needs_heal("")
+    assert markup_text_needs_heal("a <tool_call> envelope")
+    assert markup_text_needs_heal("a <|tool_call_begin|> envelope")
+    assert markup_text_needs_heal("x<\u{ff5c}\u{200b}DSML\u{ff5c}tool_calls>y")
+}
+
+// ---------------------------------------------------------------------------
+// Reasoning channel routing: port of the reference dialect/thinking.ts
+// ThinkingInbandScanner, fenced-thinking.ts FencedThinkingScanner, and the
+// utils/streaming-reasoning.ts filler rule. Reasoning idioms a model leaks
+// into the visible text channel are split back out into a dedicated reasoning
+// channel, statefully across streamed deltas: a tag split across chunks is
+// held until it resolves, and only the undivided tail is ever emitted.
+//
+// Supported idioms (reference TAGS; plain attribute-free delimiters):
+//   <think>...</think>                 deepseek, glm, hermes, kimi, qwen3
+//                                      (implied open: templates prefill it)
+//   <thinking>...</thinking>           anthropic, minimax, xml
+//   <scratchpad>...</scratchpad>       anthropic
+//   ```thinking ... ```                gemini fenced thinking, nested-fence aware
+//   <|channel>thought ... <channel|>   gemma reasoning channel
+//   <|start|>assistant<|channel|>analysis<|message|> ... <|end|>   harmony
+//   <|channel|>analysis<|message|> ... <|end|>                     harmony bare
+//
+// An unterminated section ends as reasoning at finish; a visible answer is a
+// reasoning boundary; dot/ellipsis wire filler alone never claims the channel.
+//
+// Simplifications vs the reference, recorded for honesty:
+// - Markdown block-start/table interruption of an inline code span is not
+//   reproduced (a blank line still ends it); an unclosed span swallows later
+//   reasoning tags until a matching backtick run or end of stream.
+// - A close tag inside a code span or fenced code line is literal content; the
+//   reference's deferred commit/recover reply machinery is not ported.
+// - Cross-channel mirror dedup (StreamingReasoning) and cumulative-snapshot
+//   dedup are not ported: each channel appends in arrival order.
+// ---------------------------------------------------------------------------
+
+pub enum ReasoningScanEvent {
+    VisibleText { text: str }
+    ReasoningDelta { delta: str }
+    // A bare reasoning close with no open in this stream: a chat template
+    // prefilled the opener (DeepSeek-R1, Qwen3-Thinking), so everything
+    // emitted before this event was reasoning.
+    ImpliedReasoningEnd
+}
+
+priv struct ReasoningTag {
+    open: str,
+    close: str,
+    fenced: bool,
+    implied_open: bool,
+}
+
+priv fn reasoning_tags() -> Vec<ReasoningTag> {
+    let tags: Vec<ReasoningTag> = [
+        ReasoningTag { open: "<think>", close: "</think>", fenced: false, implied_open: true },
+        ReasoningTag { open: "<thinking>", close: "</thinking>", fenced: false, implied_open: false },
+        ReasoningTag { open: "<scratchpad>", close: "</scratchpad>", fenced: false, implied_open: false },
+        ReasoningTag { open: "```thinking\n", close: "```", fenced: true, implied_open: false },
+        ReasoningTag { open: "<|channel>thought\n", close: "<channel|>", fenced: false, implied_open: false },
+        ReasoningTag { open: "<|start|>assistant<|channel|>analysis<|message|>", close: "<|end|>", fenced: false, implied_open: false },
+        ReasoningTag { open: "<|channel|>analysis<|message|>", close: "<|end|>", fenced: false, implied_open: false },
+    ]
+    tags
+}
+
+/// An odd backslash run escapes the next character in prose (backslashes are
+/// literal inside code, so code mode never consults this). Reference
+/// `escapedAt`: the parity of the backslash run ending at `at`, continuing
+/// across the buffer start via `prior`.
+priv fn escaped_at(text: str, at: u64, prior: bool) -> bool {
+    let start = at
+    while start > 0u64 && text.byte(start - 1u64) == 92u8 {
+        start -= 1u64
+    }
+    ((at - start) % 2u64 == 1u64) != (start == 0u64 && prior)
+}
+
+/// Length of the maximal backtick run beginning at `from`.
+priv fn backtick_run(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) == 96u8 {
+        end += 1u64
+    }
+    end - from
+}
+
+/// Leading-space count on the current line at the tail of `text`, continuing
+/// from `prior`; -1 once a non-space character has appeared (reference
+/// `trailingLineIndent`; a tab counts 4).
+priv fn trailing_line_indent(text: str, prior: i64) -> i64 {
+    let last_newline: Option<u64> = .None
+    if text.len() > 0u64 {
+        let i = text.len()
+        while i > 0u64 {
+            i -= 1u64
+            if text.byte(i) == 10u8 {
+                last_newline = .Some(i)
+                break
+            }
+        }
+    }
+    let indent = prior
+    let start = 0u64
+    if last_newline.is_some() {
+        indent = 0i64
+        start = last_newline.unwrap_or(0u64) + 1u64
+    }
+    let i = start
+    while i < text.len() {
+        if indent == -1i64 {
+            break
+        }
+        let b = text.byte(i)
+        if b == 32u8 {
+            indent += 1i64
+        } else if b == 9u8 {
+            indent += 4i64
+        } else {
+            indent = -1i64
+        }
+        i += 1u64
+    }
+    indent
+}
+
+/// JS `\s` whitespace set (reference `isDotPlaceholder` uses `/[.\s…]*$/`).
+priv fn is_whitespace_codepoint(c: u32) -> bool {
+    c == 0x09u32 || c == 0x0Au32 || c == 0x0Bu32 || c == 0x0Cu32 || c == 0x0Du32 || c == 0x20u32
+        || c == 0xA0u32 || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32
+        || c == 0x3000u32 || c == 0xFEFFu32
+}
+
+/// Dot and ellipsis fillers that some chat templates put in otherwise empty
+/// reasoning fields (reference `isReasoningPlaceholder`): a filler alone must
+/// not claim the reasoning channel or make a thinking panel visible.
+pub fn is_reasoning_placeholder(text: str) -> bool {
+    for c in text.chars() {
+        if c == 0x2Eu32 || is_whitespace_codepoint(c) || c == 0x2026u32 {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// ≤3 lead spaces then a backtick run: the split point of a fence lead
+/// (reference BACKTICK_LEAD). `rest_at` is the byte offset just past the run.
+priv struct FenceLead {
+    ticks: u64,
+    rest_at: u64,
+}
+
+priv fn fence_lead(text: str) -> Option<FenceLead> {
+    let i = 0u64
+    while i < text.len() && text.byte(i) == 32u8 {
+        i += 1u64
+    }
+    if i > 3u64 {
+        return .None
+    }
+    let ticks_at = i
+    while i < text.len() && text.byte(i) == 96u8 {
+        i += 1u64
+    }
+    .Some(FenceLead { ticks: i - ticks_at, rest_at: i })
+}
+
+/// A language-tag info string: one token, no whitespace (markers an inner
+/// fence opener carries; reference LANG_TOKEN).
+priv fn is_lang_token(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let alnum = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !alnum && b != 95u8 && b != 43u8 && b != 35u8 && b != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Complete-line close test (reference #closeRest): a bare or whitespace-only
+/// remainder closes the block, a language-token remainder opens a nested
+/// block, a prose-like remainder is the inline visible reply.
+priv fn close_rest(line: str) -> Option<str> {
+    let lead = fence_lead(line)
+    if lead.is_none() {
+        return .None
+    }
+    let lead_value = lead.unwrap_or(FenceLead { ticks: 0u64, rest_at: 0u64 })
+    if lead_value.ticks < 3u64 {
+        return .None
+    }
+    let rest = line[lead_value.rest_at..].clone()
+    if std.text.trim(rest).len() == 0u64 {
+        return .Some(std.text.with_capacity(0))
+    }
+    if is_lang_token(rest) {
+        return .None
+    }
+    .Some(rest)
+}
+
+/// Final tail close test (reference #closeRestFinal): EOF disambiguates any
+/// top-level backtick run as the closer.
+priv fn close_rest_final(tail: str) -> Option<str> {
+    let lead = fence_lead(tail)
+    if lead.is_none() {
+        return .None
+    }
+    let lead_value = lead.unwrap_or(FenceLead { ticks: 0u64, rest_at: 0u64 })
+    if lead_value.ticks < 3u64 {
+        return .None
+    }
+    let rest = tail[lead_value.rest_at..].clone()
+    if std.text.trim(rest).len() == 0u64 {
+        return .Some(std.text.with_capacity(0))
+    }
+    .Some(rest)
+}
+
+/// Streaming tail close test (reference #closeRestStreamingTail): only a
+/// prose-like inline reply resolves the close.
+priv fn close_rest_streaming_tail(tail: str) -> Option<str> {
+    let lead = fence_lead(tail)
+    if lead.is_none() {
+        return .None
+    }
+    let lead_value = lead.unwrap_or(FenceLead { ticks: 0u64, rest_at: 0u64 })
+    if lead_value.ticks < 3u64 {
+        return .None
+    }
+    let rest = tail[lead_value.rest_at..].clone()
+    if std.text.trim(rest).len() == 0u64 {
+        return .None
+    }
+    if is_lang_token(rest) {
+        return .None
+    }
+    .Some(rest)
+}
+
+/// Whether a top-level trailing partial is still undecided and must be held
+/// (reference #mustHold).
+priv fn must_hold_tail(tail: str) -> bool {
+    let lead = fence_lead(tail)
+    if lead.is_none() {
+        return false
+    }
+    let lead_value = lead.unwrap_or(FenceLead { ticks: 0u64, rest_at: 0u64 })
+    let rest = tail[lead_value.rest_at..].clone()
+    if std.text.trim(rest).len() == 0u64 {
+        return lead_value.ticks >= 1u64 || tail.len() <= 3u64
+    }
+    lead_value.ticks >= 3u64 && is_lang_token(rest)
+}
+
+/// Stateful close-matcher for one ` ```thinking ` block (reference
+/// FencedThinkingScanner): line-oriented, nested-fence aware, holding an
+/// ambiguous trailing fence until it resolves.
+priv struct FencedThinking {
+    priv buffer: str
+    priv inner: str
+    priv emitted: u64
+    priv scanned: u64
+}
+
+priv fn fenced_thinking_new() -> FencedThinking {
+    FencedThinking {
+        buffer: std.text.with_capacity(0),
+        inner: std.text.with_capacity(0),
+        emitted: 0u64,
+        scanned: 0u64,
+    }
+}
+
+priv fn fenced_reset(mut f: FencedThinking) {
+    f.buffer = std.text.with_capacity(0)
+    f.inner = std.text.with_capacity(0)
+    f.emitted = 0u64
+    f.scanned = 0u64
+}
+
+priv struct FencedThinkingResult {
+    thinking: str
+    closed: bool
+    rest: str
+}
+
+priv fn fenced_empty_result() -> FencedThinkingResult {
+    FencedThinkingResult { thinking: std.text.with_capacity(0), closed: false, rest: std.text.with_capacity(0) }
+}
+
+/// Toggle nested-fence state for a completed content line (reference
+/// #updateInner): a top-level fence line opens a nested block (the bare
+/// closer was already handled by close_rest), and a same-char, at-least-as-
+/// long, info-less fence line closes it.
+priv fn update_inner(mut f: FencedThinking, line: str) {
+    // FENCE_LINE: ≤3 lead spaces, then ≥3 backticks or tildes, then info.
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 32u8 {
+        i += 1u64
+    }
+    if i > 3u64 || i >= line.len() {
+        return
+    }
+    let ch = line.byte(i)
+    if ch != 96u8 && ch != 126u8 {
+        return
+    }
+    let run_at = i
+    while i < line.len() && line.byte(i) == ch {
+        i += 1u64
+    }
+    let run_len = i - run_at
+    if run_len < 3u64 {
+        return
+    }
+    let info = std.text.trim(line[i..].clone())
+    if f.inner.len() == 0u64 {
+        f.inner = line[run_at..i].clone()
+    } else if line.byte(run_at) == f.inner.byte(0u64) && run_len >= f.inner.len() && info.len() == 0u64 {
+        f.inner = std.text.with_capacity(0)
+    }
+}
+
+/// Feeds bytes to one ` ```thinking ` close matcher (reference feed): when
+/// `eof`, the held tail resolves — a bare or prose-tailed top-level fence
+/// closes the block; anything else is unterminated thinking.
+priv fn fenced_feed(mut f: FencedThinking, text: str, eof: bool) -> FencedThinkingResult {
+    f.buffer.push(text)
+    let thinking = std.text.with_capacity(0)
+    loop {
+        let newline = std.text.find_sub_in(f.buffer, f.scanned, f.buffer.len(), "\n")
+        let .Some(nl) = newline else { break }
+        let line = f.buffer[0..nl].clone()
+        if f.inner.len() == 0u64 {
+            let close = close_rest(line)
+            if close is .Some(rest) {
+                // Keep the newline with the reply: the remainder plus the
+                // bytes from the line break on.
+                let remainder = rest
+                remainder.push(f.buffer[nl..])
+                fenced_reset(mut f)
+                return FencedThinkingResult { thinking, closed: true, rest: remainder }
+            }
+        }
+        thinking.push(f.buffer[f.emitted..nl + 1u64])
+        update_inner(mut f, line)
+        f.buffer = f.buffer[nl + 1u64..].clone()
+        f.emitted = 0u64
+        f.scanned = 0u64
+    }
+    f.scanned = f.buffer.len()
+    if f.inner.len() > 0u64 {
+        // Inside a nested block every byte is thinking content.
+        thinking.push(f.buffer[f.emitted..])
+        f.emitted = f.buffer.len()
+        return FencedThinkingResult { thinking, closed: false, rest: std.text.with_capacity(0) }
+    }
+    if f.emitted > 0u64 {
+        thinking.push(f.buffer[f.emitted..])
+        if eof {
+            fenced_reset(mut f)
+        } else {
+            f.emitted = f.buffer.len()
+        }
+        return FencedThinkingResult { thinking, closed: false, rest: std.text.with_capacity(0) }
+    }
+    if eof {
+        let close = close_rest_final(f.buffer)
+        if close is .Some(rest) {
+            fenced_reset(mut f)
+            return FencedThinkingResult { thinking, closed: true, rest }
+        }
+    } else {
+        let close = close_rest_streaming_tail(f.buffer)
+        if close is .Some(rest) {
+            fenced_reset(mut f)
+            return FencedThinkingResult { thinking, closed: true, rest }
+        }
+        if must_hold_tail(f.buffer) {
+            return fenced_empty_result_with(thinking)
+        }
+    }
+    thinking.push(f.buffer[f.emitted..])
+    if eof {
+        fenced_reset(mut f)
+    } else {
+        f.emitted = f.buffer.len()
+    }
+    FencedThinkingResult { thinking, closed: false, rest: std.text.with_capacity(0) }
+}
+
+priv fn fenced_empty_result_with(move thinking: str) -> FencedThinkingResult {
+    FencedThinkingResult { thinking, closed: false, rest: std.text.with_capacity(0) }
+}
+
+/// Walks held prose (or section body) to the next channel boundary or
+/// Markdown code opener (reference scanProse). Never searches the remaining
+/// suffix for a later tag: a hold needs the buffer tail to be a proper prefix
+/// of some delimiter, so it is shorter than the longest delimiter.
+priv enum ProseHit {
+    Close { index: u64 }
+    ImpliedClose { index: u64, tag: u64 }
+    TagOpen { index: u64, tag: u64 }
+    Code { index: u64, ticks: u64 }
+    Hold { index: u64 }
+    Nothing
+}
+
+/// True when `close_tag` starts with `text[at..]` (a held partial close).
+priv fn close_tag_held(text: str, at: u64, close_tag: str) -> bool {
+    let remain = text.len() - at
+    if remain > close_tag.len() {
+        return false
+    }
+    let j = 0u64
+    while j < remain {
+        if close_tag.byte(j) != text.byte(at + j) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn scan_prose(text: str, eof: bool, close_tag: str, tags: Vec<ReasoningTag>, max_delim_len: u64, escaped: bool) -> ProseHit {
+    let hold_from = if text.len() + 1u64 >= max_delim_len {
+        text.len() + 1u64 - max_delim_len
+    } else {
+        0u64
+    }
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        // Boundary leads: '<' opens every tag; '`' opens fences and code.
+        if c != 60u8 && c != 96u8 {
+            i += 1u64
+            continue
+        }
+        if c == 96u8 && escaped_at(text, i, escaped) {
+            i += 1u64
+            continue
+        }
+        if close_tag.len() > 0u64 {
+            // Inside a reasoning section: match its close, or hold a partial.
+            if text[i..].starts_with(close_tag) {
+                return .Close { index: i }
+            }
+            if !eof && text.len() - i < close_tag.len() && close_tag_held(text, i, close_tag) {
+                return .Hold { index: i }
+            }
+        } else {
+            let t = 0u64
+            while t < tags.len() {
+                if text[i..].starts_with(tags[t].open) {
+                    return .TagOpen { index: i, tag: t }
+                }
+                t += 1u64
+            }
+            let t2 = 0u64
+            while t2 < tags.len() {
+                if tags[t2].implied_open && text[i..].starts_with(tags[t2].close) {
+                    return .ImpliedClose { index: i, tag: t2 }
+                }
+                t2 += 1u64
+            }
+            if i >= hold_from {
+                let rest_len = text.len() - i
+                let d = 0u64
+                let held = false
+                while d < tags.len() {
+                    let open = tags[d].open
+                    if open.len() > rest_len && open.starts_with(text[i..].clone()) {
+                        held = true
+                        break
+                    }
+                    if tags[d].implied_open {
+                        let close = tags[d].close
+                        if close.len() > rest_len && close.starts_with(text[i..].clone()) {
+                            held = true
+                            break
+                        }
+                    }
+                    d += 1u64
+                }
+                if held {
+                    return .Hold { index: i }
+                }
+            }
+        }
+        if c == 96u8 {
+            let ticks = backtick_run(text, i)
+            if !eof && i + ticks == text.len() {
+                return .Hold { index: i }
+            }
+            return .Code { index: i, ticks }
+        }
+        i += 1u64
+    }
+    .Nothing
+}
+
+pub struct ReasoningScanner {
+    priv buffer: str
+    priv tags: Vec<ReasoningTag>
+    priv max_delim_len: u64
+    priv close_tag: str
+    priv fenced_active: bool
+    priv fenced: FencedThinking
+    priv code_ticks: u64
+    priv code_fenced: bool
+    priv line_indent: i64
+    priv escaped: bool
+    priv pending_reasoning: str
+    priv reasoning_active: bool
+}
+
+pub fn ReasoningScanner.new() -> ReasoningScanner {
+    let tags = reasoning_tags()
+    let max_len = 0u64
+    let i = 0u64
+    while i < tags.len() {
+        if tags[i].open.len() > max_len {
+            max_len = tags[i].open.len()
+        }
+        if tags[i].implied_open && tags[i].close.len() > max_len {
+            max_len = tags[i].close.len()
+        }
+        i += 1u64
+    }
+    ReasoningScanner {
+        buffer: std.text.with_capacity(0),
+        tags,
+        max_delim_len: max_len,
+        close_tag: std.text.with_capacity(0),
+        fenced_active: false,
+        fenced: fenced_thinking_new(),
+        code_ticks: 0u64,
+        code_fenced: false,
+        line_indent: 0i64,
+        escaped: false,
+        pending_reasoning: std.text.with_capacity(0),
+        reasoning_active: false,
+    }
+}
+
+/// Routes one reasoning delta through the filler rule (reference
+/// StreamingReasoning.push): a dot/ellipsis filler alone at the start of a
+/// reasoning run is held; real content on the same channel flushes the held
+/// filler ahead of itself. A visible answer or finish drops held filler.
+priv fn push_reasoning(mut s: ReasoningScanner, move delta: str, mut events: Vec<ReasoningScanEvent>) {
+    if delta.len() == 0u64 {
+        return
+    }
+    if !s.reasoning_active && is_reasoning_placeholder(delta) {
+        s.pending_reasoning.push(delta)
+        return
+    }
+    s.reasoning_active = true
+    if s.pending_reasoning.len() > 0u64 {
+        let combined = std.text.with_capacity(s.pending_reasoning.len() + delta.len())
+        combined.push(s.pending_reasoning)
+        s.pending_reasoning = std.text.with_capacity(0)
+        combined.push(delta)
+        s.line_indent = trailing_line_indent(combined, s.line_indent)
+        events.push(ReasoningScanEvent.ReasoningDelta { delta: combined })
+    } else {
+        s.line_indent = trailing_line_indent(delta, s.line_indent)
+        events.push(ReasoningScanEvent.ReasoningDelta { delta })
+    }
+}
+
+/// Emits visible text: a reasoning boundary (reference StreamingReasoning.
+/// boundary) — held filler does not survive it and the reasoning run ends.
+priv fn emit_visible(mut s: ReasoningScanner, move text: str, mut events: Vec<ReasoningScanEvent>) {
+    if text.len() == 0u64 {
+        return
+    }
+    s.pending_reasoning = std.text.with_capacity(0)
+    s.reasoning_active = false
+    s.line_indent = trailing_line_indent(text, s.line_indent)
+    events.push(ReasoningScanEvent.VisibleText { text })
+}
+
+/// Emits to the open channel: reasoning inside a section, else visible text
+/// (reference #emit).
+priv fn emit_channel_text(mut s: ReasoningScanner, move text: str, mut events: Vec<ReasoningScanEvent>) {
+    if s.close_tag.len() > 0u64 {
+        push_reasoning(mut s, text, mut events)
+    } else {
+        emit_visible(mut s, text, mut events)
+    }
+}
+
+/// Consumes the next `end` buffer bytes as open-channel content: code-mode
+/// bytes are literal, so reasoning openers and closes never match inside code.
+priv fn take_code(mut s: ReasoningScanner, end: u64, mut events: Vec<ReasoningScanEvent>) {
+    let text = s.buffer[0..end].clone()
+    emit_channel_text(mut s, text, mut events)
+    s.buffer = s.buffer[end..].clone()
+}
+
+/// Scans an inline code span (reference #scanInline, simplified: no
+/// block-start/table interruption or deferred close-tag commit). A blank line
+/// ends the span; a quoted close tag inside it is literal content. True
+/// continues the main loop; false waits for more input.
+priv fn scan_inline_span(mut s: ReasoningScanner, eof: bool, mut events: Vec<ReasoningScanEvent>) -> bool {
+    let indent = s.line_indent
+    let i = 0u64
+    while i < s.buffer.len() {
+        let c = s.buffer.byte(i)
+        if indent >= 0i64 {
+            if c == 32u8 || c == 9u8 {
+                if c == 32u8 {
+                    indent += 1i64
+                } else {
+                    indent += 4i64
+                }
+                i += 1u64
+                continue
+            }
+            // A blank (or whitespace-only) line ends the span: inline code
+            // cannot cross a paragraph boundary.
+            if c == 10u8 || s.buffer[i..].starts_with("\r\n") {
+                take_code(mut s, i, mut events)
+                s.code_ticks = 0u64
+                s.code_fenced = false
+                return true
+            }
+        }
+        if c == 96u8 {
+            let run = backtick_run(s.buffer, i)
+            if !eof && i + run == s.buffer.len() {
+                // The run may grow with the next chunk; hold it undecided.
+                take_code(mut s, i, mut events)
+                return false
+            }
+            if run == s.code_ticks {
+                take_code(mut s, i + run, mut events)
+                s.code_ticks = 0u64
+                s.code_fenced = false
+                return true
+            }
+            i += run
+            continue
+        }
+        if c == 10u8 {
+            indent = 0i64
+        } else {
+            indent = -1i64
+        }
+        i += 1u64
+    }
+    take_code(mut s, s.buffer.len(), mut events)
+    return eof
+}
+
+/// Classifies each complete line of a fenced code block (reference
+/// #scanFenceLine, simplified: no deferred close-tag commit; a close tag or
+/// tilde line inside a backtick block is literal content).
+priv fn scan_fence_line(mut s: ReasoningScanner, eof: bool, mut events: Vec<ReasoningScanEvent>) -> bool {
+    let newline = std.text.find_sub_in(s.buffer, 0u64, s.buffer.len(), "\n")
+    let end = match newline {
+        .Some(at) => at + 1u64,
+        .None => {
+            if !eof {
+                return false
+            }
+            s.buffer.len()
+        },
+    }
+    let line = s.buffer[0..end].clone()
+    if s.line_indent == 0i64 {
+        // Reference classifyFenceLine, gated on a column-0 fence line: a run
+        // shorter than the opener is literal; a bare run closes the block.
+        let lead = fence_lead(line)
+        if lead.is_some() {
+            let lead_value = lead.unwrap_or(FenceLead { ticks: 0u64, rest_at: 0u64 })
+            if lead_value.ticks >= s.code_ticks {
+                let rest = line[lead_value.rest_at..].clone()
+                if std.text.trim(rest).len() == 0u64 {
+                    take_code(mut s, end, mut events)
+                    s.code_ticks = 0u64
+                    s.code_fenced = false
+                    return true
+                }
+            }
+        }
+    }
+    take_code(mut s, end, mut events)
+    return true
+}
+
+/// The scanner's consume pass (reference #consume): drains the held buffer
+/// into events until input is exhausted or a held tail waits for more.
+priv fn consume(mut s: ReasoningScanner, eof: bool) -> Vec<ReasoningScanEvent> {
+    let events: Vec<ReasoningScanEvent> = []
+    loop {
+        if s.fenced_active {
+            let result = fenced_feed(mut s.fenced, s.buffer, eof)
+            if result.thinking.len() > 0u64 {
+                push_reasoning(mut s, result.thinking, mut events)
+            }
+            if result.closed || eof {
+                // Section end mirrors reference #endThinking: the close tag
+                // and code state reset, so the remainder is prose again.
+                s.fenced_active = false
+                s.close_tag = std.text.with_capacity(0)
+                s.code_ticks = 0u64
+                s.code_fenced = false
+                s.line_indent = 0i64
+                s.escaped = false
+                if result.closed {
+                    s.buffer = result.rest
+                } else {
+                    s.buffer = std.text.with_capacity(0)
+                }
+                continue
+            }
+            s.buffer = std.text.with_capacity(0)
+            break
+        }
+        if s.buffer.len() == 0u64 {
+            break
+        }
+        if s.code_ticks > 0u64 {
+            let cont = if s.code_fenced {
+                scan_fence_line(mut s, eof, mut events)
+            } else {
+                scan_inline_span(mut s, eof, mut events)
+            }
+            if !cont {
+                break
+            }
+            continue
+        }
+        let hit = scan_prose(s.buffer, eof, s.close_tag, s.tags, s.max_delim_len, s.escaped)
+        match hit {
+            .Close { index } => {
+                let before = s.buffer[0..index].clone()
+                emit_channel_text(mut s, before, mut events)
+                let close_len = s.close_tag.len()
+                s.buffer = s.buffer[index + close_len..].clone()
+                s.close_tag = std.text.with_capacity(0)
+                s.code_ticks = 0u64
+                s.code_fenced = false
+                s.line_indent = 0i64
+                s.escaped = false
+                continue
+            },
+            .ImpliedClose { index, tag } => {
+                let before = s.buffer[0..index].clone()
+                emit_visible(mut s, before, mut events)
+                let close_len = s.tags[tag].close.len()
+                s.buffer = s.buffer[index + close_len..].clone()
+                s.line_indent = 0i64
+                s.escaped = false
+                events.push(ReasoningScanEvent.ImpliedReasoningEnd)
+                continue
+            },
+            .TagOpen { index, tag } => {
+                let before = s.buffer[0..index].clone()
+                emit_visible(mut s, before, mut events)
+                let open_len = s.tags[tag].open.len()
+                s.buffer = s.buffer[index + open_len..].clone()
+                s.close_tag = s.tags[tag].close.clone()
+                s.fenced_active = s.tags[tag].fenced
+                if s.fenced_active {
+                    fenced_reset(mut s.fenced)
+                }
+                s.line_indent = 0i64
+                s.escaped = false
+                continue
+            },
+            .Code { index, ticks } => {
+                let before = s.buffer[0..index].clone()
+                // Reference: the escaped state is not updated on code hits.
+                emit_channel_text(mut s, before, mut events)
+                s.buffer = s.buffer[index..].clone()
+                s.code_fenced = ticks >= 3u64 && s.line_indent >= 0i64 && s.line_indent <= 3i64
+                s.code_ticks = ticks
+                take_code(mut s, ticks, mut events)
+                continue
+            },
+            .Hold { index } => {
+                let before = s.buffer[0..index].clone()
+                s.escaped = escaped_at(s.buffer, index, s.escaped)
+                emit_channel_text(mut s, before, mut events)
+                s.buffer = s.buffer[index..].clone()
+                break
+            },
+            .Nothing => {
+                s.escaped = escaped_at(s.buffer, s.buffer.len(), s.escaped)
+                emit_channel_text(mut s, s.buffer.clone(), mut events)
+                s.buffer = std.text.with_capacity(0)
+                break
+            },
+        }
+    }
+    events
+}
+
+/// Feeds one streamed delta. A tag split across deltas is held in `buffer`
+/// until it resolves; only the undivided tail is ever emitted.
+pub fn ReasoningScanner.feed(mut s: ReasoningScanner, text: str) -> Vec<ReasoningScanEvent> {
+    if text.len() == 0u64 {
+        return []
+    }
+    s.buffer.push(text)
+    return consume(mut s, false)
+}
+
+/// Ends the stream: an unterminated section ends as reasoning, a held tail
+/// becomes visible text, and held placeholder filler is dropped.
+pub fn ReasoningScanner.finish(mut s: ReasoningScanner) -> Vec<ReasoningScanEvent> {
+    let events = consume(mut s, true)
+    if s.buffer.len() > 0u64 {
+        if s.close_tag.len() > 0u64 {
+            push_reasoning(mut s, s.buffer.clone(), mut events)
+        } else {
+            emit_visible(mut s, s.buffer.clone(), mut events)
+        }
+        s.buffer = std.text.with_capacity(0)
+    }
+    s.pending_reasoning = std.text.with_capacity(0)
+    s.reasoning_active = false
+    events
+}
+
+// Test sinks accumulate scanner events for deterministic comparisons.
+priv struct ScanSink {
+    visible: str
+    reasoning: str
+    implied_ends: u64
+}
+
+priv fn scan_sink_new() -> ScanSink {
+    ScanSink { visible: std.text.with_capacity(0), reasoning: std.text.with_capacity(0), implied_ends: 0u64 }
+}
+
+priv fn scan_sink_apply(mut sink: ScanSink, move event: ReasoningScanEvent) {
+    match event {
+        .VisibleText { text } => sink.visible.push(text),
+        .ReasoningDelta { delta } => sink.reasoning.push(delta),
+        .ImpliedReasoningEnd => sink.implied_ends += 1u64,
+    }
+}
+
+priv fn feed_scan(mut sink: ScanSink, mut scanner: ReasoningScanner, text: str) {
+    let events = ReasoningScanner.feed(mut scanner, text)
+    events.drain_with { move event => scan_sink_apply(mut sink, move event) }
+}
+
+priv fn finish_scan(mut sink: ScanSink, mut scanner: ReasoningScanner) {
+    let events = ReasoningScanner.finish(mut scanner)
+    events.drain_with { move event => scan_sink_apply(mut sink, move event) }
+}
+
+test "reasoning opener split across deltas holds until resolved" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "<thi")
+    feed_scan(mut sink, mut scanner, "nk>")
+    feed_scan(mut sink, mut scanner, "deep ")
+    feed_scan(mut sink, mut scanner, "thought")
+    feed_scan(mut sink, mut scanner, "</think>")
+    feed_scan(mut sink, mut scanner, " answer")
+    finish_scan(mut sink, mut scanner)
+    assert sink.visible == " answer"
+    assert sink.reasoning == "deep thought"
+}
+
+test "reasoning close tag split across deltas holds" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "<think>body</thi")
+    assert sink.reasoning == "body"
+    feed_scan(mut sink, mut scanner, "nk>")
+    feed_scan(mut sink, mut scanner, "tail")
+    finish_scan(mut sink, mut scanner)
+    assert sink.reasoning == "body"
+    assert sink.visible == "tail"
+}
+
+test "unterminated reasoning ends as reasoning at finish" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "<think>partial")
+    finish_scan(mut sink, mut scanner)
+    assert sink.reasoning == "partial"
+    assert sink.visible.len() == 0u64
+}
+
+test "ordinary text without reasoning markup passes through unchanged" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    let prose = "Prose with <angle> tags, 1 < 2, a `code span`, and 3 <think-less text. </thinking> stray."
+    feed_scan(mut sink, mut scanner, prose)
+    finish_scan(mut sink, mut scanner)
+    assert sink.visible == prose
+    assert sink.reasoning.len() == 0u64
+    assert sink.implied_ends == 0u64
+}
+
+test "byte-by-byte feeding matches whole-chunk routing" {
+    let document = "pre <think>deep\n</think> mid ```thinking\nfenced\n``` post <channel|> stray"
+    let whole = scan_sink_new()
+    let whole_scanner = ReasoningScanner.new()
+    feed_scan(mut whole, mut whole_scanner, document)
+    finish_scan(mut whole, mut whole_scanner)
+    let bytes = scan_sink_new()
+    let byte_scanner = ReasoningScanner.new()
+    let i = 0u64
+    while i < document.len() {
+        feed_scan(mut bytes, mut byte_scanner, document[i..i + 1u64])
+        i += 1u64
+    }
+    finish_scan(mut bytes, mut byte_scanner)
+    assert bytes.visible == whole.visible
+    assert bytes.reasoning == whole.reasoning
+    assert bytes.implied_ends == whole.implied_ends
+    assert whole.reasoning == "deep\nfenced\n"
+    assert whole.visible == "pre  mid  post <channel|> stray"
+}
+
+test "gemini fenced thinking routes the block and keeps the reply" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "```thinking\nreason here\n```\nanswer")
+    finish_scan(mut sink, mut scanner)
+    assert sink.reasoning == "reason here\n"
+    assert sink.visible == "\nanswer"
+}
+
+test "language-tagged inner fence does not close fenced thinking" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "```thinking\nouter\n```rs\ninner\n```\n```\nafter")
+    finish_scan(mut sink, mut scanner)
+    assert sink.reasoning == "outer\n```rs\ninner\n```\n"
+    assert sink.visible == "\nafter"
+}
+
+test "fenced thinking opener split across deltas" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "pre ```thin")
+    feed_scan(mut sink, mut scanner, "king\nbody\n```\npost")
+    finish_scan(mut sink, mut scanner)
+    assert sink.reasoning == "body\n"
+    assert sink.visible == "pre \npost"
+}
+
+test "bare think close emits implied end and keeps prior text" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "reasoning so far</think>")
+    finish_scan(mut sink, mut scanner)
+    assert sink.implied_ends == 1u64
+    assert sink.visible == "reasoning so far"
+    assert sink.reasoning.len() == 0u64
+}
+
+test "dot filler alone never claims the reasoning channel" {
+    // Filler-only sections are held and dropped at finish.
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "<think>\n...</think>")
+    finish_scan(mut sink, mut scanner)
+    assert sink.reasoning.len() == 0u64
+    assert sink.visible.len() == 0u64
+    // A visible answer is a boundary: held filler does not survive it.
+    let sink2 = scan_sink_new()
+    let scanner2 = ReasoningScanner.new()
+    feed_scan(mut sink2, mut scanner2, "<think>..</think>")
+    feed_scan(mut sink2, mut scanner2, "visible")
+    finish_scan(mut sink2, mut scanner2)
+    assert sink2.reasoning.len() == 0u64
+    assert sink2.visible == "visible"
+    // Real content after filler flushes it ahead of itself.
+    let sink3 = scan_sink_new()
+    let scanner3 = ReasoningScanner.new()
+    feed_scan(mut sink3, mut scanner3, "<think>..\n</think><think>real</think>")
+    finish_scan(mut sink3, mut scanner3)
+    assert sink3.reasoning == "..\nreal"
+}
+
+test "inline code span keeps quoted reasoning tags literal" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "note `<think>` here <think>real</think> done")
+    finish_scan(mut sink, mut scanner)
+    assert sink.visible == "note `<think>` here  done"
+    assert sink.reasoning == "real"
+}
+
+test "escaped backtick does not open a code span" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    feed_scan(mut sink, mut scanner, "a \\` <think>x</think>")
+    finish_scan(mut sink, mut scanner)
+    assert sink.visible == "a \\` "
+    assert sink.reasoning == "x"
+}
+
+test "supported reasoning idioms route to the reasoning channel" {
+    // gemma reasoning channel
+    let gemma = scan_sink_new()
+    let gemma_scanner = ReasoningScanner.new()
+    feed_scan(mut gemma, mut gemma_scanner, "<|channel>thought\nwhy<channel|> tail")
+    finish_scan(mut gemma, mut gemma_scanner)
+    assert gemma.reasoning == "why"
+    assert gemma.visible == " tail"
+    // harmony bare leak
+    let harmony = scan_sink_new()
+    let harmony_scanner = ReasoningScanner.new()
+    feed_scan(mut harmony, mut harmony_scanner, "<|channel|>analysis<|message|>why<|end|> tail")
+    finish_scan(mut harmony, mut harmony_scanner)
+    assert harmony.reasoning == "why"
+    assert harmony.visible == " tail"
+    // harmony rendered form
+    let rendered = scan_sink_new()
+    let rendered_scanner = ReasoningScanner.new()
+    feed_scan(mut rendered, mut rendered_scanner, "<|start|>assistant<|channel|>analysis<|message|>why<|end|>")
+    finish_scan(mut rendered, mut rendered_scanner)
+    assert rendered.reasoning == "why"
+    // thinking and scratchpad sections
+    let sections = scan_sink_new()
+    let sections_scanner = ReasoningScanner.new()
+    feed_scan(mut sections, mut sections_scanner, "<thinking>t</thinking><scratchpad>s</scratchpad>")
+    finish_scan(mut sections, mut sections_scanner)
+    assert sections.reasoning == "ts"
+}
+
+test "language-tagged fenced code block in prose stays visible" {
+    let sink = scan_sink_new()
+    let scanner = ReasoningScanner.new()
+    let document = "example:\n```rust\nlet x = 1;\n```\nplain prose"
+    feed_scan(mut sink, mut scanner, document)
+    finish_scan(mut sink, mut scanner)
+    // A fenced code block with a language tag is prose code, never reasoning.
+    assert sink.reasoning.len() == 0u64
+    assert sink.visible == document
+}

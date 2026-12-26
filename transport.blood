@@ -1,0 +1,2254 @@
+namespace bloodpi
+
+/// Build the per-phase HTTP timeout for one provider request.
+///
+/// Buffered requests keep the configured ceiling for every phase. Streaming
+/// requests disable the total ceiling (`total_ms: 0`, which `http.ClientTimeout`
+/// documents as "disables that phase's ceiling at the transport layer") so a
+/// long-lived SSE stream is never cut off mid-completion, while connect,
+/// response-header, and inter-read idle gaps stay finite and configured.
+priv fn request_timeout(config: Config, stream: bool) -> http.ClientTimeout {
+    let policy = config.timeout_policy()
+    let stages = stage_timeouts(policy)
+    let provider_timeout: Option<u64> = match config.resolved_provider_profile() {
+        .Some(profile) => profile.timeout_ms,
+        .None => Option.None,
+    }
+    if stream {
+        http.ClientTimeout {
+            connect_ms: stages.connect_ms,
+            headers_ms: stages.headers_ms,
+            total_ms: if provider_timeout is .Some(value) && stages.stream_total_ms == 0u64 { value } else { stages.stream_total_ms },
+            idle_ms: stages.idle_ms,
+        }
+    } else {
+        http.ClientTimeout {
+            connect_ms: stages.connect_ms,
+            headers_ms: stages.headers_ms,
+            total_ms: if provider_timeout is .Some(value) { value } else { policy.retry_attempt_ms },
+            idle_ms: stages.idle_ms,
+        }
+    }
+}
+
+/// Resolve the effective provider kind for one request: the active provider
+/// profile's kind when one is configured, else the configured provider string.
+/// Provider strings that are not canonical kind names (including the default
+/// "openai-compatible") keep the historical OpenAI-shaped behavior.
+priv fn effective_provider_kind(config: Config) -> ProviderKind {
+    if config.resolved_provider_profile() is .Some(profile) {
+        return profile.kind
+    }
+    match ProviderKind.from_str(config.provider.clone()) {
+        .Some(kind) => kind,
+        .None => ProviderKind.OpenAiCompatible,
+    }
+}
+
+/// Wire-shape gate for the transport: refuse provider kinds whose request
+/// shape this build does not implement (Anthropic's `/v1/messages` and Google's
+/// `generateContent`) before any request is built or sent. `.None` means the
+/// kind is OpenAI-shaped and the `/chat/completions` request may proceed.
+priv fn wire_kind_gate(config: Config) -> Option<AgentError> {
+    let kind = effective_provider_kind(config)
+    if provider_wire_kind_supported(kind) {
+        return .None
+    }
+    .Some(AgentError.Provider { message: provider_unsupported_wire_message(kind) })
+}
+
+/// Merge arbitrary provider request parameters into the encoded chat request.
+/// Protocol fields already present on the base request always win; provider
+/// params may add any provider-specific key (for example chat_template_kwargs).
+priv fn provider_request_body(config: Config, request: ProviderRequest) -> str {
+    let base_text = std.json.encode(request)
+    let extra_text = config.resolved_request_params()
+    if extra_text.trim().is_empty() {
+        return base_text
+    }
+    let base_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(base_text.clone())?) } catch { std.json.Bad { .. } => .None }
+    let extra_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(extra_text.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object { keys: bk, values: bv }) = base_val else { return base_text }
+    let .Some(.Object { keys: ek, values: ev }) = extra_val else { return base_text }
+    let builder = std.json.object()
+    let i = 0u64
+    while i < bk.len() && i < bv.len() {
+        builder.push(bk.get(i).clone(), bv.get(i).clone())
+        i += 1u64
+    }
+    let j = 0u64
+    while j < ek.len() && j < ev.len() {
+        let key = ek.get(j).clone()
+        let present = false
+        let n = builder.keys.len()
+        let bi = 0u64
+        while bi < n {
+            if builder.keys.get(bi) == key {
+                present = true
+                break()
+            }
+            bi += 1u64
+        }
+        if !present {
+            builder.push(key, ev.get(j).clone())
+        }
+        j += 1u64
+    }
+    std.json.encode(builder.finish())
+}
+
+/// Build the provider HTTP request for one completion attempt.
+///
+/// The bearer policy is enforced before the request is built: a key is only
+/// attached when `provider_url_safe_for_bearer` allows it, so a cleartext
+/// http URL for a non-loopback host never receives the token, and URLs
+/// without an http(s) scheme are refused even when keyless. Refusals
+/// surface as `.None`, which callers map to a provider error.
+priv fn http_request(config: Config, request: ProviderRequest, api_key: str, stream: bool) -> Option<http.ClientRequest> {
+    let provider_url = config.resolved_provider_url()
+    if !provider_url_safe_for_bearer(provider_url, !api_key.is_empty()) {
+        return .None
+    }
+    let req = http.ClientRequest.post("${provider_url}/chat/completions")
+        .with_json_body(provider_request_body(config.clone(), request))
+        .with_max_response_bytes(16 * 1024 * 1024u64)
+        .with_timeout(request_timeout(config.clone(), stream))
+    let mut_req: Option<http.ClientRequest> = .Some(req)
+    for header in config.resolved_request_headers() {
+        let .Some(current) = mut_req else { return .None }
+        let authorized: Option<http.ClientRequest> = try {
+            .Some(current.with_header(header.name.clone(), header.value.clone())?)
+        } catch {
+            http.InvalidHeader.EmptyName => .None,
+            http.InvalidHeader.BadNameByte { .. } => .None,
+            http.InvalidHeader.BadValueByte { .. } => .None,
+            http.InvalidHeader.EmptyBearerToken => .None,
+        }
+        let .Some(value) = authorized else { return .None }
+        mut_req = .Some(value)
+    }
+    if api_key.is_empty() {
+        return mut_req
+    }
+    let .Some(with_headers) = mut_req else { return .None }
+    let authorized = try {
+        with_headers.with_bearer(api_key)?
+    } catch {
+        http.InvalidHeader.EmptyName => return .None,
+        http.InvalidHeader.BadNameByte { .. } => return .None,
+        http.InvalidHeader.BadValueByte { .. } => return .None,
+        http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    .Some(authorized)
+}
+
+priv enum ExecuteFailure {
+    Request,
+    RequestDetail { message: str },
+    Status { status: u16, headers: http.ClientHeaders },
+    Cancelled,
+}
+
+priv fn retry_verdict(headers: http.ClientHeaders) -> Option<bool> {
+    match headers.get("x-should-retry") {
+        .Some(value) => {
+            if value == "true" {
+                .Some(true)
+            } else if value == "false" {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Decode a numeric retry-delay header value. Values beyond `u64` saturate so
+/// the retry planner rejects them through its delay ceiling, mirroring the
+/// reference's unbounded-hint behavior; unparseable values yield no hint.
+priv fn parse_retry_hint_number(raw: str) -> Option<u64> {
+    let value = try {
+        .Some(std.text.parse_u64(raw)?)
+    } catch {
+        std.Overflow { .. } => .Some(u64.MAX),
+        std.Malformed { .. } => .None,
+    }
+    value
+}
+
+/// Retry-delay hint in milliseconds, following the reference's header hints:
+/// numeric `retry-after` is seconds scaled by 1000, `retry-after-ms` is already
+/// milliseconds, and when both are present the longest wins (retrying before
+/// either window clears would re-hit a still-blocked provider). A parsed zero
+/// survives as an explicit "retry now" hint; HTTP-date `retry-after` values and
+/// other headers are out of scope and yield no hint.
+priv fn retry_hint(headers: http.ClientHeaders) -> Option<u64> {
+    let hint: Option<u64> = .None
+    let raw_ms = headers.get("retry-after-ms") ?? ""
+    if !raw_ms.is_empty() {
+        match parse_retry_hint_number(raw_ms) {
+            .Some(ms) => { hint = .Some(ms) },
+            .None => {},
+        }
+    }
+    let raw_seconds = headers.get("retry-after") ?? ""
+    if !raw_seconds.is_empty() {
+        match parse_retry_hint_number(raw_seconds) {
+            .Some(seconds) => {
+                let millis = if seconds > u64.MAX / 1000u64 { u64.MAX } else { seconds * 1000u64 }
+                hint = match hint {
+                    .None => .Some(millis),
+                    .Some(existing) => .Some(if millis > existing { millis } else { existing }),
+                }
+            },
+            .None => {},
+        }
+    }
+    hint
+}
+
+priv fn buffered_error_message(response: view http.ClientResponse) -> str {
+    let message = try {
+        std.text.from_utf8_slice(response.body.view_of())?
+    } catch {
+        std.Malformed { at } => "invalid UTF-8 at byte $at"
+    }
+    message
+}
+
+/// Read at most 64 KiB of an error response for retry classification, then
+/// always close the linear body handle. Cancellation is propagated; other read
+/// failures produce an explicit diagnostic without becoming a transport failure.
+priv fn opened_error_message(move body: http.BodyHandle) -> std.Result<str, ExecuteFailure> needs { http.Client } {
+    defer { body.close_quiet() }
+    let message = ""
+    let total = 0u64
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, 16 * 1024u64)?
+        } catch {
+            http.ClientError.Request { kind: http.RequestError.Cancelled, .. } => return .Err(.Cancelled),
+            http.ClientError.Request { .. } => return .Ok("<body read error>"),
+            http.ClientError.Response { .. } => return .Ok("<body read error>"),
+        }
+        total += chunk.data.len()
+        if chunk.data.len() > 0u64 {
+            let part = try {
+                std.text.from_utf8_slice(chunk.data.view_of())?
+            } catch {
+                std.Malformed { at } => "invalid UTF-8 at byte $at"
+            }
+            message.push(part)
+        }
+        if chunk.done || total >= 64 * 1024u64 {
+            break
+        }
+    }
+    .Ok(message)
+}
+
+priv fn provider_plan_retry(
+    status: u16,
+    message: str,
+    headers: http.ClientHeaders,
+    attempt: u64,
+    run: RunConfig
+) -> RetryPlan {
+    let allowed = provider_retry_allowed(.Some(status), message, retry_verdict(headers))
+    plan_retry(status, .Some(allowed), retry_hint(headers), attempt, run.retry_attempts, run.retry_max_delay_ms)
+}
+
+priv fn sleep_ms(delay_ms: u64) -> std.Result<(), ExecuteFailure> needs { std.tasks.Tasks } {
+    let delay_ns = if delay_ms > 18446744073709u64 {
+        std.i64.MAX.to_u64()
+    } else {
+        delay_ms * 1000000u64
+    }
+    try {
+        std.tasks.sleep(std.time.nanos(delay_ns))?
+        .Ok(())
+    } catch {
+        std.tasks.Cancelled {} => .Err(.Cancelled)
+    }
+}
+
+/// Detail text used to classify a failed request that never produced an HTTP
+/// response, mirroring the reference's retryable-network-error shape: connect
+/// and DNS failures count as connection errors, body reads as stream read
+/// errors, and timeouts as timeouts. Kinds without transport meaning (invalid
+/// URL/headers, policy refusals) yield no text and stay non-retryable;
+/// cancellation is handled by callers before classification and never retried.
+priv fn request_error_detail(kind: http.RequestError) -> Option<str> {
+    match kind {
+        http.RequestError.Connect { detail } => .Some("connection error: ${detail}".clone()),
+        http.RequestError.Dns { detail, .. } => .Some("connection error: dns lookup failed: ${detail}".clone()),
+        http.RequestError.Transport { detail } => .Some("transport error: ${detail}".clone()),
+        http.RequestError.BodyRead { detail } => .Some("stream read error: ${detail}".clone()),
+        http.RequestError.Timeout { .. } => .Some("request timed out"),
+        http.RequestError.Tls { detail, .. } => .Some("tls error: ${detail}".clone()),
+        _ => .None,
+    }
+}
+
+priv fn execute_with_retry(req: http.ClientRequest, run: RunConfig) -> std.Result<http.ClientResponse, ExecuteFailure> needs { http.Client, std.tasks.Tasks } {
+    let attempt = 0u64
+    while true {
+        if std.tasks.scope_cancelled() {
+            return .Err(.Cancelled)
+        }
+        let response = try {
+            http.Client.execute(req)?
+        } catch {
+            http.ClientError.Request { kind, .. } => {
+                if kind is .Cancelled {
+                    return .Err(.Cancelled)
+                }
+                match request_error_detail(kind) {
+                    .Some(message) => {
+                        let plan = plan_transport_retry(message, attempt + 1u64, run.retry_attempts, run.retry_max_delay_ms)
+                        match plan {
+                            .Stop => return .Err(.Request),
+                            .Wait { delay_ms } => {
+                                match sleep_ms(delay_ms) {
+                                    .Ok(()) => {},
+                                    .Err(error) => return .Err(error),
+                                }
+                                attempt += 1u64
+                                continue
+                            },
+                        }
+                    },
+                    .None => return .Err(.Request),
+                }
+            },
+            http.ClientError.Response { status, headers, .. } => return .Err(.Status { status, headers }),
+        }
+        if response.status < 200 || response.status >= 300 {
+            let plan = provider_plan_retry(
+                response.status,
+                buffered_error_message(response),
+                response.headers,
+                attempt + 1u64,
+                run,
+            )
+            match plan {
+                .Stop => return .Err(.Status { status: response.status, headers: response.headers }),
+                .Wait { delay_ms } => {
+                    match sleep_ms(delay_ms) {
+                        .Ok(()) => {},
+                        .Err(error) => return .Err(error),
+                    }
+                    attempt += 1u64
+                    continue
+                },
+            }
+        }
+        return .Ok(response)
+    }
+    .Err(.Request)
+}
+
+pub fn complete(conversation: view Conversation, config: Config, specs: [ToolSpec], api_key: str) -> std.Result<Message, AgentError> needs { http.Client, std.tasks.Tasks } {
+    if wire_kind_gate(config) is .Some(error) {
+        return .Err(error)
+    }
+    let result = try {
+        let request = build_request(conversation, config, specs, false)?
+        let .Some(req) = http_request(config, request, api_key, false) else {
+            return .Err(AgentError.Provider { message: "invalid provider credentials" })
+        }
+        let response = match execute_with_retry(req, config.run_config()) {
+            .Ok(response) => response,
+            .Err(.Request) => return .Err(AgentError.Provider { message: "provider request failed" }),
+            .Err(.RequestDetail { .. }) => return .Err(AgentError.Provider { message: "provider request failed" }),
+            .Err(.Status { status, .. }) => return .Err(AgentError.Provider { message: "HTTP $status" }),
+            .Err(.Cancelled) => return .Err(AgentError.Cancelled),
+        }
+        let decoded = try {
+            response.json<ProviderResponse>()?
+        } catch {
+            http.ClientError.Response { .. } => return .Err(AgentError.Provider { message: "invalid provider response" }),
+            http.ClientError.Request { .. } => return .Err(AgentError.Provider { message: "provider request failed" }),
+        }
+        if decoded.into_message() is .Some(message) {
+            .Ok(message)
+        } else {
+            .Err(AgentError.Provider { message: "empty provider response" })
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(AgentError.Provider { message: "invalid provider response" }),
+    }
+    result
+}
+
+test "retry sleep reports a pre-cancelled task scope" {
+    provide { std.tasks.PoolTasks } {
+        let result = scope {
+            let task = fork {
+                scope {
+                    std.tasks.scope_token().cancel()
+                    sleep_ms(0u64)
+                }
+            }
+            std.tasks.Task.join(move task)
+        }
+        assert match result {
+            .Ok(value) => value is .Err(.Cancelled),
+            .Err { .. } => false,
+        }
+    }
+}
+
+test "buffered completion uses the HTTP client and decodes a message" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        let config = Config {
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "token")
+        assert result is .Ok
+        if result is .Ok(message) {
+            assert message.content == "hello"
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "bearer token is refused for cleartext non-loopback provider URLs" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        let config = Config {
+            provider_url: "http://api.example.com/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let refused = complete(conversation, config, [], "token")
+        assert match refused {
+            .Err(AgentError.Provider { message }) => message == "invalid provider credentials",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "bearer token is refused for cleartext streaming requests" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: [DONE]\n\n")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://api.example.com/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let refused = stream_completion(conversation, config, [], "token")
+        assert match refused {
+            .Err(AgentError.Provider { message }) => message == "invalid provider credentials",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "bearer token is allowed over https and loopback http" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        let secure = Config {
+            provider_url: "https://api.example.com/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = complete(conversation, secure, [], "token")
+        assert result is .Ok
+        assert http.ClientStubCtrl.request_count() == 1
+        let loopback = Config {
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let local = complete(conversation, loopback, [], "token")
+        assert local is .Ok
+        assert http.ClientStubCtrl.request_count() == 2
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert match sent[0u64].headers.get("authorization") {
+            .Some(value) => value == "Bearer token",
+            .None => false,
+        }
+    }
+}
+
+test "unsafe provider schemes are refused even without an API key" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        let config = Config {
+            provider_url: "ftp://api.example.com/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let refused = complete(conversation, config, [], "")
+        assert match refused {
+            .Err(AgentError.Provider { message }) => message == "invalid provider credentials",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "keyless http requests to remote providers still proceed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        let config = Config {
+            provider_url: "http://api.example.com/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert result is .Ok
+        assert http.ClientStubCtrl.request_count() == 1
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("authorization") is .None
+    }
+}
+
+test "openai-shaped provider kinds still request the chat completions endpoint" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        // Active provider profile with an OpenAI-shaped kind.
+        let profiled = Config {
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            providers: [ProviderProfile { id: "router", kind: ProviderKind.OpenRouter, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None }],
+            active_provider: "router",
+            ..Config.default()
+        }
+        let profiled_result = complete(conversation, profiled, [], "")
+        assert profiled_result is .Ok
+        // The configured provider string selects the kind the same way.
+        let named = Config {
+            provider: "openrouter",
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let named_result = complete(conversation, named, [], "")
+        assert named_result is .Ok
+        // The default "openai-compatible" string is not a canonical kind and
+        // keeps the OpenAI-shaped behavior.
+        let defaulted = Config {
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let defaulted_result = complete(conversation, defaulted, [], "")
+        assert defaulted_result is .Ok
+        assert http.ClientStubCtrl.request_count() == 3
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        for i in 0..sent.len() {
+            assert sent[i].url.ends_with("/chat/completions")
+        }
+    }
+}
+
+test "anthropic and google provider kinds are refused before any request is sent" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"hello","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("hello")
+        let anthropic = Config {
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            providers: [ProviderProfile { id: "claude", kind: ProviderKind.Anthropic, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None }],
+            active_provider: "claude",
+            ..Config.default()
+        }
+        let refused = complete(conversation, anthropic, [], "")
+        assert match refused {
+            .Err(AgentError.Provider { message }) => message.contains("anthropic") && message.contains("/chat/completions"),
+            _ => false,
+        }
+        let stream_refused = stream_completion(conversation, anthropic, [], "")
+        assert match stream_refused {
+            .Err(AgentError.Provider { message }) => message.contains("anthropic"),
+            _ => false,
+        }
+        let google = Config {
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            providers: [ProviderProfile { id: "gemini", kind: ProviderKind.Google, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None }],
+            active_provider: "gemini",
+            ..Config.default()
+        }
+        let google_refused = complete(conversation, google, [], "")
+        assert match google_refused {
+            .Err(AgentError.Provider { message }) => message.contains("google"),
+            _ => false,
+        }
+        // The provider string form refuses the same kinds without a profile.
+        let named_anthropic = Config {
+            provider: "anthropic",
+            provider_url: "http://127.0.0.1:8080/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let named_refused = complete(conversation, named_anthropic, [], "")
+        assert match named_refused {
+            .Err(AgentError.Provider { message }) => message.contains("anthropic"),
+            _ => false,
+        }
+        // No OpenAI-shaped request ever left the transport.
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "HTTP errors and empty choices become provider errors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "unavailable")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let failed = complete(conversation, config, [], "")
+        assert match failed {
+            .Err(AgentError.Provider { message }) => message == "HTTP 503",
+            _ => false,
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[]}"#)
+        let empty = complete(conversation, config, [], "")
+        assert match empty {
+            .Err(AgentError.Provider { message }) => message == "empty provider response",
+            _ => false,
+        }
+    }
+}
+
+test "buffered provider quota errors do not retry" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 429, "insufficient credits")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 429",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "buffered transport retries retryable statuses without delay" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "unavailable")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 503",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "provider profile retry_attempts override bounds transport retries" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "unavailable")
+        let conversation = Conversation.new("system", 4)
+        // The provider override (2), not the global value (5), bounds the loop.
+        let profiled = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            providers: [ProviderProfile { id: "local", kind: ProviderKind.OpenAiCompatible, base_url: "http://local/v1", api_key_env: .None, retry_attempts: .Some(2) }],
+            active_provider: "local",
+            retry_attempts: 5,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, profiled, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 503",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+        // A profile without the override falls back to the global value.
+        let plain = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            providers: [ProviderProfile { id: "local", kind: ProviderKind.OpenAiCompatible, base_url: "http://local/v1", api_key_env: .None }],
+            active_provider: "local",
+            retry_attempts: 3,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let fallback = complete(conversation, plain, [], "")
+        assert match fallback {
+            .Err(AgentError.Provider { message }) => message == "HTTP 503",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2 + 3
+    }
+}
+
+test "buffered request keeps a finite timeout on every phase" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            timeout_ms: 1234,
+            timeout_connect_ms: 1234,
+            timeout_headers_ms: 1234,
+            timeout_idle_ms: 1234,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert result is .Ok
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        let timeout = recorded[0].timeout
+        assert timeout.connect_ms == 1234
+        assert timeout.headers_ms == 1234
+        assert timeout.total_ms == 1234
+        assert timeout.idle_ms == 1234
+    }
+}
+
+test "streaming request disables the total timeout but keeps finite phases" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"ok"}}]}
+
+data: [DONE]
+
+"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            timeout_ms: 1234,
+            timeout_connect_ms: 1234,
+            timeout_headers_ms: 1234,
+            timeout_idle_ms: 1234,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert result is .Ok
+        let recorded = http.ClientStubCtrl.requests()
+        assert recorded.len() == 1
+        let timeout = recorded[0].timeout
+        assert timeout.total_ms == 0
+        assert timeout.connect_ms == 1234
+        assert timeout.headers_ms == 1234
+        assert timeout.idle_ms == 1234
+    }
+}
+
+priv fn open_request_failure(kind: http.RequestError) -> ExecuteFailure {
+    match kind {
+        http.RequestError.Cancelled => .Cancelled,
+        http.RequestError.BodyRead { detail } => .RequestDetail { message: "stream read error: ${detail}".clone() },
+        http.RequestError.Transport { detail } => .RequestDetail { message: "stream read error: ${detail}".clone() },
+        _ => .Request,
+    }
+}
+
+priv fn open_with_retry(req: http.ClientRequest, run: RunConfig) -> std.Result<http.OpenedResponse, ExecuteFailure> needs { http.Client, std.tasks.Tasks } {
+    let attempt = 0u64
+    while true {
+        if std.tasks.scope_cancelled() {
+            return .Err(.Cancelled)
+        }
+        let opened = try {
+            http.Client.open(req)?
+        } catch {
+            http.ClientError.Request { kind, .. } => {
+                if kind is .Cancelled {
+                    return .Err(.Cancelled)
+                }
+                match request_error_detail(kind) {
+                    .Some(message) => {
+                        let plan = plan_transport_retry(message, attempt + 1u64, run.retry_attempts, run.retry_max_delay_ms)
+                        match plan {
+                            .Stop => return .Err(open_request_failure(kind)),
+                            .Wait { delay_ms } => {
+                                match sleep_ms(delay_ms) {
+                                    .Ok(()) => {},
+                                    .Err(error) => return .Err(error),
+                                }
+                                attempt += 1u64
+                                continue
+                            },
+                        }
+                    },
+                    .None => return .Err(open_request_failure(kind)),
+                }
+            },
+            http.ClientError.Response { status, headers, .. } => return .Err(.Status { status, headers }),
+        }
+        if opened.status < 200 || opened.status >= 300 {
+            let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+            let message = opened_error_message(body)?
+            let plan = provider_plan_retry(status, message, headers, attempt + 1u64, run)
+            match plan {
+                .Stop => return .Err(.Status { status, headers }),
+                .Wait { delay_ms } => {
+                    match sleep_ms(delay_ms) {
+                        .Ok(()) => {},
+                        .Err(error) => return .Err(error),
+                    }
+                    attempt += 1u64
+                    continue
+                },
+            }
+        }
+        return .Ok(opened)
+    }
+    .Err(.Request)
+}
+
+priv fn stream_response_error(status: u16, kind: http.ResponseError) -> AgentError {
+    match kind {
+        http.ResponseError.Malformed { detail } => AgentError.Provider { message: "stream read error: ${detail}".clone() },
+        http.ResponseError.BodyTooLarge { .. } => AgentError.Provider { message: "provider stream exceeded size limit" },
+        http.ResponseError.Decode { .. } => AgentError.Provider { message: "invalid provider stream" },
+        http.ResponseError.Status => AgentError.Provider { message: "HTTP $status" },
+    }
+}
+
+/// Whether a post-open response-level failure is replayable under the
+/// transient retry policy: quota/usage-limit wording and non-transient
+/// response kinds are vetoed, mirroring the body-read replay policy.
+/// Cancellation is a request-side kind and never reaches this classifier.
+priv fn response_failure_replayable(status: u16, kind: http.ResponseError) -> bool {
+    match stream_response_error(status, kind) {
+        AgentError.Provider { message } => provider_retry_allowed(.Some(status), message, .None),
+        AgentError.Cancelled => false,
+    }
+}
+
+pub fn stream_completion(conversation: view Conversation, config: Config, specs: [ToolSpec], api_key: str) -> std.Result<Vec<StreamEvent>, AgentError> needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    stream_completion_observed(conversation, config, specs, api_key, { (_: view StreamEvent) -> std.Result<(), AgentError> => .Ok(()) })
+}
+
+pub fn stream_completion_observed(
+    conversation: view Conversation,
+    config: Config,
+    specs: [ToolSpec],
+    api_key: str,
+    emit: (view StreamEvent) -> std.Result<(), AgentError> from {}
+) -> std.Result<Vec<StreamEvent>, AgentError> needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let events: Vec<StreamEvent> = []
+    let result = stream_completion_into_observed(conversation, config, specs, api_key, emit, mut events)
+    match result {
+        .Ok(()) => .Ok(events),
+        .Err(error) => .Err(error),
+    }
+}
+
+pub fn stream_completion_batch(
+    conversation: view Conversation,
+    config: Config,
+    specs: [ToolSpec],
+    api_key: str
+) -> StreamBatch needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    stream_completion_batch_observed(conversation, config, specs, api_key, { (_: view StreamEvent) -> std.Result<(), AgentError> => .Ok(()) })
+}
+
+pub fn stream_completion_batch_observed(
+    conversation: view Conversation,
+    config: Config,
+    specs: [ToolSpec],
+    api_key: str,
+    emit: (view StreamEvent) -> std.Result<(), AgentError> from {}
+) -> StreamBatch needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let events: Vec<StreamEvent> = []
+    let result = stream_completion_into_observed(conversation, config, specs, api_key, emit, mut events)
+    match result {
+        .Ok(()) => StreamBatch { events, error: .None },
+        .Err(error) => StreamBatch { events, error: .Some(error) },
+    }
+}
+
+/// Whether a stream event carries meaningful assistant output. Mirrors the
+/// reference's meaningful-completion check: only non-empty text and tool-call
+/// argument deltas commit; protocol markers (`Done`, `Finish`, `Usage`,
+/// id-only tool frames) stay pre-output.
+priv fn is_meaningful_stream_event(event: StreamEvent) -> bool {
+    match event {
+        .Text { delta } => delta.len() > 0u64,
+        .ToolCallDelta { arguments, .. } => arguments.len() > 0u64,
+        .ToolCallObjectDelta { arguments, .. } => arguments.len() > 0u64,
+        _ => false,
+    }
+}
+
+/// One provider stream attempt's outcome. The replay decisions ride along
+/// because they depend on the attempt's own decode state.
+priv struct StreamAttemptOutcome {
+    /// Pre-output events buffered before any meaningful output. Delivered to
+    /// the consumer only when the attempt is not discarded for a replay; a
+    /// discarded attempt drops them without emitting (replay safety).
+    buffered: Vec<StreamEvent>,
+    /// Events processed after commit: emitted live, or retained without
+    /// emission once the observer has failed.
+    decoded: Vec<StreamEvent>,
+    /// Terminal error for the attempt; `.None` when the stream completed.
+    error: Option<AgentError>,
+    /// Meaningful assistant output was emitted for this attempt.
+    committed: bool,
+    /// A transient in-band error frame was seen while uncommitted.
+    in_band_transient: bool,
+    /// A post-open failure (body read or response-level) carried retryable
+    /// transient wording while uncommitted.
+    read_replayable: bool,
+    /// The stream completed without meaningful output and without any signal
+    /// vetoing an empty-completion replay (the reference `retryEmpty` gate).
+    empty_candidate: bool,
+}
+
+/// Current monotonic time in milliseconds for the streaming deadline machine.
+/// `std.sys.Clock.now()` reports nanoseconds from an arbitrary fixed point;
+/// the live deadlines are compared in milliseconds, so the read is scaled.
+priv fn stream_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Run one provider stream attempt: open the response, decode the stream,
+/// and buffer pre-output events. Buffered events are never emitted here —
+/// delivery is the caller's decision, so an attempt discarded for a replay
+/// cannot leak pre-output events to the consumer.
+priv fn stream_attempt(
+    req: http.ClientRequest,
+    run: RunConfig,
+    policy: TimeoutPolicy,
+    emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
+) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let buffered: Vec<StreamEvent> = []
+    let decoded: Vec<StreamEvent> = []
+    let committed = false
+    let observer_failed = false
+    let in_band_transient = false
+    let failed: Option<AgentError> = .None
+    let read_replayable = false
+    let empty_candidate = false
+    let .Some(opened) = match open_with_retry(req, run) {
+        .Ok(opened) => .Some(opened),
+        .Err(.Request) => {
+            failed = .Some(AgentError.Provider { message: "provider stream failed" })
+            .None
+        },
+        .Err(.RequestDetail { message }) => {
+            failed = .Some(AgentError.Provider { message })
+            .None
+        },
+        .Err(.Status { status, .. }) => {
+            failed = .Some(AgentError.Provider { message: "HTTP $status" })
+            .None
+        },
+        .Err(.Cancelled) => {
+            failed = .Some(AgentError.Cancelled)
+            .None
+        },
+    } else {
+        return StreamAttemptOutcome { buffered, decoded, error: failed, committed, in_band_transient, read_replayable, empty_candidate }
+    }
+    let (_status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer { body.close_quiet() }
+    let parser = SseParser.new(16 * 1024 * 1024u64)
+    let total = 0u64
+    // The live deadline machine for this attempt. The HTTP client owns the
+    // connect and headers phases, so the machine starts when response headers
+    // arrive and the prefill guard arms immediately. The request-timeout
+    // mapping never applies the attempt ceiling to streaming requests, and the
+    // reference arms its pre-response guard with the first-event budget, so the
+    // ceiling is disabled here: prefill is bounded by `first_event_ms` alone.
+    let live = live_begin(TimeoutPolicy { retry_attempt_ms: 0u64, ..policy }, stream_now_ms())
+    live = live_request_headers(live, live.started_ms)
+    let _read = try {
+        while true {
+            if std.tasks.scope_cancelled() {
+                failed = .Some(AgentError.Cancelled)
+                break
+            }
+            let now_ms = stream_now_ms()
+            // Prefill guard: headers have arrived but no meaningful event has
+            // committed, so the first-event budget bounds the wait. Enforcement
+            // granularity is one read-loop iteration: `http.Client.read_body`
+            // blocks between checks, so a single stalled read stays bounded by
+            // the client's own `idle_ms`/`total_ms`. The check stops at the
+            // first commit (the phase leaves Prefill); steady-state idle stays
+            // the HTTP client's per-read `idle_ms`.
+            if live.phase is .Prefill {
+                match live_request_tick(live, now_ms) {
+                    .Ok => {},
+                    .Cancelled => {
+                        failed = .Some(AgentError.Cancelled)
+                    },
+                    _ => {
+                        let message = "provider stream timed out before first event"
+                        read_replayable = provider_retry_allowed(.None, message.clone(), .None)
+                        failed = .Some(AgentError.Provider { message })
+                    },
+                }
+                let timed_out = match failed {
+                    .None => false,
+                    _ => true,
+                }
+                if timed_out {
+                    break
+                }
+            }
+            let chunk = http.Client.read_body(mut body, 64 * 1024u64)?
+            total += chunk.data.len()
+            if total > 16 * 1024 * 1024u64 {
+                failed = .Some(AgentError.Provider { message: "provider stream exceeded size limit" })
+                break
+            }
+            parser.push(chunk.data.view_of())
+            while true {
+                let .Some(decoded_chunk) = parser.next_event(false)? else { break }
+                for event in move decoded_chunk {
+                    if !observer_failed {
+                        if !committed && !is_meaningful_stream_event(event) {
+                            if !in_band_transient {
+                                match event {
+                                    .Error { message } => {
+                                        if provider_retry_allowed(.None, message, .None) {
+                                            in_band_transient = true
+                                        }
+                                    },
+                                    .Finish { error_message } => {
+                                        match error_message {
+                                            .Some(finish_message) => {
+                                                if provider_retry_allowed(.None, finish_message, .None) {
+                                                    in_band_transient = true
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            buffered.push(move event)
+                        } else {
+                            committed = true
+                            live = live_request_first_event(live, now_ms)
+                            for queued in buffered {
+                                if !observer_failed {
+                                    match emit(queued) {
+                                        .Ok(()) => {},
+                                        .Err(error) => {
+                                            observer_failed = true
+                                            failed = .Some(error)
+                                        },
+                                    }
+                                }
+                            }
+                            if !observer_failed {
+                                match emit(event) {
+                                    .Ok(()) => {},
+                                    .Err(error) => {
+                                        observer_failed = true
+                                        failed = .Some(error)
+                                    },
+                                }
+                            }
+                            decoded.push(move event)
+                        }
+                    } else {
+                        decoded.push(move event)
+                    }
+                }
+            }
+            live = live_request_chunk(live, now_ms)
+            if observer_failed {
+                break
+            }
+            if std.tasks.scope_cancelled() {
+                failed = .Some(AgentError.Cancelled)
+                break
+            }
+            if chunk.done {
+                break
+            }
+        }
+        if failed is .None {
+            let now_ms = stream_now_ms()
+            while true {
+                let .Some(final_events) = parser.next_event(true)? else { break }
+                for event in move final_events {
+                    if !observer_failed {
+                        if !committed && !is_meaningful_stream_event(event) {
+                            if !in_band_transient {
+                                match event {
+                                    .Error { message } => {
+                                        if provider_retry_allowed(.None, message, .None) {
+                                            in_band_transient = true
+                                        }
+                                    },
+                                    .Finish { error_message } => {
+                                        match error_message {
+                                            .Some(finish_message) => {
+                                                if provider_retry_allowed(.None, finish_message, .None) {
+                                                    in_band_transient = true
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            buffered.push(move event)
+                        } else {
+                            committed = true
+                            live = live_request_first_event(live, now_ms)
+                            for queued in buffered {
+                                if !observer_failed {
+                                    match emit(queued) {
+                                        .Ok(()) => {},
+                                        .Err(error) => {
+                                            observer_failed = true
+                                            failed = .Some(error)
+                                        },
+                                    }
+                                }
+                            }
+                            if !observer_failed {
+                                match emit(event) {
+                                    .Ok(()) => {},
+                                    .Err(error) => {
+                                        observer_failed = true
+                                        failed = .Some(error)
+                                    },
+                                }
+                            }
+                            decoded.push(move event)
+                        }
+                    } else {
+                        decoded.push(move event)
+                    }
+                }
+            }
+            if !observer_failed {
+                if std.tasks.scope_cancelled() {
+                    failed = .Some(AgentError.Cancelled)
+                } else {
+                    // Empty-completion candidacy (the reference `retryEmpty`
+                    // gate): no meaningful output, and no error event,
+                    // non-`stop` finish reason, or usage beyond the reference
+                    // token allowance. `decoded` is necessarily empty while
+                    // uncommitted, so only the buffered prefix needs scanning.
+                    let empty_ok = true
+                    for event in buffered {
+                        match event {
+                            .Error { .. } => { empty_ok = false },
+                            .Finish { stop_reason, .. } => {
+                                if stop_reason != "stop" {
+                                    empty_ok = false
+                                }
+                            },
+                            .Usage { usage } => {
+                                if usage.completion_tokens > 1u64 {
+                                    empty_ok = false
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    empty_candidate = empty_ok && !committed && !in_band_transient
+                }
+            }
+        }
+        if failed is .None {
+            live = live_request_complete(live)
+        }
+        ()
+    } catch {
+        http.ClientError.Response { status, kind, .. } => {
+            if !committed && response_failure_replayable(status, kind) {
+                read_replayable = true
+            }
+            failed = .Some(stream_response_error(status, kind))
+            ()
+        },
+        http.ClientError.Request { kind: http.RequestError.BodyRead { detail }, .. } => {
+            let message = "stream read error: ${detail}"
+            if !committed {
+                read_replayable = provider_retry_allowed(.None, message, .None)
+            }
+            failed = .Some(AgentError.Provider { message })
+            ()
+        },
+        http.ClientError.Request { kind: http.RequestError.Transport { detail }, .. } => {
+            let message = "stream read error: ${detail}"
+            if !committed {
+                read_replayable = provider_retry_allowed(.None, message, .None)
+            }
+            failed = .Some(AgentError.Provider { message })
+            ()
+        },
+        http.ClientError.Request { kind: http.RequestError.Cancelled, .. } => {
+            failed = .Some(AgentError.Cancelled)
+            ()
+        },
+        http.ClientError.Request { .. } => {
+            failed = .Some(AgentError.Provider { message: "provider stream failed" })
+            ()
+        },
+        std.json.Bad { .. } => {
+            failed = .Some(AgentError.Provider { message: "invalid provider stream" })
+            ()
+        },
+        std.Malformed { .. } => {
+            failed = .Some(AgentError.Provider { message: "invalid provider stream encoding" })
+            ()
+        },
+    }
+    StreamAttemptOutcome { buffered, decoded, error: failed, committed, in_band_transient, read_replayable, empty_candidate }
+}
+
+priv fn stream_completion_into_observed(
+    conversation: view Conversation,
+    config: Config,
+    specs: [ToolSpec],
+    api_key: str,
+    emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
+    mut events: Vec<StreamEvent>
+) -> std.Result<(), AgentError> needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    if wire_kind_gate(config) is .Some(error) {
+        return .Err(error)
+    }
+    let request = try { build_request(conversation, config, specs, true)? } catch {
+        std.json.Bad { .. } => return .Err(AgentError.Provider { message: "invalid provider stream" }),
+    }
+    let .Some(req) = http_request(config, request, api_key, true) else {
+        return .Err(AgentError.Provider { message: "invalid provider credentials" })
+    }
+    let run = config.run_config()
+    let policy = config.timeout_policy()
+    // Replay budgets are fixed and independent of the open-phase retry
+    // budget: at most two empty-completion replays and one transient
+    // in-stream error replay, mirroring the reference's bounded replay.
+    let empty_retries = 0u64
+    let provider_error_retries = 0u64
+    loop {
+        let outcome = stream_attempt(req, run, policy, emit)
+        let cancelled = match outcome.error {
+            .Some(AgentError.Cancelled) => true,
+            _ => false,
+        }
+        let failed = match outcome.error {
+            .None => false,
+            _ => true,
+        }
+        let retry = false
+        let retry_counter = 0u64
+        if !cancelled && failed && outcome.read_replayable && provider_error_retries < 1u64 && !std.tasks.scope_cancelled() {
+            retry = true
+            retry_counter = provider_error_retries
+            provider_error_retries += 1u64
+        } else if !cancelled && !failed && outcome.in_band_transient && !outcome.committed && provider_error_retries < 1u64 && !std.tasks.scope_cancelled() {
+            retry = true
+            retry_counter = provider_error_retries
+            provider_error_retries += 1u64
+        } else if !cancelled && !failed && outcome.empty_candidate && empty_retries < 2u64 && !std.tasks.scope_cancelled() {
+            retry = true
+            retry_counter = empty_retries
+            empty_retries += 1u64
+        }
+        let aborted = false
+        if retry {
+            // A discarded attempt never reaches the consumer: its buffered
+            // pre-output events drop with it (replay safety).
+            let delay = backoff_ms(retry_counter, run.retry_max_delay_ms)
+            let slept = sleep_ms(delay)
+            if slept is .Ok {
+                continue
+            }
+            // Aborted while waiting: deliver the record, then cancel.
+            aborted = true
+        }
+        // Terminal delivery: the attempt is not replayed. Emit any buffered
+        // pre-output events (only possible when nothing committed, so the
+        // observer is still healthy), then hand the full ordered record to
+        // the caller.
+        let flush_failed: Option<AgentError> = .None
+        if !outcome.committed {
+            for queued in outcome.buffered {
+                if flush_failed is .None {
+                    match emit(queued) {
+                        .Ok(()) => {},
+                        .Err(error) => { flush_failed = .Some(error) },
+                    }
+                }
+            }
+        }
+        for queued in move outcome.buffered {
+            events.push(move queued)
+        }
+        for queued in move outcome.decoded {
+            events.push(move queued)
+        }
+        if aborted {
+            return .Err(AgentError.Cancelled)
+        }
+        match flush_failed {
+            .Some(error) => return .Err(error),
+            .None => {},
+        }
+        match outcome.error {
+            .Some(error) => return .Err(error),
+            .None => {
+                if events.is_empty() {
+                    return .Err(AgentError.Provider { message: "empty provider response" })
+                }
+                return .Ok(())
+            },
+        }
+    }
+}
+
+test "streaming provider quota errors do not retry after bounded body inspection" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 429, "insufficient credits")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 429",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "streaming error body cancellation is not retried" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .BodyErr {
+                status: 429,
+                prefix: std.bytes.of_str("insufficient credits"),
+                kind: http.RequestError.Cancelled,
+            },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert result is .Err(AgentError.Cancelled)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "streaming transport retries initial status without delay" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "unavailable")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 503",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "streaming completion parses split SSE chunks and finishes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"hello"}}]}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(3)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert result is .Ok
+        if result is .Ok(events) {
+            assert events.len() == 2
+            assert match events[0] {
+                .Text { delta } => delta == "hello",
+                _ => false,
+            }
+            assert events[1] is .Done
+        }
+    }
+}
+
+test "observed streaming forwards decoded events" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"a"}}]}
+
+data: {"choices":[{"delta":{"content":"b"}}]}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(3)
+        let seen = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = stream_completion_observed(conversation, config, [], "", { (event: view StreamEvent) -> std.Result<(), AgentError> =>
+            match event {
+                .Text { delta } => {
+                    if delta == "a" {
+                        let _ = seen.fetch_or(1u64, .SeqCst)
+                    } else {
+                        let _ = seen.fetch_or(2u64, .SeqCst)
+                    }
+                },
+                _ => {},
+            }
+            .Ok(())
+        })
+        assert result is .Ok
+        if result is .Ok(events) {
+            assert events.len() == 3
+        }
+        assert seen.load(.SeqCst) == 3
+    }
+}
+
+test "observed streaming propagates observer cancellation" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"a"}}]}
+
+data: [DONE]
+
+"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = stream_completion_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
+            .Err(AgentError.Cancelled)
+        })
+        assert match result {
+            .Err(AgentError.Cancelled) => true,
+            _ => false,
+        }
+    }
+}
+
+test "batch streaming retains decoded events before observer cancellation" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"a"}}]}
+
+data: [DONE]
+
+"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let batch = stream_completion_batch_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
+            .Err(AgentError.Cancelled)
+        })
+        assert batch.error is .Some(AgentError.Cancelled)
+        assert batch.events.len() > 0
+        assert match batch.events[0] {
+            .Text { delta } => delta == "a",
+            _ => false,
+        }
+    }
+}
+
+test "batch streaming retains events on native scope cancellation" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"a"}}]}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(3)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let batch = scope {
+            let parent = std.tasks.scope_token()
+            stream_completion_batch_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
+                parent.cancel()
+                .Ok(())
+            })
+        }
+        assert batch.error is .Some(AgentError.Cancelled)
+        assert batch.events.len() > 0
+        assert match batch.events[0] {
+            .Text { delta } => delta == "a",
+            _ => false,
+        }
+    }
+}
+
+test "batch streaming retains earlier frames before a malformed frame" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"first"}}]}
+
+data: {not json}
+
+"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert match batch.error {
+            .Some(AgentError.Provider { message }) => message == "invalid provider stream",
+            _ => false,
+        }
+        assert batch.events.len() == 1
+        assert match batch.events[0] {
+            .Text { delta } => delta == "first",
+            _ => false,
+        }
+    }
+}
+test "empty streaming body is a provider error" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "empty provider response",
+            _ => false,
+        }
+    }
+}
+
+test "empty streaming bodies retry within the bounded budget" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "empty provider response",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "done-only streams replay as empty completions" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: [DONE]\n\n")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 3
+        assert batch.events.len() == 1
+        assert batch.events[0] is .Done
+    }
+}
+
+test "usage beyond the empty-replay allowance is not replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}
+
+data: [DONE]
+
+"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 1
+        assert batch.events.len() == 2
+    }
+}
+
+test "transient stream read errors retry once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .BodyErr {
+                status: 200,
+                prefix: std.bytes.of_str(""),
+                kind: http.RequestError.BodyRead { detail: "connection reset" },
+            },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert match batch.error {
+            .Some(AgentError.Provider { message }) => message == "stream read error: connection reset",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "committed streams do not replay read errors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .BodyErr {
+                status: 200,
+                prefix: std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+                kind: http.RequestError.BodyRead { detail: "connection reset" },
+            },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert match batch.error {
+            .Some(AgentError.Provider { message }) => message == "stream read error: connection reset",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+        assert batch.events.len() == 1
+        assert match batch.events[0] {
+            .Text { delta } => delta == "hi",
+            _ => false,
+        }
+    }
+}
+
+test "in-stream cancellation after 200 is not replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .BodyErr {
+                status: 200,
+                prefix: std.bytes.of_str(""),
+                kind: http.RequestError.Cancelled,
+            },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .Some(AgentError.Cancelled)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "quota-worded in-band errors are not replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"error":{"message":"insufficient credits"}}
+
+"#)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 1
+        assert batch.events.len() == 1
+        assert match batch.events[0] {
+            .Error { message } => message == "insufficient credits",
+            _ => false,
+        }
+    }
+}
+
+test "transient in-band errors replay once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: 429 Too Many Requests\n\n")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 2
+        assert batch.events.len() == 1
+        assert match batch.events[0] {
+            .Error { message } => message == "429 Too Many Requests",
+            _ => false,
+        }
+    }
+}
+
+test "error finish reason replays once before commit" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 2
+        assert batch.events.len() == 2
+        assert match batch.events[0] {
+            .Finish { stop_reason, .. } => stop_reason == "error",
+            _ => false,
+        }
+        assert match batch.events[1] {
+            .Done => true,
+            _ => false,
+        }
+    }
+}
+
+test "non-transient finish reason is not replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 1
+        assert batch.events.len() == 2
+        assert match batch.events[0] {
+            .Finish { stop_reason, .. } => stop_reason == "error",
+            _ => false,
+        }
+    }
+}
+
+test "error finish reason after commit is not replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .None
+        assert http.ClientStubCtrl.request_count() == 1
+        assert batch.events.len() == 3
+        assert match batch.events[0] {
+            .Text { delta } => delta == "hi",
+            _ => false,
+        }
+        assert match batch.events[1] {
+            .Finish { stop_reason, .. } => stop_reason == "error",
+            _ => false,
+        }
+    }
+}
+
+test "streaming open preserves body read diagnostics" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Err { kind: http.RequestError.BodyRead { detail: "connection reset" } },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert match batch.error {
+            .Some(AgentError.Provider { message }) => message == "stream read error: connection reset",
+            _ => false,
+        }
+    }
+}
+
+test "streaming open preserves cancellation" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Err { kind: http.RequestError.Cancelled },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let batch = stream_completion_batch(conversation, config, [], "")
+        assert batch.error is .Some(AgentError.Cancelled)
+    }
+}
+
+test "stream response errors distinguish body failures from HTTP statuses" {
+    let malformed = stream_response_error(200, http.ResponseError.Malformed { detail: "unexpected EOF before response body completed" })
+    assert match malformed {
+        AgentError.Provider { message } => message == "stream read error: unexpected EOF before response body completed",
+        _ => false,
+    }
+    let status = stream_response_error(503, http.ResponseError.Status)
+    assert match status {
+        AgentError.Provider { message } => message == "HTTP 503",
+        _ => false,
+    }
+    let too_large = stream_response_error(200, http.ResponseError.BodyTooLarge { seen: 20u64, max: 10u64 })
+    assert match too_large {
+        AgentError.Provider { message } => message == "provider stream exceeded size limit",
+        _ => false,
+    }
+}
+
+test "response failure replay classification" {
+    // Transient body-read wording on a 200 response is replayable.
+    assert response_failure_replayable(200, http.ResponseError.Malformed { detail: "connection reset by peer" })
+    // Quota wording is vetoed even on a response-level failure.
+    assert !response_failure_replayable(200, http.ResponseError.Malformed { detail: "insufficient credits" })
+    // Non-transient response kinds are not replayed.
+    assert !response_failure_replayable(200, http.ResponseError.BodyTooLarge { seen: 5u64, max: 2u64 })
+    assert !response_failure_replayable(200, http.ResponseError.Decode { detail: "bad json" })
+    // A transient HTTP status is replayable regardless of wording.
+    assert response_failure_replayable(503, http.ResponseError.Status)
+}
+
+test "streaming HTTP errors are provider errors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 503, "unavailable")
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 503",
+            _ => false,
+        }
+    }
+}
+
+test "retry hint scales numeric retry-after seconds to milliseconds" {
+    let headers = http.ClientHeaders.new()
+    headers.set("retry-after", "5")?
+    assert retry_hint(headers) == .Some(5000u64)
+    headers.set("retry-after", "0")?
+    assert retry_hint(headers) == .Some(0u64)
+    let empty = http.ClientHeaders.new()
+    assert retry_hint(empty) is .None
+    let garbage = http.ClientHeaders.new()
+    garbage.set("retry-after", "soon")?
+    assert retry_hint(garbage) is .None
+}
+
+test "retry hint prefers the longest of retry-after-ms and retry-after" {
+    let headers = http.ClientHeaders.new()
+    headers.set("retry-after-ms", "250")?
+    assert retry_hint(headers) == .Some(250u64)
+    headers.set("retry-after", "2")?
+    assert retry_hint(headers) == .Some(2000u64)
+    let reversed = http.ClientHeaders.new()
+    reversed.set("retry-after", "1")?
+    reversed.set("retry-after-ms", "5000")?
+    assert retry_hint(reversed) == .Some(5000u64)
+    let zeroed = http.ClientHeaders.new()
+    zeroed.set("retry-after", "3")?
+    zeroed.set("retry-after-ms", "0")?
+    assert retry_hint(zeroed) == .Some(3000u64)
+}
+
+test "retry hint saturates oversized second counts instead of overflowing" {
+    let headers = http.ClientHeaders.new()
+    headers.set("retry-after", "18446744073709551615")?
+    assert retry_hint(headers) == .Some(u64.MAX)
+    let beyond = http.ClientHeaders.new()
+    beyond.set("retry-after", "99999999999999999999999999")?
+    assert retry_hint(beyond) == .Some(u64.MAX)
+}
+
+test "buffered retry-after seconds beyond the delay ceiling stop retrying" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("retry-after", "5")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Ok { status: 429, headers, body: std.bytes.of_str("rate limited") },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 3,
+            retry_max_delay_ms: 1000,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 429",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "buffered retry-after-ms beyond the delay ceiling stops retrying" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("retry-after-ms", "2000")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Ok { status: 429, headers, body: std.bytes.of_str("rate limited") },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 3,
+            retry_max_delay_ms: 1000,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 429",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "buffered zero retry hint retries immediately" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("retry-after", "0")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Ok { status: 429, headers, body: std.bytes.of_str("rate limited") },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 429",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "buffered longest retry hint wins over shorter hints" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        headers.set("retry-after", "2")?
+        headers.set("retry-after-ms", "100")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Ok { status: 429, headers, body: std.bytes.of_str("rate limited") },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 3,
+            retry_max_delay_ms: 1500,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "HTTP 429",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "buffered transport errors retry transient failures within the budget" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Err { kind: http.RequestError.Transport { detail: "connection reset" } },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "provider request failed",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "buffered transport cancellation is never retried" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Err { kind: http.RequestError.Cancelled },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 3,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Cancelled) => true,
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "buffered transport config failures are not retried" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Err { kind: http.RequestError.InvalidUrl { detail: "bad url" } },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 3,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "provider request failed",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "streaming open retries transient transport failures within the budget" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .Err { kind: http.RequestError.Connect { detail: "connection refused" } },
+        })
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_attempts: 2,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "provider stream failed",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "streaming prefill timeout bounds a headers-only stall" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        // Each clock read advances 250ms. The first-event budget (100ms, kept
+        // below the idle floor by disabling idle) expires before the first read
+        // can commit anything, so the attempt fails as a retryable timeout and
+        // replays once within the bounded budget; the second attempt expires
+        // the same way and the error surfaces.
+        std.sys.Clock.Test.set_step(std.time.millis(250))
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: [DONE]\n\n")
+        http.ClientStubCtrl.set_chunk_size(8)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            timeout_first_event_ms: 100,
+            timeout_idle_ms: 0,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert match result {
+            .Err(AgentError.Provider { message }) => message == "provider stream timed out before first event",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "first meaningful event clears the streaming prefill guard" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        // Each clock read advances 10ms. The first event commits within a few
+        // reads (well inside the 100ms prefill budget), and the guard must not
+        // fire afterwards even as the clock runs past the armed deadline:
+        // steady-state idle belongs to the HTTP client, not the prefill guard.
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        let body: str = ""
+        for _i in 0..6 {
+            body = "${body}data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"
+        }
+        body = "${body}data: [DONE]\n\n"
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, body)
+        http.ClientStubCtrl.set_chunk_size(16)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            timeout_first_event_ms: 100,
+            timeout_idle_ms: 0,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "")
+        assert result is .Ok
+        if result is .Ok(events) {
+            // 6 text deltas plus the Done marker.
+            assert events.len() == 7u64
+        }
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "provider request body merges arbitrary params while protocol fields win" {
+    let config = Config {
+        model: "protocol-model".clone(),
+        request_params: r#"{"model":"evil-model","chat_template_kwargs":{"enable_thinking":false},"top_k":32}"#.clone(),
+        ..Config.default()
+    }
+    let conversation = Conversation.new("system".clone(), 4u64)
+    let request = build_request(conversation, config.clone(), [], true)?
+    let body = provider_request_body(config, request)
+    assert body.contains(r#""model":"protocol-model""#)
+    assert body.contains("chat_template_kwargs")
+    assert body.contains("enable_thinking")
+    assert body.contains("top_k")
+    assert !body.contains("evil-model")
+}
+
+test "provider profile custom headers are attached to outbound requests" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
+        let provider = ProviderProfile {
+            id: "local".clone(),
+            kind: ProviderKind.OpenAiCompatible,
+            base_url: "http://127.0.0.1:8080/v1".clone(),
+            api_key_env: .None,
+            headers: [HeaderEntry { name: "X-Local-Engine".clone(), value: "vllm".clone() }],
+        }
+        let config = Config { active_provider: "local".clone(), providers: [provider], model: "test-model".clone(), ..Config.default() }
+        let conversation = Conversation.new("system".clone(), 4u64)
+        let result = complete(conversation, config, [], "")
+        assert result is .Ok
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("x-local-engine") == .Some("vllm".clone())
+    }
+}

@@ -1,0 +1,709 @@
+namespace bloodpi
+
+// First-class configuration profiles and agent profiles.
+//
+// A profile is a named, inheritable overlay of the canonical Config schema.
+// Its `settings` field is a normal Config-shaped JSON object (captured raw by
+// std.Json), validated by merging it over the current Config and decoding
+// with the strict Config schema. Agent profiles use the same contract and
+// add role/agent inheritance, so a future multi-agent runtime can consume
+// these definitions directly. No extra per-feature config files are needed.
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct UserProfile {
+    pub name: str
+    pub description: str = ""
+    @std.Json(omit_empty: true) pub extends: Option<str> = .None
+    @std.Json(raw: true) pub settings: str = "{}"
+    pub disabled: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct AgentProfile {
+    pub name: str
+    pub description: str = ""
+    @std.Json(omit_empty: true) pub extends: Option<str> = .None
+    @std.Json(raw: true) pub settings: str = "{}"
+    pub disabled: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub enum ProfileError {
+    EmptyName,
+    InvalidName { name: str },
+    NotFound { name: str },
+    Disabled { name: str },
+    Cycle { name: str },
+    InvalidSettings { name: str, message: str },
+    InvalidConfig { name: str, message: str },
+}
+
+pub fn ProfileError.message(error: ProfileError) -> str {
+    match error {
+        .EmptyName => "profile name must not be empty".clone(),
+        .InvalidName { name } => "invalid profile name '${name}' (use letters, digits, '.', '_', or '-')".clone(),
+        .NotFound { name } => "profile not found: ${name}".clone(),
+        .Disabled { name } => "profile is disabled: ${name}".clone(),
+        .Cycle { name } => "profile inheritance cycle involving: ${name}".clone(),
+        .InvalidSettings { name, message } => "invalid settings for profile '${name}': ${message}".clone(),
+        .InvalidConfig { name, message } => "profile '${name}' produces invalid configuration: ${message}".clone(),
+    }
+}
+
+/// Profile/agent names are stable identifiers: non-empty, trimmed, and made of
+/// ASCII letters, digits, `.`, `_`, `-` (no paths, whitespace, or `@` syntax).
+pub fn profile_name_valid(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn profile_find_user(profiles: view Vec<UserProfile>, name: str) -> Option<UserProfile> {
+    let i = 0u64
+    while i < profiles.len() {
+        if profiles[i].name == name {
+            return .Some(profiles[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn profile_find_agent(agents: view Vec<AgentProfile>, name: str) -> Option<AgentProfile> {
+    let i = 0u64
+    while i < agents.len() {
+        if agents[i].name == name {
+            return .Some(agents[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn profile_reverse(items: Vec<UserProfile>) -> Vec<UserProfile> {
+    let out: Vec<UserProfile> = []
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(items[i].clone())
+    }
+    out
+}
+
+fn agent_reverse(items: Vec<AgentProfile>) -> Vec<AgentProfile> {
+    let out: Vec<AgentProfile> = []
+    let i = items.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// Resolve a user profile's inheritance chain, base first, child last.
+pub fn resolve_profile_chain(profiles: Vec<UserProfile>, name: str) -> Result<Vec<UserProfile>, ProfileError> {
+    let wanted = name.trim()
+    if wanted.is_empty() {
+        return Result.Err { error: ProfileError.EmptyName }
+    }
+    let chain: Vec<UserProfile> = []
+    let seen: Set<str> = Set.new()
+    let current = wanted.clone()
+    while true {
+        if seen.contains(current.clone()) {
+            return Result.Err { error: ProfileError.Cycle { name: current.clone() } }
+        }
+        seen.insert(current.clone())
+        let found = profile_find_user(profiles, current.clone())
+        let .Some(profile) = found else {
+            return Result.Err { error: ProfileError.NotFound { name: current.clone() } }
+        }
+        if profile.disabled {
+            return Result.Err { error: ProfileError.Disabled { name: current.clone() } }
+        }
+        chain.push(profile.clone())
+        let next = match profile.extends {
+            .Some(value) => value.trim().clone(),
+            .None => "".clone(),
+        }
+        if next.is_empty() {
+            break()
+        }
+        current = next
+    }
+    Result.Ok { value: profile_reverse(chain) }
+}
+
+/// Resolve an agent profile's inheritance chain, base first, child last.
+pub fn resolve_agent_chain(agents: Vec<AgentProfile>, name: str) -> Result<Vec<AgentProfile>, ProfileError> {
+    let wanted = name.trim()
+    if wanted.is_empty() {
+        return Result.Err { error: ProfileError.EmptyName }
+    }
+    let chain: Vec<AgentProfile> = []
+    let seen: Set<str> = Set.new()
+    let current = wanted.clone()
+    while true {
+        if seen.contains(current.clone()) {
+            return Result.Err { error: ProfileError.Cycle { name: current.clone() } }
+        }
+        seen.insert(current.clone())
+        let found = profile_find_agent(agents, current.clone())
+        let .Some(profile) = found else {
+            return Result.Err { error: ProfileError.NotFound { name: current.clone() } }
+        }
+        if profile.disabled {
+            return Result.Err { error: ProfileError.Disabled { name: current.clone() } }
+        }
+        chain.push(profile.clone())
+        let next = match profile.extends {
+            .Some(value) => value.trim().clone(),
+            .None => "".clone(),
+        }
+        if next.is_empty() {
+            break()
+        }
+        current = next
+    }
+    Result.Ok { value: agent_reverse(chain) }
+}
+
+priv fn json_str_field(value: view std.json.Value, key: str) -> Option<str> {
+    match value {
+        .Object { keys, values } => {
+            let i = 0u64
+            while i < keys.len() && i < values.len() {
+                if keys.get(i) == key {
+                    return match values.get(i) {
+                        .Str { value: text } => .Some(text.clone()),
+                        _ => .None,
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn named_collection_key(key: str) -> str {
+    if key == "providers" || key == "models" {
+        return "id".clone()
+    }
+    if key == "model_prices" {
+        // ModelPricing identifies entries by `model`, not `id`.
+        return "model".clone()
+    }
+    if key == "profiles" || key == "agents" || key == "task_profiles" {
+        return "name".clone()
+    }
+    "".clone()
+}
+
+/// Merge one named collection by identity. Baseline order is preserved; a patch
+/// item with a matching identity deep-merges over that baseline item, new
+/// identities append, and `disabled: true` in the patch explicitly disables the
+/// inherited entry without deleting the baseline definition.
+priv fn merge_named_collection(base: std.json.Value, patch: std.json.Value, identity: str) -> std.json.Value {
+    let .List { items: base_items } = base else { return patch.clone() }
+    let .List { items: patch_items } = patch else { return patch.clone() }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let matched: Set<str> = Set.new()
+    let i = 0u64
+    while i < base_items.len() {
+        let base_item = base_items.get(i).clone()
+        let base_id = json_str_field(base_item, identity.clone()) ?? ""
+        let merged_item = base_item.clone()
+        if !base_id.is_empty() {
+            let j = 0u64
+            while j < patch_items.len() {
+                let patch_item = patch_items.get(j).clone()
+                if json_str_field(patch_item, identity.clone()) == .Some(base_id.clone()) {
+                    merged_item = merge_json_values_inner(base_item.clone(), patch_item, true, 0u64)
+                    matched.insert(base_id.clone())
+                    break()
+                }
+                j += 1u64
+            }
+        }
+        out.push(merged_item)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < patch_items.len() {
+        let patch_item = patch_items.get(j).clone()
+        let id = json_str_field(patch_item, identity.clone()) ?? ""
+        if id.is_empty() || !matched.contains(id.clone()) {
+            out.push(patch_item)
+        }
+        j += 1u64
+    }
+    .List { items: out }
+}
+
+/// Deep-merge two JSON values for configuration overlays. Objects merge per
+/// key (higher wins, nested objects recurse); named collections merge by
+/// identity; all other values/arrays replace the lower layer.
+pub fn merge_json_values_inner(base: std.json.Value, patch: std.json.Value, merge_collections: bool, depth: u64) -> std.json.Value {
+    if depth >= std.json.MAX_DEPTH {
+        return patch.clone()
+    }
+    match (base, patch) {
+        (.Object { keys: bk, values: bv }, .Object { keys: pk, values: pv }) => {
+            let builder = std.json.object()
+            let i = 0u64
+            while i < bk.len() && i < bv.len() {
+                builder.push(bk.get(i).clone(), bv.get(i).clone())
+                i += 1u64
+            }
+            let j = 0u64
+            while j < pk.len() && j < pv.len() {
+                let key = pk.get(j).clone()
+                let patch_value = pv.get(j).clone()
+                let merge_key = named_collection_key(key.clone())
+                let found = false
+                let idx: u64 = 0u64
+                let n = builder.keys.len()
+                let bi = 0u64
+                while bi < n {
+                    if builder.keys.get(bi) == key {
+                        idx = bi
+                        found = true
+                        break()
+                    }
+                    bi += 1u64
+                }
+                let merged = if found {
+                    let existing = builder.values.get(idx).clone()
+                    if merge_collections && !merge_key.is_empty() && existing is .List && patch_value is .List {
+                        merge_named_collection(existing, patch_value, merge_key)
+                    } else if existing is .Object && patch_value is .Object {
+                        merge_json_values_inner(existing, patch_value, merge_collections, depth + 1u64)
+                    } else {
+                        patch_value
+                    }
+                } else {
+                    patch_value
+                }
+                if found {
+                    builder.values[idx] = merged
+                } else {
+                    builder.push(key, merged)
+                }
+                j += 1u64
+            }
+            builder.finish()
+        },
+        _ => patch,
+    }
+}
+
+/// Apply one profile's settings JSON over a Config. Profiles may override any
+/// canonical Config key except profile/agent definitions themselves; unknown
+/// keys and invalid values fail closed.
+pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: str) -> Result<Config, ProfileError> {
+    let trimmed = settings_json.trim()
+    if trimmed.is_empty() {
+        return Result.Ok { value: base.clone() }
+    }
+    let patch: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(patch_value) = patch else {
+        return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings is not valid JSON".clone() } }
+    }
+    if !(patch_value is .Object) {
+        return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings must be a JSON object".clone() } }
+    }
+    // Recursive profile/agent definitions cannot appear inside a profile patch.
+    let .Object { keys: pk, values: _ } = patch_value else { assert false; return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings must be a JSON object".clone() } } }
+    let k = 0u64
+    while k < pk.len() {
+        let key = pk.get(k).clone()
+        if key == "profiles" || key == "agents" || key == "active_profile" || key == "config_version" {
+            return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "key '${key}' is not allowed inside profile settings".clone() } }
+        }
+        k += 1u64
+    }
+    let base_text = std.json.encode(base)
+    let base_value: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(base_text.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(base_json) = base_value else {
+        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "could not encode base config".clone() } }
+    }
+    let merged = merge_json_values_inner(base_json, patch_value, true, 0u64)
+    let merged_text = std.json.encode(merged)
+    let decoded: Option<Config> = try {
+        .Some(std.json.decode<Config>(merged_text.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(config) = decoded else {
+        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings contain an unknown key or wrong value type".clone() } }
+    }
+    if config_validation_errors(config.clone()) {
+        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings violate configuration validation rules".clone() } }
+    }
+    Result.Ok { value: config }
+}
+
+/// Apply an arbitrary validated JSON patch object to a Config (used by the
+/// settings CLI/TUI and migration tooling). Unlike profile settings, top-level
+/// profile/agent definitions are allowed here. Unknown keys and invalid values
+/// fail closed via the strict Config schema and validation rules.
+pub fn apply_config_json_patch(base: Config, patch_json: str) -> Result<Config, str> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(patch_json.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(patch_value) = parsed else {
+        return Result.Err { error: "patch is not valid JSON".clone() }
+    }
+    if !(patch_value is .Object) {
+        return Result.Err { error: "patch must be a JSON object".clone() }
+    }
+    let base_text = std.json.encode(base)
+    let base_value: Option<std.json.Value> = try { .Some(std.json.Value.parse(base_text.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(base_json) = base_value else {
+        return Result.Err { error: "could not encode base config".clone() }
+    }
+    let merged = merge_json_values_inner(base_json, patch_value, true, 0u64)
+    let merged_text = std.json.encode(merged)
+    let decoded: Option<Config> = try { .Some(std.json.decode<Config>(merged_text.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(config) = decoded else {
+        return Result.Err { error: "patch contains an unknown key or wrong value type".clone() }
+    }
+    if config_validation_errors(config.clone()) {
+        return Result.Err { error: "patch violates configuration validation rules".clone() }
+    }
+    if validate_profiles(config.clone()) is .Some(message) {
+        return Result.Err { error: message }
+    }
+    Result.Ok { value: config }
+}
+
+/// Apply the active profile chain (base -> child) to a config. Unknown,
+/// disabled, cyclic, or invalid profiles fail closed.
+pub fn resolve_config_profiles(base: Config) -> Result<Config, ProfileError> {
+    let wanted = base.active_profile.trim()
+    if wanted.is_empty() {
+        return Result.Ok { value: base.clone() }
+    }
+    let chain = resolve_profile_chain(base.profiles.clone(), wanted.clone())?
+    let current = base.clone()
+    for profile in chain {
+        current = apply_profile_settings(current, profile.name.clone(), profile.settings.clone())?
+    }
+    Result.Ok { value: current }
+}
+
+/// Apply an agent profile chain over an already profile-resolved config. An
+/// empty agent name resolves to `default_agent`; if neither is configured the
+/// base config is returned unchanged.
+pub fn resolve_agent_config(base: Config, agent_name: str) -> Result<Config, ProfileError> {
+    let wanted = if !agent_name.trim().is_empty() { agent_name.trim().clone() } else { base.default_agent.trim().clone() }
+    if wanted.is_empty() {
+        return Result.Ok { value: base.clone() }
+    }
+    let chain = resolve_agent_chain(base.agents.clone(), wanted.clone())?
+    let current = base.clone()
+    for profile in chain {
+        current = apply_profile_settings(current, profile.name.clone(), profile.settings.clone())?
+    }
+    Result.Ok { value: current }
+}
+
+/// Apply both the active user-profile chain and the default agent profile
+/// chain. This is the canonical effective-config resolution used by loaders.
+pub fn resolve_effective_config(base: Config) -> Result<Config, ProfileError> {
+    let profiled = resolve_config_profiles(base.clone())?
+    let agented = resolve_agent_config(profiled.clone(), "".clone())?
+    Result.Ok { value: agented }
+}
+
+/// Top-level config keys touched by a profile's inheritance chain; used for
+/// effective-configuration provenance (`profile` origin).
+pub fn profile_chain_keys(profiles: Vec<UserProfile>, name: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let chain = match resolve_profile_chain(profiles, name) {
+        .Ok(value) => value,
+        .Err(_) => return keys,
+    }
+    for profile in chain {
+        let settings = profile.settings.trim()
+        if settings.is_empty() {
+            continue()
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(settings.clone())?) } catch { std.json.Bad { .. } => .None }
+        let .Some(.Object { keys: pk, values: _ }) = parsed else { continue }
+        let i = 0u64
+        while i < pk.len() {
+            let key = pk.get(i).clone()
+            if !keys.contains(key.clone()) {
+                keys.push(key)
+            }
+            i += 1u64
+        }
+    }
+    keys
+}
+
+/// Replace or append a user profile by name, preserving existing order.
+pub fn profile_upsert(profiles: Vec<UserProfile>, profile: UserProfile) -> Vec<UserProfile> {
+    let out = profiles.clone()
+    let i = 0u64
+    while i < out.len() {
+        if out[i].name == profile.name {
+            out[i] = profile.clone()
+            return out
+        }
+        i += 1u64
+    }
+    out.push(profile.clone())
+    out
+}
+
+pub fn agent_profile_upsert(agents: Vec<AgentProfile>, profile: AgentProfile) -> Vec<AgentProfile> {
+    let out = agents.clone()
+    let i = 0u64
+    while i < out.len() {
+        if out[i].name == profile.name {
+            out[i] = profile.clone()
+            return out
+        }
+        i += 1u64
+    }
+    out.push(profile.clone())
+    out
+}
+
+pub fn profile_remove(profiles: Vec<UserProfile>, name: str) -> Vec<UserProfile> {
+    let out: Vec<UserProfile> = []
+    for profile in profiles {
+        if profile.name != name {
+            out.push(profile.clone())
+        }
+    }
+    out
+}
+
+pub fn agent_profile_remove(agents: Vec<AgentProfile>, name: str) -> Vec<AgentProfile> {
+    let out: Vec<AgentProfile> = []
+    for profile in agents {
+        if profile.name != name {
+            out.push(profile.clone())
+        }
+    }
+    out
+}
+
+/// Profile validation entry point: names, references, cycles, disabled state,
+/// and each profile's settings merge are checked without writing files.
+/// Disabled entries are merge tombstones: their own chain and settings are
+/// never resolved or applied, so a tombstone with placeholder settings does
+/// not fail the whole config. References to a disabled profile or agent
+/// (active_profile, default_agent, or another entry's extends) still fail
+/// closed through the chain resolvers below.
+pub fn validate_profiles(config: Config) -> Option<str> {
+    let i = 0u64
+    while i < config.profiles.len() {
+        let p = config.profiles[i].clone()
+        if !profile_name_valid(p.name.clone()) {
+            return .Some("invalid profile name: ${p.name}")
+        }
+        if !p.disabled {
+            let chain = match resolve_profile_chain(config.profiles.clone(), p.name.clone()) {
+                .Ok(value) => value,
+                .Err(error) => return .Some(ProfileError.message(error)),
+            }
+            let current = config.clone()
+            for item in chain {
+                match apply_profile_settings(current.clone(), item.name.clone(), item.settings.clone()) {
+                    .Ok(value) => current = value,
+                    .Err(error) => return .Some(ProfileError.message(error)),
+                }
+            }
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < config.agents.len() {
+        let a = config.agents[j].clone()
+        if !profile_name_valid(a.name.clone()) {
+            return .Some("invalid agent profile name: ${a.name}")
+        }
+        if !a.disabled {
+            let chain = match resolve_agent_chain(config.agents.clone(), a.name.clone()) {
+                .Ok(value) => value,
+                .Err(error) => return .Some(ProfileError.message(error)),
+            }
+            let current = config.clone()
+            for item in chain {
+                match apply_profile_settings(current.clone(), item.name.clone(), item.settings.clone()) {
+                    .Ok(value) => current = value,
+                    .Err(error) => return .Some(ProfileError.message(error)),
+                }
+            }
+        }
+        j += 1u64
+    }
+    if !config.active_profile.trim().is_empty() {
+        match resolve_profile_chain(config.profiles.clone(), config.active_profile.clone()) {
+            .Ok(_) => {},
+            .Err(error) => return .Some(ProfileError.message(error)),
+        }
+    }
+    if !config.default_agent.trim().is_empty() {
+        match resolve_agent_chain(config.agents.clone(), config.default_agent.clone()) {
+            .Ok(_) => {},
+            .Err(error) => return .Some(ProfileError.message(error)),
+        }
+    }
+    .None
+}
+
+test "profile inheritance resolves base to child and rejects cycles" {
+    let profiles: Vec<UserProfile> = [
+        UserProfile { name: "base", settings: r#"{"model":"base-model","workers":2}"#.clone() },
+        UserProfile { name: "fast", extends: .Some("base".clone()), settings: r#"{"model":"fast-model"}"#.clone() },
+    ]
+    let chain = resolve_profile_chain(profiles.clone(), "fast".clone())?
+    assert chain.len() == 2u64 && chain[0].name == "base" && chain[1].name == "fast"
+    let base = Config { profiles: profiles.clone(), active_profile: "fast".clone(), ..Config.default() }
+    let resolved = resolve_config_profiles(base)?
+    assert resolved.model == "fast-model"
+    assert resolved.workers == 2u64
+    let cyclic: Vec<UserProfile> = [
+        UserProfile { name: "a", extends: .Some("b".clone()) },
+        UserProfile { name: "b", extends: .Some("a".clone()) },
+    ]
+    match resolve_profile_chain(cyclic, "a".clone()) {
+        .Err(ProfileError.Cycle { .. }) => {},
+        _ => assert false,
+    }
+}
+
+test "profile settings merge nested objects and named collections with explicit disable" {
+    let base = Config {
+        providers: [ProviderProfile { id: "local".clone(), kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8080/v1".clone(), api_key_env: .Some("KEY".clone()), ..ProviderProfile { id: "".clone(), kind: ProviderKind.Vllm, base_url: "".clone(), api_key_env: .None } }],
+        models: [ModelProfile { id: "local-model".clone(), context_window: 8192, max_output_tokens: 1024, local: true, ..ModelProfile { id: "".clone(), context_window: 0, max_output_tokens: 0, local: false } }],
+        ..Config.default()
+    }
+    let updated = apply_profile_settings(base, "local-fast".clone(), r#"{"provider_url":"http://127.0.0.1:9000/v1","providers":[{"id":"local","request_params":{"chat_template_kwargs":{"enable_thinking":false}}}],"models":[{"id":"alias-model","context_window":8192,"max_output_tokens":1024,"local":true,"aliases":["q"]},{"id":"other","context_window":4096,"max_output_tokens":512,"local":true}],"tools_disabled":["web_search"],"temperature":0.4,"request_params":{"top_k":40}}"#.clone())?
+    assert updated.provider_url == "http://127.0.0.1:9000/v1"
+    assert updated.providers.len() == 1u64
+    assert updated.providers[0].request_params.contains("enable_thinking")
+    assert updated.models.len() == 3u64
+    assert updated.models[0].id == "local-model" || updated.models[1].id == "local-model"
+    assert (updated.models[1].aliases.len() > 0u64) || (updated.models[2].aliases.len() > 0u64)
+    assert updated.tools_disabled == ["web_search".clone()]
+    let temperature = updated.temperature ?? 0.0
+    assert temperature == 0.4
+    assert updated.request_params.contains("top_k")
+}
+
+test "agent profiles inherit and apply over resolved config" {
+    let agents: Vec<AgentProfile> = [
+        AgentProfile { name: "reader".clone(), settings: r#"{"tools_enabled":["read","glob","grep"],"reasoning_effort":"low"}"#.clone() },
+        AgentProfile { name: "reviewer".clone(), extends: .Some("reader".clone()), settings: r#"{"tools_disabled":["bash"],"model":"review-model"}"#.clone() },
+    ]
+    let base = Config { agents: agents, default_agent: "reviewer".clone(), ..Config.default() }
+    let resolved = resolve_agent_config(base, "".clone())?
+    assert resolved.model == "review-model"
+    assert resolved.reasoning_effort == "low"
+    assert resolved.tools_enabled == ["read".clone(), "glob".clone(), "grep".clone()]
+    assert resolved.tools_disabled == ["bash".clone()]
+}
+
+test "profile invalid settings and unknown keys fail closed" {
+    let base = Config.default()
+    match apply_profile_settings(base.clone(), "bad".clone(), r#"{"not_a_setting":1}"#.clone()) {
+        .Err(ProfileError.InvalidConfig { .. }) => {},
+        _ => assert false,
+    }
+    match apply_profile_settings(base.clone(), "bad".clone(), r#"{"profiles":[]}"#.clone()) {
+        .Err(ProfileError.InvalidSettings { .. }) => {},
+        _ => assert false,
+    }
+    match resolve_profile_chain([], "missing".clone()) {
+        .Err(ProfileError.NotFound { .. }) => {},
+        _ => assert false,
+    }
+    assert !profile_name_valid("bad/name".clone())
+}
+
+test "model prices merge by model identity across layers" {
+    // A lower layer prices m1; a higher patch reprices m1 and adds m2.
+    // Identity is `model`, so m1 deep-merges (higher wins) instead of
+    // appending a duplicate that pricing_for_model would shadow.
+    let base = Config {
+        model_prices: [ModelPricing { model: "m1".clone(), input_micros_per_mtok: 100u64, output_micros_per_mtok: 200u64, cache_read_micros_per_mtok: 10u64 }],
+        ..Config.default()
+    }
+    match apply_config_json_patch(base, r#"{"model_prices":[{"model":"m1","input_micros_per_mtok":999},{"model":"m2","input_micros_per_mtok":1,"output_micros_per_mtok":2,"cache_read_micros_per_mtok":3}]}"#.clone()) {
+        .Ok(patched) => {
+            assert patched.model_prices.len() == 2u64
+            match pricing_for_model(patched.model_prices.clone(), "m1".clone()) {
+                .Some(price) => assert price.input_micros_per_mtok == 999u64 && price.output_micros_per_mtok == 200u64,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    // Profiles merge model_prices through the same identity rule.
+    match apply_profile_settings(base, "prices".clone(), r#"{"model_prices":[{"model":"m1","input_micros_per_mtok":777}]}"#.clone()) {
+        .Ok(profiled) => {
+            match pricing_for_model(profiled.model_prices.clone(), "m1".clone()) {
+                .Some(price) => assert price.input_micros_per_mtok == 777u64,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "disabled profile tombstones skip validation but references fail closed" {
+    // A disabled tombstone with placeholder settings validates clean.
+    let tombstoned = Config {
+        profiles: [UserProfile { name: "dead".clone(), disabled: true, settings: r#"{"not_a_setting":1}"#.clone() }],
+        agents: [AgentProfile { name: "ghost".clone(), disabled: true, settings: r#"{"not_a_setting":1}"#.clone() }],
+        ..Config.default()
+    }
+    assert validate_profiles(tombstoned.clone()) is .None
+    // Referencing the disabled profile still fails closed.
+    let active_ref = Config { profiles: tombstoned.profiles.clone(), active_profile: "dead".clone(), ..Config.default() }
+    match validate_profiles(active_ref) {
+        .Some(message) => assert message.contains("disabled"),
+        .None => assert false,
+    }
+    let agent_ref = Config { agents: tombstoned.agents.clone(), default_agent: "ghost".clone(), ..Config.default() }
+    match validate_profiles(agent_ref) {
+        .Some(message) => assert message.contains("disabled"),
+        .None => assert false,
+    }
+    // An enabled profile extending a disabled profile fails closed too.
+    let extends_ref = Config {
+        profiles: [UserProfile { name: "dead".clone(), disabled: true }, UserProfile { name: "child".clone(), extends: .Some("dead".clone()) }],
+        ..Config.default()
+    }
+    match validate_profiles(extends_ref) {
+        .Some(message) => assert message.contains("disabled"),
+        .None => assert false,
+    }
+}

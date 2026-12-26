@@ -1,0 +1,565 @@
+namespace bloodpi
+
+// Threshold-triggered compaction decisions, ported from oh-my-pi:
+// - packages/agent/src/compaction/compaction.ts: COMPACTION_RECOVERY_BAND
+//   (0.8), DEFAULT_COMPACTION_SETTINGS.keepRecentTokens (20000), the
+//   keepRecentTokens sizing inside prepareCompaction, compactionContextTokens.
+// - packages/coding-agent/src/session/session-maintenance.ts: the mid-turn
+//   dead-end gate and re-arm, #compactionCreatedHeadroom,
+//   #snapcompactLeavesNoHeadroom, the post-turn threshold anchor.
+// - packages/coding-agent/src/session/session-advisors.ts: the promotion
+//   re-check (shouldCompact re-evaluated against the promoted window).
+//
+// This is a pure decision layer over compaction_policy.blood: that layer owns
+// the trigger arithmetic (reserve resolution, threshold, request validation);
+// this layer composes them into one decision for one boundary and ports the
+// hysteresis and suppression semantics around it. No IO, scheduling,
+// tokenizer, or journal access -- callers own token estimation, dead-end
+// recording, and the cut point, and pass final numbers.
+//
+// History boundary semantics are preserved, not recomputed: the dead-end gate
+// keys on the boundary's firstKeptEntryId (CompactionDeadEnd), and the
+// retained range around a boundary stays owned by compaction.blood's
+// compaction_readable_boundary / compaction_retained_range. The trigger never
+// cuts history itself.
+//
+// The concrete compaction request is validated against the compaction model's
+// own window facts: CompactionTriggerInput.compaction_context_window minus the
+// output reserve and template overhead. The active model's window drives the
+// threshold trigger only. The same local model passes equal values into both
+// slots, so a same-local-model request is judged against its own effective
+// limit. A model switch passes the compaction model's window into the second
+// slot. Zero means unknown: the trigger never fires and the request is never
+// rejected.
+//
+// Omitted from the reference (caller-side or out of scope for a pure layer):
+// scheduling, speculation, grace bands, and bridge compaction; tokenizer
+// estimation, image probing (textFits), and the keepRecentTokens ratio rescale;
+// output rewriting (trimRemoteCompactionInputToContextWindow); method-order
+// selection; baseWindowTokens rescaling of the threshold; and full
+// error-origin gating (the sameModel check compares assistant-message
+// provider/model against the active model, which needs message metadata).
+
+/// Hysteresis band under the trigger threshold, in percent (reference
+/// `COMPACTION_RECOVERY_BAND = 0.8`): a compaction that does not bring the
+/// residual at or below `floor(threshold * 80 / 100)` triggers again at once.
+pub const COMPACTION_RECOVERY_BAND_PERCENT: u64 = 80
+
+/// The default kept-recent tail the reference sizes (`keepRecentTokens`); the
+/// trigger may shrink it (compaction_kept_tail_budget) but never below one
+/// token.
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20000
+
+/// A recorded mid-turn compaction dead end: an attempt at this cut point was
+/// blocked and could not reduce the turn. Mirrors the reference's
+/// `WeakMap<AgentMessage[], string | null>` value -- `first_kept_id` is `.None`
+/// when the dead end recorded no cut point (the reference's `null`).
+@derive(std.Eq, std.Show)
+pub struct CompactionDeadEnd {
+    pub first_kept_id: Option<str>
+}
+
+/// Why a compaction-trigger decision landed where it did. The first blocking
+/// gate wins, in the reference's mid-turn order: dead-end suppression, then the
+/// policy switch, then the window anchor, then the threshold, then the concrete
+/// request's fit.
+@derive(Copy, std.Eq, std.Show)
+pub enum CompactionTriggerReason {
+    /// Context exceeds the threshold, the concrete request fits the
+    /// compaction model's effective limit, and no dead end suppresses it.
+    Runs,
+    /// The compaction policy is disabled.
+    Disabled,
+    /// The active window is unknown (zero); the trigger never fires.
+    UnknownWindow,
+    /// Context does not exceed the resolved threshold.
+    BelowThreshold,
+    /// A recorded dead end still points at the current cut point; retrying
+    /// would not make progress.
+    DeadEnd,
+    /// The concrete request overflows the compaction model's effective limit;
+    /// `excess` is how far over it lands.
+    RequestOverflow { excess: u64 },
+}
+
+/// One boundary's trigger inputs. Callers own token estimation and dead-end
+/// recording; every number here is final.
+@derive(std.Eq, std.Show)
+pub struct CompactionTriggerInput {
+    /// Provider-reported context tokens for the conversation so far.
+    pub provider_context_tokens: u64
+    /// Local estimate of the stored conversation. The trigger anchor is the
+    /// larger of the two (compaction_context_tokens), so an under-reporting
+    /// provider cannot suppress the threshold.
+    pub stored_estimate_tokens: u64
+    /// The active model's context window -- what the threshold trigger
+    /// consumes. Zero means unknown.
+    pub context_window: u64
+    /// The window of the model that will receive the compaction request --
+    /// what the concrete request is validated against. Equal to `context_window`
+    /// for the same local model. Zero means unknown.
+    pub compaction_context_window: u64
+    /// Output reserve charged against the compaction model's window.
+    pub output_reserve: u64
+    /// Request template and system overhead charged against the compaction
+    /// model's window.
+    pub template_overhead: u64
+    /// Estimated size of the concrete compaction request, including its frame;
+    /// the caller adds COMPACTION_REQUEST_OVERHEAD_TOKENS.
+    pub request_tokens_estimate: u64
+    /// The compaction policy knobs (enable flag plus reserve/threshold).
+    pub settings: CompactionPolicy
+    /// The dead-end record for the current message span, if a blocked attempt
+    /// recorded one. `.None` means no record: the gate never suppresses.
+    pub dead_end: Option<CompactionDeadEnd>
+    /// The cut point the current preparation would use (the boundary's
+    /// firstKeptEntryId). `.None` means no cut point exists now: nothing to
+    /// summarize, or preparation failed.
+    pub prepared_first_kept_id: Option<str>
+}
+
+/// The decision for one boundary, with the request's fit carried regardless of
+/// the trigger outcome (the reference validates the request on every attempt,
+/// suppressed or not).
+@derive(Copy, std.Eq, std.Show)
+pub struct CompactionTriggerDecision {
+    pub should_run: bool
+    pub reason: CompactionTriggerReason
+    /// The floored context tokens the trigger consumed.
+    pub context_tokens: u64
+    /// The resolved threshold for the active window.
+    pub threshold_tokens: u64
+    /// The concrete request's fit against the compaction model's effective
+    /// limit.
+    pub validation: CompactionRequestValidation
+}
+
+/// Saturating add without an intermediate overflow (same body as the policy
+/// layer's helper, kept under a distinct name).
+priv fn trigger_saturating_add(a: u64, b: u64) -> u64 {
+    if a > u64.MAX - b {
+        u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Saturating multiply without an intermediate overflow.
+priv fn trigger_saturating_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > u64.MAX / b {
+        u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// floor(total * percent / 100) without an intermediate overflow, via the
+/// quotient/remainder split the policy layer uses.
+priv fn trigger_percent_of(total: u64, percent: u64) -> u64 {
+    let quotient = total / 100
+    let remainder = total % 100
+    trigger_saturating_add(trigger_saturating_mul(percent, quotient), (percent * remainder) / 100)
+}
+
+/// The trigger anchor (port of `compactionContextTokens`): the larger of the
+/// provider-reported context and the local stored-conversation estimate. The
+/// reference clamps both arms at zero; u64 is never negative, so the max alone
+/// reproduces it.
+pub fn compaction_context_tokens(provider_context_tokens: u64, stored_estimate: u64) -> u64 {
+    std.num.max<u64>(provider_context_tokens, stored_estimate)
+}
+
+/// The recovery band under the trigger (reference `COMPACTION_RECOVERY_BAND`):
+/// floor(threshold * 80 / 100) for the active window. A post-compaction
+/// residual at or below this band means the compaction created enough
+/// headroom.
+pub fn compaction_recovery_band_tokens(context_window: u64, settings: CompactionPolicy) -> u64 {
+    trigger_percent_of(compaction_threshold_tokens(context_window, settings), COMPACTION_RECOVERY_BAND_PERCENT)
+}
+
+/// Whether the post-compaction residual created headroom (port of
+/// `#compactionCreatedHeadroom`): residual plus pending tokens must land inside
+/// the recovery band, or the trigger fires again immediately. An unknown window
+/// is optimistic (the reference returns true).
+pub fn compaction_created_headroom(residual_tokens: u64, pending_tokens: u64, context_window: u64, settings: CompactionPolicy) -> bool {
+    if context_window == 0 {
+        return true
+    }
+    trigger_saturating_add(residual_tokens, pending_tokens) <= compaction_recovery_band_tokens(context_window, settings)
+}
+
+/// Whether a snapcompact-style pass would leave no headroom (port of
+/// `#snapcompactLeavesNoHeadroom`): the projected post-compaction context
+/// exceeds the recovery band. An unknown window is false (the reference returns
+/// false).
+pub fn compaction_snapcompact_leaves_no_headroom(projected_tokens: u64, context_window: u64, settings: CompactionPolicy) -> bool {
+    if context_window == 0 {
+        return false
+    }
+    projected_tokens > compaction_recovery_band_tokens(context_window, settings)
+}
+
+/// The kept-tail budget (port of the `prepareCompaction` keepRecentTokens
+/// sizing): the trigger is the user's choice, so the configured tail gives way
+/// -- it gets what the recovery band leaves after the reserve floor (an upper
+/// bound on the summary), or half the band when the floor alone fills it.
+/// Never drops below one token. An unknown window leaves the configured tail
+/// untouched (the reference sizes only when it knows the window).
+pub fn compaction_kept_tail_budget(context_window: u64, settings: CompactionPolicy, keep_recent_tokens: u64) -> u64 {
+    if context_window == 0 {
+        return keep_recent_tokens
+    }
+    let recovery_band = compaction_recovery_band_tokens(context_window, settings)
+    let configured = match settings.reserve_tokens {
+        .Some(value) => value,
+        .None => DEFAULT_COMPACTION_RESERVE_TOKENS,
+    }
+    let reserve_floor = std.num.min<u64>(compaction_reserve_tokens(context_window, settings.reserve_tokens), configured)
+    let tail_budget = if recovery_band > reserve_floor {
+        recovery_band - reserve_floor
+    } else {
+        recovery_band / 2
+    }
+    std.num.min<u64>(keep_recent_tokens, std.num.max<u64>(1, tail_budget))
+}
+
+/// Whether a recorded dead end suppresses the next attempt (port of the
+/// mid-turn dead-end gate): suppress when there is no cut point now
+/// (`prepared_first_kept_id` is `.None`, the reference's `prep === undefined`)
+/// or when the recorded id and the current cut point are both present and
+/// equal. Otherwise the cut point advanced and the dead end re-arms: the caller
+/// clears the record and retries.
+pub fn compaction_dead_end_suppresses(dead_end: CompactionDeadEnd, prepared_first_kept_id: Option<str>) -> bool {
+    match prepared_first_kept_id {
+        .None => true,
+        .Some(prepared) => {
+            match dead_end.first_kept_id {
+                .Some(recorded) => recorded == prepared,
+                .None => false,
+            }
+        },
+    }
+}
+
+/// Whether compaction is still needed after a promotion to a larger-window
+/// model (port of the promotion re-check): the threshold is re-evaluated
+/// against the new window and compaction is skipped when the context no longer
+/// exceeds it. An unknown window keeps the compaction -- the reference only
+/// skips on a known window that no longer needs it.
+pub fn compaction_promotion_still_needed(context_tokens: u64, new_window: u64, settings: CompactionPolicy) -> bool {
+    if new_window == 0 {
+        return true
+    }
+    should_compact(context_tokens, new_window, settings)
+}
+
+/// The threshold-trigger decision for one boundary (ports the mid-turn decision
+/// order): the dead-end gate runs first, then the policy switch and window
+/// anchor, then the threshold trigger, then the concrete request's fit against
+/// the compaction model's effective limit. Boundary semantics are preserved,
+/// not recomputed: the dead end keys on the boundary's firstKeptEntryId, and
+/// the retained range stays owned by compaction.blood.
+pub fn compaction_trigger_decision(input: CompactionTriggerInput) -> CompactionTriggerDecision {
+    let provider_tokens = input.provider_context_tokens
+    let stored_tokens = input.stored_estimate_tokens
+    let context_window = input.context_window
+    let compaction_window = input.compaction_context_window
+    let output_reserve = input.output_reserve
+    let template_overhead = input.template_overhead
+    let request_tokens = input.request_tokens_estimate
+    let settings = input.settings
+    let dead_end = input.dead_end
+    let prepared = input.prepared_first_kept_id
+    let context_tokens = compaction_context_tokens(provider_tokens, stored_tokens)
+    let threshold_tokens = compaction_threshold_tokens(context_window, settings)
+    let validation = validate_compaction_request(request_tokens, compaction_window, output_reserve, template_overhead)
+    let suppressed = match dead_end {
+        .Some(recorded) => compaction_dead_end_suppresses(recorded, prepared),
+        .None => false,
+    }
+    if suppressed {
+        return CompactionTriggerDecision {
+            should_run: false,
+            reason: CompactionTriggerReason.DeadEnd,
+            context_tokens: context_tokens,
+            threshold_tokens: threshold_tokens,
+            validation: validation,
+        }
+    }
+    if !settings.enabled {
+        return CompactionTriggerDecision {
+            should_run: false,
+            reason: CompactionTriggerReason.Disabled,
+            context_tokens: context_tokens,
+            threshold_tokens: threshold_tokens,
+            validation: validation,
+        }
+    }
+    if context_window == 0 {
+        return CompactionTriggerDecision {
+            should_run: false,
+            reason: CompactionTriggerReason.UnknownWindow,
+            context_tokens: context_tokens,
+            threshold_tokens: threshold_tokens,
+            validation: validation,
+        }
+    }
+    if !should_compact(context_tokens, context_window, settings) {
+        return CompactionTriggerDecision {
+            should_run: false,
+            reason: CompactionTriggerReason.BelowThreshold,
+            context_tokens: context_tokens,
+            threshold_tokens: threshold_tokens,
+            validation: validation,
+        }
+    }
+    if !validation.fits {
+        let overflow_reason = CompactionTriggerReason.RequestOverflow { excess: validation.excess }
+        return CompactionTriggerDecision {
+            should_run: false,
+            reason: overflow_reason,
+            context_tokens: context_tokens,
+            threshold_tokens: threshold_tokens,
+            validation: validation,
+        }
+    }
+    CompactionTriggerDecision {
+        should_run: true,
+        reason: CompactionTriggerReason.Runs,
+        context_tokens: context_tokens,
+        threshold_tokens: threshold_tokens,
+        validation: validation,
+    }
+}
+
+priv fn trigger_test_policy() -> CompactionPolicy {
+    CompactionPolicy {
+        enabled: true,
+        reserve_tokens: .None,
+        threshold_tokens: .None,
+        threshold_percent: .None,
+    }
+}
+
+priv fn trigger_test_input() -> CompactionTriggerInput {
+    CompactionTriggerInput {
+        provider_context_tokens: 0,
+        stored_estimate_tokens: 0,
+        context_window: 200000,
+        compaction_context_window: 200000,
+        output_reserve: 0,
+        template_overhead: 0,
+        request_tokens_estimate: 1000,
+        settings: trigger_test_policy(),
+        dead_end: .None,
+        prepared_first_kept_id: .None,
+    }
+}
+
+priv fn trigger_test_excess(reason: CompactionTriggerReason) -> u64 {
+    match reason {
+        .RequestOverflow { excess } => excess,
+        _ => 0,
+    }
+}
+
+test "compaction trigger anchors on the larger provider or stored estimate" {
+    assert compaction_context_tokens(1000, 5000) == 5000
+    assert compaction_context_tokens(9000, 100) == 9000
+    assert compaction_context_tokens(0, 0) == 0
+    // An under-reporting provider cannot suppress the threshold: the local
+    // estimate alone carries the anchor above the threshold.
+    let input = trigger_test_input()
+    input.provider_context_tokens = 1000
+    input.stored_estimate_tokens = 180000
+    let decision = compaction_trigger_decision(input)
+    assert decision.should_run == true
+    assert decision.reason == CompactionTriggerReason.Runs
+    assert decision.context_tokens == 180000
+}
+
+test "compaction trigger fires strictly above the resolved threshold" {
+    // Window 200000, default policy: reserve 30000 (15%), threshold 170000.
+    let below_input = trigger_test_input()
+    below_input.provider_context_tokens = 170000
+    let below = compaction_trigger_decision(below_input)
+    assert below.should_run == false
+    assert below.reason == CompactionTriggerReason.BelowThreshold
+    assert below.threshold_tokens == 170000
+    let above_input = trigger_test_input()
+    above_input.provider_context_tokens = 170001
+    let above = compaction_trigger_decision(above_input)
+    assert above.should_run == true
+    assert above.reason == CompactionTriggerReason.Runs
+}
+
+test "an unknown window never triggers and never rejects" {
+    let input = trigger_test_input()
+    input.provider_context_tokens = 900000
+    input.context_window = 0
+    input.compaction_context_window = 0
+    let decision = compaction_trigger_decision(input)
+    assert decision.should_run == false
+    assert decision.reason == CompactionTriggerReason.UnknownWindow
+    // Headroom checks stay optimistic / false on an unknown window.
+    assert compaction_created_headroom(10, 10, 0, trigger_test_policy()) == true
+    assert compaction_snapcompact_leaves_no_headroom(u64.MAX, 0, trigger_test_policy()) == false
+}
+
+test "the same local model request fits its own effective limit" {
+    // Window 8192: threshold 6964 (proportional reserve 1228 fallback). Limit
+    // with reserve 1024 + overhead 256 = 6912.
+    let fits_input = trigger_test_input()
+    fits_input.provider_context_tokens = 7000
+    fits_input.context_window = 8192
+    fits_input.compaction_context_window = 8192
+    fits_input.output_reserve = 1024
+    fits_input.template_overhead = 256
+    fits_input.request_tokens_estimate = 6912
+    let fits = compaction_trigger_decision(fits_input)
+    assert fits.should_run == true
+    assert fits.reason == CompactionTriggerReason.Runs
+    assert fits.validation.fits == true
+    assert fits.threshold_tokens == 6964
+    let overflow_input = trigger_test_input()
+    overflow_input.provider_context_tokens = 7000
+    overflow_input.context_window = 8192
+    overflow_input.compaction_context_window = 8192
+    overflow_input.output_reserve = 1024
+    overflow_input.template_overhead = 256
+    overflow_input.request_tokens_estimate = 6913
+    let overflow = compaction_trigger_decision(overflow_input)
+    assert overflow.should_run == false
+    assert trigger_test_excess(overflow.reason) == 1
+}
+
+test "a model switch validates the request against the compaction model window" {
+    // Active window 200000 (threshold 170000); the compaction model's window is
+    // 8192 with no reserve or overhead, so the request limit is 8192 even
+    // though the originating model's window is far larger.
+    let input = trigger_test_input()
+    input.provider_context_tokens = 180000
+    input.context_window = 200000
+    input.compaction_context_window = 8192
+    input.request_tokens_estimate = 50000
+    let decision = compaction_trigger_decision(input)
+    assert decision.should_run == false
+    assert decision.threshold_tokens == 170000
+    assert trigger_test_excess(decision.reason) == 41808
+}
+
+test "promotion re-check skips compaction only on a known larger window" {
+    let policy = trigger_test_policy()
+    // 1000000 window: threshold capped at 690000; 180000 fits, so skip.
+    assert compaction_promotion_still_needed(180000, 1000000, policy) == false
+    // Unknown window keeps the compaction.
+    assert compaction_promotion_still_needed(180000, 0, policy) == true
+    // 100000 window: threshold 83616; 180000 still exceeds, so keep it.
+    assert compaction_promotion_still_needed(180000, 100000, policy) == true
+}
+
+test "the recovery band absorbs the post-compaction residual" {
+    let policy = trigger_test_policy()
+    // Window 200000: threshold 170000, band floor(170000 * 80 / 100) = 136000.
+    assert compaction_recovery_band_tokens(200000, policy) == 136000
+    assert compaction_created_headroom(100000, 36000, 200000, policy) == true
+    assert compaction_created_headroom(136001, 0, 200000, policy) == false
+    assert compaction_snapcompact_leaves_no_headroom(136001, 200000, policy) == true
+    assert compaction_snapcompact_leaves_no_headroom(136000, 200000, policy) == false
+}
+
+test "the kept tail yields to the recovery band" {
+    let policy = trigger_test_policy()
+    // Window 200000: band 136000, reserve floor 16384, tail 119616; the
+    // configured 20000 stays untouched.
+    assert compaction_kept_tail_budget(200000, policy, DEFAULT_KEEP_RECENT_TOKENS) == 20000
+    // Window 10000: threshold 8500, band 6800, reserve floor 1500, tail 5300;
+    // the configured 20000 is squeezed to 5300.
+    assert compaction_kept_tail_budget(10000, policy, DEFAULT_KEEP_RECENT_TOKENS) == 5300
+    // Unknown window leaves the configured tail untouched.
+    assert compaction_kept_tail_budget(0, policy, DEFAULT_KEEP_RECENT_TOKENS) == 20000
+    // Half-band fallback: a 100000 reserve fills the floor of an 80000 band,
+    // so the tail gets half the band.
+    let heavy = CompactionPolicy {
+        enabled: true,
+        reserve_tokens: .Some(100000),
+        threshold_tokens: .None,
+        threshold_percent: .None,
+    }
+    assert compaction_kept_tail_budget(200000, heavy, 100000) == 40000
+    // Floor of one: a 1-token threshold leaves a 0 band, and the tail never
+    // drops below one token.
+    let tiny = CompactionPolicy {
+        enabled: true,
+        reserve_tokens: .None,
+        threshold_tokens: .None,
+        threshold_percent: .Some(1),
+    }
+    assert compaction_kept_tail_budget(100, tiny, DEFAULT_KEEP_RECENT_TOKENS) == 1
+}
+
+test "the dead end suppresses until the cut point advances" {
+    // Recorded id equals the current cut point: suppress.
+    let recorded = CompactionDeadEnd { first_kept_id: .Some("e5") }
+    assert compaction_dead_end_suppresses(recorded, .Some("e5")) == true
+    // Cut point advanced: re-arm (do not suppress).
+    let recorded2 = CompactionDeadEnd { first_kept_id: .Some("e5") }
+    assert compaction_dead_end_suppresses(recorded2, .Some("e6")) == false
+    // No cut point now: suppress (nothing to summarize).
+    let recorded3 = CompactionDeadEnd { first_kept_id: .Some("e5") }
+    assert compaction_dead_end_suppresses(recorded3, .None) == true
+    // Recorded null id with a real cut point: re-arm.
+    let recorded4 = CompactionDeadEnd { first_kept_id: .None }
+    assert compaction_dead_end_suppresses(recorded4, .Some("e6")) == false
+    // Recorded null id with no cut point: suppress.
+    let recorded5 = CompactionDeadEnd { first_kept_id: .None }
+    assert compaction_dead_end_suppresses(recorded5, .None) == true
+}
+
+test "a suppressed dead end blocks the trigger and an advanced cut point releases it" {
+    let suppressed_input = trigger_test_input()
+    suppressed_input.provider_context_tokens = 180000
+    let dead_end = CompactionDeadEnd { first_kept_id: .Some("e5") }
+    suppressed_input.dead_end = .Some(dead_end)
+    let cut = "e5"
+    suppressed_input.prepared_first_kept_id = .Some(cut)
+    let suppressed = compaction_trigger_decision(suppressed_input)
+    assert suppressed.should_run == false
+    assert suppressed.reason == CompactionTriggerReason.DeadEnd
+    // The cut point advanced: the dead end re-arms and compaction runs.
+    let released_input = trigger_test_input()
+    released_input.provider_context_tokens = 180000
+    let dead_end2 = CompactionDeadEnd { first_kept_id: .Some("e5") }
+    released_input.dead_end = .Some(dead_end2)
+    let cut2 = "e6"
+    released_input.prepared_first_kept_id = .Some(cut2)
+    let released = compaction_trigger_decision(released_input)
+    assert released.should_run == true
+    assert released.reason == CompactionTriggerReason.Runs
+}
+
+test "a disabled policy never runs compaction" {
+    let input = trigger_test_input()
+    input.provider_context_tokens = 900000
+    let disabled = CompactionPolicy {
+        enabled: false,
+        reserve_tokens: .None,
+        threshold_tokens: .None,
+        threshold_percent: .None,
+    }
+    input.settings = disabled
+    let decision = compaction_trigger_decision(input)
+    assert decision.should_run == false
+    assert decision.reason == CompactionTriggerReason.Disabled
+}
+
+test "trigger window saturating arithmetic holds at the u64 extremes" {
+    assert compaction_context_tokens(u64.MAX, 5) == u64.MAX
+    let policy = trigger_test_policy()
+    // Residual plus pending saturates instead of wrapping: no headroom.
+    assert compaction_created_headroom(u64.MAX, 1, 200000, policy) == false
+    // The threshold ceiling (690000) caps the band even at a u64.MAX window.
+    assert compaction_recovery_band_tokens(u64.MAX, policy) == 552000
+}

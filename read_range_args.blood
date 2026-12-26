@@ -1,0 +1,888 @@
+namespace bloodpi
+
+// Pure translation of the range/raw arguments other harnesses send alongside
+// `read.path` into inline selectors. This slice handles local paths; URL and
+// internal-scheme routing remains in the read tool.
+
+/// Failure translating one read call's range arguments.
+@derive(std.Eq, std.Show)
+pub enum ReadRangeError {
+    RawArgument { read_path: str }
+    Refused { message: str }
+}
+
+pub fn read_range_error_message(move error: ReadRangeError) -> str {
+    match move error {
+        .RawArgument { read_path } => "read takes no `raw` argument. Put `:raw` in path instead: ${read_path}:raw",
+        .Refused { message } => message,
+    }
+}
+
+priv const RANGE_ARGUMENT_KEYS: [str; 15] = [
+    "offset",
+    "limit",
+    "start_line",
+    "end_line",
+    "startLine",
+    "endLine",
+    "from",
+    "to",
+    "lines",
+    "line_range",
+    "lineRange",
+    "view_range",
+    "viewRange",
+    "range",
+    "raw",
+]
+
+priv const TUPLE_KEYS: [str; 6] = [
+    "view_range",
+    "viewRange",
+    "line_range",
+    "lineRange",
+    "range",
+    "lines",
+]
+
+priv const START_KEYS: [str; 3] = ["start_line", "startLine", "from"]
+priv const END_KEYS: [str; 3] = ["end_line", "endLine", "to"]
+
+priv fn has_non_null(args: view std.json.Value, key: str) -> bool {
+    match args.get_view(key) {
+        .Some(value) => !value.is_null(),
+        .None => false,
+    }
+}
+
+priv fn first_non_null_key_3(obj: view std.json.Value, a: str, b: str, c: str) -> Option<str> {
+    if has_non_null(obj, a) {
+        return .Some(a.clone())
+    }
+    if has_non_null(obj, b) {
+        return .Some(b.clone())
+    }
+    if has_non_null(obj, c) {
+        return .Some(c.clone())
+    }
+    .None
+}
+
+priv fn first_non_null_key_4(
+    obj: view std.json.Value,
+    a: str,
+    b: str,
+    c: str,
+    d: str,
+) -> Option<str> {
+    if has_non_null(obj, a) {
+        return .Some(a.clone())
+    }
+    if has_non_null(obj, b) {
+        return .Some(b.clone())
+    }
+    if has_non_null(obj, c) {
+        return .Some(c.clone())
+    }
+    if has_non_null(obj, d) {
+        return .Some(d.clone())
+    }
+    .None
+}
+
+priv fn first_non_null_key_5(
+    obj: view std.json.Value,
+    a: str,
+    b: str,
+    c: str,
+    d: str,
+    e: str,
+) -> Option<str> {
+    if has_non_null(obj, a) {
+        return .Some(a.clone())
+    }
+    if has_non_null(obj, b) {
+        return .Some(b.clone())
+    }
+    if has_non_null(obj, c) {
+        return .Some(c.clone())
+    }
+    if has_non_null(obj, d) {
+        return .Some(d.clone())
+    }
+    if has_non_null(obj, e) {
+        return .Some(e.clone())
+    }
+    .None
+}
+
+/// Finite integer sent as a number or numeric string. Negative values are
+/// accepted so callers can express tail reads.
+priv fn int_argument(value: view std.json.Value) -> Option<i64> {
+    if value.is_str() {
+        let text = std.text.trim(value.as_str() ?? "")
+        if text.is_empty() {
+            return .None
+        }
+        let i = if text.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+        if i >= text.len() {
+            return .None
+        }
+        let digits = i
+        while i < text.len() {
+            let b = text.byte(i)
+            if b < 48u8 || b > 57u8 {
+                return .None
+            }
+            i += 1u64
+        }
+        if i == digits {
+            return .None
+        }
+        try {
+            .Some(std.text.parse_i64(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    } else if value.is_number() {
+        let integer = value.as_i64()
+        if integer is .Some(number) {
+            return .Some(number)
+        }
+        let float = value.as_f64()
+        match float {
+            .Some(number) => {
+                if std.f64.is_finite(number)
+                    && std.f64.floor(number) == number
+                    && number >= -9223372036854775808.0
+                    && number < 9223372036854775808.0
+                {
+                    .Some(std.f64.to_i64(number))
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn positive_int_argument(value: view std.json.Value) -> Option<i64> {
+    let parsed = int_argument(value)
+    match parsed {
+        .Some(number) if number > 0 => .Some(number),
+        _ => .None,
+    }
+}
+
+priv fn int_argument_field(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(value) => int_argument(value),
+        .None => .None,
+    }
+}
+
+priv fn positive_int_argument_field(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(value) => positive_int_argument(value),
+        .None => .None,
+    }
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_separator_byte(b: u8) -> bool {
+    b == 44u8 || b == 45u8 || b == 46u8 || b == 43u8
+}
+
+/// Trim a selector spelling, strip one leading colon, and remove whitespace
+/// adjacent to range separators (`20 - 24`, `1-5, 10-15`).
+priv fn compact_range_string(value: str) -> str {
+    let trimmed = std.text.trim(value)
+    let stripped = if trimmed.starts_with(":") {
+        trimmed[1u64..].clone()
+    } else {
+        trimmed.clone()
+    }
+    let out = std.text.with_capacity(stripped.len())
+    let n = stripped.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if is_space_byte(stripped.byte(i)) {
+            let prev = if i > 0u64 { stripped.byte(i - 1u64) } else { 0u8 }
+            let next = if i + 1u64 < n { stripped.byte(i + 1u64) } else { 0u8 }
+            if is_separator_byte(prev) || is_separator_byte(next) {
+                out.push(stripped[start..i].clone())
+                i += 1u64
+                while i < n && is_space_byte(stripped.byte(i)) {
+                    i += 1u64
+                }
+                start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push(stripped[start..n].clone())
+    out
+}
+
+priv fn parse_read_selector_safe(sel: Option<str>) -> Option<ReadSelector> {
+    try {
+        .Some(parse_read_selector(sel)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn canonical_ranges(ranges: Vec<LineRange>) -> str {
+    let parts: Vec<str> = []
+    for range in ranges {
+        let end = match range.end {
+            .Some(number) => "${number}",
+            .None => "".clone(),
+        }
+        parts.push("${range.start}-${end}")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn canonical_selector(sel: str) -> str {
+    let parsed = parse_read_selector_safe(.Some(sel.clone()))
+    let .Some(selector) = parsed else {
+        return sel.clone()
+    }
+    match selector {
+        .Lines { ranges, .. } => canonical_ranges(ranges),
+        .Tail { count, ranges, .. } => {
+            let list = match ranges {
+                .Some(value) => canonical_ranges(value),
+                .None => "".clone(),
+            }
+            if list.is_empty() {
+                "-${count}"
+            } else {
+                "${list},-${count}"
+            }
+        }
+        _ => sel,
+    }
+}
+
+priv fn format_bounds(start: i64, end: Option<i64>) -> str {
+    let end_text = match end {
+        .Some(number) => "${number}",
+        .None => "".clone(),
+    }
+    "${start}-${end_text}"
+}
+
+priv fn bounds_from_values(
+    start_present: bool,
+    start_value: view std.json.Value,
+    end_present: bool,
+    end_value: view std.json.Value,
+) -> Option<str> {
+    let start: Option<i64> = if start_present {
+        let parsed = positive_int_argument(start_value)
+        if parsed is .None {
+            return .None
+        }
+        parsed
+    } else {
+        .None
+    }
+    let end: Option<i64> = if end_present {
+        let parsed = int_argument(end_value)
+        if parsed is .None {
+            return .None
+        }
+        let number = parsed ?? 0i64
+        if number == 0i64 || number < -1i64 {
+            return .None
+        }
+        if number == -1i64 {
+            .None
+        } else {
+            .Some(number)
+        }
+    } else {
+        .None
+    }
+    let resolved_start = start ?? 1i64
+    if end is .Some(last) && last < resolved_start {
+        return .None
+    }
+    .Some(format_bounds(resolved_start, end))
+}
+
+priv fn bounds_to_selector_fields(
+    obj: view std.json.Value,
+    start_key: Option<str>,
+    end_key: Option<str>,
+) -> Option<str> {
+    let start: Option<i64> = match start_key {
+        .Some(key) => {
+            let parsed = positive_int_argument_field(obj, key)
+            if parsed is .None {
+                return .None
+            }
+            parsed
+        }
+        .None => .None,
+    }
+    let end: Option<i64> = match end_key {
+        .Some(key) => {
+            let parsed = int_argument_field(obj, key)
+            if parsed is .None {
+                return .None
+            }
+            let number = parsed ?? 0i64
+            if number == 0i64 || number < -1i64 {
+                return .None
+            }
+            if number == -1i64 {
+                .None
+            } else {
+                .Some(number)
+            }
+        }
+        .None => .None,
+    }
+    let resolved_start = start ?? 1i64
+    if end is .Some(last) && last < resolved_start {
+        return .None
+    }
+    .Some(format_bounds(resolved_start, end))
+}
+
+priv fn offset_limit_to_selector_fields(
+    obj: view std.json.Value,
+    offset_key: Option<str>,
+    limit_key: Option<str>,
+) -> Option<str> {
+    let has_offset = offset_key is .Some(_)
+    let has_limit = limit_key is .Some(_)
+    if !has_offset && !has_limit {
+        return .None
+    }
+    let offset: Option<i64> = match offset_key {
+        .Some(key) => {
+            let parsed = int_argument_field(obj, key)
+            if parsed is .None {
+                return .None
+            }
+            let number = parsed ?? 0i64
+            if number == 0i64 {
+                return .None
+            }
+            .Some(number)
+        }
+        .None => .None,
+    }
+    let limit: Option<i64> = match limit_key {
+        .Some(key) => {
+            let parsed = positive_int_argument_field(obj, key)
+            if parsed is .None {
+                return .None
+            }
+            parsed
+        }
+        .None => .None,
+    }
+    if offset is .Some(number) && number < 0i64 {
+        if limit is .None {
+            return .Some("${number}")
+        }
+        return .None
+    }
+    let start = offset ?? 1i64
+    let end: Option<i64> = match limit {
+        .Some(count) => .Some(start + count - 1i64),
+        .None => .None,
+    }
+    .Some(format_bounds(start, end))
+}
+
+priv fn range_value_to_selector(value: view std.json.Value) -> Option<str> {
+    if value.is_str() {
+        let compact = compact_range_string(value.as_str() ?? "")
+        if compact.is_empty() {
+            return .None
+        }
+        let parsed = parse_read_selector_safe(.Some(compact.clone()))
+        let .Some(selector) = parsed else {
+            return .None
+        }
+        match selector {
+            .Lines { .. } => .Some(compact),
+            .Tail { .. } => .Some(compact),
+            _ => .None,
+        }
+    } else if value.is_array() {
+        let count = value.len()
+        if count == 1u64 {
+            let .Some(item) = value.at_view(0u64) else {
+                return .None
+            }
+            let present = !item.is_null()
+            bounds_from_values(present, item, present, item)
+        } else if count == 2u64 {
+            let .Some(first) = value.at_view(0u64) else {
+                return .None
+            }
+            let .Some(second) = value.at_view(1u64) else {
+                return .None
+            }
+            bounds_from_values(!first.is_null(), first, !second.is_null(), second)
+        } else {
+            .None
+        }
+    } else if value.is_object() {
+        let start_key = first_non_null_key_5(value, "start", "start_line", "startLine", "from", "offset")
+        let end_key = first_non_null_key_4(value, "end", "end_line", "endLine", "to")
+        let limit_key: Option<str> = if has_non_null(value, "limit") {
+            .Some("limit".clone())
+        } else {
+            .None
+        }
+        if start_key is .Some(_) || end_key is .Some(_) {
+            if limit_key is .Some(_) && end_key is .None {
+                return offset_limit_to_selector_fields(value, start_key, limit_key)
+            }
+            return bounds_to_selector_fields(value, start_key, end_key)
+        }
+        if limit_key is .Some(_) {
+            return offset_limit_to_selector_fields(value, .None, limit_key)
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn range_value_to_selector_field(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(value) => range_value_to_selector(value),
+        .None => .None,
+    }
+}
+
+priv fn merge_parsed_selector(
+    existing: ReadSelector,
+    range_sel: Option<str>,
+    want_raw: bool,
+) -> Option<str> {
+    let range_canonical: Option<str> = match range_sel.clone() {
+        .Some(value) => .Some(canonical_selector(value)),
+        .None => .None,
+    }
+    match existing {
+        .Conflicts | .Image => .None,
+        .NoSelector => {
+            if want_raw {
+                match range_sel.clone() {
+                    .Some(sel) => .Some("raw:${sel}"),
+                    .None => .Some("raw".clone()),
+                }
+            } else {
+                match range_sel.clone() {
+                    .Some(sel) => .Some(sel.clone()),
+                    .None => .Some("".clone()),
+                }
+            }
+        }
+        .Raw => match range_sel.clone() {
+            .Some(sel) => .Some("raw:${sel}"),
+            .None => .Some("raw".clone()),
+        },
+        .Lines { ranges, raw } => {
+            let existing_range = canonical_ranges(ranges)
+            let existing_raw = raw || want_raw
+            if range_canonical is .Some(canonical) && canonical != canonical_selector(existing_range.clone()) {
+                return .None
+            }
+            if existing_raw {
+                .Some("raw:${existing_range}")
+            } else {
+                .Some(existing_range)
+            }
+        }
+        .Tail { count, ranges, raw } => {
+            let list = match ranges {
+                .Some(value) => canonical_ranges(value),
+                .None => "".clone(),
+            }
+            let existing_range = if list.is_empty() {
+                "-${count}"
+            } else {
+                "${list},-${count}"
+            }
+            let existing_raw = raw || want_raw
+            if range_canonical is .Some(canonical) && canonical != canonical_selector(existing_range.clone()) {
+                return .None
+            }
+            if existing_raw {
+                .Some("raw:${existing_range}")
+            } else {
+                .Some(existing_range)
+            }
+        }
+    }
+}
+
+priv fn selector_has_raw(sel: Option<str>) -> bool {
+    match sel {
+        .Some(value) => {
+            for part in value.split(":") {
+                if std.text.eq_ignore_ascii_case(part, "raw") {
+                    return true
+                }
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+priv fn has_multiple_path_segments(read_path: str) -> bool {
+    if !read_path.contains(";") {
+        return false
+    }
+    let count = 0u64
+    for part in read_path.split(";") {
+        if !std.text.trim(part).is_empty() {
+            count += 1u64
+        }
+    }
+    count > 1u64
+}
+
+priv fn attach_selector_to_read_path(
+    read_path: str,
+    range_sel: Option<str>,
+    want_raw: bool,
+    split_path: str,
+    split_sel: Option<str>,
+) -> Option<str> {
+    if has_multiple_path_segments(read_path) {
+        return .None
+    }
+    let existing: ReadSelector = match split_sel {
+        .None => .NoSelector,
+        .Some(sel) => {
+            let parsed = parse_read_selector_safe(.Some(sel.clone()))
+            let .Some(value) = parsed else {
+                return .None
+            }
+            value
+        }
+    }
+    let merged = merge_parsed_selector(existing, range_sel, want_raw)
+    let .Some(selector) = merged else {
+        return .None
+    }
+    if selector.is_empty() {
+        .Some(split_path.clone())
+    } else {
+        .Some("${split_path}:${selector}")
+    }
+}
+
+priv fn build_refusal_message(
+    sent: Vec<str>,
+    split_path: str,
+    split_sel: Option<str>,
+    fallback_sel: Option<str>,
+) -> str {
+    let quoted: Vec<str> = []
+    for key in sent {
+        quoted.push("`${key}`")
+    }
+    let names = std.text.join(quoted, ", ")
+    let raw = if selector_has_raw(split_sel) {
+        ":raw".clone()
+    } else {
+        "".clone()
+    }
+    let fallback = match fallback_sel {
+        .Some(sel) => sel,
+        .None => "A-B".clone(),
+    }
+    "read takes no ${names} argument. Put the line range in path instead: ${split_path}${raw}:${fallback}"
+}
+
+priv fn collect_sent_keys(args: view std.json.Value) -> Vec<str> {
+    let sent: Vec<str> = []
+    let i = 0u64
+    while i < RANGE_ARGUMENT_KEYS.len() {
+        let key = RANGE_ARGUMENT_KEYS[i]
+        if has_non_null(args, key) {
+            sent.push(key.clone())
+        }
+        i += 1u64
+    }
+    sent
+}
+
+priv fn parse_raw_argument(args: view std.json.Value, read_path: str) -> bool fails { ReadRangeError } {
+    let field = args.get_view("raw")
+    let .Some(value) = field else {
+        return false
+    }
+    if value.is_bool() {
+        return value.as_bool() ?? false
+    }
+    if value.is_str() {
+        let text = std.text.trim(value.as_str() ?? "")
+        if std.text.eq_ignore_ascii_case(text, "true") {
+            return true
+        }
+        if std.text.eq_ignore_ascii_case(text, "false") {
+            return false
+        }
+    }
+    fail ReadRangeError.RawArgument { read_path: read_path.clone() }
+}
+
+priv fn field_unique_int(
+    args: view std.json.Value,
+    keys: [str; 3],
+    positive: bool,
+) -> (bool, Option<i64>) {
+    let invalid = false
+    let first: Option<i64> = .None
+    let i = 0u64
+    while i < keys.len() {
+        let key = keys[i]
+        if has_non_null(args, key) {
+            let parsed: Option<i64> = if positive {
+                positive_int_argument_field(args, key)
+            } else {
+                int_argument_field(args, key)
+            }
+            if parsed is .None {
+                invalid = true
+            } else {
+                let number = parsed ?? 0i64
+                match first {
+                    .Some(previous) => if previous != number {
+                        invalid = true
+                    },
+                    .None => first = .Some(number),
+                }
+            }
+        }
+        i += 1u64
+    }
+    (invalid, first)
+}
+
+/// Translate range/raw arguments against an already selected literal-preference
+/// split of `read_path`. The split is supplied by the caller so a literal file
+/// named like a selector keeps its name.
+pub fn translate_read_range_arguments_with_split(
+    args: view std.json.Value,
+    read_path: str,
+    split_path: str,
+    split_sel: Option<str>,
+) -> str fails { ReadRangeError } {
+    let sent = collect_sent_keys(args)
+    if sent.is_empty() {
+        return read_path.clone()
+    }
+    let want_raw = if has_non_null(args, "raw") {
+        parse_raw_argument(args, read_path.clone())?
+    } else {
+        false
+    }
+    let range_count = sent.len() - if has_non_null(args, "raw") { 1u64 } else { 0u64 }
+    let extracted: Vec<str> = []
+    let invalid = false
+
+    let ti = 0u64
+    while ti < TUPLE_KEYS.len() {
+        let key = TUPLE_KEYS[ti]
+        if has_non_null(args, key) {
+            let sel = range_value_to_selector_field(args, key)
+            if sel is .None {
+                invalid = true
+            } else {
+                extracted.push(sel ?? "")
+            }
+        }
+        ti += 1u64
+    }
+
+    let start_key = first_non_null_key_3(args, "start_line", "startLine", "from")
+    let end_key = first_non_null_key_3(args, "end_line", "endLine", "to")
+    let has_start_end = start_key is .Some(_) || end_key is .Some(_)
+    let start_with_limit = start_key is .Some(_)
+        && end_key is .None
+        && !has_non_null(args, "offset")
+        && has_non_null(args, "limit")
+    if has_start_end {
+        let (start_invalid, _) = field_unique_int(args, START_KEYS, true)
+        let (end_invalid, _) = field_unique_int(args, END_KEYS, false)
+        if start_invalid || end_invalid {
+            invalid = true
+        } else {
+            let sel = if start_with_limit {
+                offset_limit_to_selector_fields(args, start_key, .Some("limit".clone()))
+            } else {
+                bounds_to_selector_fields(args, start_key, end_key)
+            }
+            if sel is .None {
+                invalid = true
+            } else {
+                extracted.push(sel ?? "")
+            }
+        }
+    }
+
+    let has_offset = has_non_null(args, "offset")
+    let has_limit = has_non_null(args, "limit")
+    if !start_with_limit && (has_offset || has_limit) {
+        let offset_key: Option<str> = if has_offset {
+            .Some("offset".clone())
+        } else {
+            .None
+        }
+        let limit_key: Option<str> = if has_limit {
+            .Some("limit".clone())
+        } else {
+            .None
+        }
+        let sel = offset_limit_to_selector_fields(args, offset_key, limit_key)
+        if sel is .None {
+            invalid = true
+        } else {
+            extracted.push(sel ?? "")
+        }
+    }
+
+    let range_sel: Option<str> = .None
+    if !invalid && !extracted.is_empty() {
+        let canonical = canonical_selector(extracted[0].clone())
+        let all_equal = true
+        let i = 1u64
+        while i < extracted.len() && all_equal {
+            if canonical_selector(extracted[i].clone()) != canonical {
+                all_equal = false
+            }
+            i += 1u64
+        }
+        if all_equal {
+            range_sel = .Some(extracted[0].clone())
+        }
+    }
+
+    if range_count > 0u64 && range_sel is .None {
+        let fallback: Option<str> = if extracted.is_empty() {
+            .None
+        } else {
+            .Some(extracted[0].clone())
+        }
+        let message = build_refusal_message(sent, split_path, split_sel, fallback)
+        fail ReadRangeError.Refused { message }
+    }
+    if range_sel is .None && !want_raw {
+        return read_path.clone()
+    }
+    let composed = attach_selector_to_read_path(
+        read_path.clone(),
+        range_sel.clone(),
+        want_raw,
+        split_path,
+        split_sel.clone(),
+    )
+    let .Some(value) = composed else {
+        let message = build_refusal_message(sent, split_path, split_sel, range_sel)
+        fail ReadRangeError.Refused { message }
+    }
+    value
+}
+
+/// Translate range/raw arguments for a local read path without literal lookup.
+pub fn translate_read_range_arguments(args: view std.json.Value, read_path: str) -> str fails { ReadRangeError } {
+    let split = split_path_and_sel(read_path.clone(), true)
+    translate_read_range_arguments_with_split(args, read_path, split.path, split.sel)?
+}
+
+priv fn read_range_test_translate(args_json: str, path: str) -> str fails { std.json.Bad, ReadRangeError } {
+    let args: std.json.Value = std.json.Value.parse(args_json)?
+    translate_read_range_arguments(args, path)?
+}
+
+priv fn read_range_test_refusal(args_json: str, path: str) -> str fails { std.json.Bad } {
+    let args: std.json.Value = std.json.Value.parse(args_json)?
+    try {
+        translate_read_range_arguments(args, path)?
+    } catch {
+        ReadRangeError.Refused { message } => message,
+        ReadRangeError.RawArgument { .. } => "unexpected raw argument error".clone(),
+    }
+}
+
+test "read range arguments translate local offset limit and range families" {
+    assert read_range_test_translate(r#"{"offset":20,"limit":5}"#, "n.txt")? == "n.txt:20-24"
+    assert read_range_test_translate(r#"{"offset":"20","limit":"5"}"#, "n.txt")? == "n.txt:20-24"
+    assert read_range_test_translate(r#"{"offset":20.0,"limit":5.0}"#, "n.txt")? == "n.txt:20-24"
+    assert read_range_test_translate(r#"{"limit":5}"#, "n.txt")? == "n.txt:1-5"
+    assert read_range_test_translate(r#"{"offset":38}"#, "n.txt")? == "n.txt:38-"
+    assert read_range_test_translate(r#"{"offset":-3}"#, "n.txt")? == "n.txt:-3"
+    assert read_range_test_translate(r#"{"start_line":3,"end_line":6}"#, "n.txt")? == "n.txt:3-6"
+    assert read_range_test_translate(r#"{"startLine":3,"endLine":5}"#, "n.txt")? == "n.txt:3-5"
+    assert read_range_test_translate(r#"{"from":3,"to":5}"#, "n.txt")? == "n.txt:3-5"
+    assert read_range_test_translate(r#"{"start_line":20,"limit":3}"#, "n.txt")? == "n.txt:20-22"
+    assert read_range_test_translate(r#"{"view_range":[10,12]}"#, "n.txt")? == "n.txt:10-12"
+    assert read_range_test_translate(r#"{"view_range":[38,-1]}"#, "n.txt")? == "n.txt:38-"
+    assert read_range_test_translate(r#"{"view_range":[10]}"#, "n.txt")? == "n.txt:10-10"
+    assert read_range_test_translate(r#"{"line_range":[10,12]}"#, "n.txt")? == "n.txt:10-12"
+    assert read_range_test_translate(r#"{"range":"20-22"}"#, "n.txt")? == "n.txt:20-22"
+    assert read_range_test_translate(r#"{"range":"L20..L22"}"#, "n.txt")? == "n.txt:L20..L22"
+    assert read_range_test_translate(r#"{"range":"20+3"}"#, "n.txt")? == "n.txt:20+3"
+    assert read_range_test_translate(r#"{"range":"-2"}"#, "n.txt")? == "n.txt:-2"
+    assert read_range_test_translate(r#"{"range":{"start":20,"end":22}}"#, "n.txt")? == "n.txt:20-22"
+    assert read_range_test_translate(r#"{"lines":"20-21, 39-40"}"#, "n.txt")? == "n.txt:20-21,39-40"
+    assert read_range_test_translate(r#"{"offset":20,"limit":3,"range":"20-22"}"#, "n.txt")? == "n.txt:20-22"
+}
+
+test "read range arguments merge raw selectors and preserve literal names" {
+    assert read_range_test_translate(r#"{"offset":20,"limit":3}"#, "n.txt:raw")? == "n.txt:raw:20-22"
+    assert read_range_test_translate(r#"{"offset":20,"limit":3,"raw":true}"#, "n.txt:20-22")? == "n.txt:raw:20-22"
+    assert read_range_test_translate(r#"{"raw":true}"#, "n.txt")? == "n.txt:raw"
+    assert read_range_test_translate(r#"{"raw":false}"#, "n.txt")? == "n.txt"
+    assert read_range_test_translate(r#"{"offset":null,"limit":null,"raw":false}"#, "n.txt")? == "n.txt"
+    let args: std.json.Value = std.json.Value.parse(r#"{"offset":2,"limit":2,"raw":true}"#)?
+    assert translate_read_range_arguments_with_split(args, "notes:1-5", "notes:1-5", .None)? == "notes:1-5:raw:2-3"
+}
+
+test "read range arguments refuse malformed and conflicting calls" {
+    assert read_range_test_refusal(r#"{"limit":"all"}"#, "n.txt")? == "read takes no `limit` argument. Put the line range in path instead: n.txt:A-B"
+    assert read_range_test_refusal(r#"{"offset":0,"limit":5}"#, "n.txt")? == "read takes no `offset`, `limit` argument. Put the line range in path instead: n.txt:A-B"
+    assert read_range_test_refusal(r#"{"start_line":10,"end_line":5}"#, "n.txt")? == "read takes no `start_line`, `end_line` argument. Put the line range in path instead: n.txt:A-B"
+    assert read_range_test_refusal(r#"{"offset":-4,"limit":2}"#, "n.txt")? == "read takes no `offset`, `limit` argument. Put the line range in path instead: n.txt:A-B"
+    assert read_range_test_refusal(r#"{"offset":1,"limit":5,"start_line":10,"end_line":15}"#, "n.txt")? == "read takes no `offset`, `limit`, `start_line`, `end_line` argument. Put the line range in path instead: n.txt:10-15"
+    assert read_range_test_refusal(r#"{"offset":20,"limit":3}"#, "n.txt:5-10")? == "read takes no `offset`, `limit` argument. Put the line range in path instead: n.txt:20-22"
+    assert read_range_test_refusal(r#"{"offset":1,"limit":5}"#, "n.txt:conflicts")? == "read takes no `offset`, `limit` argument. Put the line range in path instead: n.txt:1-5"
+    assert read_range_test_refusal(r#"{"offset":1,"limit":5}"#, "n.txt;n.txt")? == "read takes no `offset`, `limit` argument. Put the line range in path instead: n.txt;n.txt:1-5"
+}
+
+test "read range arguments reject non-boolean raw values" {
+    let args: std.json.Value = std.json.Value.parse(r#"{"raw":"maybe"}"#)?
+    let message = try {
+        translate_read_range_arguments(args, "n.txt")?
+        "unexpected success".clone()
+    } catch {
+        ReadRangeError.RawArgument { read_path } => "raw:${read_path}",
+        ReadRangeError.Refused { .. } => "unexpected refusal".clone(),
+    }
+    assert message == "raw:n.txt"
+}

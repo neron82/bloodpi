@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Headless CLI acceptance checks against the built Blood harness binary.
+
+Uses the deterministic local SSE stub from tui_pty_acceptance.py and temporary
+config/session files. Verifies typed flags, print/stdin/JSON/NDJSON modes,
+agent overrides, session CLI verbs, and settings persistence.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+VERIFY_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(VERIFY_DIR))
+from tui_pty_acceptance import BIN, make_config, start_stub  # noqa: E402
+
+ROOT = VERIFY_DIR.parents[1]
+
+
+def run(args: list[str], env: dict[str, str], stdin_data: str | None = None, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(BIN), *args],
+        cwd=str(ROOT),
+        env=env,
+        input=stdin_data,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def main() -> int:
+    if not BIN.exists():
+        print("missing built binary", BIN)
+        return 1
+    server, state, port = start_stub()
+    tmp = Path(tempfile.mkdtemp(prefix="blood-cli-accept-"))
+    config = make_config(tmp, port)
+    cfg_fixture = json.loads(config.read_text())
+    cfg_fixture["max_turns"] = 64
+    config.write_text(json.dumps(cfg_fixture, indent=2), encoding="utf-8")
+    env = os.environ.copy()
+    env["HARNESS_CONFIG_PATH"] = str(config)
+    env.pop("NO_COLOR", None)
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str) -> None:
+        checks.append((name, bool(ok), detail))
+
+    try:
+        r = run(["--version"], env)
+        check("cli-version", r.returncode == 0 and "bloodpi 0.1.0" in r.stdout, "prints version")
+        r = run(["--help"], env)
+        check(
+            "cli-help",
+            r.returncode == 0
+            and "--print" in r.stdout
+            and "--output" in r.stdout
+            and "session export" in r.stdout
+            and "custom" not in r.stderr.lower(),
+            "global help lists flags and commands",
+        )
+        r = run(["session", "--help"], env)
+        check("command-help", r.returncode == 0 and "session export" in r.stdout and "session fork" in r.stdout, "per-command help")
+        r = run(["bench", "--samples", "1"], env)
+        check("bench-cli", r.returncode == 0 and "ns/op" in r.stdout and "checksum" in r.stdout, "bench runs deterministic local workloads")
+        r = run(["bench", "--samples", "0"], env)
+        check("bench-range-exit2", r.returncode == 2, "bench rejects out-of-range samples with exit 2")
+        r = run(["bench", "--help"], env)
+        check("bench-help", r.returncode == 0 and "--samples" in r.stdout, "bench shows command help")
+        r = run(["--bogus"], env)
+        check("unknown-flag-exit2", r.returncode == 2 and "unknown flag" in r.stderr.lower(), "unknown flag rejected with usage exit code")
+        r = run(["agent"], env)
+        check("usage-exit2", r.returncode == 2, "agent without config path exits 2")
+        r = run(["agent", str(tmp / "missing.json"), "hello"], env)
+        check("runtime-exit1", r.returncode == 1, "missing config exits 1")
+
+        # Text print mode + persistent journal.
+        before = state.count()
+        r = run(["--config", str(config), "--print", "hello print"], env, stdin_data="")
+        check("print-text", r.returncode == 0 and "tui answer ok" in r.stdout, "print text output")
+        check("print-request", state.count() == before + 1, "provider received one print request")
+        session_path = Path(json.loads(config.read_text())["session_path"])
+        check("print-journal", session_path.exists() and session_path.stat().st_size > 0, "print mode persists journal")
+
+        # JSON result mode and model override.
+        before = state.count()
+        r = run(["--config", str(config), "--print", "--output", "json", "--model", "override-model", "hello json"], env, stdin_data="")
+        parsed = None
+        try:
+            parsed = json.loads(r.stdout)
+        except Exception:
+            parsed = None
+        check("print-json", r.returncode == 0 and isinstance(parsed, dict) and "tui answer ok" in json.dumps(parsed), "json final result parses")
+        with state.lock:
+            last_model = state.requests[-1].get("model") if state.requests else None
+        check("model-override-wire", state.count() == before + 1 and last_model == "override-model", "headless model override reaches provider")
+        disk_model = json.loads(config.read_text()).get("model")
+        check("model-override-no-persist", disk_model == "stub-model", "headless model override not written to config")
+
+        # Magic keyword notice injected as hidden system message for provider.
+        r = run(["--config", str(config), "--print", "ultrathink about this carefully"], env, stdin_data="")
+        saw_notice = False
+        with state.lock:
+            if state.requests:
+                for msg in state.requests[-1].get("messages", []):
+                    if isinstance(msg, dict) and msg.get("role") == "system" and "Multi-step reasoning" in str(msg.get("content", "")):
+                        saw_notice = True
+        check("magic-keyword-notice", r.returncode == 0 and saw_notice, "ultrathink injects hidden system notice to provider")
+
+        # NDJSON event stream.
+        r = run(["--config", str(config), "--print", "--output", "ndjson", "hello ndjson"], env, stdin_data="")
+        events = []
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    events.append(json.loads(line))
+                except Exception:
+                    events.append({"invalid": line})
+        kinds = [e.get("kind") for e in events if isinstance(e, dict)]
+        check(
+            "print-ndjson",
+            r.returncode == 0 and "start" in kinds and "final" in kinds and all("invalid" not in e for e in events),
+            f"ndjson event types={kinds[:6]}",
+        )
+
+        # Piped stdin auto-print with no explicit prompt (no --print needed).
+        before = state.count()
+        r = run(["--config", str(config)], env, stdin_data="prompt from stdin")
+        check("piped-stdin-auto-print", r.returncode == 0 and "tui answer ok" in r.stdout and state.count() == before + 1, "piped stdin runs headless print")
+
+        # Explicit agent command and --config form.
+        before = state.count()
+        r = run(["agent", str(config), "hello agent"], env, stdin_data="")
+        check("agent-command", r.returncode == 0 and "tui answer ok" in r.stdout and state.count() == before + 1, "agent command text output")
+        before = state.count()
+        r = run(["--config", str(config), "--print", "flag prompt", "two"], env, stdin_data="")
+        check("print-prompt-join", r.returncode == 0 and state.count() == before + 1, f"prompt tokens join in headless launch (rc={r.returncode} count={before}->{state.count()} out={r.stdout[:80]!r} err={r.stderr[:80]!r})")
+
+        # Session CLI workflow.
+        sdir = tmp / "cli-sessions"
+        sdir.mkdir()
+        r = run(["session", "new", str(sdir), "Title One"], env)
+        created = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+        check("session-new", r.returncode == 0 and created.endswith(".jsonl") and Path(created).exists(), "session new creates journal")
+        if created:
+            r = run(["session", "list", str(sdir)], env)
+            check("session-list", r.returncode == 0 and "Title One" in r.stdout, "session list shows title")
+            r = run(["session", "rename", created, "Renamed Title"], env)
+            check("session-rename", r.returncode == 0, "session rename succeeds")
+            r = run(["session", "export", created], env)
+            check("session-export", r.returncode == 0 and "Renamed Title" in r.stdout and "#" in r.stdout, "session export markdown")
+            r = run(["--export", created], env)
+            check("export-fast-path", r.returncode == 0 and "Renamed Title" in r.stdout and "#" in r.stdout, "--export emits Markdown without config startup")
+            fork = str(sdir / "forked.jsonl")
+            r = run(["session", "fork", created, fork], env)
+            check("session-fork", r.returncode == 0 and Path(fork).exists(), "session fork creates copy")
+            r = run(["session", "delete", fork], env)
+            check("session-delete", r.returncode == 0 and not Path(fork).exists(), "session delete removes fork")
+
+        # Settings CLI for new integration knobs.
+        r = run(["settings", str(config), "set", "web_search_enabled", "true"], env)
+        r2 = run(["settings", str(config), "get", "web_search_enabled"], env)
+        check("settings-web-search", r.returncode == 0 and r2.stdout.strip() == "true", "web_search_enabled persists via settings CLI")
+        policy = '{"mode":"write","approval":{"bash":"deny"}}'
+        r = run(["settings", str(config), "set", "tool_approval", policy], env)
+        r2 = run(["settings", str(config), "get", "tool_approval"], env)
+        check("settings-tool-approval", r.returncode == 0 and r2.stdout.strip() == policy, "tool_approval JSON persists via settings CLI")
+        r = run(["settings", str(config), "set", "tool_approval", "{bad json"], env)
+        check("settings-tool-approval-invalid", r.returncode == 2, "invalid approval JSON rejected with exit 2")
+        r = run(["settings", str(config), "set", "github_enabled", "true"], env)
+        r2 = run(["settings", str(config), "get", "github_enabled"], env)
+        check("settings-github", r.returncode == 0 and r2.stdout.strip() == "true", "github_enabled persists via settings CLI")
+
+        # End-to-end web_search through the agent loop with a local SearXNG stub.
+        search_cfg = json.loads(config.read_text())
+        search_cfg["web_search_enabled"] = True
+        search_cfg["web_search_searxng_url"] = f"http://127.0.0.1:{port}"
+        search_cfg["session_path"] = str(tmp / "search-session.jsonl")
+        search_cfg_path = tmp / "search-config.json"
+        search_cfg_path.write_text(json.dumps(search_cfg, indent=2), encoding="utf-8")
+        req_before = state.count()
+        search_before = state.search_count
+        r = run(["--config", str(search_cfg_path), "--print", "please use web search"], env, stdin_data="")
+        check(
+            "web-search-e2e",
+            r.returncode == 0
+            and "search complete" in r.stdout
+            and "Blood Harness Search Result" in r.stdout
+            and state.count() >= req_before + 2
+            and state.search_count == search_before + 1,
+            f"web_search tool round-trip (rc={r.returncode} out={r.stdout[:180]!r} err={r.stderr[:120]!r} searches={search_before}->{state.search_count})",
+        )
+
+        # Approval deny must block before any HTTP search request.
+        deny_cfg = dict(search_cfg)
+        deny_cfg["tool_approval"] = '{"mode":"yolo","approval":{"web_search":"deny"}}'
+        deny_cfg["session_path"] = str(tmp / "deny-session.jsonl")
+        deny_cfg_path = tmp / "deny-config.json"
+        deny_cfg_path.write_text(json.dumps(deny_cfg, indent=2), encoding="utf-8")
+        search_before = state.search_count
+        r = run(["--config", str(deny_cfg_path), "--print", "please use web search"], env, stdin_data="")
+        check(
+            "approval-deny-e2e",
+            r.returncode == 0
+            and search_before == state.search_count
+            and ("denied" in r.stdout.lower() or "approval" in r.stdout.lower()),
+            f"approval deny stops tool before HTTP (rc={r.returncode} out={r.stdout[:180]!r})",
+        )
+
+        # Resume headless via launch option with a session path fixture.
+        resume_cfg = json.loads(config.read_text())
+        resume_cfg["session_path"] = str(session_path)
+        resume_config = tmp / "resume-config.json"
+        resume_config.write_text(json.dumps(resume_cfg, indent=2), encoding="utf-8")
+        r = run(["--config", str(resume_config), "--resume", str(session_path), "--print", "follow up"], env, stdin_data="")
+        check("headless-resume", r.returncode == 0 and "tui answer ok" in r.stdout, f"--resume + --print resumes session (rc={r.returncode} out={r.stdout[:100]!r} err={r.stderr[:120]!r})")
+
+        # --fork creates a new journal and persists its path for the launch.
+        fork_cfg = json.loads(config.read_text())
+        fork_cfg["session_path"] = str(session_path)
+        fork_cfg_path = tmp / "fork-launch-config.json"
+        fork_cfg_path.write_text(json.dumps(fork_cfg, indent=2), encoding="utf-8")
+        r = run(["--config", str(fork_cfg_path), "--fork", str(session_path), "--print", "fork follow up"], env, stdin_data="")
+        after_fork = json.loads(fork_cfg_path.read_text())
+        check(
+            "headless-fork-flag",
+            r.returncode == 0 and "tui answer ok" in r.stdout and after_fork.get("session_path") != str(session_path) and Path(after_fork.get("session_path", "")).exists(),
+            f"--fork creates and selects a fork (rc={r.returncode} out={r.stdout[:80]!r} err={r.stderr[:100]!r})",
+        )
+
+        # UserPromptSubmit hook denial fails closed before any provider call.
+        hook_file = tmp / "cli-hooks.json"
+        hook_file.write_text(
+            json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": "printf '{\"decision\":\"block\",\"reason\":\"blocked by cli hook\"}'", "timeout": 5}]}]}}),
+            encoding="utf-8",
+        )
+        hook_env = env.copy()
+        hook_env["HARNESS_HOOKS_PATH"] = str(hook_file)
+        before_hook = state.count()
+        r = run(["--config", str(config), "--print", "blocked prompt"], hook_env, stdin_data="")
+        check(
+            "prompt-hook-deny",
+            r.returncode == 1 and "blocked by cli hook" in r.stderr and state.count() == before_hook,
+            f"UserPromptSubmit hook denial exits 1 with zero provider requests (rc={r.returncode} err={r.stderr[:120]!r})",
+        )
+    finally:
+        server.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    failures = []
+    for name, ok, detail in checks:
+        print(f"{'PASS' if ok else 'FAIL'} {name}: {detail}")
+        if not ok:
+            failures.append(name)
+    print(f"summary: {len(checks) - len(failures)}/{len(checks)} passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

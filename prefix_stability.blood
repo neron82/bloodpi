@@ -1,0 +1,285 @@
+// Pure prefix-stability tracking for serialized provider requests.
+//
+// JSON contract accepted by `prefix_view` (all top-level keys optional except
+// `model`):
+//   {"model": <str, required>, "system": <str, optional, default "">,
+//    "tools": [<str>, ...], "messages": [<str>, ...]}
+// `model` must be a JSON string. `system` is the string when present and a
+// string, otherwise "". `tools` / `messages`, when present, must be JSON arrays
+// of strings. Anything else (non-object root, missing/non-string `model`,
+// non-array or non-string-element `tools`/`messages`) yields `.None`.
+//
+// A `PrefixGuard` remembers the last accepted request view ("root") and a
+// monotonically increasing `epoch`. `observe` parses a new request body and:
+//   - first observation: adopts it as the root (epoch becomes 1), returns None;
+//   - a stable append (same model/system/tools, previous messages an exact
+//     prefix of the new ones) or a sanctioned invalidation: adopts the new
+//     root (epoch += 1), returns None;
+//   - unsanctioned drift: returns `Some(PrefixDrift { kind })` and keeps the
+//     previous root (epoch unchanged). `kind` is "model", "system", "tools" or
+//     "messages" (reorder / mid-list insert), in that precedence order;
+//   - an unparseable body: `.None`-view drift, returned as kind "malformed"
+//     when unsanctioned, suppressed (None) when sanctioned.
+
+pub struct PrefixView {
+    pub model: str,
+    pub system: str,
+    pub tools: Vec<str>,
+    pub messages: Vec<str>,
+}
+
+/// The reason a request stopped matching the guarded prefix. `kind` is one of
+/// "model", "system", "tools", "messages" or "malformed".
+pub struct PrefixDrift {
+    pub kind: str,
+}
+
+/// Remembers the last accepted request root plus an adoption epoch.
+pub struct PrefixGuard {
+    pub previous: Option<PrefixView>,
+    pub epoch: u64,
+}
+
+pub fn PrefixGuard.new() -> PrefixGuard {
+    PrefixGuard { previous: .None, epoch: 0 }
+}
+
+priv fn prefix_parse(request_json: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(request_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+// A present `tools`/`messages` field must be an array; a missing one is an
+// empty list. String elements keep their text; structured elements (provider
+// message/tool objects) are canonicalized via JSON encoding.
+priv fn extract_str_list(field: Option<view std.json.Value>) -> Option<Vec<str>> {
+    let v = match field {
+        .Some(v) => v,
+        .None => return .Some(Vec.new()),
+    };
+    if !v.is_array() {
+        return .None;
+    }
+    let n: u64 = v.len();
+    let out: Vec<str> = [];
+    let i: u64 = 0;
+    while i < n {
+        match v.at_view(i) {
+            .Some(e) => match e.as_str() {
+                .Some(s) => out.push(s),
+                .None => out.push(std.json.Value.encode(e.clone())),
+            },
+            .None => return .None,
+        }
+        i = i + 1;
+    }
+    .Some(out)
+}
+
+pub fn prefix_view(request_json: str) -> Option<PrefixView> {
+    let root = match prefix_parse(request_json) {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    if !root.is_object() {
+        return .None;
+    }
+    let model = match root.get_view("model") {
+        .Some(m) => match m.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    };
+    let system: str = match root.get_view("system") {
+        .Some(s) => match s.as_str() {
+            .Some(text) => text,
+            .None => "",
+        },
+        .None => "",
+    };
+    let tools = match extract_str_list(root.get_view("tools")) {
+        .Some(list) => list,
+        .None => return .None,
+    };
+    let messages = match extract_str_list(root.get_view("messages")) {
+        .Some(list) => list,
+        .None => return .None,
+    };
+    .Some(PrefixView { model, system, tools, messages })
+}
+
+// Exact tools equality: same length and same string at every index.
+priv fn tools_match(prev: view PrefixView, next: view PrefixView) -> bool {
+    if prev.tools.len() != next.tools.len() {
+        return false;
+    }
+    let n: u64 = prev.tools.len();
+    let i: u64 = 0;
+    while i < n {
+        if prev.tools[i] != next.tools[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// True when `prev` and `next` agree on model/system/tools and `prev.messages`
+// is an exact prefix of `next.messages` (a pure append of messages).
+pub fn prefix_is_stable(prev: view PrefixView, next: view PrefixView) -> bool {
+    if prev.model != next.model {
+        return false;
+    }
+    if prev.system != next.system {
+        return false;
+    }
+    if !tools_match(prev, next) {
+        return false;
+    }
+    let m: u64 = prev.messages.len();
+    if next.messages.len() < m {
+        return false;
+    }
+    let i: u64 = 0;
+    while i < m {
+        if prev.messages[i] != next.messages[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+// Number of leading messages shared by `prev` and `next`.
+pub fn prefix_common_messages(prev: view PrefixView, next: view PrefixView) -> u64 {
+    let a: u64 = prev.messages.len();
+    let b: u64 = next.messages.len();
+    let n: u64 = if a < b { a } else { b };
+    let i: u64 = 0;
+    while i < n {
+        if prev.messages[i] != next.messages[i] {
+            return i;
+        }
+        i = i + 1;
+    }
+    i
+}
+
+// Why `next` departs from `prev`, given they are not stable. Precedence:
+// model, then system, then tools, then messages.
+priv fn prefix_drift_kind(prev: view PrefixView, next: view PrefixView) -> str {
+    if prev.model != next.model {
+        return "model";
+    }
+    if prev.system != next.system {
+        return "system";
+    }
+    if !tools_match(prev, next) {
+        return "tools";
+    }
+    "messages"
+}
+
+pub fn PrefixGuard.observe(mut guard: PrefixGuard, move body: str, sanctioned_invalidation: bool) -> Option<PrefixDrift> {
+    let next = match prefix_view(body) {
+        .Some(v) => v,
+        .None => {
+            if sanctioned_invalidation {
+                return .None;
+            }
+            return .Some(PrefixDrift { kind: "malformed" });
+        }
+    };
+    let drift: Option<PrefixDrift> = match guard.previous {
+        .None => .None,
+        .Some(prev) => {
+            if prefix_is_stable(prev, next) || sanctioned_invalidation {
+                .None
+            } else {
+                .Some(PrefixDrift { kind: prefix_drift_kind(prev, next) })
+            }
+        }
+    };
+    if drift.is_some() {
+        return drift;
+    }
+    guard.previous = .Some(next);
+    guard.epoch += 1;
+    .None
+}
+
+test "prefix_view extracts fields and defaults missing ones" {
+    let view: PrefixView = std.Option.get(prefix_view(r#"{"model":"m1","system":"sys","tools":["t1","t2"],"messages":["a","b"]}"#))?
+    assert view.model == "m1"
+    assert view.system == "sys"
+    assert view.tools.len() == 2
+    assert view.tools[0] == "t1"
+    assert view.messages.len() == 2
+    assert view.messages[1] == "b"
+    let bare: PrefixView = std.Option.get(prefix_view(r#"{"model":"m"}"#))?
+    assert bare.model == "m"
+    assert bare.system == ""
+    assert bare.tools.len() == 0
+    assert bare.messages.len() == 0
+}
+
+test "appending messages is stable and shares the common prefix" {
+    let prev: PrefixView = std.Option.get(prefix_view(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#))?
+    let next: PrefixView = std.Option.get(prefix_view(r#"{"model":"m","system":"s","tools":[],"messages":["a","b","c"]}"#))?
+    assert prefix_is_stable(prev, next)
+    assert prefix_common_messages(prev, next) == 2
+}
+
+test "guard adopts the first observation and counts stable appends" {
+    let guard = PrefixGuard.new()
+    assert guard.epoch == 0
+    assert guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#, false).is_none()
+    assert guard.epoch == 1
+    assert guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#, false).is_none()
+    assert guard.epoch == 2
+}
+
+test "guard flags model, system and tools drift" {
+    let guard = PrefixGuard.new()
+    assert guard.observe(r#"{"model":"m","system":"s","tools":["t"],"messages":["a"]}"#, false).is_none()
+    let model = guard.observe(r#"{"model":"other","system":"s","tools":["t"],"messages":["a"]}"#, false)
+    let mk: PrefixDrift = std.Option.get(model)?
+    assert mk.kind == "model"
+    let guard2 = PrefixGuard.new()
+    assert guard2.observe(r#"{"model":"m","system":"s","tools":["t"],"messages":["a"]}"#, false).is_none()
+    let sys = guard2.observe(r#"{"model":"m","system":"changed","tools":["t"],"messages":["a"]}"#, false)
+    let sk: PrefixDrift = std.Option.get(sys)?
+    assert sk.kind == "system"
+    let guard3 = PrefixGuard.new()
+    assert guard3.observe(r#"{"model":"m","system":"s","tools":["t"],"messages":["a"]}"#, false).is_none()
+    let tools = guard3.observe(r#"{"model":"m","system":"s","tools":["t2"],"messages":["a"]}"#, false)
+    let tk: PrefixDrift = std.Option.get(tools)?
+    assert tk.kind == "tools"
+}
+
+test "message reorder and insert are messages drift, sanctioned suppresses it" {
+    let guard = PrefixGuard.new()
+    assert guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#, false).is_none()
+    let reorder = guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["b","a"]}"#, false)
+    let rk: PrefixDrift = std.Option.get(reorder)?
+    assert rk.kind == "messages"
+    // The unsanctioned reorder did not move the root, so this is still drift.
+    let insert = guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["a","x","b"]}"#, false)
+    let ik: PrefixDrift = std.Option.get(insert)?
+    assert ik.kind == "messages"
+    // A sanctioned invalidation is accepted even though it drifts.
+    assert guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["b","a"]}"#, true).is_none()
+    assert guard.epoch == 2
+}
+
+test "malformed body yields a None view and a malformed drift" {
+    assert prefix_view("{").is_none()
+    let guard = PrefixGuard.new()
+    assert guard.observe(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#, false).is_none()
+    let malformed = guard.observe("{", false)
+    let mk: PrefixDrift = std.Option.get(malformed)?
+    assert mk.kind == "malformed"
+    // Sanctioned malformed input is suppressed and does not move the root.
+    assert guard.observe("{", true).is_none()
+    assert guard.epoch == 1
+}

@@ -1,0 +1,1192 @@
+namespace bloodpi
+
+// Interactive settings surface: feature-grouped rows with effective values and
+// provenance, local-provider presets, advisor master toggle, advanced
+// disclosure, save/reload, substring search over id/label/description, and a
+// task-profile/model-routing transparency block. Buttons are
+// keyboard-navigable through pkg/tui.
+
+@derive(Copy)
+pub enum SettingsMsg {
+    SelectGroup(u64),
+    ToggleSetting(u64),
+    ApplyLocalProvider(u64),
+    ToggleAdvanced,
+    ToggleAdvisor,
+    BeginEdit(u64),
+    CommitEdit,
+    CancelEdit,
+    BeginSearch,
+    CommitSearch,
+    CancelSearch,
+    ClearSearch,
+    SetDefaultProfile(u64),
+    Save,
+    Reload,
+}
+
+pub struct SettingsState {
+    pub config: Config,
+    pub path: str,
+    /// Launch-time layer discovery driving the displayed effective values
+    /// and origin tags; `.None` keeps the legacy single-file view (raw file
+    /// values plus the HARNESS_* overlay).
+    pub layered: Option<LayeredConfig>,
+    /// Config keys the user changed through this TUI session. An edited row
+    /// displays its `config`-level value tagged `config`, because the edit
+    /// is the value the next Save writes to the target file.
+    pub edited_keys: Set<str>,
+    pub group_index: u64,
+    pub show_advanced: bool,
+    pub status: str,
+    pub editing: bool,
+    pub edit_id: str,
+    pub edit_input: tui.TextInputState,
+    pub search_editing: bool,
+    pub search_query: str,
+    pub search_input: tui.TextInputState,
+}
+
+pub fn SettingsState.new(move config: Config, move path: str) -> SettingsState {
+    SettingsState {
+        config,
+        path,
+        layered: .None,
+        edited_keys: [],
+        group_index: 0u64,
+        show_advanced: false,
+        status: "ready".clone(),
+        editing: false,
+        edit_id: "",
+        edit_input: tui.TextInputState.single_line(),
+        search_editing: false,
+        search_query: "",
+        search_input: tui.TextInputState.single_line(),
+    }
+}
+
+priv struct LocalPreset {
+    provider_id: str,
+    kind: ProviderKind,
+    base_url: str,
+    model_id: str,
+    context_window: u64,
+    max_output_tokens: u64,
+}
+
+priv fn settings_group_at(index: u64) -> SettingGroup {
+    match index {
+        0u64 => SettingGroup.ModelsProviders,
+        1u64 => SettingGroup.AgentsSubagents,
+        2u64 => SettingGroup.ContextCompaction,
+        3u64 => SettingGroup.ToolsFiles,
+        4u64 => SettingGroup.PerformanceNetwork,
+        5u64 => SettingGroup.Security,
+        _ => SettingGroup.Advanced,
+    }
+}
+
+priv fn settings_group_short(index: u64) -> str {
+    match index {
+        0u64 => "Models",
+        1u64 => "Agents",
+        2u64 => "Context",
+        3u64 => "Tools",
+        4u64 => "Performance",
+        5u64 => "Security",
+        _ => "Advanced",
+    }
+}
+
+pub fn settings_visible_meta(state: SettingsState) -> Vec<SettingMeta> {
+    if !state.search_query.is_empty() {
+        let out: Vec<SettingMeta> = []
+        for meta in search_settings(state.search_query) {
+            if state.show_advanced || !meta.advanced {
+                out.push(meta.clone())
+            }
+        }
+        return out
+    }
+    settings_for_group(settings_group_at(state.group_index), state.show_advanced)
+}
+
+priv fn settings_begin_search(mut state: SettingsState) {
+    state.search_editing = true
+    state.search_input = tui.TextInputState.single_line().with_text(state.search_query.clone())
+    state.status = "search: type to filter settings, Enter applies, Esc cancels".clone()
+}
+
+priv fn settings_commit_search(mut state: SettingsState) {
+    let query = state.search_input.text()
+    let empty = query.is_empty()
+    state.search_query = query
+    state.search_editing = false
+    state.search_input.clear()
+    if empty {
+        state.status = "search cleared".clone()
+    } else {
+        let matches = settings_visible_meta(state).len()
+        state.status = "filtering ${matches} settings for ${state.search_query}".clone()
+    }
+}
+
+priv fn settings_cancel_search(mut state: SettingsState) {
+    state.search_editing = false
+    state.search_input.clear()
+    state.status = "search cancelled".clone()
+}
+
+priv fn settings_clear_search(mut state: SettingsState) {
+    state.search_query = ""
+    state.status = "search cleared".clone()
+}
+
+/// Human-facing label for a resolved task model origin.
+priv fn settings_model_origin_label(origin: ModelOrigin) -> str {
+    match origin {
+        .Request => "request override",
+        .Profile => "task profile",
+        .AgentOverride => "agent override",
+        .RoleDefault => "role default",
+        .ConfigDefault => "config default",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn settings_advisor_source_label(source: AdvisorSource) -> str {
+    match source {
+        .MasterOff => "master-off",
+        .EnvOverride => "env-override",
+        .MasterSwitch => "master-switch",
+        .AssignedModel => "assigned-model",
+        .RoleModel => "role-model",
+        .DefaultModel => "default-model",
+        .NoAdvisorModel => "no-advisor-model",
+    }
+}
+
+priv fn settings_opt_u64_text(value: Option<u64>) -> str {
+    if value.is_none() {
+        return "default".clone()
+    }
+    "${value.unwrap_or(0)}"
+}
+
+/// One transparent line per configured task profile: routing fields with
+/// inherit markers, plus the `(default)` marker on the selected profile.
+priv fn settings_task_profile_lines(config: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.task_profiles.len() == 0u64 {
+        out.push("task profiles: none configured - tasks resolve through subagent/model defaults".clone())
+        return out
+    }
+    let i = 0u64
+    while i < config.task_profiles.len() {
+        let profile = config.task_profiles[i].clone()
+        let marker = if profile.name == config.default_profile { " (default)" } else { "" }
+        let profiled = profile.model ?? ""
+        let model_text = if profiled.is_empty() { "inherit".clone() } else { profiled }
+        let agent = profile.agent ?? ""
+        let agent_text = if agent.is_empty() { "inherit".clone() } else { agent }
+        out.push("profile ${profile.name}${marker}: model=${model_text} agent=${agent_text} max_turns=${settings_opt_u64_text(profile.max_turns)} workers=${settings_opt_u64_text(profile.workers)}")
+        i = i + 1u64
+    }
+    out
+}
+
+/// Resolved choices summary: task-model routing with provenance, default
+/// profile, subagent override, advisor resolution, and provider/limits
+/// effective values.
+priv fn settings_routing_lines(state: SettingsState) -> Vec<str> needs { std.sys.Env } {
+    // Routing rows describe the effective runtime view: the layered display
+    // config (merged file values plus HARNESS_* overrides), or the raw
+    // config with the overlay when layer discovery is unavailable.
+    let config = settings_display_config(state)
+    let out: Vec<str> = []
+    let resolved = config.resolve_task_model(.None, .None, .None)
+    let resolved_model = if resolved.model.is_empty() { "(disabled)".clone() } else { resolved.model.clone() }
+    let profile_text = if resolved.profile is .Some(name) { " via profile ${name}".clone() } else { "".clone() }
+    out.push("resolved task model: ${resolved_model} (${settings_model_origin_label(resolved.origin)})${profile_text}")
+    let default_profile = if config.default_profile.is_empty() { "(none)".clone() } else { config.default_profile.clone() }
+    let subagent = if config.subagent_model.is_empty() { "(none)".clone() } else { config.subagent_model.clone() }
+    out.push("default profile: ${default_profile} | subagent model override: ${subagent}")
+    let advisor = config.resolve_advisor(std.sys.Env.var(ADVISOR_ENV_OVERRIDE_NAME))
+    let advisor_model = advisor.model ?? "none"
+    let advisor_active = if advisor.active { "yes" } else { "no" }
+    out.push("advisor: active=${advisor_active} model=${advisor_model} source=${settings_advisor_source_label(advisor.source)}")
+    let active_provider = if config.active_provider.is_empty() { config.provider.clone() } else { config.active_provider.clone() }
+    out.push("resolved endpoint: provider=${active_provider} url=${config.resolved_provider_url()}")
+    out.push("resolved limits: context_window=${config.resolved_context_window()} max_tokens=${config.resolved_max_tokens()} api_key_env=${config.resolved_api_key_env()}")
+    out.push("edit routing in the TUI: /roles shows effective role→model routing · /profile picks the default profile or assigns a model to a named profile")
+    out
+}
+
+/// The merged file view (no env overlay) behind the displayed values: the
+/// layered merge when discovery succeeded, else the raw target config.
+priv fn settings_files_view(state: SettingsState) -> Config {
+    match state.layered {
+        .Some(layered) => layered.config.clone(),
+        .None => state.config.clone(),
+    }
+}
+
+/// The env-overlay display view: the layered effective config when
+/// discovery succeeded, else the raw config with the overlay.
+priv fn settings_display_config(state: SettingsState) -> Config needs { std.sys.Env } {
+    match state.layered {
+        .Some(layered) => layered.effective.clone(),
+        .None => state.config.clone().with_env(),
+    }
+}
+
+/// Display value and origin tag for one settings row. An edited row shows
+/// the edited `config`-level value tagged `config`; otherwise the row shows
+/// the env-overlay value, tagged `env` when the overlay changed the merged
+/// file value, else the highest-precedence layer carrying the setting's key,
+/// else `default`. Without layer discovery the legacy value comparison
+/// stands (env change, else file-vs-default). A variable that is set but
+/// ignored (invalid name, malformed number, empty local-endpoint override)
+/// never claims `env`: the tag must reflect where the value really came
+/// from, not merely which variables happen to be set.
+priv fn settings_row_view(state: SettingsState, files: Config, display: Config, meta: SettingMeta) -> (str, str) {
+    let key: str = setting_config_key(meta.id.clone())
+    if state.edited_keys.contains(key.clone()) {
+        let edited = setting_value_text(state.config.clone(), meta.id.clone()) ?? ""
+        return (edited, "config")
+    }
+    let file_value = setting_value_text(files, meta.id.clone()) ?? ""
+    let display_value = setting_value_text(display, meta.id.clone()) ?? ""
+    if state.layered.is_none() {
+        let default_value = setting_value_text(Config.default(), meta.id.clone()) ?? ""
+        return (display_value, origin_code_for_values(file_value, display_value, default_value))
+    }
+    let carrying: Vec<str> = []
+    if state.layered is .Some(layered) {
+        carrying = layer_carrying_codes(layered.layers.view_of(), key.clone())
+        let profile_value = setting_value_text(layered.profile_config.clone(), meta.id.clone()) ?? file_value.clone()
+        if display_value != profile_value {
+            return (display_value, "env".clone())
+        }
+        if !layered.active_profile.is_empty() && layered.profile_keys.contains(key.clone()) && profile_value != file_value {
+            return (display_value, "profile".clone())
+        }
+    }
+    (display_value, layered_origin_code(file_value, display_value, false, carrying))
+}
+
+priv fn settings_next_cycle(options: Vec<str>, current: str) -> str {
+    if options.len() == 0u64 {
+        return current.clone()
+    }
+    let i = 0u64
+    while i < options.len() {
+        if options[i] == current {
+            let next = if i + 1u64 < options.len() { i + 1u64 } else { 0u64 }
+            return options[next].clone()
+        }
+        i = i + 1u64
+    }
+    options[0].clone()
+}
+
+pub fn settings_number_presets(id: str) -> Vec<u64> {
+    if id == "context_window" || id == "providers.context_window" {
+        let values: Vec<u64> = [0u64, 4096u64, 8192u64, 16384u64, 32768u64, 65536u64, 128000u64, 200000u64]
+        return values
+    }
+    if id == "max_tokens" || id == "providers.max_tokens" {
+        let values: Vec<u64> = [0u64, 512u64, 1024u64, 2048u64, 4096u64, 8192u64, 16384u64, 32768u64]
+        return values
+    }
+    if id == "compaction_threshold" || id == "compaction_threshold_percent" {
+        let values: Vec<u64> = [50u64, 60u64, 70u64, 80u64, 90u64, 95u64]
+        return values
+    }
+    if id == "workers" {
+        let values: Vec<u64> = [1u64, 2u64, 4u64, 8u64, 16u64]
+        return values
+    }
+    if id == "retry_attempts" {
+        let values: Vec<u64> = [1u64, 2u64, 3u64, 5u64, 8u64]
+        return values
+    }
+    let values: Vec<u64> = []
+    values
+}
+
+priv fn settings_next_number(id: str, current: str) -> Option<str> {
+    let presets = settings_number_presets(id)
+    if presets.len() > 0u64 {
+        let parsed = try { std.text.parse_u64(current.clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        let i = 0u64
+        while i < presets.len() {
+            if presets[i] > parsed {
+                return .Some("${presets[i]}")
+            }
+            i = i + 1u64
+        }
+        return .Some("${presets[0]}")
+    }
+    // Increment small numeric knobs; wrap at a safe ceiling where useful.
+    let parsed = try { std.text.parse_u64(current.clone())? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    if id == "max_turns" {
+        let next = if parsed >= 64u64 { 8u64 } else { parsed + 4u64 }
+        return .Some("${next}")
+    }
+    if id == "max_output_bytes" {
+        let values: Vec<u64> = [0u64, 1048576u64, 4194304u64, 16777216u64]
+        let i = 0u64
+        while i < values.len() {
+            if values[i] > parsed { return .Some("${values[i]}") }
+            i = i + 1u64
+        }
+        return .Some("${values[0]}")
+    }
+    if id == "timeout_ms" || id == "timeout_connect_ms" || id == "timeout_headers_ms" || id == "timeout_first_event_ms" || id == "timeout_idle_ms" || id == "timeout_stream_total_ms" || id == "timeout_tool_ms" {
+        let values: Vec<u64> = [0u64, 1000u64, 30000u64, 60000u64, 300000u64, 900000u64, 3600000u64]
+        let i = 0u64
+        while i < values.len() {
+            if values[i] > parsed { return .Some("${values[i]}") }
+            i = i + 1u64
+        }
+        return .Some("${values[0]}")
+    }
+    if parsed >= 1000000u64 { return .Some("0") }
+    .Some("${parsed + 1u64}")
+}
+
+priv fn settings_string_presets(config: Config, id: str, current: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if id == "provider_url" || id == "providers.local_endpoint" {
+        out.push(current.clone())
+        out.push("http://127.0.0.1:11434/v1")
+        out.push("http://127.0.0.1:8080/v1")
+        out.push("http://127.0.0.1:1234/v1")
+        out.push("http://127.0.0.1:8000/v1")
+        return out
+    }
+    if id == "provider" {
+        out.push("openai-compatible")
+        out.push("ollama")
+        out.push("llama_cpp")
+        out.push("lm_studio")
+        out.push("vllm")
+        return out
+    }
+    if id == "active_provider" {
+        out.push(current.clone())
+        for provider in config.providers {
+            out.push(provider.id.clone())
+        }
+        out.push("")
+        return out
+    }
+    if id == "model" || id == "advisor_model" || id == "compaction_model" || id == "subagent_model" {
+        out.push(current.clone())
+        out.push("")
+        out.push("llama3.2")
+        out.push("qwen3:8b")
+        for model in config.models {
+            out.push(model.id.clone())
+        }
+        return out
+    }
+    if id == "edit_mode" {
+        out.push("sloppy")
+        out.push("hashline")
+        return out
+    }
+    if id == "api_key_env" {
+        out.push("API_KEY")
+        out.push("OPENAI_API_KEY")
+        out.push("ANTHROPIC_API_KEY")
+        return out
+    }
+    if id == "task_profiles.default_profile" || id == "default_profile" {
+        out.push(current.clone())
+        out.push("")
+        for profile in config.task_profiles {
+            out.push(profile.name.clone())
+        }
+        return out
+    }
+    out.push(current.clone())
+    out
+}
+
+priv fn settings_cycle_meta(mut state: SettingsState, meta: SettingMeta) {
+    let files_view = settings_files_view(state)
+    let current = setting_value_text(files_view, meta.id.clone()) ?? ""
+    if meta.kind is SettingKind.Bool {
+        let value = parse_bool_text(current) ?? false
+        let next = if value { "false" } else { "true" }
+        match apply_setting(state.config.clone(), meta.id.clone(), next.clone()) {
+            .Some(updated) => { state.config = updated; state.edited_keys.insert(setting_config_key(meta.id.clone())); state.status = "updated ${meta.id}".clone() },
+            .None => state.status = "cannot update ${meta.id}".clone(),
+        }
+        return
+    }
+    if meta.kind is SettingKind.Enum {
+        let next = settings_next_cycle(meta.options.clone(), current)
+        match apply_setting(state.config.clone(), meta.id.clone(), next) {
+            .Some(updated) => { state.config = updated; state.edited_keys.insert(setting_config_key(meta.id.clone())); state.status = "updated ${meta.id}".clone() },
+            .None => state.status = "cannot update ${meta.id}".clone(),
+        }
+        return
+    }
+    if meta.kind is SettingKind.Number {
+        match settings_next_number(meta.id.clone(), current.clone()) {
+            .Some(next) => match apply_setting(state.config.clone(), meta.id.clone(), next) {
+                .Some(updated) => { state.config = updated; state.edited_keys.insert(setting_config_key(meta.id.clone())); state.status = "updated ${meta.id}".clone() },
+                .None => state.status = "invalid numeric value".clone(),
+            },
+            .None => state.status = "no presets".clone(),
+        }
+        return
+    }
+    if meta.kind is SettingKind.String {
+        let next = settings_next_cycle(settings_string_presets(state.config, meta.id.clone(), current), current)
+        match apply_setting(state.config.clone(), meta.id.clone(), next) {
+            .Some(updated) => { state.config = updated; state.edited_keys.insert(setting_config_key(meta.id.clone())); state.status = "updated ${meta.id}".clone() },
+            .None => state.status = "cannot update ${meta.id}".clone(),
+        }
+        return
+    }
+    state.status = "edit ${meta.id} as JSON via config/CLI".clone()
+}
+
+priv fn local_presets() -> Vec<LocalPreset> {
+    let presets: Vec<LocalPreset> = [
+        LocalPreset { provider_id: "ollama-local", kind: ProviderKind.Ollama, base_url: "http://127.0.0.1:11434/v1", model_id: "llama3.2", context_window: 128000u64, max_output_tokens: 8192u64 },
+        LocalPreset { provider_id: "llamacpp-local", kind: ProviderKind.LlamaCpp, base_url: "http://127.0.0.1:8080/v1", model_id: "local-model", context_window: 32768u64, max_output_tokens: 4096u64 },
+        LocalPreset { provider_id: "lmstudio-local", kind: ProviderKind.LmStudio, base_url: "http://127.0.0.1:1234/v1", model_id: "local-model", context_window: 32768u64, max_output_tokens: 4096u64 },
+        LocalPreset { provider_id: "vllm-local", kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8000/v1", model_id: "local-model", context_window: 32768u64, max_output_tokens: 4096u64 },
+    ]
+    presets
+}
+
+pub fn settings_apply_local_preset(mut state: SettingsState, index: u64) {
+    let presets = local_presets()
+    if index >= presets.len() {
+        return
+    }
+    let preset = presets[index]
+    let preset_kind = preset.kind.clone()
+    let provider = ProviderProfile {
+        id: preset.provider_id.clone(),
+        kind: preset_kind.clone(),
+        base_url: preset.base_url.clone(),
+        api_key_env: .None,
+    }
+    let model = ModelProfile {
+        id: preset.model_id.clone(),
+        context_window: preset.context_window,
+        max_output_tokens: preset.max_output_tokens,
+        local: true,
+    }
+    let replaced = false
+    let i = 0u64
+    while i < state.config.providers.len() {
+        if state.config.providers[i].id == provider.id {
+            state.config.providers[i] = provider.clone()
+            replaced = true
+            break()
+        }
+        i = i + 1u64
+    }
+    if !replaced {
+        state.config.providers.push(provider.clone())
+    }
+    let model_replaced = false
+    let j = 0u64
+    while j < state.config.models.len() {
+        if state.config.models[j].id == model.id {
+            state.config.models[j] = model.clone()
+            model_replaced = true
+            break()
+        }
+        j = j + 1u64
+    }
+    if !model_replaced {
+        state.config.models.push(model.clone())
+    }
+    state.config.active_provider = preset.provider_id.clone()
+    state.config.provider = ProviderKind.as_str(preset_kind).clone()
+    state.config.provider_url = preset.base_url.clone()
+    state.config.model = preset.model_id.clone()
+    state.config.context_window = preset.context_window
+    state.config.max_tokens = preset.max_output_tokens
+    // The preset writes the target file's provider/model/routing keys; mark
+    // them edited so the rows show the new values tagged `config`.
+    state.edited_keys.insert("providers".clone())
+    state.edited_keys.insert("models".clone())
+    state.edited_keys.insert("active_provider".clone())
+    state.edited_keys.insert("provider".clone())
+    state.edited_keys.insert("provider_url".clone())
+    state.edited_keys.insert("model".clone())
+    state.edited_keys.insert("context_window".clone())
+    state.edited_keys.insert("max_tokens".clone())
+    state.status = "configured local provider ${preset.provider_id} (${preset.model_id}, ${preset.context_window} ctx)".clone()
+}
+
+pub fn settings_update(mut state: SettingsState, move msg: SettingsMsg) -> tui.Action needs { std.sys.Fs, std.sys.Env } {
+    match msg {
+        .SelectGroup(index) => {
+            state.group_index = index
+            state.status = "viewing ${group_label(settings_group_at(index))}".clone()
+            .Redraw
+        },
+        .ToggleSetting(index) => {
+            let metas = settings_visible_meta(state)
+            if index < metas.len() {
+                let meta = metas[index].clone()
+                settings_cycle_meta(mut state, meta)
+            }
+            .Redraw
+        },
+        .ApplyLocalProvider(index) => {
+            settings_apply_local_preset(mut state, index)
+            .Redraw
+        },
+        .ToggleAdvanced => {
+            state.show_advanced = !state.show_advanced
+            state.status = if state.show_advanced { "advanced settings shown" } else { "advanced settings hidden" }.clone()
+            .Redraw
+        },
+        .BeginEdit(index) => {
+            let metas = settings_visible_meta(state)
+            if index < metas.len() {
+                let meta = metas[index].clone()
+                let files_view = settings_files_view(state)
+                let current = setting_value_text(files_view, meta.id.clone()) ?? ""
+                state.edit_id = meta.id.clone()
+                state.edit_input = tui.TextInputState.single_line().with_text(current)
+                state.editing = true
+                state.status = "editing ${meta.id}: type a value, Enter applies, Esc cancels".clone()
+            }
+            .Redraw
+        },
+        .CommitEdit => {
+            settings_commit_edit(mut state)
+            .Redraw
+        },
+        .CancelEdit => {
+            settings_cancel_edit(mut state)
+            .Redraw
+        },
+        .BeginSearch => {
+            settings_begin_search(mut state)
+            .Redraw
+        },
+        .CommitSearch => {
+            settings_commit_search(mut state)
+            .Redraw
+        },
+        .CancelSearch => {
+            settings_cancel_search(mut state)
+            .Redraw
+        },
+        .ClearSearch => {
+            settings_clear_search(mut state)
+            .Redraw
+        },
+        .SetDefaultProfile(index) => {
+            let profiles = state.config.task_profiles
+            if index < profiles.len() {
+                let name = profiles[index].name.clone()
+                match apply_setting(state.config.clone(), "task_profiles.default_profile", name.clone()) {
+                    .Some(updated) => {
+                        state.config = updated
+                        state.edited_keys.insert(setting_config_key("task_profiles.default_profile"))
+                        state.status = "default task profile set to ${name}".clone()
+                    },
+                    .None => state.status = "cannot set default task profile".clone(),
+                }
+            }
+            .Redraw
+        },
+        .ToggleAdvisor => {
+            let enabled = !state.config.advisor_enabled
+            match apply_setting(state.config.clone(), "advisor_enabled", if enabled { "true" } else { "false" }) {
+                .Some(updated) => { state.config = updated; state.edited_keys.insert("advisor_enabled".clone()); state.status = if enabled { "advisor explicitly enabled" } else { "advisor disabled globally" }.clone() },
+                .None => state.status = "advisor toggle failed".clone(),
+            }
+            .Redraw
+        },
+        .Save => {
+            let saved = try {
+                save_config(state.path.clone(), state.config.clone())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if saved {
+                // The save wrote the target file only (never global/project
+                // layer or env values). Refresh the snapshot from the saved
+                // file so the displayed effective view and origin tags match
+                // the new file state, and drop the edit marks.
+                state.layered = match load_layered_config(state.path.clone()) {
+                    .Ok(value) => .Some(value),
+                    .Err(_) => .None,
+                }
+                state.edited_keys = []
+            }
+            state.status = if saved { "saved ${state.path}" } else { "save failed: I/O error" }.clone()
+            .Redraw
+        },
+        .Reload => {
+            let loaded: Option<Config> = try {
+                .Some(load_config_file(state.path.clone())?)
+            } catch {
+                std.sys.IoError { .. } => { state.status = "reload failed: I/O error".clone(); .None },
+                std.Malformed { .. } => { state.status = "reload failed: invalid config".clone(); .None },
+                std.json.Bad { .. } => { state.status = "reload failed: invalid JSON".clone(); .None },
+            }
+            if loaded is .Some(value) {
+                state.config = value
+                // Refresh the layered snapshot so the displayed effective
+                // view and origin tags track the reloaded files.
+                state.layered = match load_layered_config(state.path.clone()) {
+                    .Ok(layered) => .Some(layered),
+                    .Err(_) => .None,
+                }
+                state.edited_keys = []
+                state.status = "reloaded".clone()
+            }
+            .Redraw
+        },
+    }
+}
+
+priv fn settings_commit_edit(mut state: SettingsState) {
+    if !state.editing {
+        return
+    }
+    let value = state.edit_input.text()
+    match apply_setting(state.config.clone(), state.edit_id.clone(), value) {
+        .Some(updated) => {
+            state.config = updated
+            state.edited_keys.insert(setting_config_key(state.edit_id.clone()))
+            state.status = "updated ${state.edit_id}".clone()
+        },
+        .None => {
+            state.status = "invalid value for ${state.edit_id}".clone()
+        },
+    }
+    state.editing = false
+    state.edit_id = ""
+    state.edit_input.clear()
+}
+
+priv fn settings_cancel_edit(mut state: SettingsState) {
+    state.editing = false
+    state.edit_id = ""
+    state.edit_input.clear()
+    state.status = "edit cancelled".clone()
+}
+
+pub fn settings_draw(state: SettingsState, mut v: tui.View<SettingsMsg>) needs { std.sys.Env } {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        // Rows show the effective view (merged file values plus HARNESS_*
+        // env overrides); Save persists the raw target config only.
+        let files = settings_files_view(state)
+        let effective = settings_display_config(state)
+        let modal = state.search_editing || state.editing
+        v.text("Blood Settings")
+        v.text("Config: ${state.path}")
+        if !modal {
+            v.row { mut v =>
+                v.button("g0", settings_group_short(0u64), SettingsMsg.SelectGroup(0u64))
+                v.button("g1", settings_group_short(1u64), SettingsMsg.SelectGroup(1u64))
+                v.button("g2", settings_group_short(2u64), SettingsMsg.SelectGroup(2u64))
+                v.button("g3", settings_group_short(3u64), SettingsMsg.SelectGroup(3u64))
+                v.button("g4", settings_group_short(4u64), SettingsMsg.SelectGroup(4u64))
+                v.button("g5", settings_group_short(5u64), SettingsMsg.SelectGroup(5u64))
+                v.button("g6", settings_group_short(6u64), SettingsMsg.SelectGroup(6u64))
+            }
+            v.row { mut v =>
+                let advisor_display = if state.edited_keys.contains("advisor_enabled".clone()) { state.config.advisor_enabled } else { effective.advisor_enabled }
+                v.button("adv", if state.show_advanced { "Advanced: on" } else { "Advanced: off" }, SettingsMsg.ToggleAdvanced)
+                v.button("advisor", if advisor_display { "Advisor: on" } else { "Advisor: off" }, SettingsMsg.ToggleAdvisor)
+                v.button("search", if state.search_query.is_empty() { "Search /" } else { "Filter: on" }, SettingsMsg.BeginSearch)
+                v.button("save", "Save", SettingsMsg.Save)
+                v.button("reload", "Reload", SettingsMsg.Reload)
+            }
+        } else {
+            v.text("Modal input active — Enter applies, Esc cancels")
+        }
+        if state.search_editing {
+            v.text("Search - type to filter settings, Enter applies, Esc cancels")
+            v.input_box("settings-search-input", state.search_input.text())
+            v.text("Enter applies · Esc cancels")
+        } else if !state.search_query.is_empty() {
+            v.row { mut v =>
+                v.text("Filter: ${state.search_query} (${settings_visible_meta(state).len()} matches)")
+                if !modal {
+                    v.button("clear-search", "Clear filter", SettingsMsg.ClearSearch)
+                }
+            }
+        }
+        if !modal && settings_group_at(state.group_index) is SettingGroup.ModelsProviders {
+            v.row { mut v =>
+                v.button("local0", "Ollama local", SettingsMsg.ApplyLocalProvider(0u64))
+                v.button("local1", "llama.cpp local", SettingsMsg.ApplyLocalProvider(1u64))
+                v.button("local2", "LM Studio local", SettingsMsg.ApplyLocalProvider(2u64))
+                v.button("local3", "vLLM local", SettingsMsg.ApplyLocalProvider(3u64))
+            }
+        }
+        if state.editing {
+            v.text("Editing ${state.edit_id} — Enter applies, Esc cancels")
+            v.input_box("settings-edit-input", state.edit_input.text())
+            v.text("Enter applies edit · Esc cancels")
+        }
+        let filtering = !state.search_query.is_empty()
+        v.text(if filtering { "Search results for ${state.search_query}" } else { "Group: ${group_label(settings_group_at(state.group_index))}" })
+        if !filtering {
+            if settings_group_at(state.group_index) is SettingGroup.AgentsSubagents {
+                v.text("Task profiles (model routing):")
+                let profile_lines = settings_task_profile_lines(effective)
+                let li = 0u64
+                while li < profile_lines.len() {
+                    v.text(profile_lines[li].clone())
+                    li = li + 1u64
+                }
+                if !modal && effective.task_profiles.len() > 0u64 {
+                    let profile_names: Vec<str> = []
+                    let ni = 0u64
+                    while ni < effective.task_profiles.len() {
+                        profile_names.push(effective.task_profiles[ni].name.clone())
+                        ni = ni + 1u64
+                    }
+                    // The default-profile marker follows a fresh edit even
+                    // before Save refreshes the snapshot.
+                    let profile_default = if state.edited_keys.contains("default_profile".clone()) { state.config.default_profile.clone() } else { effective.default_profile.clone() }
+                    v.row { mut v =>
+                        let bi = 0u64
+                        while bi < profile_names.len() {
+                            let is_default = profile_names[bi] == profile_default
+                            let label = if is_default { "${profile_names[bi]} (default)" } else { "Set ${profile_names[bi]} default" }
+                            v.button("profile-default-${bi}", label, SettingsMsg.SetDefaultProfile(bi))
+                            bi = bi + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        v.scroll("settings-list", width: .Fill, height: .Fill, focusable: true) { mut v =>
+            let metas = settings_visible_meta(state)
+            let i = 0u64
+            while i < metas.len() {
+                let meta = metas[i].clone()
+                let (value, origin) = settings_row_view(state, files, effective, meta.clone())
+                if modal {
+                    v.text("${meta.label}: ${value} [${origin}]")
+                } else {
+                    v.row { mut v =>
+                        v.button("setting-${i}", "${meta.label}: ${value} [${origin}]", SettingsMsg.ToggleSetting(i))
+                        v.button("edit-${i}", "Edit", SettingsMsg.BeginEdit(i))
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        let routing = settings_routing_lines(state)
+        let ri = 0u64
+        while ri < routing.len() {
+            v.text(routing[ri].clone())
+            ri = ri + 1u64
+        }
+        v.text("Status: ${state.status}")
+        v.text("Tab/arrows focus · Enter toggles · / search · Backspace clears filter · q/Esc quits (Save persists)")
+    }
+}
+
+pub fn settings_on_key(mut state: SettingsState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        return .Quit
+    }
+    if state.editing {
+        let action = match ev {
+            .Key { code, mods, kind } => state.edit_input.handle_key(tui.KeyEvent { code, mods, kind }),
+            _ => tui.InputAction.None,
+        }
+        match action {
+            .Submit => {
+                settings_commit_edit(mut state)
+                return .Redraw
+            },
+            .Cancel => {
+                settings_cancel_edit(mut state)
+                return .Redraw
+            },
+            .Changed => return .Redraw,
+            .None => return .None,
+        }
+    }
+    if state.search_editing {
+        let action = match ev {
+            .Key { code, mods, kind } => state.search_input.handle_key(tui.KeyEvent { code, mods, kind }),
+            _ => tui.InputAction.None,
+        }
+        match action {
+            .Submit => {
+                settings_commit_search(mut state)
+                return .Redraw
+            },
+            .Cancel => {
+                settings_cancel_search(mut state)
+                return .Redraw
+            },
+            .Changed => return .Redraw,
+            .None => return .None,
+        }
+    }
+    match ev {
+        .Key { code, mods, kind } => {
+            if kind == terminal.KEY_PRESS && mods == 0u8 {
+                if code == '/' {
+                    settings_begin_search(mut state)
+                    return .Redraw
+                }
+                if code == terminal.KEY_BACKSPACE && !state.search_query.is_empty() {
+                    settings_clear_search(mut state)
+                    return .Redraw
+                }
+            }
+        },
+        _ => {},
+    }
+    if tui.matches_chord(tui.chord('q', 0), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        .Quit
+    } else {
+        .None
+    }
+}
+
+pub fn run_settings_tui(move path: str, move initial: Config) -> u8 needs { std.sys.Env, std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let run_config = tui.RunConfig { title: "Blood settings" }
+    let rt = tui.Runtime.new<SettingsMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<SettingsMsg>(TUI_INBOX_CAPACITY)
+    defer std.sync.Channel.release(inbox)
+    // Seed from the raw file (`load_config_file`) so Save persists file
+    // values only and never bakes transient HARNESS_* env overrides into
+    // config.json. `initial` is kept as a fallback for unreadable paths.
+    let loaded: Option<Config> = try {
+        .Some(load_config_file(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    let seed = match loaded { .Some(value) => value, .None => initial }
+    let state = SettingsState.new(seed, path)
+    // The layered snapshot drives the displayed effective values and origin
+    // tags; the seed above stays the raw target edit/save surface so Save
+    // never bakes env or global/project layer values into the file.
+    state.layered = match load_layered_config(state.path.clone()) {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+    let status = tui.run(
+        mut rt,
+        mut state,
+        run_config,
+        wake,
+        inbox,
+        { mut s, mut v => settings_draw(s, mut v) },
+        { mut s, move msg => settings_update(mut s, move msg) },
+        { mut s, ev, _ => settings_on_key(mut s, ev) },
+    )
+    if status == 0 { 0u8 } else { 1u8 }
+}
+
+test "settings TUI toggles booleans, cycles enums, and applies local presets" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let state = SettingsState.new(Config.default(), "/config.json".clone())
+        settings_apply_local_preset(mut state, 0u64)
+        assert state.config.active_provider == "ollama-local"
+        assert state.config.resolved_provider_url() == "http://127.0.0.1:11434/v1"
+        assert state.config.models.len() == 1u64
+        assert state.config.context_window == 128000u64
+        let _ = settings_update(mut state, SettingsMsg.ToggleAdvisor)
+        assert state.config.advisor_enabled
+        let _ = settings_update(mut state, SettingsMsg.ToggleAdvisor)
+        assert !state.config.advisor_enabled
+        state.group_index = 3u64
+        let metas = settings_visible_meta(state)
+        let edit_index = 0u64
+        while edit_index < metas.len() && metas[edit_index].id != "edit_mode" {
+            edit_index = edit_index + 1u64
+        }
+        assert edit_index < metas.len()
+        let _ = settings_update(mut state, SettingsMsg.ToggleSetting(edit_index))
+        assert state.config.edit_mode == "hashline"
+        state.group_index = 0u64
+        let model_metas = settings_visible_meta(state)
+        let url_index = 0u64
+        while url_index < model_metas.len() && model_metas[url_index].id != "provider_url" {
+            url_index = url_index + 1u64
+        }
+        assert url_index < model_metas.len()
+        let _ = settings_update(mut state, SettingsMsg.BeginEdit(url_index))
+        assert state.editing
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
+        assert settings_on_key(mut state, esc) is .Redraw
+        assert !state.editing
+        let _ = settings_update(mut state, SettingsMsg.BeginEdit(url_index))
+        state.edit_input.set_text("http://127.0.0.1:9999/v1")
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        assert settings_on_key(mut state, enter) is .Redraw
+        assert !state.editing
+        assert state.config.provider_url == "http://127.0.0.1:9999/v1"
+        let _ = settings_update(mut state, SettingsMsg.Save)
+        let loaded = load_config("/config.json")?
+        assert loaded.active_provider == "ollama-local"
+        assert loaded.provider_url == "http://127.0.0.1:9999/v1"
+        state.group_index = 0u64
+        let app = tui.TestApp.new<SettingsMsg>(100, 30)
+        app.draw { mut v => settings_draw(state, mut v) }
+        assert app.contains("Blood Settings")
+        assert app.contains("Ollama local")
+    }
+}
+
+test "settings search filters rows by substring and keeps advanced disclosure" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let state = SettingsState.new(Config.default(), "/config.json".clone())
+        state.search_query = "timeout"
+        let metas = settings_visible_meta(state)
+        assert metas.len() > 0u64
+        for meta in metas.view_of() {
+            assert meta.id.contains("timeout") || std.text.ascii_lower_str(meta.label).contains("timeout") || std.text.ascii_lower_str(meta.description).contains("timeout")
+        }
+        let basic = metas.len()
+        state.show_advanced = true
+        let advanced = settings_visible_meta(state).len()
+        assert advanced >= basic
+        state.search_query = ""
+        let unfiltered = settings_visible_meta(state).len()
+        assert unfiltered == settings_for_group(SettingGroup.ModelsProviders, true).len()
+        let _ = settings_update(mut state, SettingsMsg.BeginSearch)
+        assert state.search_editing
+        state.search_input.set_text("edit")
+        let _ = settings_update(mut state, SettingsMsg.CommitSearch)
+        assert !state.search_editing
+        assert state.search_query == "edit"
+        let edit_metas = settings_visible_meta(state)
+        assert edit_metas.len() == 1u64
+        assert edit_metas[0].id == "edit_mode"
+        let _ = settings_update(mut state, SettingsMsg.ClearSearch)
+        assert state.search_query.is_empty()
+        assert settings_visible_meta(state).len() == settings_for_group(settings_group_at(state.group_index), state.show_advanced).len()
+    }
+}
+
+test "settings search keyboard flow commits, cancels, and clears" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let state = SettingsState.new(Config.default(), "/config.json".clone())
+        let slash = terminal.Event.Key { code: '/', mods: 0u8, kind: terminal.KEY_PRESS, key: '/', us_key: Option<u32>.None }
+        assert settings_on_key(mut state, slash) is .Redraw
+        assert state.search_editing
+        for ch in "timeout".chars() {
+            let key = terminal.Event.Key { code: ch, mods: 0u8, kind: terminal.KEY_PRESS, key: ch, us_key: Option<u32>.None }
+            let _ = settings_on_key(mut state, key)
+        }
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        assert settings_on_key(mut state, enter) is .Redraw
+        assert state.search_query == "timeout"
+        assert settings_visible_meta(state).len() > 0u64
+        let backspace = terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS, key: terminal.KEY_BACKSPACE, us_key: Option<u32>.None }
+        assert settings_on_key(mut state, backspace) is .Redraw
+        assert state.search_query.is_empty()
+        let _ = settings_update(mut state, SettingsMsg.BeginSearch)
+        state.search_input.set_text("workers")
+        let modal_app = tui.TestApp.new<SettingsMsg>(100, 40)
+        modal_app.draw { mut v => settings_draw(state, mut v) }
+        assert modal_app.contains("Modal input active")
+        assert !modal_app.contains("Search /")
+        assert !modal_app.contains("Advanced:")
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
+        assert settings_on_key(mut state, esc) is .Redraw
+        assert !state.search_editing
+        assert state.search_query.is_empty()
+    }
+}
+
+test "settings save persists raw config and never bakes env overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_MODEL", "env-model")
+        let state = SettingsState.new(Config { model: "file-model", ..Config.default() }, "/config.json".clone())
+        let _ = settings_update(mut state, SettingsMsg.ToggleAdvisor)
+        let _ = settings_update(mut state, SettingsMsg.Save)
+        let raw = load_config_file("/config.json")?
+        assert raw.model == "file-model"
+        assert raw.advisor_enabled
+        // The effective view still reflects the env override.
+        let effective = state.config.clone().with_env()
+        assert effective.model == "env-model"
+    }
+}
+
+test "settings routing block exposes task profiles, resolved model, and provider choices" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let profile = TaskProfile { name: "fast", model: .Some("fast-model"), max_turns: .Some(8u64) }
+        let config = Config {
+            model: "main-model",
+            subagent_model: "sub-model",
+            default_profile: "fast",
+            task_profiles: [profile],
+            ..Config.default()
+        }
+        let state = SettingsState.new(config, "/config.json".clone())
+        let lines = settings_routing_lines(state)
+        let joined: str = std.text.join(lines, "\n")
+        assert joined.contains("resolved task model: fast-model (task profile) via profile fast")
+        assert joined.contains("default profile: fast | subagent model override: sub-model")
+        assert joined.contains("advisor: active=no")
+        assert joined.contains("resolved endpoint: provider=openai-compatible")
+        let profile_lines = settings_task_profile_lines(state.config)
+        assert profile_lines.len() == 1u64
+        assert profile_lines[0].contains("profile fast (default): model=fast-model")
+        assert profile_lines[0].contains("agent=inherit")
+        assert profile_lines[0].contains("max_turns=8")
+        let _ = settings_update(mut state, SettingsMsg.SetDefaultProfile(0u64))
+        assert state.config.default_profile == "fast"
+        let empty_lines = settings_task_profile_lines(Config.default())
+        assert empty_lines.len() == 1u64
+        assert empty_lines[0].contains("none configured")
+        let app = tui.TestApp.new<SettingsMsg>(100, 40)
+        state.group_index = 1u64
+        app.draw { mut v => settings_draw(state, mut v) }
+        assert app.contains("Task profiles (model routing)")
+        assert app.contains("fast (default)")
+        assert app.contains("resolved task model: fast-model")
+        state.search_query = "timeout"
+        let app2 = tui.TestApp.new<SettingsMsg>(100, 40)
+        app2.draw { mut v => settings_draw(state, mut v) }
+        assert app2.contains("Search results for timeout")
+        assert app2.contains("Clear filter")
+    }
+}
+
+test "settings origin tags reflect the true value source" {
+    provide { std.sys.Env.Test } {
+        // Legacy single-file view (no layer discovery): the value comparison
+        // stands - env change, else file-vs-default.
+        let state = SettingsState.new(Config.default(), "/config.json".clone())
+        let raw = Config { read_default_limit: 5000u64, ..Config.default() }
+        if find_setting("read_default_limit") is .Some(meta) {
+            // env applied: the displayed value differs from the raw file value
+            std.sys.Env.Test.set("HARNESS_READ_DEFAULT_LIMIT", "7000")
+            let row = settings_row_view(state, raw.clone(), raw.clone().with_env(), meta.clone())
+            assert row.0 == "7000" && row.1 == "env"
+            std.sys.Env.Test.unset("HARNESS_READ_DEFAULT_LIMIT")
+            // no env: the file value differs from the built-in default
+            let row2 = settings_row_view(state, raw.clone(), raw.clone().with_env(), meta.clone())
+            assert row2.0 == "5000" && row2.1 == "config"
+        }
+        if find_setting("api_key_env") is .Some(meta) {
+            // env set but ignored (invalid name): must not claim env
+            std.sys.Env.Test.set("HARNESS_API_KEY_ENV", "9BAD NAME")
+            let plain = Config.default()
+            let row = settings_row_view(state, plain.clone(), plain.clone().with_env(), meta.clone())
+            assert row.1 == "default"
+            std.sys.Env.Test.unset("HARNESS_API_KEY_ENV")
+        }
+        if find_setting("model") is .Some(meta) {
+            std.sys.Env.Test.set("HARNESS_MODEL", "env-model")
+            let plain = Config.default()
+            let row = settings_row_view(state, plain.clone(), plain.clone().with_env(), meta.clone())
+            assert row.1 == "env"
+            std.sys.Env.Test.unset("HARNESS_MODEL")
+            let plain2 = Config.default()
+            let row2 = settings_row_view(state, plain2.clone(), plain2.clone().with_env(), meta.clone())
+            assert row2.1 == "default"
+        }
+        if find_setting("providers.local_endpoint") is .Some(meta) {
+            // empty local-endpoint override is ignored by with_env: no env tag
+            std.sys.Env.Test.set("HARNESS_PROVIDERS_LOCAL_ENDPOINT", "")
+            let plain = Config.default()
+            let row = settings_row_view(state, plain.clone(), plain.clone().with_env(), meta.clone())
+            assert row.1 == "default"
+            std.sys.Env.Test.unset("HARNESS_PROVIDERS_LOCAL_ENDPOINT")
+        }
+    }
+}
+
+test "settings TUI shows layered effective values and origin tags" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"global-model","workers":2}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"workers":8}"#)?
+        std.sys.Fs.write_atomic("/config.json", r#"{"model":"target-model"}"#)?
+        let target = load_config_file("/config.json")?
+        let state = SettingsState.new(target, "/config.json".clone())
+        state.layered = match load_layered_config("/config.json") { .Ok(value) => .Some(value), .Err(_) => .None }
+        assert state.layered.is_some()
+        let files = settings_files_view(state)
+        let display = settings_display_config(state)
+        // the target model wins; the project workers value wins over global
+        assert files.model == "target-model"
+        assert files.workers == 8u64
+        if find_setting("model") is .Some(meta) {
+            let row = settings_row_view(state, files, display, meta.clone())
+            assert row.0 == "target-model"
+            assert row.1 == "config"
+        }
+        if find_setting("workers") is .Some(meta) {
+            let row = settings_row_view(state, files, display, meta.clone())
+            assert row.0 == "8"
+            assert row.1 == "project"
+        }
+        // a fresh edit claims the config origin for the edited key
+        state.group_index = 4u64
+        let metas = settings_visible_meta(state)
+        let workers_index = 0u64
+        while workers_index < metas.len() && metas[workers_index].id != "workers" {
+            workers_index = workers_index + 1u64
+        }
+        assert workers_index < metas.len()
+        let _ = settings_update(mut state, SettingsMsg.ToggleSetting(workers_index))
+        assert state.edited_keys.contains("workers".clone())
+        if find_setting("workers") is .Some(meta2) {
+            let files2 = settings_files_view(state)
+            let display2 = settings_display_config(state)
+            let row = settings_row_view(state, files2, display2, meta2.clone())
+            assert row.1 == "config"
+        }
+    }
+}
+
+test "settings save writes the target file only, never baking layer values" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("HARNESS_MODEL", "env-model")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"global-model","workers":2}"#)?
+        save_config("/config.json", Config { model: "target-model", ..Config.default() })?
+        let target = load_config_file("/config.json")?
+        let state = SettingsState.new(target, "/config.json".clone())
+        state.layered = match load_layered_config("/config.json") { .Ok(value) => .Some(value), .Err(_) => .None }
+        let _ = settings_update(mut state, SettingsMsg.ToggleAdvisor)
+        let _ = settings_update(mut state, SettingsMsg.Save)
+        // the target file holds the edited values only
+        let raw = load_config_file("/config.json")?
+        assert raw.model == "target-model"
+        assert raw.advisor_enabled
+        assert raw.workers == 4u64
+        // the global file is untouched
+        let global_raw = load_config_file("/home/u/.bloodpi/config.json")?
+        assert global_raw.model == "global-model"
+        assert global_raw.workers == 2u64
+        // the displayed effective view still reflects env over the file value
+        let display = settings_display_config(state)
+        assert display.model == "env-model"
+    }
+}

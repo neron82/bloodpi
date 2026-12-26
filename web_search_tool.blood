@@ -1,0 +1,1604 @@
+namespace bloodpi
+
+// Live web search for the harness: an honest, local-first port of OMP's
+// web_search tool (oh-my-pi packages/coding-agent/src/web/search). Two
+// keyless providers only:
+//
+// - `searxng`: a user-configured self-hosted SearXNG instance, queried with
+//   `GET <base>/search?q=...&format=json` (the instance must expose JSON
+//   search). Selected when `web_search_searxng_url` is configured, or when
+//   `provider: "searxng"` is requested explicitly.
+// - `hackernews`: the public, keyless HN Search API (Algolia),
+//   `GET https://hn.algolia.com/api/v1/search`, queried per kind (story and
+//   comment) exactly like the OMP provider, then merged with the same
+//   half-stories/half-comments policy. The zero-config fallback.
+//
+// Grounded/cloud providers (Anthropic/Gemini/xai/OpenAI/OpenRouter/Codex),
+// credential APIs (Perplexity/Brave/Tavily/Exa/Firecrawl/...), and HTML
+// scrapers (DuckDuckGo/Google/Ecosia/Mojeek/Startpage/Kagi) are refused by
+// name with an explicit message: this harness holds no cloud credentials and
+// does not scrape. There are no fake or synthesized results anywhere.
+//
+// Output mirrors OMP `formatForLLM`: optional `Note:` lines first, then the
+// answer (when the engine returned one), then `## Sources` + a count line,
+// then `[i] title (age)\n    url\n    snippet` entries with snippets truncated
+// to ~240 bytes. Errors follow the OMP wording and surface as
+// `ToolResult{ok: false}` with the provider message.
+//
+// Deviations from OMP, deliberate:
+// - Schema is `{query, recency?, limit?, provider?}`; OMP's `max_tokens`,
+//   `temperature`, and `num_search_results` only matter for grounded/LLM
+//   providers and are not advertised.
+// - No per-engine 429 cooldown or multi-engine chain: one configured engine
+//   (SearXNG) falls back to Hacker News with an honest `Note:` line; a lone
+//   Hacker News failure is reported directly.
+// - SearXNG `publishedDate` is shown verbatim as the age fallback (no epoch
+//   conversion); Hacker News ages come from Algolia `created_at_i`.
+// - SearXNG structured answer plugins (translations/weather) are skipped;
+//   only legacy string answers (and their `answer` field) are used.
+// - HN text decoding keeps OMP's entity set but decodes `&amp;` last, so
+//   double-encoded text (`&amp;lt;`) stays single-encoded.
+// - Snippet truncation is byte-based (task contract), OMP's is character-based.
+
+/// Longest accepted query, in bytes (mirrors OMP's 2000-char prompt truncation).
+pub const WEB_SEARCH_MAX_QUERY_BYTES: u64 = 2000
+
+/// Default result count when `limit` is absent or zero.
+pub const WEB_SEARCH_DEFAULT_LIMIT: u64 = 10
+
+/// Hard upper bound on `limit` (the Hacker News provider's maximum).
+pub const WEB_SEARCH_MAX_LIMIT: u64 = 30
+
+/// The SearXNG provider's own maximum result count.
+pub const WEB_SEARCH_SEARXNG_MAX_LIMIT: u64 = 20
+
+/// Snippet truncation budget, in bytes (~240, matching OMP's 240-char snippets).
+pub const WEB_SEARCH_SNIPPET_MAX_BYTES: u64 = 240
+
+/// Cap on one provider response body (Hacker News' 2 MiB cap, shared).
+pub const WEB_SEARCH_MAX_RESPONSE_BYTES: u64 = 2097152
+
+/// Cap on the error-body excerpt quoted in failure messages.
+pub const WEB_SEARCH_MAX_ERROR_BYTES: u64 = 8192
+
+/// Cap on the failure reason a fallback `Note:` quotes (OMP's 240 chars).
+pub const WEB_SEARCH_FALLBACK_REASON_MAX_BYTES: u64 = 240
+
+/// The recency window a `recency` argument names, in days (OMP RECENCY_DAYS).
+@derive(Copy, std.Eq, std.Show)
+pub enum WebSearchRecency {
+    Day
+    Week
+    Month
+    Year
+}
+
+/// The keyless search engines this harness can run.
+@derive(Copy, std.Eq, std.Show)
+pub enum WebSearchProviderKind {
+    Searxng
+    Hackernews
+}
+
+/// One normalized search result, shaped for the OMP `formatForLLM` entry.
+/// `snippet` and `published_date` are empty when the engine gave none;
+/// `published_epoch_s` (epoch seconds) is set only when the engine exposed
+/// one (Hacker News `created_at_i`), and drives the `(age)` rendering.
+@derive(std.Eq, std.Show)
+pub struct WebSearchSource {
+    pub title: str
+    pub url: str
+    pub snippet: str
+    pub published_date: str
+    pub published_epoch_s: Option<i64>
+}
+
+/// A provider's reply: which engine answered, its answer text (empty when the
+/// engine returned none), and the normalized sources.
+@derive(std.Eq, std.Show)
+pub struct WebSearchResponse {
+    pub provider: str
+    pub answer: str
+    pub sources: Vec<WebSearchSource>
+}
+
+/// Validated `web_search` arguments. `limit` is already clamped to
+/// `[1, WEB_SEARCH_MAX_LIMIT]` (zero falls back to the default); `provider`
+/// is `.None` for the automatic selection.
+@derive(std.Eq, std.Show)
+pub struct WebSearchArgs {
+    pub query: str
+    pub recency: Option<WebSearchRecency> = .None
+    pub limit: u64 = WEB_SEARCH_DEFAULT_LIMIT
+    pub provider: Option<WebSearchProviderKind> = .None
+}
+
+/// Why a search could not produce results. `detail` carries the provider's
+/// own wording (an error-body excerpt, a transport message, ...) so the
+/// failure text stays honest about what happened.
+@derive(std.Eq, std.Show)
+pub enum WebSearchError {
+    /// The engine answered outside the 2xx range.
+    HttpStatus { provider: str, status: u16, detail: str }
+    /// The body arrived but is not valid UTF-8 JSON.
+    Malformed { provider: str }
+    /// The request never completed (connect, DNS, timeout, body read, cancel).
+    Transport { provider: str, detail: str }
+    /// The response body exceeded WEB_SEARCH_MAX_RESPONSE_BYTES.
+    BodyTooLarge { provider: str }
+    /// The engine answered but nothing usable came back (OMP's 503 path:
+    /// `detail` names the failing upstream engines).
+    Unusable { provider: str, detail: str }
+}
+
+/// Execution knobs handed to {@link web_search_execute}.
+pub struct WebSearchExecuteOptions {
+    /// SearXNG base URL; empty (the default) means "not configured", so the
+    /// automatic selection picks Hacker News.
+    pub searxng_base: str = ""
+    /// Per-request phase timeouts; see {@link web_search_request_timeout}.
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+    /// Final output cap (0 = unlimited), matching the harness tool policy.
+    pub max_output_bytes: u64 = 1048576
+}
+
+/// The display label of a provider id ("searxng" -> "SearXNG").
+pub fn web_search_provider_label(provider: str) -> str {
+    if provider == "searxng" {
+        "SearXNG"
+    } else {
+        "Hacker News"
+    }
+}
+
+/// The recency window in days: day=1, week=7, month=30, year=365 (OMP).
+pub fn web_search_recency_days(recency: WebSearchRecency) -> i64 {
+    match recency {
+        WebSearchRecency.Day => 1,
+        WebSearchRecency.Week => 7,
+        WebSearchRecency.Month => 30,
+        WebSearchRecency.Year => 365,
+    }
+}
+
+/// The SearXNG `time_range` value for a recency. SearXNG only supports
+/// day/month/year, so week maps to month (OMP RECENCY_MAP).
+pub fn web_search_searxng_time_range(recency: WebSearchRecency) -> str {
+    match recency {
+        WebSearchRecency.Day => "day",
+        WebSearchRecency.Week => "month",
+        WebSearchRecency.Month => "month",
+        WebSearchRecency.Year => "year",
+    }
+}
+
+/// Parse a `recency` argument value; `.None` for anything else.
+priv fn web_search_parse_recency(text: str) -> Option<WebSearchRecency> {
+    if text == "day" {
+        return .Some(WebSearchRecency.Day)
+    }
+    if text == "week" {
+        return .Some(WebSearchRecency.Week)
+    }
+    if text == "month" {
+        return .Some(WebSearchRecency.Month)
+    }
+    if text == "year" {
+        return .Some(WebSearchRecency.Year)
+    }
+    .None
+}
+
+/// Clamp a result count to `[1, WEB_SEARCH_MAX_LIMIT]`; zero falls back to
+/// the default (mirrors OMP `clampNumResults` with the HN maximum).
+pub fn web_search_clamp_limit(limit: u64) -> u64 {
+    if limit == 0 {
+        return WEB_SEARCH_DEFAULT_LIMIT
+    }
+    if limit < 1 {
+        return 1
+    }
+    if limit > WEB_SEARCH_MAX_LIMIT {
+        return WEB_SEARCH_MAX_LIMIT
+    }
+    limit
+}
+
+/// The UTC-midnight epoch second `recency` days before `now_epoch_s`: the
+/// lower bound for the Hacker News `created_at_i` filter, mirroring OMP's
+/// UTC-date `recencyAfterDate` bound.
+pub fn web_search_recency_start_s(now_epoch_s: i64, recency: WebSearchRecency) -> i64 {
+    let days = web_search_recency_days(recency)
+    let today_days = now_epoch_s / 86400
+    let today = std.time.civil_from_days(today_days)
+    let start_date = std.time.add_days(today, -days)
+    std.time.days_from_civil(start_date) * 86400
+}
+
+/// Strip trailing "/" characters from a base URL. URLs here are ASCII path
+/// material, so byte-wise trimming cannot split a UTF-8 code point.
+priv fn web_search_trim_slashes(base: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == 47 {
+        end -= 1
+    }
+    base[0..end]
+}
+
+/// The first occurrence of `needle` in `haystack`, or `.None`.
+priv fn web_search_find(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+/// Whether `text` starts with `needle` exactly at byte offset `at`.
+priv fn web_search_starts_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    text[at..at + needle.len()].clone() == needle
+}
+
+/// Decimal text of a non-negative integer.
+priv fn web_search_u64_text(number: u64) -> str {
+    let text: str = ""
+    std.text.push_u64(mut text, number)
+    text
+}
+
+/// Truncate `text` to at most `max_bytes` bytes plus an ellipsis, cutting at
+/// a UTF-8 boundary. Short text passes through unchanged.
+pub fn web_search_truncate_bytes(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes == 0 {
+        return "…"
+    }
+    let cut = std.text.floor_char_boundary(text, max_bytes - 1)
+    "${text[0..cut]}…"
+}
+
+/// Collapse every whitespace run to one space and trim (OMP
+/// `normalizeSearchText`), byte-wise: whitespace is ASCII, so multi-byte
+/// sequences are copied untouched and boundaries cannot split.
+pub fn web_search_collapse_ws(text: str) -> str {
+    let out: str = ""
+    let total = text.len()
+    let at = 0u64
+    let pending_space = false
+    while at < total {
+        let b = text.byte(at)
+        let is_space = b < 128 && (b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12)
+        if is_space {
+            if !out.is_empty() {
+                pending_space = true
+            }
+            at += 1
+        } else {
+            let start = at
+            while at < total {
+                let next = text.byte(at)
+                let next_space = next < 128 && (next == 32 || next == 9 || next == 10 || next == 13 || next == 11 || next == 12)
+                if next_space {
+                    break
+                }
+                at += 1
+            }
+            if pending_space {
+                out.push(" ")
+                pending_space = false
+            }
+            out.push(text[start..at])
+        }
+    }
+    out
+}
+
+/// Convert Hacker News story/comment HTML to single-line text: the same tag
+/// mapping as OMP `decodeHNText` (`<p>` -> space, code -> backticks, `<i>` ->
+/// asterisks, `<a href>` -> `[text](url)`, unknown tags dropped), then the
+/// entity set decoded with `&amp;` last so double-encoded text stays
+/// single-encoded.
+priv fn web_search_hn_decode_text(html: str) -> str {
+    let text = std.text.replace(html, "<p>", " ")
+    text = std.text.replace(text, "</p>", " ")
+    text = std.text.replace(text, "<pre><code>", " ")
+    text = std.text.replace(text, "</code></pre>", " ")
+    text = std.text.replace(text, "<code>", "`")
+    text = std.text.replace(text, "</code>", "`")
+    text = std.text.replace(text, "<i>", "*")
+    text = std.text.replace(text, "</i>", "*")
+    text = web_search_hn_links(text)
+    text = web_search_hn_strip_tags(text)
+    web_search_hn_entities(text)
+}
+
+/// Rewrite `<a href="url">text</a>` as `[text](url)` (OMP's link mapping).
+/// Malformed anchors degrade to their literal text: anything that does not
+/// match the full shape is copied through unchanged.
+priv fn web_search_hn_links(html: str) -> str {
+    let open_tag = "<a href=\""
+    let out: str = ""
+    let rest = html.clone()
+    while rest.contains(open_tag) {
+        let open_at = web_search_find(rest, open_tag)
+        let .Some(at) = open_at else {
+            break
+        }
+        out.push(rest[0..at])
+        let after_open = rest[at + open_tag.len()..rest.len()]
+        let quote_at = web_search_find(after_open, "\"")
+        let .Some(quote_end) = quote_at else {
+            out.push(rest)
+            return out
+        }
+        let url = after_open[0..quote_end]
+        let after_url = after_open[quote_end + 1..after_open.len()]
+        let gt_at = web_search_find(after_url, ">")
+        let .Some(gt) = gt_at else {
+            out.push(rest)
+            return out
+        }
+        let inner_all = after_url[gt + 1..after_url.len()]
+        let close_at = web_search_find(inner_all, "</a>")
+        let .Some(close) = close_at else {
+            out.push(rest)
+            return out
+        }
+        let inner = inner_all[0..close]
+        out.push("[${inner}](${url})")
+        rest = inner_all[close + 4..inner_all.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// Drop `<...>` tags that survived the known-tag mapping. An unterminated
+/// `<` (no `>` after it) is kept as literal text, matching OMP's `<[^>]+>`
+/// regex, which never matches an unclosed tag.
+priv fn web_search_hn_strip_tags(html: str) -> str {
+    let out: str = ""
+    let total = html.len()
+    let at = 0u64
+    let run_start = 0u64
+    while at < total {
+        if html.byte(at) == 60 {
+            let hit = html.find_from(">", at) catch {
+                std.NotFound { .. } => total
+            }
+            if hit < total {
+                out.push(html[run_start..at])
+                at = hit + 1
+                run_start = at
+                continue
+            }
+            at += 1
+        } else {
+            at += 1
+        }
+    }
+    out.push(html[run_start..total])
+    out
+}
+
+/// Decode OMP's entity set. `&amp;` decodes last so `&amp;lt;` stays
+/// `&lt;` (single decode), and unknown entities keep their literal `&`.
+priv fn web_search_hn_entities(text: str) -> str {
+    let decoded = std.text.replace(text, "&lt;", "<")
+    decoded = std.text.replace(decoded, "&gt;", ">")
+    decoded = std.text.replace(decoded, "&quot;", "\"")
+    decoded = std.text.replace(decoded, "&#039;", "'")
+    decoded = std.text.replace(decoded, "&#x27;", "'")
+    decoded = std.text.replace(decoded, "&#2F;", "/")
+    decoded = std.text.replace(decoded, "&nbsp;", " ")
+    std.text.replace(decoded, "&amp;", "&")
+}
+
+/// The Hacker News search URL for one kind. Form encoding matches OMP's
+/// `URLSearchParams` (space -> `+`); `numericFilters` bounds `created_at_i`
+/// from the UTC-midnight recency start when given.
+pub fn web_search_hn_search_url(query: str, kind: str, limit: u64, recency_start_s: Option<i64>) -> str {
+    let q: str = ""
+    std.url.push_query(mut q, "query", query)
+    q.push("&")
+    std.url.push_query(mut q, "advancedSyntax", "true")
+    q.push("&")
+    std.url.push_query(mut q, "hitsPerPage", web_search_u64_text(limit))
+    match recency_start_s {
+        .Some(start) => {
+            q.push("&")
+            std.url.push_query(mut q, "numericFilters", "created_at_i>=${start}")
+        },
+        .None => {},
+    }
+    q.push("&")
+    std.url.push_query(mut q, "tags", kind)
+    "https://hn.algolia.com/api/v1/search?${q}"
+}
+
+/// The SearXNG JSON search URL: `GET <base>/search?q=...&format=json`, with
+/// `pageno=1` and the `time_range` recency mapping. The base's trailing
+/// slashes are stripped.
+pub fn web_search_searxng_search_url(base: str, query: str, recency: Option<WebSearchRecency>) -> str {
+    let trimmed = web_search_trim_slashes(base)
+    let q: str = ""
+    std.url.push_query(mut q, "q", query)
+    q.push("&")
+    std.url.push_query(mut q, "format", "json")
+    q.push("&")
+    std.url.push_query(mut q, "pageno", "1")
+    match recency {
+        .Some(value) => {
+            q.push("&")
+            std.url.push_query(mut q, "time_range", web_search_searxng_time_range(value))
+        },
+        .None => {},
+    }
+    "${trimmed}/search?${q}"
+}
+
+/// The per-phase request timeouts for a search: the Config timeout policy's
+/// stage budgets, with `retry_attempt_ms` as the wall-clock ceiling (the same
+/// mapping the discovery probes use).
+pub fn web_search_request_timeout(config: Config) -> http.ClientTimeout {
+    let policy = config.timeout_policy()
+    let stages = stage_timeouts(policy)
+    http.ClientTimeout {
+        connect_ms: stages.connect_ms
+        headers_ms: stages.headers_ms
+        total_ms: policy.retry_attempt_ms
+        idle_ms: stages.idle_ms
+    }
+}
+
+/// Choose the engine for a call: an explicit `provider` wins; otherwise a
+/// configured SearXNG base is preferred, with Hacker News as the zero-config
+/// fallback. Selecting SearXNG without a configured base is an error, not a
+/// silent fallback.
+pub fn web_search_select_provider(requested: Option<WebSearchProviderKind>, searxng_base: str) -> std.Result<WebSearchProviderKind, str> {
+    let configured = !web_search_trim_slashes(searxng_base).is_empty()
+    match requested {
+        .Some(WebSearchProviderKind.Searxng) => {
+            if !configured {
+                return .Err("web_search provider \"searxng\" requires web_search_searxng_url to be configured")
+            }
+            .Ok(WebSearchProviderKind.Searxng)
+        },
+        .Some(WebSearchProviderKind.Hackernews) => .Ok(WebSearchProviderKind.Hackernews),
+        .None => {
+            if configured {
+                .Ok(WebSearchProviderKind.Searxng)
+            } else {
+                .Ok(WebSearchProviderKind.Hackernews)
+            }
+        },
+    }
+}
+
+/// The refusal message for a `provider` value this harness will not run:
+/// grounded/cloud providers, credential APIs, and HTML scrapers each get an
+/// explicit reason. `.None` means the value is allowed (checked by the
+/// caller before mapping it to a {@link WebSearchProviderKind}).
+pub fn web_search_provider_refusal(name: str) -> Option<str> {
+    if name == "searxng" || name == "hackernews" {
+        return .None
+    }
+    let grounded: [str; 6] = ["anthropic", "openai", "gemini", "xai", "openrouter", "codex"]
+    for candidate in grounded {
+        if name == candidate {
+            return .Some("web_search provider \"${name}\" is a grounded/cloud search provider; grounded providers are refused in this harness. Keyless providers: searxng, hackernews.")
+        }
+    }
+    let credentialed: [str; 5] = ["perplexity", "brave", "tavily", "exa", "firecrawl"]
+    for candidate in credentialed {
+        if name == candidate {
+            return .Some("web_search provider \"${name}\" requires an API credential; this local-first harness holds none. Keyless providers: searxng, hackernews.")
+        }
+    }
+    let scrapers: [str; 6] = ["duckduckgo", "google", "ecosia", "mojeek", "startpage", "kagi"]
+    for candidate in scrapers {
+        if name == candidate {
+            return .Some("web_search provider \"${name}\" scrapes a search engine's HTML, which this harness refuses. Keyless providers: searxng, hackernews.")
+        }
+    }
+    .Some("unknown web_search provider \"${name}\"; supported: searxng, hackernews (omit for auto)")
+}
+
+/// Validate and extract the `web_search` arguments. Mirrors the harness
+/// argument-validation wording ("argument 'x' must be ..."); `.Err` carries
+/// the specific failure.
+pub fn web_search_parse_args(args: view std.json.Value) -> std.Result<WebSearchArgs, str> {
+    if !args.is_object() {
+        return .Err("web_search arguments must be a JSON object")
+    }
+    let query_at = args.get_view("query")
+    let .Some(query_value) = query_at else {
+        return .Err("argument 'query' is required")
+    }
+    if !query_value.is_str() {
+        return .Err("argument 'query' must be a string")
+    }
+    let query = query_value.as_str() ?? ""
+    if std.text.trim_matches(query, " \t\n\r").len() == 0 {
+        return .Err("argument 'query' must not be empty")
+    }
+    if query.len() > WEB_SEARCH_MAX_QUERY_BYTES {
+        return .Err("argument 'query' must not exceed ${WEB_SEARCH_MAX_QUERY_BYTES} bytes")
+    }
+    let recency: Option<WebSearchRecency> = .None
+    if args.get_view("recency") is .Some(value) {
+        if !value.is_str() {
+            return .Err("argument 'recency' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        let .Some(parsed) = web_search_parse_recency(text) else {
+            return .Err("argument 'recency' must be one of: day, week, month, year")
+        }
+        recency = .Some(parsed)
+    }
+    let limit = WEB_SEARCH_DEFAULT_LIMIT
+    if args.get_view("limit") is .Some(value) {
+        if !value.is_number() {
+            return .Err("argument 'limit' must be a non-negative integer")
+        }
+        match value.as_u64() {
+            .Some(number) => limit = web_search_clamp_limit(number),
+            .None => {
+                match value.as_i64() {
+                    .Some(number) if number < 0 => return .Err("argument 'limit' must not be negative"),
+                    _ => return .Err("argument 'limit' must be a non-negative integer"),
+                }
+            },
+        }
+    }
+    let provider: Option<WebSearchProviderKind> = .None
+    if args.get_view("provider") is .Some(value) {
+        if !value.is_str() {
+            return .Err("argument 'provider' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        match web_search_provider_refusal(text) {
+            .Some(message) => return .Err(message),
+            .None => {
+                if text == "searxng" {
+                    provider = .Some(WebSearchProviderKind.Searxng)
+                } else {
+                    provider = .Some(WebSearchProviderKind.Hackernews)
+                }
+            },
+        }
+    }
+    .Ok(WebSearchArgs { query, recency, limit, provider })
+}
+
+/// Validate-only view of {@link web_search_parse_args}: `.Some(message)` is
+/// the specific failure, `.None` means valid.
+pub fn web_search_validate_args(args: view std.json.Value) -> Option<str> {
+    match web_search_parse_args(args) {
+        .Ok(_) => .None,
+        .Err(message) => .Some(message),
+    }
+}
+
+/// A string field of one JSON object value; `.None` when absent or null.
+priv fn web_search_hit_str(value: view std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+/// A non-negative integer field of one JSON object value; `.None` when
+/// absent, null, or not an exact integer.
+priv fn web_search_hit_u64(value: view std.json.Value, key: str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+/// One Hacker News hit as a normalized source. Stories link the HN item page
+/// (not the submitted link) so the result satisfies the HN scope and renders
+/// the discussion; comments carry their story's title. A hit without an id
+/// is skipped by the caller.
+priv fn web_search_hn_source(hit: view std.json.Value, object_id: str, now_epoch_s: i64) -> Option<WebSearchSource> {
+    let item_url = "https://news.ycombinator.com/item?id=${object_id}"
+    let author = web_search_hit_str(hit, "author") ?? ""
+    let created_at = web_search_hit_str(hit, "created_at") ?? ""
+    let comment_text = web_search_hit_str(hit, "comment_text") ?? ""
+    let story_text = web_search_hit_str(hit, "story_text") ?? ""
+    let submitted_url = web_search_hit_str(hit, "url") ?? ""
+    let story_title = web_search_hit_str(hit, "story_title") ?? ""
+    let published_epoch_s: Option<i64> = match web_search_hit_u64(hit, "created_at_i") {
+        .Some(value) => .Some(value.to_i64()),
+        .None => .None,
+    }
+    if !comment_text.is_empty() {
+        let title = if !author.is_empty() {
+            "Comment by ${author}"
+        } else {
+            "Comment"
+        }
+        if !story_title.is_empty() {
+            title.push(" on: ${story_title}")
+        }
+        let snippet = web_search_collapse_ws(web_search_hn_decode_text(comment_text))
+        return .Some(WebSearchSource {
+            title,
+            url: item_url,
+            snippet,
+            published_date: created_at,
+            published_epoch_s,
+        })
+    }
+    let title_raw = web_search_hit_str(hit, "title") ?? ""
+    let title = if !title_raw.is_empty() {
+        title_raw
+    } else {
+        item_url.clone()
+    }
+    let points = web_search_hit_u64(hit, "points") ?? 0
+    let num_comments = web_search_hit_u64(hit, "num_comments") ?? 0
+    let stats = "${points} points, ${num_comments} comments"
+    if !author.is_empty() {
+        stats.push(", by ${author}")
+    }
+    let parts: Vec<str> = []
+    parts.push(stats)
+    if !submitted_url.is_empty() {
+        parts.push(submitted_url)
+    }
+    let text = if !story_text.is_empty() {
+        web_search_collapse_ws(web_search_hn_decode_text(story_text))
+    } else {
+        ""
+    }
+    if !text.is_empty() {
+        parts.push(text)
+    }
+    .Some(WebSearchSource {
+        title,
+        url: item_url,
+        snippet: std.text.join(parts, " — "),
+        published_date: created_at,
+        published_epoch_s,
+    })
+}
+
+/// Parse one Hacker News Algolia response body into sources. Stories and
+/// comments arrive in separate requests (tagged per kind), but the kind is
+/// re-derived from the hit shape so a mixed body parses too. A body that is
+/// not a JSON object, or whose `hits` is not a list, is malformed; a missing
+/// `hits` is an empty result.
+pub fn web_search_parse_hn_hits(text: str, now_epoch_s: i64) -> std.Result<Vec<WebSearchSource>, WebSearchError> {
+    let .Some(root) = try_parse_json(text) else {
+        return .Err(WebSearchError.Malformed { provider: "hackernews" })
+    }
+    let sources: Vec<WebSearchSource> = []
+    let hits_at = root.get_view("hits")
+    let .Some(hits) = hits_at else {
+        return .Ok(sources)
+    }
+    if !hits.is_array() {
+        return .Err(WebSearchError.Malformed { provider: "hackernews" })
+    }
+    let total = hits.len()
+    for i in 0..total {
+        let .Some(hit) = hits.at_view(i) else {
+            continue
+        }
+        let .Some(object_id) = web_search_hit_str(hit, "objectID") else {
+            continue
+        }
+        match web_search_hn_source(hit, object_id, now_epoch_s) {
+            .Some(source) => sources.push(source),
+            .None => {},
+        }
+    }
+    .Ok(sources)
+}
+
+/// Stories lead and take about half the slots, comments the rest; either kind
+/// backfills the other's shortfall (OMP `mergeSources`).
+pub fn web_search_merge_sources(stories: Vec<WebSearchSource>, comments: Vec<WebSearchSource>, count: u64) -> Vec<WebSearchSource> {
+    let half = (count + 1) / 2
+    let shortfall = if comments.len() >= count { 0 } else { count - comments.len() }
+    let wanted = std.num.max<u64>(half, shortfall)
+    let picked_count = std.num.min<u64>(wanted, stories.len())
+    let picked = stories.slice(0, picked_count)
+    let remaining = count - picked_count
+    let comment_count = std.num.min<u64>(comments.len(), remaining)
+    for source in comments.slice(0, comment_count) {
+        picked.push(source.clone())
+    }
+    picked
+}
+
+/// Parse one SearXNG JSON response. Results map to sources (a result without
+/// a URL is skipped; the title falls back to the URL; `content` wins over
+/// `snippet`; `publishedDate` over `published_date`). Legacy string answers
+/// (up to three, joined) become the answer text. When nothing usable came
+/// back and upstream engines were unresponsive, that is an error naming them
+/// (OMP's 503 path).
+pub fn web_search_parse_searxng(text: str) -> std.Result<WebSearchResponse, WebSearchError> {
+    let .Some(root) = try_parse_json(text) else {
+        return .Err(WebSearchError.Malformed { provider: "searxng" })
+    }
+    let sources: Vec<WebSearchSource> = []
+    let results_at = root.get_view("results")
+    if results_at is .Some(results) {
+        if !results.is_array() {
+            return .Err(WebSearchError.Malformed { provider: "searxng" })
+        }
+        let total = results.len()
+        for i in 0..total {
+            let .Some(item) = results.at_view(i) else {
+                continue
+            }
+            let url = web_search_hit_str(item, "url") ?? ""
+            if url.is_empty() {
+                continue
+            }
+            let title_raw = web_search_hit_str(item, "title") ?? ""
+            let title = if !title_raw.is_empty() {
+                title_raw
+            } else {
+                url.clone()
+            }
+            let content_at = web_search_hit_str(item, "content")
+            let snippet_raw = match content_at {
+                .Some(value) => value,
+                .None => web_search_hit_str(item, "snippet") ?? "",
+            }
+            let snippet = std.text.trim(snippet_raw)
+            let published_at = web_search_hit_str(item, "publishedDate")
+            let published_date = match published_at {
+                .Some(value) => value,
+                .None => web_search_hit_str(item, "published_date") ?? "",
+            }
+            sources.push(WebSearchSource {
+                title,
+                url,
+                snippet,
+                published_date,
+                published_epoch_s: .None,
+            })
+        }
+    }
+    let answer = ""
+    let answers_at = root.get_view("answers")
+    if answers_at is .Some(answers) && answers.is_array() {
+        let texts: Vec<str> = []
+        let total = answers.len()
+        for i in 0..total {
+            if texts.len() == 3 {
+                break
+            }
+            let .Some(entry) = answers.at_view(i) else {
+                continue
+            }
+            let raw = match entry.as_str() {
+                .Some(value) => value,
+                .None => {
+                    match entry.get_view("answer") {
+                        .Some(field) => field.as_str() ?? "",
+                        .None => "",
+                    }
+                },
+            }
+            let trimmed = std.text.trim(raw)
+            if !trimmed.is_empty() {
+                texts.push(trimmed)
+            }
+        }
+        answer = std.text.join(texts, "\n\n")
+    }
+    let unresponsive: Vec<str> = []
+    let engines_at = root.get_view("unresponsive_engines")
+    if engines_at is .Some(engines) && engines.is_array() {
+        let total = engines.len()
+        for i in 0..total {
+            let .Some(entry) = engines.at_view(i) else {
+                continue
+            }
+            if !entry.is_array() {
+                continue
+            }
+            let engine = match entry.at_view(0) {
+                .Some(value) => value.as_str() ?? "",
+                .None => "",
+            }
+            let reason = match entry.at_view(1) {
+                .Some(value) => value.as_str() ?? "",
+                .None => "",
+            }
+            if engine.is_empty() && reason.is_empty() {
+                continue
+            }
+            unresponsive.push("${engine}: ${reason}")
+        }
+    }
+    if sources.is_empty() && !unresponsive.is_empty() {
+        return .Err(WebSearchError.Unusable { provider: "searxng", detail: std.text.join(unresponsive, "; ") })
+    }
+    .Ok(WebSearchResponse { provider: "searxng", answer, sources })
+}
+
+/// Human-readable age of a span of seconds (OMP `formatAge`): zero is empty
+/// so the caller falls back to the raw published date.
+pub fn web_search_format_age(age_s: u64) -> str {
+    if age_s == 0 {
+        return ""
+    }
+    let mins = age_s / 60
+    let hours = mins / 60
+    let days = hours / 24
+    let weeks = days / 7
+    let months = days / 30
+    let years = days / 365
+    if years > 0 {
+        return "${years}y ago"
+    }
+    if months > 0 {
+        return "${months}mo ago"
+    }
+    if weeks > 0 {
+        return "${weeks}w ago"
+    }
+    if days > 0 {
+        return "${days}d ago"
+    }
+    if hours > 0 {
+        return "${hours}h ago"
+    }
+    if mins > 0 {
+        return "${mins}m ago"
+    }
+    "just now"
+}
+
+/// The `(age)` text of one source: the computed age when an epoch is known,
+/// else the raw published date, else empty (OMP `formatAge(age) || date`).
+priv fn web_search_source_age(source: view WebSearchSource, now_epoch_s: i64) -> str {
+    match source.published_epoch_s {
+        .Some(epoch) => {
+            let age = now_epoch_s - epoch
+            if age <= 0 {
+                web_search_format_age(0)
+            } else {
+                web_search_format_age(age.to_u64())
+            }
+        },
+        .None => "",
+    }
+}
+
+/// Pluralized count line (OMP `formatCount`; only "source" is used today).
+pub fn web_search_format_count(label: str, count: u64) -> str {
+    if count == 1 {
+        "${count} ${label}"
+    } else {
+        "${count} ${label}s"
+    }
+}
+
+/// Format a search response for the model, mirroring OMP `formatForLLM`:
+/// `Note:` lines first, then the answer with its `## Sources` count line,
+/// then one `[i] title (age)\n    url\n    snippet` entry per source with
+/// the snippet truncated to ~240 bytes. Deterministic: no clock reads here
+/// beyond the injected `now_epoch_s`.
+pub fn web_search_format_response(answer: str, sources: view Vec<WebSearchSource>, now_epoch_s: i64, notes: view Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let note_count = notes.len()
+    for i in 0..note_count {
+        parts.push("Note: ${notes[i]}")
+    }
+    if !answer.is_empty() {
+        parts.push(answer.clone())
+        if !sources.is_empty() {
+            parts.push("\n## Sources")
+            parts.push(web_search_format_count("source", sources.len()))
+        }
+    }
+    let total = sources.len()
+    for i in 0..total {
+        let source = sources[i]
+        let age = web_search_source_age(source, now_epoch_s)
+        let age_part = if !age.is_empty() {
+            " (${age})"
+        } else if !source.published_date.is_empty() {
+            " (${source.published_date})"
+        } else {
+            ""
+        }
+        parts.push("[${i + 1u64}] ${source.title}${age_part}\n    ${source.url}")
+        if !source.snippet.is_empty() {
+            parts.push("    ${web_search_truncate_bytes(source.snippet, WEB_SEARCH_SNIPPET_MAX_BYTES)}")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// The failure message of a {@link WebSearchError}, in OMP's wording.
+pub fn web_search_error_message(error: WebSearchError) -> str {
+    match error {
+        .HttpStatus { provider, status, detail } => {
+            let label = web_search_provider_label(provider)
+            if status == 401 || status == 403 {
+                return "${label} authorization failed (${status}). Check API key or base URL."
+            }
+            let prefix = if provider == "searxng" {
+                "SearXNG API error"
+            } else {
+                "Hacker News search error"
+            }
+            if detail.is_empty() {
+                "${prefix} (${status})"
+            } else {
+                "${prefix} (${status}): ${detail}"
+            }
+        },
+        .Malformed { provider } => "${web_search_provider_label(provider)} search returned invalid JSON",
+        .Transport { provider, detail } => {
+            let label = web_search_provider_label(provider)
+            if detail == "cancelled" {
+                "${label} search cancelled"
+            } else if detail == "timed out" {
+                "${label} timed out"
+            } else {
+                "${label} failed: ${detail}"
+            }
+        },
+        .BodyTooLarge { provider } => "${web_search_provider_label(provider)} API response exceeded 2 MiB",
+        .Unusable { provider, detail } => "${web_search_provider_label(provider)} returned no usable results; ${detail}",
+    }
+}
+
+/// Flatten a failure reason for a fallback `Note:`: collapse whitespace,
+/// trim, drop the trailing period, cap at 240 bytes (OMP's failureDetails).
+pub fn web_search_flatten_reason(reason: str) -> str {
+    let collapsed = web_search_collapse_ws(reason)
+    let trimmed = if collapsed.ends_with(".") {
+        collapsed[0..collapsed.len() - 1].clone()
+    } else {
+        collapsed
+    }
+    web_search_truncate_bytes(trimmed, WEB_SEARCH_FALLBACK_REASON_MAX_BYTES)
+}
+
+/// The fallback note naming the engine that answered after another failed
+/// (OMP `fallbackNotes`, single-failure shape).
+pub fn web_search_fallback_note(served: str, failed: str, reason: str) -> str {
+    "answered by ${served} after ${failed} failed (${reason})"
+}
+
+/// Map a pre-response client failure to the transport classification.
+priv fn web_search_classify_request_error(move provider: str, kind: http.RequestError) -> WebSearchError {
+    match kind {
+        http.RequestError.Cancelled => WebSearchError.Transport { provider, detail: "cancelled" },
+        http.RequestError.Timeout { .. } => WebSearchError.Transport { provider, detail: "timed out" },
+        http.RequestError.Connect { detail } => WebSearchError.Transport { provider, detail: "connect error: ${detail}" },
+        http.RequestError.Dns { host, .. } => WebSearchError.Transport { provider, detail: "dns error for ${host}" },
+        http.RequestError.Transport { detail } => WebSearchError.Transport { provider, detail: "transport error: ${detail}" },
+        http.RequestError.BodyRead { detail } => WebSearchError.Transport { provider, detail: "body read error: ${detail}" },
+        _ => WebSearchError.Transport { provider, detail: "request failed" },
+    }
+}
+
+/// Lossy-decode at most the first 8 KiB of an error body for quoting.
+priv fn web_search_body_excerpt(body: Vec<u8>) -> str {
+    let bytes: [u8] = body.view_of()
+    let kept = std.num.min<u64>(bytes.len(), WEB_SEARCH_MAX_ERROR_BYTES)
+    std.text.from_utf8_lossy(bytes[0..kept])
+}
+
+/// GET `url` as bounded UTF-8 text. Non-2xx responses fail with the status
+/// and an error-body excerpt; an over-cap body fails with `BodyTooLarge`;
+/// transport failures keep the client's own wording.
+priv fn web_search_get_text(url: str, timeout: http.ClientTimeout, move provider: str) -> std.Result<str, WebSearchError> needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(WEB_SEARCH_MAX_RESPONSE_BYTES)
+        .with_timeout(timeout)
+    let response = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => return .Err(web_search_classify_request_error(provider, kind)),
+        http.ClientError.Response { status, kind, body, .. } => {
+            match kind {
+                http.ResponseError.BodyTooLarge { .. } => return .Err(WebSearchError.BodyTooLarge { provider }),
+                _ => return .Err(WebSearchError.HttpStatus { provider, status, detail: web_search_body_excerpt(body) }),
+            }
+        },
+    }
+    if response.status < 200 || response.status >= 300 {
+        return .Err(WebSearchError.HttpStatus { provider, status: response.status, detail: web_search_body_excerpt(response.body) })
+    }
+    .Ok(std.text.from_utf8_lossy(response.body.view_of()))
+}
+
+/// Search Hacker News stories and comments by relevance: one request per
+/// kind (they rank on separate scales), merged half-and-half. Both requests
+/// carry the recency bound when given.
+pub fn web_search_search_hackernews(
+    query: str,
+    limit: u64,
+    recency: Option<WebSearchRecency>,
+    timeout: http.ClientTimeout,
+    now_epoch_s: i64
+) -> std.Result<WebSearchResponse, WebSearchError> needs { http.Client } {
+    let count = web_search_clamp_limit(limit)
+    let recency_start: Option<i64> = match recency {
+        .Some(value) => .Some(web_search_recency_start_s(now_epoch_s, value)),
+        .None => .None,
+    }
+    let stories_url = web_search_hn_search_url(query, "story", count, recency_start)
+    let comments_url = web_search_hn_search_url(query, "comment", count, recency_start)
+    let stories_text = web_search_get_text(stories_url, timeout, "hackernews")?
+    let stories = web_search_parse_hn_hits(stories_text, now_epoch_s)?
+    let comments_text = web_search_get_text(comments_url, timeout, "hackernews")?
+    let comments = web_search_parse_hn_hits(comments_text, now_epoch_s)?
+    let merged = web_search_merge_sources(stories, comments, count)
+    .Ok(WebSearchResponse { provider: "hackernews", answer: "", sources: merged })
+}
+
+/// Search a configured SearXNG instance; sources are capped at the SearXNG
+/// maximum ({@link WEB_SEARCH_SEARXNG_MAX_LIMIT}).
+pub fn web_search_search_searxng(
+    base: str,
+    query: str,
+    limit: u64,
+    recency: Option<WebSearchRecency>,
+    timeout: http.ClientTimeout
+) -> std.Result<WebSearchResponse, WebSearchError> needs { http.Client } {
+    let url = web_search_searxng_search_url(base, query, recency)
+    let text = web_search_get_text(url, timeout, "searxng")?
+    let response = web_search_parse_searxng(text)?
+    let requested = std.num.min<u64>(limit, WEB_SEARCH_SEARXNG_MAX_LIMIT)
+    let cap = std.num.min<u64>(requested, response.sources.len())
+    let sources = response.sources.slice(0, cap)
+    .Ok(WebSearchResponse { provider: "searxng", answer: response.answer, sources })
+}
+
+/// A successful search result: the formatted text, capped by the harness
+/// output policy.
+priv fn web_search_success(move call_id: str, response: WebSearchResponse, now_epoch_s: i64, notes: Vec<str>, cap: u64) -> ToolResult {
+    let text = web_search_format_response(response.answer, response.sources, now_epoch_s, notes)
+    let capped = cap_output_text(text, cap)
+    ToolResult { call_id, ok: true, output: capped, error: "" }
+}
+
+/// A failed search: the honest provider message in the error channel.
+priv fn web_search_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id, ok: false, output: "", error: message }
+}
+
+/// The Hacker News fallback leg: run it, and on success prefix the fallback
+/// `Note:` naming the SearXNG failure; when both engines come up empty or
+/// fail, report the ordered failure list (OMP's all-providers-failed shape).
+priv fn web_search_hn_fallback(
+    move call_id: str,
+    parsed: view WebSearchArgs,
+    timeout: http.ClientTimeout,
+    now_epoch_s: i64,
+    cap: u64,
+    searx_reason: str
+) -> ToolResult needs { http.Client } {
+    let hn = web_search_search_hackernews(parsed.query, parsed.limit, parsed.recency, timeout, now_epoch_s)
+    match hn {
+        .Ok(response) if !response.sources.is_empty() => {
+            let note = web_search_fallback_note("Hacker News", "SearXNG", web_search_flatten_reason(searx_reason))
+            let notes: Vec<str> = [note]
+            web_search_success(call_id, response, now_epoch_s, notes, cap)
+        },
+        .Ok(_) => {
+            let message = "All web search providers failed: searxng: ${web_search_flatten_reason(searx_reason)}; hackernews: Hacker News returned no renderable search content"
+            web_search_failure(call_id, message)
+        },
+        .Err(hn_error) => {
+            let message = "All web search providers failed: searxng: ${web_search_flatten_reason(searx_reason)}; hackernews: ${web_search_error_message(hn_error)}"
+            web_search_failure(call_id, message)
+        },
+    }
+}
+
+/// Run one `web_search` call end to end: validate, select the engine, search
+/// (with the Hacker News fallback leg when SearXNG is configured), and format
+/// the result. `options.searxng_base` empty means no SearXNG configured.
+pub fn web_search_execute(move call_id: str, args: view std.json.Value, options: WebSearchExecuteOptions) -> ToolResult needs { http.Client, std.sys.Clock } {
+    let request = match web_search_parse_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return web_search_failure(call_id, message.clone()),
+    }
+    let base = web_search_trim_slashes(options.searxng_base)
+    if !base.is_empty() && !base.starts_with("http://") && !base.starts_with("https://") {
+        return web_search_failure(call_id, "web_search_searxng_url must be an http(s) URL")
+    }
+    let now_epoch_s = std.time.wall_ns() / 1_000_000_000
+    let selection = web_search_select_provider(request.provider, base)
+    let kind = match selection {
+        .Err(message) => return web_search_failure(call_id, message.clone()),
+        .Ok(chosen) => chosen,
+    }
+    let no_notes: Vec<str> = []
+    match kind {
+        WebSearchProviderKind.Hackernews => {
+            match web_search_search_hackernews(request.query, request.limit, request.recency, options.timeout, now_epoch_s) {
+                .Ok(response) if !response.sources.is_empty() => web_search_success(call_id, response, now_epoch_s, no_notes, options.max_output_bytes),
+                .Ok(_) => web_search_failure(call_id, "Hacker News returned no renderable search content."),
+                .Err(error) => web_search_failure(call_id, web_search_error_message(error)),
+            }
+        },
+        WebSearchProviderKind.Searxng => {
+            match web_search_search_searxng(base, request.query, request.limit, request.recency, options.timeout) {
+                .Ok(response) if !response.sources.is_empty() || !response.answer.is_empty() => {
+                    web_search_success(call_id, response, now_epoch_s, no_notes, options.max_output_bytes)
+                },
+                .Ok(_) => {
+                    web_search_hn_fallback(call_id, request, options.timeout, now_epoch_s, options.max_output_bytes, "SearXNG returned no renderable search content")
+                },
+                .Err(searx_error) => {
+                    web_search_hn_fallback(call_id, request, options.timeout, now_epoch_s, options.max_output_bytes, web_search_error_message(searx_error))
+                },
+            }
+        },
+    }
+}
+
+test "web_search accepts a full valid argument set" {
+    let args: std.json.Value = std.json.Value.parse(r#"{"query":"blood language","recency":"week","limit":5,"provider":"hackernews"}"#)?
+    let parsed = web_search_parse_args(args)
+    let .Ok(request) = parsed else {
+        assert false
+        return
+    }
+    assert request.query == "blood language"
+    assert request.recency is .Some(WebSearchRecency.Week)
+    assert request.limit == 5u64
+    assert request.provider is .Some(WebSearchProviderKind.Hackernews)
+    assert web_search_validate_args(args) is .None
+}
+
+test "web_search rejects empty, whitespace, and oversized queries" {
+    let empty: std.json.Value = std.json.Value.parse(r#"{"query":""}"#)?
+    assert web_search_validate_args(empty) is .Some("argument 'query' must not be empty")
+    let blank: std.json.Value = std.json.Value.parse(r#"{"query":"   \n "}"#)?
+    assert web_search_validate_args(blank) is .Some("argument 'query' must not be empty")
+    let long = ""
+    for i in 0..(WEB_SEARCH_MAX_QUERY_BYTES + 1u64) {
+        long.push("a")
+    }
+    let oversized = r#"{"query":""#
+    oversized.push(long)
+    oversized.push(r#""}"#)
+    let parsed_long: std.json.Value = std.json.Value.parse(oversized)?
+    let expected = "argument 'query' must not exceed ${WEB_SEARCH_MAX_QUERY_BYTES} bytes"
+    match web_search_validate_args(parsed_long) {
+        .Some(message) => assert message == expected,
+        .None => assert false,
+    }
+}
+
+test "web_search rejects missing, non-object, and mis-typed arguments" {
+    let missing: std.json.Value = std.json.Value.parse(r#"{}"#)?
+    assert web_search_validate_args(missing) is .Some("argument 'query' is required")
+    let list: std.json.Value = std.json.Value.parse(r#""just a string""#)?
+    assert web_search_validate_args(list) is .Some("web_search arguments must be a JSON object")
+    let number_query: std.json.Value = std.json.Value.parse(r#"{"query":42}"#)?
+    assert web_search_validate_args(number_query) is .Some("argument 'query' must be a string")
+    let bad_recency: std.json.Value = std.json.Value.parse(r#"{"query":"x","recency":"decade"}"#)?
+    assert web_search_validate_args(bad_recency) is .Some("argument 'recency' must be one of: day, week, month, year")
+    let recency_number: std.json.Value = std.json.Value.parse(r#"{"query":"x","recency":3}"#)?
+    assert web_search_validate_args(recency_number) is .Some("argument 'recency' must be a string")
+}
+
+test "web_search clamps limit and rejects bad limits" {
+    let zero: std.json.Value = std.json.Value.parse(r#"{"query":"x","limit":0}"#)?
+    let .Ok(request) = web_search_parse_args(zero) else {
+        assert false
+        return
+    }
+    assert request.limit == WEB_SEARCH_DEFAULT_LIMIT
+    let oversized: std.json.Value = std.json.Value.parse(r#"{"query":"x","limit":500}"#)?
+    let .Ok(clamped) = web_search_parse_args(oversized) else {
+        assert false
+        return
+    }
+    assert clamped.limit == WEB_SEARCH_MAX_LIMIT
+    let negative: std.json.Value = std.json.Value.parse(r#"{"query":"x","limit":-3}"#)?
+    assert web_search_validate_args(negative) is .Some("argument 'limit' must not be negative")
+    let fractional: std.json.Value = std.json.Value.parse(r#"{"query":"x","limit":2.5}"#)?
+    assert web_search_validate_args(fractional) is .Some("argument 'limit' must be a non-negative integer")
+    let string_limit: std.json.Value = std.json.Value.parse(r#"{"query":"x","limit":"5"}"#)?
+    assert web_search_validate_args(string_limit) is .Some("argument 'limit' must be a non-negative integer")
+    assert web_search_clamp_limit(0) == 10u64
+    assert web_search_clamp_limit(7) == 7u64
+    assert web_search_clamp_limit(31) == 30u64
+}
+
+test "web_search refuses grounded, credentialed, scraped, and unknown providers" {
+    let grounded = std.json.Value.parse(r#"{"query":"x","provider":"anthropic"}"#)?
+    assert web_search_validate_args(grounded) is .Some("web_search provider \"anthropic\" is a grounded/cloud search provider; grounded providers are refused in this harness. Keyless providers: searxng, hackernews.")
+    let credentialed = std.json.Value.parse(r#"{"query":"x","provider":"tavily"}"#)?
+    assert web_search_validate_args(credentialed) is .Some("web_search provider \"tavily\" requires an API credential; this local-first harness holds none. Keyless providers: searxng, hackernews.")
+    let scraper = std.json.Value.parse(r#"{"query":"x","provider":"duckduckgo"}"#)?
+    assert web_search_validate_args(scraper) is .Some("web_search provider \"duckduckgo\" scrapes a search engine's HTML, which this harness refuses. Keyless providers: searxng, hackernews.")
+    let unknown = std.json.Value.parse(r#"{"query":"x","provider":"bogus"}"#)?
+    assert web_search_validate_args(unknown) is .Some("unknown web_search provider \"bogus\"; supported: searxng, hackernews (omit for auto)")
+    let searxng = std.json.Value.parse(r#"{"query":"x","provider":"searxng"}"#)?
+    let .Ok(request) = web_search_parse_args(searxng) else {
+        assert false
+        return
+    }
+    assert request.provider is .Some(WebSearchProviderKind.Searxng)
+}
+
+test "web_search provider selection prefers configured searxng" {
+    assert web_search_select_provider(.None, "") is .Ok(WebSearchProviderKind.Hackernews)
+    assert web_search_select_provider(.None, "http://127.0.0.1:9000") is .Ok(WebSearchProviderKind.Searxng)
+    assert web_search_select_provider(.Some(WebSearchProviderKind.Hackernews), "http://127.0.0.1:9000") is .Ok(WebSearchProviderKind.Hackernews)
+    assert web_search_select_provider(.Some(WebSearchProviderKind.Searxng), "") is .Err("web_search provider \"searxng\" requires web_search_searxng_url to be configured")
+    assert web_search_select_provider(.Some(WebSearchProviderKind.Searxng), " http://x /") is .Ok(WebSearchProviderKind.Searxng)
+}
+
+test "web_search formats ages like the reference" {
+    assert web_search_format_age(0) == ""
+    assert web_search_format_age(30) == "just now"
+    assert web_search_format_age(59) == "just now"
+    assert web_search_format_age(60) == "1m ago"
+    assert web_search_format_age(3599) == "59m ago"
+    assert web_search_format_age(3600) == "1h ago"
+    assert web_search_format_age(86400) == "1d ago"
+    assert web_search_format_age(6 * 86400) == "6d ago"
+    assert web_search_format_age(7 * 86400) == "1w ago"
+    assert web_search_format_age(14 * 86400) == "2w ago"
+    assert web_search_format_age(31 * 86400) == "1mo ago"
+    assert web_search_format_age(400 * 86400) == "1y ago"
+}
+
+test "web_search recency bounds are UTC midnights N days back" {
+    let now: i64 = 1_797_760_800
+    let day_start = (now / 86400) * 86400
+    assert web_search_recency_start_s(now, WebSearchRecency.Day) == day_start - 86400
+    assert web_search_recency_start_s(now, WebSearchRecency.Week) == day_start - 7 * 86400
+    assert web_search_recency_start_s(now, WebSearchRecency.Month) == day_start - 30 * 86400
+    assert web_search_recency_start_s(now, WebSearchRecency.Year) == day_start - 365 * 86400
+    assert web_search_recency_days(WebSearchRecency.Week) == 7
+    assert web_search_searxng_time_range(WebSearchRecency.Week) == "month"
+    assert web_search_searxng_time_range(WebSearchRecency.Year) == "year"
+}
+
+test "web_search builds encoded hackernews and searxng urls" {
+    let story = web_search_hn_search_url("blood language", "story", 5, .None)
+    assert story.contains("query=blood+language")
+    assert story.contains("advancedSyntax=true")
+    assert story.contains("hitsPerPage=5")
+    assert story.contains("tags=story")
+    assert !story.contains("numericFilters")
+    let bounded = web_search_hn_search_url("x", "comment", 10, .Some(1234))
+    assert bounded.contains("tags=comment")
+    assert bounded.contains("numericFilters=created_at_i%3E%3D1234")
+    let searx = web_search_searxng_search_url("http://127.0.0.1:9000///", "blood language", .Some(WebSearchRecency.Week))
+    assert searx == "http://127.0.0.1:9000/search?q=blood+language&format=json&pageno=1&time_range=month"
+}
+
+test "web_search truncates snippets at a utf-8 boundary" {
+    assert web_search_truncate_bytes("short", 240) == "short"
+    let long = ""
+    for i in 0..300u64 {
+        long.push("a")
+    }
+    let cut = web_search_truncate_bytes(long, 240)
+    assert cut.len() <= 243
+    assert cut.ends_with("…")
+    let multibyte = ""
+    for i in 0..200u64 {
+        multibyte.push("é")
+    }
+    let decoded = web_search_truncate_bytes(multibyte, 240)
+    assert !decoded.contains("\u{fffd}")
+    assert decoded.ends_with("…")
+}
+
+test "web_search decodes hn html to single-line text" {
+    let html = "<p>Hi <code>there</code> &amp; <i>more</i></p><a href=\"https://example.com/x\">the link</a> tail&amp;lt;kept"
+    let decoded = web_search_collapse_ws(web_search_hn_decode_text(html))
+    assert decoded == "Hi `there` & *more* [the link](https://example.com/x) tail&lt;kept"
+    assert web_search_collapse_ws(web_search_hn_decode_text("<b>bold</b>text")) == "boldtext"
+    assert web_search_collapse_ws("  a \t b \n c  ") == "a b c"
+}
+
+test "web_search parses hackernews story and comment hits" {
+    let body = r#"{"hits":[
+        {"objectID":"1","author":"ada","created_at":"2026-12-20T10:00:00Z","created_at_i":1797760800,"title":"Blood Lang","url":"https://example.com/x","story_text":"<p>Hi <code>there</code></p>","points":42,"num_comments":7},
+        {"objectID":"2","author":"bob","created_at":"2026-12-21T10:00:00Z","created_at_i":1797847200,"comment_text":"<p>Nice <a href=\"https://example.com/y\">link</a></p>","story_title":"Blood Lang","points":null,"num_comments":null},
+        {"author":"noid","title":"skipped"},
+        {"objectID":"3","title":null}
+    ]}"#
+    let parsed = web_search_parse_hn_hits(body, 1797764400)
+    let .Ok(sources) = parsed else {
+        assert false
+        return
+    }
+    assert sources.len() == 3
+    assert sources[0].title == "Blood Lang"
+    assert sources[0].url == "https://news.ycombinator.com/item?id=1"
+    assert sources[0].snippet == "42 points, 7 comments, by ada — https://example.com/x — Hi `there`"
+    assert sources[0].published_date == "2026-12-20T10:00:00Z"
+    assert sources[0].published_epoch_s is .Some(1797760800)
+    assert sources[1].title == "Comment by bob on: Blood Lang"
+    assert sources[1].snippet == "Nice [link](https://example.com/y)"
+    assert sources[2].title == "https://news.ycombinator.com/item?id=3"
+    assert sources[2].snippet == "0 points, 0 comments"
+}
+
+test "web_search hn parsing reports malformed and empty bodies honestly" {
+    let malformed = web_search_parse_hn_hits("not json", 0)
+    assert malformed is .Err(WebSearchError.Malformed { provider: "hackernews" })
+    let shaped = web_search_parse_hn_hits(r#"{"hits":{}}"#, 0)
+    assert shaped is .Err(WebSearchError.Malformed { provider: "hackernews" })
+    let empty = web_search_parse_hn_hits(r#"{"hits":[]}"#, 0)
+    let .Ok(sources) = empty else {
+        assert false
+        return
+    }
+    assert sources.is_empty()
+    let missing = web_search_parse_hn_hits(r#"{}"#, 0)
+    let .Ok(absent) = missing else {
+        assert false
+        return
+    }
+    assert absent.is_empty()
+}
+
+test "web_search parses searxng results, answers, and unresponsive engines" {
+    let body = r#"{"query":"x","results":[
+        {"title":"One","url":"https://one.example","content":" first snippet ","publishedDate":"2026-12-20T10:00:00Z"},
+        {"url":"https://two.example","snippet":"second","published_date":"2026-12-21T10:00:00Z"},
+        {"title":"no url"}
+    ],"answers":["first answer","second answer"],"unresponsive_engines":[["ddg","timeout"],["brave","rate limit"]]}"#
+    let parsed = web_search_parse_searxng(body)
+    let .Ok(response) = parsed else {
+        assert false
+        return
+    }
+    assert response.answer == "first answer\n\nsecond answer"
+    assert response.sources.len() == 2
+    assert response.sources[0].title == "One"
+    assert response.sources[0].snippet == "first snippet"
+    assert response.sources[0].published_date == "2026-12-20T10:00:00Z"
+    assert response.sources[1].title == "https://two.example"
+    assert response.sources[1].snippet == "second"
+    let unusable = web_search_parse_searxng(r#"{"results":[],"unresponsive_engines":[["ddg","timeout"]]}"#)
+    assert unusable is .Err(WebSearchError.Unusable { provider: "searxng", detail: "ddg: timeout" })
+    let malformed = web_search_parse_searxng("nope")
+    assert malformed is .Err(WebSearchError.Malformed { provider: "searxng" })
+}
+
+test "web_search merges stories and comments half and half" {
+    let story = WebSearchSource { title: "s", url: "u", snippet: "", published_date: "", published_epoch_s: .None }
+    let stories: Vec<WebSearchSource> = [story.clone(), story.clone(), story.clone(), story.clone()]
+    let comments: Vec<WebSearchSource> = [story.clone(), story.clone()]
+    let merged = web_search_merge_sources(stories, comments, 4)
+    assert merged.len() == 4
+    let lone_comments: Vec<WebSearchSource> = [story.clone()]
+    let backfilled = web_search_merge_sources(stories, lone_comments, 4)
+    assert backfilled.len() == 4
+    let few = web_search_merge_sources(stories, comments, 10)
+    assert few.len() == 6
+}
+
+test "web_search formats responses like formatForLLM" {
+    let now: i64 = 1_797_764_400
+    let source = WebSearchSource {
+        title: "Blood Lang",
+        url: "https://news.ycombinator.com/item?id=1",
+        snippet: "42 points",
+        published_date: "",
+        published_epoch_s: .Some(now - 3600),
+    }
+    let plain_date = WebSearchSource {
+        title: "Old",
+        url: "https://old.example",
+        snippet: "",
+        published_date: "2026-12-20T10:00:00Z",
+        published_epoch_s: .None,
+    }
+    let sources: Vec<WebSearchSource> = [source.clone(), plain_date]
+    let no_notes: Vec<str> = []
+    let with_answer = web_search_format_response("The answer", sources, now, no_notes)
+    assert with_answer == "The answer\n\n## Sources\n2 sources\n[1] Blood Lang (1h ago)\n    https://news.ycombinator.com/item?id=1\n    42 points\n[2] Old (2026-12-20T10:00:00Z)\n    https://old.example"
+    let no_answer = web_search_format_response("", sources, now, no_notes)
+    assert no_answer == "[1] Blood Lang (1h ago)\n    https://news.ycombinator.com/item?id=1\n    42 points\n[2] Old (2026-12-20T10:00:00Z)\n    https://old.example"
+    let one_note: Vec<str> = ["answered by Hacker News after SearXNG failed (boom)"]
+    let noted = web_search_format_response("", sources, now, one_note)
+    assert noted.starts_with("Note: answered by Hacker News after SearXNG failed (boom)\n[1]")
+    let long_snippet = WebSearchSource {
+        title: "T",
+        url: "u",
+        snippet: web_search_format_count("source", 1).clone(),
+        published_date: "",
+        published_epoch_s: .None,
+    }
+    let one_source: Vec<WebSearchSource> = [long_snippet]
+    let single = web_search_format_response("", one_source, now, no_notes)
+    assert single.contains("1 source")
+}
+
+test "web_search error messages follow the reference wording" {
+    assert web_search_error_message(WebSearchError.HttpStatus { provider: "hackernews", status: 429, detail: "slow down" }) == "Hacker News search error (429): slow down"
+    assert web_search_error_message(WebSearchError.HttpStatus { provider: "searxng", status: 500, detail: "" }) == "SearXNG API error (500)"
+    assert web_search_error_message(WebSearchError.HttpStatus { provider: "searxng", status: 401, detail: "x" }) == "SearXNG authorization failed (401). Check API key or base URL."
+    assert web_search_error_message(WebSearchError.Malformed { provider: "hackernews" }) == "Hacker News search returned invalid JSON"
+    assert web_search_error_message(WebSearchError.Transport { provider: "hackernews", detail: "timed out" }) == "Hacker News timed out"
+    assert web_search_error_message(WebSearchError.Transport { provider: "searxng", detail: "dns error for x.example" }) == "SearXNG failed: dns error for x.example"
+    assert web_search_error_message(WebSearchError.BodyTooLarge { provider: "hackernews" }) == "Hacker News API response exceeded 2 MiB"
+    assert web_search_error_message(WebSearchError.Unusable { provider: "searxng", detail: "ddg: timeout" }) == "SearXNG returned no usable results; ddg: timeout"
+    assert web_search_flatten_reason("SearXNG API error (500):  boom\n") == "SearXNG API error (500): boom"
+    assert web_search_flatten_reason("trailing period.") == "trailing period"
+}
+
+test "web_search execute rejects invalid arguments without any request" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let blank: std.json.Value = std.json.Value.parse(r#"{"query":"  "}"#)?
+        let result = web_search_execute("call-1", blank, WebSearchExecuteOptions {})
+        assert !result.ok
+        assert result.error == "argument 'query' must not be empty"
+        let grounded: std.json.Value = std.json.Value.parse(r#"{"query":"x","provider":"openai"}"#)?
+        let refused = web_search_execute("call-2", grounded, WebSearchExecuteOptions {})
+        assert !refused.ok
+        assert refused.error.contains("grounded/cloud search provider")
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "web_search execute runs a hackernews search end to end" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let story_url = web_search_hn_search_url("blood language", "story", 10, .None)
+        let comment_url = web_search_hn_search_url("blood language", "comment", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: story_url.clone() }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"hits":[{"objectID":"1","author":"ada","created_at":"2026-12-20T10:00:00Z","created_at_i":1797760800,"title":"Blood Lang","url":"https://example.com/x","story_text":"<p>Hi</p>","points":42,"num_comments":7}]}"#) }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: comment_url.clone() }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"hits":[]}"#) }
+        })
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"blood language"}"#)?
+        let result = web_search_execute("call-1", args, WebSearchExecuteOptions {})
+        assert result.ok
+        assert result.output.contains("[1] Blood Lang")
+        assert result.output.contains("https://news.ycombinator.com/item?id=1")
+        assert result.output.contains("42 points, 7 comments, by ada — https://example.com/x — Hi")
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == story_url
+        assert sent[1].url == comment_url
+        assert sent[0].max_response_bytes == WEB_SEARCH_MAX_RESPONSE_BYTES
+        assert sent[0].method == http.Method.Get
+    }
+}
+
+test "web_search execute surfaces hn 429 and malformed bodies honestly" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let story_url = web_search_hn_search_url("x", "story", 10, .None)
+        let comment_url = web_search_hn_search_url("x", "comment", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: story_url.clone() }
+            reply: .Ok { status: 429u16, body: std.bytes.of_str("slow down") }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: comment_url.clone() }
+            reply: .Ok { status: 429u16, body: std.bytes.of_str("slow down") }
+        })
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"x"}"#)?
+        let rate_limited = web_search_execute("call-1", args, WebSearchExecuteOptions {})
+        assert !rate_limited.ok
+        assert rate_limited.error == "Hacker News search error (429): slow down"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: story_url }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("{not json") }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: comment_url }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") }
+        })
+        let malformed = web_search_execute("call-2", args, WebSearchExecuteOptions {})
+        assert !malformed.ok
+        assert malformed.error == "Hacker News search returned invalid JSON"
+    }
+}
+
+test "web_search execute reports empty hn results" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let story_url = web_search_hn_search_url("x", "story", 10, .None)
+        let comment_url = web_search_hn_search_url("x", "comment", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: story_url }, 200u16, r#"{"hits":[]}"#))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: comment_url }, 200u16, r#"{"hits":[]}"#))
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"x"}"#)?
+        let result = web_search_execute("call-1", args, WebSearchExecuteOptions {})
+        assert !result.ok
+        assert result.error == "Hacker News returned no renderable search content."
+    }
+}
+
+test "web_search execute maps transport failures" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let story_url = web_search_hn_search_url("x", "story", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute.err(http.Method.Get, .Url { url: story_url }, http.RequestError.Transport { detail: "boom" }))
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"x"}"#)?
+        let result = web_search_execute("call-1", args, WebSearchExecuteOptions {})
+        assert !result.ok
+        assert result.error == "Hacker News failed: transport error: boom"
+    }
+}
+
+test "web_search execute prefers configured searxng and sends the query" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let url = web_search_searxng_search_url("http://127.0.0.1:9000", "blood language", .None)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: url.clone() }, 200u16, r#"{"results":[{"title":"One","url":"https://one.example","content":"first"}]}"#))
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"blood language"}"#)?
+        let options = WebSearchExecuteOptions { searxng_base: "http://127.0.0.1:9000/" }
+        let result = web_search_execute("call-1", args, options)
+        assert result.ok
+        assert result.output.contains("[1] One")
+        assert result.output.contains("https://one.example")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == url
+        assert sent[0].url.contains("q=blood+language")
+        assert sent[0].url.contains("format=json")
+    }
+}
+
+test "web_search execute falls back to hackernews after a searxng failure" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let searx_url = web_search_searxng_search_url("http://127.0.0.1:9000", "x", .None)
+        let story_url = web_search_hn_search_url("x", "story", 10, .None)
+        let comment_url = web_search_hn_search_url("x", "comment", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: searx_url }, 500u16, "boom"))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: story_url }, 200u16, r#"{"hits":[{"objectID":"9","title":"HN result","points":1,"num_comments":2}]}"#))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: comment_url }, 200u16, r#"{"hits":[]}"#))
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"x"}"#)?
+        let options = WebSearchExecuteOptions { searxng_base: "http://127.0.0.1:9000" }
+        let result = web_search_execute("call-1", args, options)
+        assert result.ok
+        assert result.output.starts_with("Note: answered by Hacker News after SearXNG failed (SearXNG API error (500): boom)\n[1] HN result")
+    }
+}
+
+test "web_search execute reports every engine when all fail" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let searx_url = web_search_searxng_search_url("http://127.0.0.1:9000", "x", .None)
+        let story_url = web_search_hn_search_url("x", "story", 10, .None)
+        let comment_url = web_search_hn_search_url("x", "comment", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: searx_url }, 500u16, "boom"))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: story_url }, 429u16, "slow down"))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(http.Method.Get, .Url { url: comment_url }, 429u16, "slow down"))
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"x"}"#)?
+        let options = WebSearchExecuteOptions { searxng_base: "http://127.0.0.1:9000" }
+        let result = web_search_execute("call-1", args, options)
+        assert !result.ok
+        assert result.error == "All web search providers failed: searxng: SearXNG API error (500): boom; hackernews: Hacker News search error (429): slow down"
+    }
+}
+
+test "web_search execute rejects a non-http searxng base" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let args: std.json.Value = std.json.Value.parse(r#"{"query":"x"}"#)?
+        let options = WebSearchExecuteOptions { searxng_base: "notaurl" }
+        let result = web_search_execute("call-1", args, options)
+        assert !result.ok
+        assert result.error == "web_search_searxng_url must be an http(s) URL"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}

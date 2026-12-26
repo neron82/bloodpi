@@ -1,0 +1,346 @@
+namespace bloodpi
+
+// Port of the oh-my-pi coding-agent `globSearchPath` composition from
+// packages/coding-agent/src/tools/details/glob.ts. Pure string composition:
+// scope each `;`-separated pattern under each `;`-separated path base unless
+// the pattern is standalone (absolute path, `~` home, or URL scheme). No
+// filesystem access, no glob matching, no side effects.
+//
+// `glob_split_semicolon` is a small top-level semicolon splitter kept for later
+// path-list integration: it splits on `;` only when outside `{}` braces and not
+// escaped with `\`, trims entries, and drops empty entries.
+//
+// `glob_split_delimited` generalizes that splitter with a `GlobDelimiter` mode:
+// comma, semicolon, Unicode whitespace, or any of the three, sharing the same
+// brace-nesting and backslash-escape rules. `glob_split_delimited_raw` returns
+// the untrimmed, empty-preserving parts; `glob_split_semicolon` is a
+// compatibility wrapper over `.Semicolon`.
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_letter(b) || (b >= 48u8 && b <= 57u8) || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+/// URL-scheme test matching the reference `/^[a-z][a-z0-9+.-]*:\/\//i`.
+priv fn is_url_scheme(pattern: str) -> bool {
+    let len = pattern.len()
+    if len == 0u64 {
+        return false
+    }
+    if !is_ascii_letter(pattern.byte(0)) {
+        return false
+    }
+    let i = 1u64
+    while i < len {
+        let b = pattern.byte(i)
+        if b == 58u8 {
+            return i + 3u64 <= len && pattern.byte(i + 1u64) == 47u8 && pattern.byte(i + 2u64) == 47u8
+        }
+        if !is_scheme_char(b) {
+            return false
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Split on `;`, trim each entry, drop empty entries (the reference `.split(";")` pipeline).
+priv fn split_trimmed(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in input.split(";") {
+        let trimmed = entry.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Strip trailing `/` and `\` characters, as the reference `dir.replace(/[\\/]+$/, "")`.
+priv fn strip_trailing_separators(dir: str) -> str {
+    let end = dir.len()
+    while end > 0u64 && (dir.byte(end - 1u64) == 47u8 || dir.byte(end - 1u64) == 92u8) {
+        end = end - 1u64
+    }
+    if end == dir.len() {
+        return dir.clone()
+    }
+    dir[0..end].clone()
+}
+
+/// Compose the search path from an optional base `path` and glob `pattern`,
+/// mirroring the reference `globSearchPath`. Returns `.None` only when both
+/// inputs are absent; an absent pattern yields the path (or `""` without one).
+pub fn glob_search_path(path: Option<str>, pattern: Option<str>) -> Option<str> {
+    let .Some(raw_pattern) = pattern else {
+        return path.clone()
+    }
+    let patterns = split_trimmed(raw_pattern)
+    if patterns.len() == 0u64 {
+        return match path {
+            .Some(p) => .Some(p.clone()),
+            .None => .Some(""),
+        }
+    }
+    let bases: Vec<str> = match path {
+        .Some(raw_base) => split_trimmed(raw_base),
+        .None => [],
+    }
+    if bases.len() == 0u64 {
+        return .Some(std.text.join(patterns, ";"))
+    }
+    let scoped: Vec<str> = []
+    for dir in bases {
+        for entry in patterns {
+            let standalone = entry.starts_with("/") || entry.starts_with("~") || is_url_scheme(entry)
+            if standalone {
+                if !scoped.contains(entry) {
+                    scoped.push(entry.clone())
+                }
+                continue
+            }
+            let stripped = strip_trailing_separators(dir)
+            let composed: str = std.text.with_capacity(stripped.len() + 1u64 + entry.len())
+            composed.push(stripped)
+            composed.push("/")
+            composed.push(entry)
+            if !scoped.contains(composed) {
+                scoped.push(composed)
+            }
+        }
+    }
+    .Some(std.text.join(scoped, ";"))
+}
+
+/// Delimiter mode for `glob_split_delimited`: which top-level characters split
+/// entries. `Mixed` splits on comma, semicolon, or Unicode whitespace.
+@derive(Copy)
+pub enum GlobDelimiter { Comma, Semicolon, Whitespace, Mixed }
+
+/// Unicode White_Space property beyond the ASCII range (0x09-0x0D and 0x20),
+/// which the splitter matches byte-wise.
+priv fn is_unicode_whitespace(c: std.text.Char) -> bool {
+    c == std.text.Char(0x85) || c == std.text.Char(0xA0) || c == std.text.Char(0x1680) ||
+    (c >= std.text.Char(0x2000) && c <= std.text.Char(0x200A)) ||
+    c == std.text.Char(0x2028) || c == std.text.Char(0x2029) || c == std.text.Char(0x202F) ||
+    c == std.text.Char(0x205F) || c == std.text.Char(0x3000)
+}
+
+/// Byte length of the delimiter character starting at byte `i` under `mode`,
+/// or 0 when that character is not a delimiter. ASCII delimiters are one byte;
+/// non-ASCII whitespace is decoded so multi-byte sequences split as a unit.
+priv fn delimiter_len(input: str, i: u64, mode: GlobDelimiter) -> u64 {
+    let b = input.byte(i)
+    if b < 128u8 {
+        if b == 44u8 {
+            if mode is .Comma || mode is .Mixed {
+                return 1u64
+            }
+            return 0u64
+        }
+        if b == 59u8 {
+            if mode is .Semicolon || mode is .Mixed {
+                return 1u64
+            }
+            return 0u64
+        }
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+            if mode is .Whitespace || mode is .Mixed {
+                return 1u64
+            }
+        }
+        return 0u64
+    }
+    if mode is .Comma || mode is .Semicolon {
+        return 0u64
+    }
+    let d: std.text.Decoded = std.text.decode_char_bounded(input, i, input.len())
+    if is_unicode_whitespace(d.c) {
+        return d.len
+    }
+    0u64
+}
+
+/// Split `input` at the top-level delimiters selected by `mode`, returning the
+/// raw parts before trimming or empty-entry dropping: order is preserved, and a
+/// delimiter inside `{}` brace nesting or escaped with a preceding `\` does not
+/// split. Performs no filesystem, URL, exclusion, or glob-matching heuristics.
+pub fn glob_split_delimited_raw(input: str, mode: GlobDelimiter) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let depth = 0u64
+    let escaped = false
+    let i = 0u64
+    let len = input.len()
+    while i < len {
+        let b = input.byte(i)
+        if escaped {
+            escaped = false
+            let d: std.text.Decoded = std.text.decode_char_bounded(input, i, len)
+            if d.len == 0u64 {
+                i = i + 1u64
+            } else {
+                i = i + d.len
+            }
+            continue
+        }
+        if b == 92u8 {
+            escaped = true
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 {
+            depth = depth + 1u64
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 {
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+            i = i + 1u64
+            continue
+        }
+        if depth == 0u64 {
+            let dlen = delimiter_len(input, i, mode)
+            if dlen > 0u64 {
+                out.push(input[start..i].clone())
+                start = i + dlen
+                i = start
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out.push(input[start..len].clone())
+    out
+}
+
+/// Split `input` at the top-level delimiters selected by `mode`, via
+/// `glob_split_delimited_raw`: entries are trimmed and empty entries dropped,
+/// preserving order. Performs no filesystem, URL, exclusion, or glob-matching
+/// heuristics.
+pub fn glob_split_delimited(input: str, mode: GlobDelimiter) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in glob_split_delimited_raw(input, mode) {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Compatibility wrapper: splits `input` on top-level `;` only.
+pub fn glob_split_semicolon(input: str) -> Vec<str> {
+    glob_split_delimited(input, .Semicolon)
+}
+
+test "glob_search_path composes base and pattern" {
+    assert glob_search_path(.Some("src"), .Some("*.ts")) == .Some("src/*.ts")
+}
+
+test "glob_search_path deduplicates composed entries in first-seen order" {
+    assert glob_search_path(.Some("src;src/"), .Some("*.ts")) == .Some("src/*.ts")
+    assert glob_search_path(.Some("a;b"), .Some("x;y;x")) == .Some("a/x;a/y;b/x;b/y")
+}
+
+test "glob_search_path keeps standalone patterns untouched" {
+    let result = glob_search_path(.Some("src"), .Some("/abs/*.ts;~/home/*.ts;http://x/*.ts"))
+    assert result == .Some("/abs/*.ts;~/home/*.ts;http://x/*.ts")
+}
+
+test "glob_search_path handles empty patterns" {
+    assert glob_search_path(.Some("src"), .Some(";;")) == .Some("src")
+    assert glob_search_path(.None, .Some(";;")) == .Some("")
+    assert glob_search_path(.None, .None) == .None
+    assert glob_search_path(.Some("src"), .None) == .Some("src")
+}
+
+test "glob_search_path joins patterns when no base remains" {
+    assert glob_search_path(.None, .Some("a;b")) == .Some("a;b")
+    assert glob_search_path(.Some(" ;; "), .Some("a;b")) == .Some("a;b")
+}
+
+test "glob_split_semicolon respects brace nesting" {
+    assert glob_split_semicolon("{a;b};c") == ["{a;b}", "c"]
+    assert glob_split_semicolon("{a{b;c}d};e") == ["{a{b;c}d}", "e"]
+}
+
+test "glob_split_semicolon respects escaped semicolons" {
+    assert glob_split_semicolon(r"a\;b;c") == [r"a\;b", "c"]
+    assert glob_split_semicolon(r"a\\;b") == [r"a\\", "b"]
+}
+
+test "glob_split_semicolon trims and drops empty entries" {
+    assert glob_split_semicolon(" a ; ; b ") == ["a", "b"]
+    assert glob_split_semicolon("") == []
+    assert glob_split_semicolon(";;;") == []
+}
+
+test "glob_split_delimited splits each delimiter mode" {
+    assert glob_split_delimited("a,b,c", .Comma) == ["a", "b", "c"]
+    assert glob_split_delimited("a;b;c", .Semicolon) == ["a", "b", "c"]
+    assert glob_split_delimited("a b\tc\nd", .Whitespace) == ["a", "b", "c", "d"]
+    assert glob_split_delimited("a,b;c d", .Mixed) == ["a", "b", "c", "d"]
+}
+
+test "glob_split_delimited keeps other-mode delimiters literal" {
+    assert glob_split_delimited("a;b,c", .Comma) == ["a;b", "c"]
+    assert glob_split_delimited("a,b;c", .Semicolon) == ["a,b", "c"]
+    assert glob_split_delimited("a,b c", .Whitespace) == ["a,b", "c"]
+    assert glob_split_delimited("a b,c", .Mixed) == ["a", "b", "c"]
+}
+
+test "glob_split_delimited respects brace nesting" {
+    assert glob_split_delimited("{a,b},c", .Comma) == ["{a,b}", "c"]
+    assert glob_split_delimited("{a{b,c}d},e", .Comma) == ["{a{b,c}d}", "e"]
+    assert glob_split_delimited("{a;b};c", .Semicolon) == ["{a;b}", "c"]
+    assert glob_split_delimited("{a b} c", .Whitespace) == ["{a b}", "c"]
+    assert glob_split_delimited("{a;b} c", .Mixed) == ["{a;b}", "c"]
+}
+
+test "glob_split_delimited respects escaped delimiters" {
+    assert glob_split_delimited(r"a\,b,c", .Comma) == [r"a\,b", "c"]
+    assert glob_split_delimited(r"a\;b,c", .Mixed) == [r"a\;b", "c"]
+    assert glob_split_delimited(r"a\ b c", .Whitespace) == [r"a\ b", "c"]
+    assert glob_split_delimited(r"a\\,b", .Comma) == [r"a\\", "b"]
+}
+
+test "glob_split_delimited trims and drops empty entries" {
+    assert glob_split_delimited(" a , , b ", .Comma) == ["a", "b"]
+    assert glob_split_delimited(",,,", .Comma) == []
+    assert glob_split_delimited("", .Comma) == []
+    assert glob_split_delimited(" \t a \t ", .Whitespace) == ["a"]
+}
+
+test "glob_split_delimited splits UTF-8 whitespace" {
+    let nbsp: str = std.text.from_utf8_slice(b"\xC2\xA0")?
+    let ideographic: str = std.text.from_utf8_slice(b"\xE3\x80\x80")?
+    let input: str = "a"
+    input.push(nbsp)
+    input.push("b")
+    input.push(ideographic)
+    input.push("c")
+    assert glob_split_delimited(input, .Whitespace) == ["a", "b", "c"]
+    assert glob_split_delimited(input, .Comma) == [input]
+}
+
+test "glob_split_delimited escapes multi-byte whitespace" {
+    let nbsp: str = std.text.from_utf8_slice(b"\xC2\xA0")?
+    let input: str = "a"
+    input.push(r"\")
+    input.push(nbsp)
+    input.push("b")
+    assert glob_split_delimited(input, .Whitespace) == [input]
+}
+
+test "glob_split_delimited_raw keeps empty parts" {
+    assert glob_split_delimited_raw("a.ts;", .Semicolon) == ["a.ts", ""]
+    assert glob_split_delimited_raw(";a.ts", .Semicolon) == ["", "a.ts"]
+    assert glob_split_delimited_raw("a.ts,,b.ts", .Comma) == ["a.ts", "", "b.ts"]
+    assert glob_split_delimited_raw("{a;b};c", .Semicolon) == ["{a;b}", "c"]
+}

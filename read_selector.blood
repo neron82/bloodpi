@@ -1,0 +1,1612 @@
+namespace bloodpi
+
+// Port of the oh-my-pi read-tool filesystem path/selector splitting
+// (`packages/utils/src/read-selector.ts` `splitPathAndSel`), with the
+// reference regex grammar as specification:
+//   LINE_RANGE_CHUNK_SOURCE = `L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?`
+//     plus the trailing lookbehind `(?<=[\d.-])` that keeps incomplete
+//     trailing `+` / `L` forms on the filename (`src/foo.ts:50+`).
+//   TAIL_CHUNK  = `-\d+`                      (`-N` reads the last N lines)
+//   LIST_CHUNK  = RANGE | TAIL                (a comma list may mix both)
+//   RANGE_LIST  = LIST(,LIST)*
+// `split_path_and_sel` peels a trailing selector: a complete line list, the
+// `raw` / `conflicts` / `img` forms, or a compound `raw`+list in either order
+// (`path:1-50:raw`, `path:raw:1-50`). `hoist_chunk_raw` rewrites a comma list
+// whose chunks carry their own `raw` (`:1-32:raw,48-50:raw`) to its one-raw
+// form first. With `fold_list_colons`, the two colon-inside-a-list shapes fold
+// (`a:1-30,:-30` -> `a:1-30,-30`, `a:20:40,85:100` -> `a:20-40,85-100`); the
+// dash shape only folds into a list that has a comma, so `clip.mp4:1:30`
+// (timestamp) and `a.ts:12:5` (line:column) keep their colons. With
+// `fold_list_colons: false` the shorter split is kept (`a:1-30,:-30` peels only
+// `:-30`), for callers checking whether that shorter split names a real file.
+//
+// Pure string work: no filesystem access, no internal URL routing
+// (`splitInternalUrlSel`), and no read execution. Case folding matches the
+// regex `i` flag for the ASCII keywords (`L`, `raw`); Unicode case folding
+// beyond ASCII is not ported (only reachable via pathological inputs).
+
+// ----- byte / string helpers -----
+
+/// ASCII case fold for the regex `i` flag on `L` and the `raw` keywords.
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// `L` under the `i` flag.
+priv fn is_l_byte(b: u8) -> bool {
+    b == 76u8 || b == 108u8
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Case-insensitive `prefix` test at byte position `p`.
+priv fn starts_with_ci_at(s: str, p: u64, prefix: str) -> bool {
+    if p + prefix.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if lower_byte(s.byte(p + i)) != lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    starts_with_ci_at(s, s.len() - suffix.len(), suffix)
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let last: u64 = haystack.len() - needle.len()
+    let start: u64 = 0u64
+    while start <= last {
+        if starts_with_ci_at(haystack, start, needle) {
+            return true
+        }
+        start += 1u64
+    }
+    false
+}
+
+/// `String.lastIndexOf(":")`.
+priv fn rfind_colon(s: str) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == 58u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `BARE_LINE_RE` = `/^\d+$/`.
+priv fn is_bare_line(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < value.len() {
+        if !is_digit_byte(value.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Separator length at byte `i`: `..` -> 2, `-` / `+` -> 1, else 0.
+priv fn sep_len_at(s: str, i: u64) -> u64 {
+    if i + 1u64 < s.len() && s.byte(i) == 46u8 && s.byte(i + 1u64) == 46u8 {
+        return 2u64
+    }
+    if i < s.len() && (s.byte(i) == 45u8 || s.byte(i) == 43u8) {
+        return 1u64
+    }
+    0u64
+}
+
+// ----- grammar predicates -----
+
+/// `RANGE_SELECTOR_CHUNK` = `L?(\d+)(?:(\.\.|[-+])L?(\d+)?)?(?<=[\d.-])`
+/// matched against the whole value. The trailing lookbehind requires the last
+/// consumed byte to be a digit, `.` or `-`: a chunk ending in `+` or `L` never
+/// matches, so `50+` and `1-L` stay on the filename. Backtracking cannot
+/// rescue those shapes — giving up digits or the `L` leaves them unconsumed
+/// before the end anchor.
+priv fn is_range_chunk(value: str) -> bool {
+    let n: u64 = value.len()
+    let i: u64 = 0u64
+    if n > 0u64 && is_l_byte(value.byte(0)) {
+        i = 1u64
+    }
+    let digits_start: u64 = i
+    while i < n && is_digit_byte(value.byte(i)) {
+        i += 1u64
+    }
+    if i == digits_start {
+        return false
+    }
+    if i == n {
+        // Ends on a digit: the lookbehind holds.
+        return true
+    }
+    let sep_len: u64 = sep_len_at(value, i)
+    if sep_len == 0u64 {
+        return false
+    }
+    let j: u64 = i + sep_len
+    if j == n {
+        // Chunk ends with the separator: the lookbehind allows `.` and `-`,
+        // rejects `+`.
+        return value.byte(j - 1u64) != 43u8
+    }
+    if is_l_byte(value.byte(j)) {
+        // `L?` with digits after it; a bare trailing `L` fails the lookbehind
+        // and dropping the `L` would leave it unconsumed.
+        if j + 1u64 < n && is_digit_byte(value.byte(j + 1u64)) {
+            let k: u64 = j + 1u64
+            while k < n && is_digit_byte(value.byte(k)) {
+                k += 1u64
+            }
+            return k == n
+        }
+        return false
+    }
+    if is_digit_byte(value.byte(j)) {
+        let k: u64 = j
+        while k < n && is_digit_byte(value.byte(k)) {
+            k += 1u64
+        }
+        return k == n
+    }
+    false
+}
+
+/// `TAIL_CHUNK_SRC` = `-\d+`.
+priv fn is_tail_chunk(value: str) -> bool {
+    let n: u64 = value.len()
+    if n < 2u64 || value.byte(0) != 45u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if !is_digit_byte(value.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// `LIST_CHUNK_SRC` = RANGE | TAIL (disjoint first bytes: `L`/digit vs `-`).
+priv fn is_list_chunk(value: str) -> bool {
+    is_range_chunk(value) || is_tail_chunk(value)
+}
+
+/// `FILE_LINE_RANGE_ONLY_RE` = `^(?:LIST(,LIST)*)$` (case-insensitive): a comma
+/// list of range/tail chunks. Chunks cannot contain commas, so splitting on
+/// commas is the same parse the regex performs.
+pub fn is_line_range_only(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    for part in value.split(",") {
+        if !is_list_chunk(part) {
+            return false
+        }
+    }
+    true
+}
+
+/// `FILE_LINE_RANGE_RE` = `^(?:LIST(,LIST)*|raw|conflicts|img)$`
+/// (case-insensitive).
+priv fn is_file_line_range(value: str) -> bool {
+    is_line_range_only(value) || eq_ci(value, "raw") || eq_ci(value, "conflicts") || eq_ci(value, "img")
+}
+
+// ----- hoistChunkRaw -----
+
+/// Valid end positions (satisfying the chunk lookbehind) of a LIST_CHUNK
+/// starting at byte `p`, in the regex engine's greedy order. `n` bounds the
+/// whole string under scan; chunk ends below `n` are legal here because the
+/// hoist match reaches the string end only through its `,` / `:raw`
+/// continuations. At most one candidate end can pass those continuations:
+/// every shorter candidate sits behind a digit, `L`, or separator byte that
+/// blocks `,` / end-of-string.
+priv fn list_chunk_ends(s: str, p: u64, n: u64) -> Option<Vec<u64>> {
+    if p >= n {
+        return .None
+    }
+    let b: u8 = s.byte(p)
+    if b == 45u8 {
+        // TAIL: `-\d+`; shorter digit runs leave digits that block the
+        // continuation.
+        let k: u64 = p + 1u64
+        while k < n && is_digit_byte(s.byte(k)) {
+            k += 1u64
+        }
+        if k == p + 1u64 {
+            return .None
+        }
+        let ends: Vec<u64> = [k]
+        return .Some(ends)
+    }
+    if !is_l_byte(b) && !is_digit_byte(b) {
+        return .None
+    }
+    // RANGE: `L?` then digits.
+    let ds: u64 = p
+    if is_l_byte(b) {
+        if p + 1u64 >= n || !is_digit_byte(s.byte(p + 1u64)) {
+            return .None
+        }
+        ds = p + 1u64
+    }
+    let dend: u64 = ds
+    while dend < n && is_digit_byte(s.byte(dend)) {
+        dend += 1u64
+    }
+    let ends: Vec<u64> = []
+    if dend < n {
+        let sep_len: u64 = sep_len_at(s, dend)
+        if sep_len > 0u64 {
+            let j: u64 = dend + sep_len
+            let sep_lookbehind_ok: bool = s.byte(j - 1u64) != 43u8
+            if j < n && is_l_byte(s.byte(j)) {
+                if j + 1u64 < n && is_digit_byte(s.byte(j + 1u64)) {
+                    let k: u64 = j + 1u64
+                    while k < n && is_digit_byte(s.byte(k)) {
+                        k += 1u64
+                    }
+                    ends.push(k)
+                } else if sep_lookbehind_ok {
+                    // `L?` backs out to empty; the continuation at `L` fails.
+                    ends.push(j)
+                }
+            } else if j < n && is_digit_byte(s.byte(j)) {
+                let k: u64 = j
+                while k < n && is_digit_byte(s.byte(k)) {
+                    k += 1u64
+                }
+                ends.push(k)
+            } else if sep_lookbehind_ok {
+                // `(\d+)?` empty: the chunk ends right after the separator.
+                ends.push(j)
+            }
+        }
+    }
+    // The separator group not taken: the chunk ends after the digits.
+    ends.push(dend)
+    .Some(ends)
+}
+
+/// End position of `RAW_CHUNK_SRC` = `(?:raw:)?LIST_CHUNK(?::raw)?` at byte
+/// `p`, or `.None`. The `raw:` prefix and `:raw` suffix are greedy; each chunk
+/// end candidate is tried with the continuation.
+priv fn raw_chunk_end(s: str, p: u64, n: u64) -> Option<u64> {
+    let chunk_start: u64 = p
+    if starts_with_ci_at(s, p, "raw:") {
+        chunk_start = p + 4u64
+    }
+    if list_chunk_ends(s, chunk_start, n) is .Some(ends) {
+        for e in ends {
+            if starts_with_ci_at(s, e, ":raw") {
+                let x: u64 = e + 4u64
+                if x == n || s.byte(x) == 44u8 {
+                    return .Some(x)
+                }
+                // `:raw` consumed but nothing parseable follows: with the
+                // suffix dropped the continuation would sit on `:`, so this
+                // candidate is dead.
+                continue
+            }
+            if e == n || s.byte(e) == 44u8 {
+                return .Some(e)
+            }
+        }
+    }
+    .None
+}
+
+/// Does `s[start..n]` match `RAW_CHUNK((,)RAW_CHUNK)+` — two or more
+/// comma-separated raw chunks — to the end? Mirrors `PER_CHUNK_RAW_LIST_RE`.
+/// Each chunk's continuation is locally deterministic (see `list_chunk_ends`),
+/// so the left-to-right parse matches the regex engine's backtracking.
+priv fn raw_list_tail_matches(s: str, start: u64, n: u64) -> bool {
+    let pos: u64 = start
+    let count: u64 = 0u64
+    loop {
+        if raw_chunk_end(s, pos, n) is .Some(x) {
+            pos = x
+            count += 1u64
+        } else {
+            return false
+        }
+        if pos == n {
+            return count >= 2u64
+        }
+        if s.byte(pos) == 44u8 {
+            pos += 1u64
+            continue
+        }
+        return false
+    }
+}
+
+/// JS `chunk.replace(/^raw:|:raw$/gi, "")`: one leading `raw:` and one
+/// trailing `:raw` (case-insensitive), leading first.
+priv fn strip_chunk_raw(chunk: str) -> str {
+    let stripped: str = if starts_with_ci_at(chunk, 0u64, "raw:") {
+        chunk[4u64..].clone()
+    } else {
+        chunk.clone()
+    }
+    if ends_with_ci(stripped, ":raw") {
+        return stripped[0..stripped.len() - 4u64].clone()
+    }
+    stripped
+}
+
+/// `hoistChunkRaw`: rewrite a comma list whose chunks carry their own `raw`
+/// to its one-raw form (`a:1-3:raw,9:raw` -> `a:1-3,9:raw`). Only the
+/// leftmost matching colon counts; if its capture holds no `raw` the input is
+/// returned unchanged (no re-scan), matching `PER_CHUNK_RAW_LIST_RE.exec`.
+priv fn hoist_chunk_raw(raw_path: str) -> str {
+    let n: u64 = raw_path.len()
+    let p: u64 = 0u64
+    while p < n {
+        if raw_path.byte(p) == 58u8 {
+            if raw_list_tail_matches(raw_path, p + 1u64, n) {
+                let capture: str = raw_path[p + 1u64..n].clone()
+                if !contains_ci(capture, "raw") {
+                    return raw_path.clone()
+                }
+                let chunks: Vec<str> = capture.split(",")
+                let stripped: Vec<str> = []
+                for chunk in chunks {
+                    stripped.push(strip_chunk_raw(chunk))
+                }
+                let joined: str = std.text.join(stripped, ",")
+                let out: str = std.text.with_capacity(p + joined.len() + 5u64)
+                out.push(raw_path[0..p])
+                out.push(":")
+                out.push(joined)
+                out.push(":raw")
+                return out
+            }
+        }
+        p += 1u64
+    }
+    raw_path.clone()
+}
+
+// ----- foldListColons -----
+
+/// `value.split(",")`, reversed.
+priv fn split_reversed(value: str) -> Vec<str> {
+    let parts: Vec<str> = value.split(",")
+    let out: Vec<str> = []
+    let k: u64 = parts.len()
+    while k > 0u64 {
+        k = k - 1u64
+        out.push(parts[k].clone())
+    }
+    out
+}
+
+/// Fold the list chunks split off by a colon inside one comma list into the
+/// `list` that follows them. Two shapes put a colon there: the selector colon
+/// repeated after a comma (`a:1-30,:-30` reads as `a:1-30,-30`) and a colon
+/// written as the range dash (`a:20:40,85:100` reads as `a:20-40,85-100`).
+/// The dash shape folds only into a list that has a comma, so `clip.mp4:1:30`
+/// (a timestamp) and `a.ts:12:5` (line:column) keep their colons. Only colons
+/// at or after `minColon` count. Each chunk is tested once. Returns the
+/// unchanged `(base_path, list)` when the fold collapses or does not apply.
+priv fn fold_colon_lists(base_path: str, list: str, min_colon: u64) -> (str, str) {
+    // Comma chunks, last first: the list's first chunk is always the last element.
+    let chunks: Vec<str> = split_reversed(list)
+    let base: str = base_path.clone()
+    let dashed: bool = false
+    loop {
+        let .Some(c) = rfind_colon(base) else {
+            break
+        }
+        if c < min_colon {
+            break
+        }
+        let head: str = base[c + 1u64..].clone()
+        if head.ends_with(",") {
+            // Repeated selector colon: `a:1-30,:-30`.
+            let repeated: str = head[0..head.len() - 1u64].clone()
+            if !is_line_range_only(repeated) {
+                break
+            }
+            let parts: Vec<str> = repeated.split(",")
+            let k: u64 = parts.len()
+            while k > 0u64 {
+                k = k - 1u64
+                chunks.push(parts[k].clone())
+            }
+        } else {
+            // Colon written as the range dash: `a:20:40,85:100`.
+            let head_chunks: Vec<str> = head.split(",")
+            let start: str = head_chunks[head_chunks.len() - 1u64].clone()
+            let end: str = chunks[chunks.len() - 1u64].clone()
+            if !is_bare_line(start) || !is_bare_line(end) {
+                break
+            }
+            let rest: str = ""
+            let k2: u64 = 0u64
+            while k2 + 1u64 < head_chunks.len() {
+                if k2 > 0u64 {
+                    rest = std.text.concat(rest, ",")
+                }
+                rest = std.text.concat(rest, head_chunks[k2].clone())
+                k2 += 1u64
+            }
+            if head_chunks.len() > 1u64 && !is_line_range_only(rest) {
+                break
+            }
+            chunks[chunks.len() - 1u64] = std.text.concat(start, std.text.concat("-", end))
+            let k3: u64 = head_chunks.len() - 1u64
+            while k3 > 0u64 {
+                k3 = k3 - 1u64
+                chunks.push(head_chunks[k3].clone())
+            }
+            dashed = true
+        }
+        base = base[0..c].clone()
+    }
+    if dashed && chunks.len() == 1u64 {
+        return (base_path.clone(), list.clone())
+    }
+    let forward: Vec<str> = []
+    let k4: u64 = chunks.len()
+    while k4 > 0u64 {
+        k4 = k4 - 1u64
+        forward.push(chunks[k4].clone())
+    }
+    (base, std.text.join(forward, ","))
+}
+
+// ----- public API -----
+
+/// A filesystem path split from its trailing read selector; `.None` when the
+/// input has no peelable selector.
+@derive(std.Eq, std.Show)
+pub struct PathSelector {
+    pub path: str
+    pub sel: Option<str>
+}
+
+/// Split a filesystem path from its trailing read selector.
+/// `fold_list_colons: false` keeps a colon inside a list as part of the path
+/// (`a:1-30,:-30` peels only `:-30`, `a:20:40,85:100` only `:100`), for
+/// callers checking whether that shorter split names a real file.
+pub fn split_path_and_sel(raw_path: str, fold_list_colons: bool) -> PathSelector {
+    let hoisted: str = hoist_chunk_raw(raw_path)
+    let .Some(colon) = rfind_colon(hoisted) else {
+        return PathSelector { path: hoisted, sel: .None }
+    }
+    if colon == 0u64 {
+        return PathSelector { path: hoisted, sel: .None }
+    }
+    let candidate: str = hoisted[colon + 1u64..].clone()
+    if !is_file_line_range(candidate) {
+        return PathSelector { path: hoisted, sel: .None }
+    }
+    let base_path: str = hoisted[0..colon].clone()
+    // Allow a compound trailing selector: `path:1-50:raw`, `path:raw:1-50`, or
+    // `path:raw:-60`. The two chunks must be one line list (ranges and tails)
+    // plus one `raw`, in either order.
+    let list: Option<str> = .None
+    let raw_suffix: str = ""
+    if is_line_range_only(candidate) {
+        list = .Some(candidate.clone())
+    } else if eq_ci(candidate, "raw") {
+        if rfind_colon(base_path) is .Some(inner_colon) {
+            if inner_colon > 0u64 {
+                let inner_candidate: str = base_path[inner_colon + 1u64..].clone()
+                if is_line_range_only(inner_candidate) {
+                    list = .Some(inner_candidate)
+                    raw_suffix = std.text.concat(":", candidate)
+                    base_path = base_path[0..inner_colon].clone()
+                }
+            }
+        }
+    }
+    let .Some(list_first) = list else {
+        return PathSelector { path: base_path, sel: .Some(candidate) }
+    }
+    let list_value: str = list_first
+    if fold_list_colons {
+        let folded: (str, str) = fold_colon_lists(base_path, list_value, 1u64)
+        base_path = folded.0
+        list_value = folded.1
+    }
+    if raw_suffix.is_empty() {
+        // `path:raw:1-50` peeled the list first; the inner colon must expose
+        // the `raw` marker.
+        if rfind_colon(base_path) is .Some(inner_colon) {
+            if inner_colon > 0u64 {
+                let inner_candidate: str = base_path[inner_colon + 1u64..].clone()
+                if eq_ci(inner_candidate, "raw") {
+                    return PathSelector {
+                        path: base_path[0..inner_colon].clone(),
+                        sel: .Some(std.text.concat(inner_candidate, std.text.concat(":", list_value))),
+                    }
+                }
+            }
+        }
+    }
+    PathSelector { path: base_path, sel: .Some(std.text.concat(list_value, raw_suffix)) }
+}
+
+// ----- line ranges -----
+
+/// Inclusive, 1-indexed line range. `end: .None` is open-ended.
+@derive(Copy, std.Eq, std.Show)
+pub struct LineRange {
+    pub start: u64
+    pub end: Option<u64>
+}
+
+/// Invalid selector bounds. Syntax mismatches return `.None`; these failures
+/// are reported instead of being silently widened to a different read.
+@derive(std.Eq, std.Show)
+pub enum LineRangeError {
+    Zero,
+    Count { start: u64, count: u64 },
+    End { start: u64, end: u64 },
+    TailZero,
+    Overflow,
+    InvalidSelector { selector: str },
+}
+
+/// Parsed representation of a path-embedded read selector. `Tail` retains any
+/// additional ranges until the source line count is known; `raw` is retained
+/// for the eventual read renderer.
+@derive(std.Eq, std.Show)
+pub enum ReadSelector {
+    NoSelector,
+    Raw,
+    Conflicts,
+    Image,
+    Lines { ranges: Vec<LineRange>, raw: bool },
+    Tail { count: u64, ranges: Option<Vec<LineRange>>, raw: bool },
+}
+
+/// The range/tail portion of a selector, before resolving a tail against a
+/// known source line count. `raw` is retained for the read renderer.
+@derive(std.Eq, std.Show)
+priv struct RangeSelection {
+    pub tail: Option<u64>,
+    pub ranges: Option<Vec<LineRange>>,
+    pub raw: bool,
+}
+
+/// Parse one `N`, `N-M`, `N+`, `N-`, `N..M`, or `N..` chunk. The existing
+/// selector grammar deliberately leaves incomplete `N+`/`N-L` forms on the path.
+priv fn parse_line_range_chunk(value: str) -> Option<LineRange> fails { LineRangeError, std.Malformed, std.Overflow } {
+    if !is_range_chunk(value) {
+        return .None
+    }
+    let n = value.len()
+    let first = if n > 0u64 && is_l_byte(value.byte(0)) { 1u64 } else { 0u64 }
+    let digits_start = first
+    let i = first
+    while i < n && is_digit_byte(value.byte(i)) {
+        i += 1u64
+    }
+    let start = std.text.parse_u64(value[digits_start..i])?
+    if start == 0u64 {
+        fail LineRangeError.Zero
+    }
+    if i == n {
+        return .Some(LineRange { start, end: .Some(start) })
+    }
+    let sep_len = sep_len_at(value, i)
+    let j = i + sep_len
+    if j == n {
+        if value.byte(i) == 43u8 {
+            return .None
+        }
+        return .Some(LineRange { start, end: .None })
+    }
+    let rhs_start = if is_l_byte(value.byte(j)) { j + 1u64 } else { j }
+    let k = rhs_start
+    while k < n && is_digit_byte(value.byte(k)) {
+        k += 1u64
+    }
+    let rhs = std.text.parse_u64(value[rhs_start..k])?
+    if value.byte(i) == 43u8 {
+        if rhs < 1u64 {
+            fail LineRangeError.Count { start: start, count: rhs }
+        }
+        if rhs - 1u64 > u64.MAX - start {
+            fail LineRangeError.Overflow
+        }
+        return .Some(LineRange { start, end: .Some(start + (rhs - 1u64)) })
+    }
+    if rhs < start {
+        fail LineRangeError.End { start: start, end: rhs }
+    }
+    .Some(LineRange { start, end: .Some(rhs) })
+}
+
+/// Sort by start and merge overlapping or touching ranges. An open end absorbs
+/// every later range; disjoint ranges beyond EOF are retained for the reader.
+priv fn merge_line_ranges(move ranges: Vec<LineRange>) -> Vec<LineRange> {
+    let sorted = ranges
+    sorted.sort_by(|a: LineRange, b: LineRange| -> std.Ordering { a.start.cmp(b.start) })
+    let merged: Vec<LineRange> = []
+    for current in sorted {
+        if merged.is_empty() {
+            merged.push(current)
+            continue
+        }
+        let last_index = merged.len() - 1u64
+        let last = merged[last_index]
+        if last.end is .None {
+            break
+        }
+        let last_end = last.end ?? 0u64
+        if last_end != u64.MAX && current.start > last_end + 1u64 {
+            merged.push(current)
+            continue
+        }
+        let current_end = current.end ?? last_end
+        if current.end is .None || current_end > last_end {
+            merged[last_index] = LineRange { start: last.start, end: current.end }
+        }
+    }
+    merged
+}
+
+/// Parse a comma-separated list of range chunks, returning `.None` when any
+/// chunk is not a range (including a tail chunk).
+priv fn parse_line_ranges(value: str) -> Option<Vec<LineRange>> fails { LineRangeError, std.Malformed, std.Overflow } {
+    let ranges: Vec<LineRange> = []
+    for chunk in value.split(",") {
+        let parsed = parse_line_range_chunk(chunk)?
+        let .Some(range) = parsed else { return .None }
+        ranges.push(range)
+    }
+    if ranges.is_empty() {
+        return .None
+    }
+    .Some(merge_line_ranges(move ranges))
+}
+
+/// Parse `-N` as a tail count. `-0` is an error, not an empty tail.
+priv fn parse_tail_count(value: str) -> Option<u64> fails { LineRangeError, std.Malformed, std.Overflow } {
+    if !is_tail_chunk(value) {
+        return .None
+    }
+    let count = std.text.parse_u64(value[1u64..])?
+    if count == 0u64 {
+        fail LineRangeError.TailZero
+    }
+    .Some(count)
+}
+
+/// Parse a range list or a list mixing ranges with the longest tail. This is
+/// the pure equivalent of the reference `parseRangeOrTail` helper.
+priv fn parse_range_or_tail(value: str, raw: bool) -> Option<RangeSelection> fails { LineRangeError, std.Malformed, std.Overflow } {
+    let listed_ranges = parse_line_ranges(value)?
+    if listed_ranges is .Some(ranges) {
+        return .Some(RangeSelection { tail: .None, ranges: .Some(ranges), raw })
+    }
+    let count = 0u64
+    let listed: Vec<str> = []
+    for part in value.split(",") {
+        let part_count = parse_tail_count(part)?
+        if part_count is .Some(value_count) {
+            if value_count > count {
+                count = value_count
+            }
+        } else {
+            listed.push(part.clone())
+        }
+    }
+    if count == 0u64 {
+        return .None
+    }
+    let ranges: Option<Vec<LineRange>> = .None
+    if !listed.is_empty() {
+        let joined = std.text.join(listed, ",")
+        ranges = parse_line_ranges(joined)?
+        if ranges is .None {
+            return .None
+        }
+    }
+    .Some(RangeSelection { tail: .Some(count), ranges, raw })
+}
+
+/// Resolve a tail to an inclusive absolute range and merge it with any listed
+/// ranges. Existing disjoint ranges are deliberately not clamped to EOF.
+priv fn resolve_tail_ranges(move selection: RangeSelection, total_lines: u64) -> Vec<LineRange> {
+    let RangeSelection { tail, ranges, .. } = move selection
+    let ranges: Vec<LineRange> = match move ranges {
+        .Some(value) => value,
+        .None => [],
+    }
+    let .Some(count) = tail else { return ranges }
+    let start = if count < total_lines { total_lines - count + 1u64 } else { 1u64 }
+    let end = if total_lines > start { total_lines } else { start }
+    ranges.push(LineRange { start, end: .Some(end) })
+    merge_line_ranges(move ranges)
+}
+
+/// Whether a 1-indexed line belongs to any supplied range.
+priv fn is_line_in_ranges(line_number: u64, ranges: [LineRange]) -> bool {
+    for range in ranges {
+        if line_number < range.start {
+            continue
+        }
+        if range.end is .None || line_number <= (range.end ?? 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+/// Convert the internal range/tail representation into the public selector.
+priv fn read_selector_from_selection(move selection: Option<RangeSelection>) -> ReadSelector {
+    if selection is .None {
+        return .NoSelector
+    }
+    let .Some(selected) = selection else { return .NoSelector }
+    let RangeSelection { tail, ranges, raw } = move selected
+    if tail is .Some(count) {
+        return .Tail { count, ranges, raw }
+    }
+    match move ranges {
+        .Some(value) => .Lines { ranges: value, raw },
+        .None => .NoSelector,
+    }
+}
+
+/// The reference's additional tail-like compound shape, `-N`, `-N-M`, or
+/// `-N+M`. It is selector-like for diagnostics even though it is not a valid
+/// range or tail by itself.
+priv fn is_tail_selector_shape(value: str) -> bool {
+    if value.len() < 2u64 || value.byte(0u64) != 45u8 {
+        return false
+    }
+    let i = 1u64
+    let digits_start = i
+    while i < value.len() && is_digit_byte(value.byte(i)) {
+        i += 1u64
+    }
+    if i == digits_start {
+        return false
+    }
+    if i == value.len() {
+        return true
+    }
+    if value.byte(i) != 45u8 && value.byte(i) != 43u8 {
+        return false
+    }
+    i += 1u64
+    let rhs_start = i
+    while i < value.len() && is_digit_byte(value.byte(i)) {
+        i += 1u64
+    }
+    i == value.len() && i > rhs_start
+}
+
+/// Whether a compound chunk looks intended for the read line selector. This
+/// deliberately parses ranges so invalid bounds remain explicit errors.
+priv fn selector_chunk_looks_read_like(chunk: str) -> bool fails { LineRangeError, std.Malformed, std.Overflow } {
+    if eq_ci(chunk, "raw") || eq_ci(chunk, "conflicts") || eq_ci(chunk, "img") || is_tail_selector_shape(chunk) {
+        return true
+    }
+    let ranges = parse_line_ranges(chunk)?
+    ranges is .Some
+}
+
+priv fn selector_chunks_read_like(chunks: Vec<str>) -> bool fails { LineRangeError, std.Malformed, std.Overflow } {
+    for chunk in chunks {
+        if !(selector_chunk_looks_read_like(chunk)?) {
+            return false
+        }
+    }
+    true
+}
+
+/// Port of the reference `parseSel`: bare keywords and range/tail lists, plus
+/// a single `raw` component in either compound order. Unknown compound
+/// selector-like syntax is rejected rather than silently treated as no selector.
+pub fn parse_read_selector(sel: Option<str>) -> ReadSelector fails { LineRangeError, std.Malformed, std.Overflow } {
+    let value = match sel {
+        .Some(value) => value.clone(),
+        .None => return .NoSelector,
+    }
+    if value.is_empty() {
+        return .NoSelector
+    }
+    if !value.contains(":") {
+        if eq_ci(value, "raw") {
+            return .Raw
+        }
+        if eq_ci(value, "conflicts") {
+            return .Conflicts
+        }
+        if eq_ci(value, "img") {
+            return .Image
+        }
+        let parsed = parse_range_or_tail(value, false)?
+        return read_selector_from_selection(move parsed)
+    }
+    let chunks: Vec<str> = value.split(":")
+    if chunks.len() == 2u64 {
+        let first = chunks[0u64].clone()
+        let second = chunks[1u64].clone()
+        let range_chunk: Option<str> = if eq_ci(first, "raw") {
+            .Some(second)
+        } else if eq_ci(second, "raw") {
+            .Some(first)
+        } else {
+            .None
+        }
+        if range_chunk is .Some(chunk) {
+            let parsed = parse_range_or_tail(chunk, true)?
+            if parsed is .Some(_) {
+                return read_selector_from_selection(move parsed)
+            }
+        }
+    }
+    if selector_chunks_read_like(chunks) ? {
+        fail LineRangeError.InvalidSelector { selector: value.clone() }
+    }
+    .NoSelector
+}
+
+/// Model-facing diagnostics for selector errors. Numeric overflow is a
+/// deliberate Blood fail-closed extension; JavaScript would round it.
+pub fn read_selector_error_message(error: LineRangeError) -> str {
+    match error {
+        .Zero => "Line selector 0 is invalid; lines are 1-indexed. Use :1.",
+        .Count { start, count } => "Invalid range ${start}+${count}: count must be >= 1.",
+        .End { start, end } => "Invalid range ${start}-${end}: end must be >= start.",
+        .TailZero => "Tail selector -0 is invalid; use :-N with N >= 1 to read the last N lines.",
+        .Overflow => "Line selector is too large",
+        .InvalidSelector { selector } => "Invalid selector ':${selector}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).",
+    }
+}
+
+priv fn range_error_label(value: str) -> str {
+    try {
+        let parsed = parse_line_range_chunk(value)?
+        if parsed is .Some(_) { "ok" } else { "none" }
+    } catch {
+        LineRangeError.Zero => "zero",
+        LineRangeError.Count { .. } => "count",
+        LineRangeError.End { .. } => "end",
+        LineRangeError.TailZero => "tail-zero",
+        LineRangeError.Overflow => "overflow",
+        LineRangeError.InvalidSelector { .. } => "invalid-selector",
+        std.Malformed { .. } => "malformed",
+        std.Overflow { .. } => "overflow",
+    }
+}
+
+priv fn tail_error_label(value: str) -> str {
+    try {
+        let parsed = parse_tail_count(value)?
+        if parsed is .Some(_) { "ok" } else { "none" }
+    } catch {
+        LineRangeError.Zero => "zero",
+        LineRangeError.Count { .. } => "count",
+        LineRangeError.End { .. } => "end",
+        LineRangeError.TailZero => "tail-zero",
+        LineRangeError.Overflow => "overflow",
+        LineRangeError.InvalidSelector { .. } => "invalid-selector",
+        std.Malformed { .. } => "malformed",
+        std.Overflow { .. } => "overflow",
+    }
+}
+
+/// Number of addressable lines. A terminal LF closes the last line; an empty
+/// raw source still has one addressable empty line, as in the reference.
+priv fn read_line_count(text: str, raw: bool) -> u64 {
+    if raw {
+        count_raw_lines(text)
+    } else {
+        count_split_lines(text)
+    }
+}
+
+/// Select already-parsed ranges from text. Raw output concatenates the selected
+/// source windows with their original LF terminators; plain output uses the
+/// harness's simple line rendering and an ellipsis for a gap between ranges.
+priv fn select_read_ranges(text: str, ranges: Vec<LineRange>, raw: bool) -> str {
+    let pieces: Vec<str> = text.split("\n")
+    let total_lines = read_line_count(text, raw)
+    let trailing_newline = text.ends_with("\n")
+    let out = std.text.with_capacity(text.len())
+    let notices: Vec<str> = []
+    let previous_end = 0u64
+    let visible_any = false
+    let emitted_entries = 0u64
+    for range in ranges {
+        let start = range.start
+        if start > total_lines {
+            let bound = if range.end is .Some(end) {
+                "${start}-${end}".clone()
+            } else {
+                "${start}-".clone()
+            }
+            notices.push("[Range ${bound} is beyond end of file (${total_lines} lines total); skipped]")
+            continue()
+        }
+        let end = match range.end {
+            .Some(value) => if value < total_lines { value } else { total_lines },
+            .None => total_lines,
+        }
+        if end < start {
+            continue()
+        }
+        if !raw && visible_any && start > previous_end + 1u64 {
+            if emitted_entries > 0u64 {
+                out.push("\n")
+            }
+            out.push("…")
+            emitted_entries = emitted_entries + 1u64
+        }
+        let i = start - 1u64
+        let last = end
+        while i < last {
+            if !raw && emitted_entries > 0u64 {
+                out.push("\n")
+            }
+            out.push(pieces[i].clone())
+            if raw && (i + 1u64 < total_lines || trailing_newline) {
+                out.push("\n")
+            }
+            if !raw {
+                emitted_entries = emitted_entries + 1u64
+            }
+            i = i + 1u64
+        }
+        previous_end = end
+        visible_any = true
+    }
+    if notices.is_empty() {
+        return out
+    }
+    let notice_text = std.text.join(notices, "\n")
+    if out.is_empty() {
+        return notice_text
+    }
+    out.push("\n")
+    out.push(notice_text)
+    out
+}
+
+/// Whether the selector requested verbatim/raw output (alone or combined with a range).
+pub fn is_raw_selector(parsed: ReadSelector) -> bool {
+    match parsed {
+        .Raw => true,
+        .Lines { raw, .. } => raw,
+        .Tail { raw, .. } => raw,
+        _ => false,
+    }
+}
+
+/// Whether the selector requested multiple line ranges.
+pub fn is_multi_range(parsed: ReadSelector) -> bool {
+    match parsed {
+        .Lines { ranges, .. } => ranges.len() > 1u64,
+        .Tail { ranges, .. } => ranges is .Some(_),
+        _ => false,
+    }
+}
+
+/// Pin a tail selector to absolute lines against a source of `total_lines`
+/// lines; other selectors pass through unchanged.
+pub fn resolve_tail_selector(move parsed: ReadSelector, total_lines: u64) -> ReadSelector {
+    match move parsed {
+        .Tail { count, ranges, raw } => {
+            let start = if count < total_lines { total_lines - count + 1u64 } else { 1u64 }
+            let end = if total_lines > start { total_lines } else { start }
+            let list: Vec<LineRange> = match move ranges {
+                .Some(value) => value,
+                .None => [],
+            }
+            list.push(LineRange { start, end: .Some(end) })
+            .Lines { ranges: merge_line_ranges(move list), raw }
+        }
+        other => other,
+    }
+}
+
+/// Offset/limit of a selector's first range; `.None` when the selector is not
+/// a line-range selector.
+pub fn sel_to_offset_limit(parsed: ReadSelector) -> Option<(u64, Option<u64>)> {
+    match parsed {
+        .Lines { ranges, .. } => {
+            if ranges.is_empty() {
+                return .None
+            }
+            let first = ranges[0]
+            let limit: Option<u64> = match first.end {
+                .Some(end) => .Some(end - first.start + 1u64),
+                .None => .None,
+            }
+            .Some((first.start, limit))
+        }
+        _ => .None,
+    }
+}
+
+/// Apply a parsed selector to an in-memory UTF-8 text. `.None` means the
+/// selector requests a subsystem this harness does not implement (image or
+/// conflict rendering), never a silent whole-file fallback.
+priv fn hashline_read_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() {
+        lines.push("".clone())
+        return lines
+    }
+    let pieces = text.split("\n")
+    let count = if text.ends_with("\n") { pieces.len() - 1u64 } else { pieces.len() }
+    let i = 0u64
+    while i < count {
+        lines.push(pieces[i].clone())
+        i = i + 1u64
+    }
+    lines
+}
+
+priv fn hashline_read_rows(lines: Vec<str>) -> str {
+    let rows: Vec<str> = []
+    let i = 0u64
+    while i < lines.len() {
+        rows.push("${i + 1u64}:${lines[i]}")
+        i = i + 1u64
+    }
+    std.text.join(rows, "\n")
+}
+
+priv fn select_read_ranges_hashline(text: str, ranges: Vec<LineRange>) -> str {
+    let lines = hashline_read_lines(text)
+    let total_lines = read_line_count(text, false)
+    let out: Vec<str> = []
+    let notices: Vec<str> = []
+    let previous_end = 0u64
+    let visible_any = false
+    for range in ranges {
+        let start = range.start
+        if start > total_lines {
+            let bound = if range.end is .Some(end) {
+                "${start}-${end}".clone()
+            } else {
+                "${start}-".clone()
+            }
+            notices.push("[Range ${bound} is beyond end of file (${total_lines} lines total); skipped]")
+            continue()
+        }
+        let end = match range.end {
+            .Some(value) => if value < total_lines { value } else { total_lines },
+            .None => total_lines,
+        }
+        if end < start {
+            continue()
+        }
+        if visible_any && start > previous_end + 1u64 {
+            out.push("…".clone())
+        }
+        let i = start - 1u64
+        let last = end
+        while i < last {
+            out.push("${i + 1u64}:${lines[i]}")
+            i = i + 1u64
+        }
+        previous_end = end
+        visible_any = true
+    }
+    if notices.is_empty() {
+        return std.text.join(out, "\n")
+    }
+    let notice_text = std.text.join(notices, "\n")
+    if out.is_empty() {
+        return notice_text
+    }
+    out.push(notice_text)
+    std.text.join(out, "\n")
+}
+
+/// Apply a parsed selector to source text using hashline numbered rows.
+/// Raw selectors keep their original text; unsupported selectors stay `.None`.
+pub fn select_read_text_hashline(text: str, move selector: ReadSelector) -> Option<str> {
+    match move selector {
+        .NoSelector => .Some(hashline_read_rows(hashline_read_lines(text))),
+        .Raw => .Some(text.clone()),
+        .Conflicts => .None,
+        .Image => .None,
+        .Lines { ranges, .. } => .Some(select_read_ranges_hashline(text, ranges)),
+        .Tail { count, ranges, .. } => {
+            let total_lines = read_line_count(text, false)
+            let selection = RangeSelection { tail: .Some(count), ranges, raw: false }
+            let resolved = resolve_tail_ranges(move selection, total_lines)
+            .Some(select_read_ranges_hashline(text, resolved))
+        }
+    }
+}
+
+pub fn select_read_text(text: str, move selector: ReadSelector) -> Option<str> {
+    match move selector {
+        .NoSelector => .Some(text.clone()),
+        .Raw => .Some(text.clone()),
+        .Conflicts => .None,
+        .Image => .None,
+        .Lines { ranges, raw } => .Some(select_read_ranges(text, ranges, raw)),
+        .Tail { count, ranges, raw } => {
+            let total_lines = read_line_count(text, raw)
+            let selection = RangeSelection { tail: .Some(count), ranges, raw }
+            let resolved = resolve_tail_ranges(move selection, total_lines)
+            .Some(select_read_ranges(text, resolved, raw))
+        }
+    }
+}
+
+priv const READ_SELECTOR_MAX_LINES: u64 = 3000
+
+priv fn range_bound_label(range: LineRange) -> str {
+    match range.end {
+        .Some(end) => "${range.start}-${end}"
+        .None => "${range.start}-"
+    }
+}
+
+priv fn range_continuation_bound(range: LineRange, next_line: u64) -> str {
+    match range.end {
+        .Some(end) => "${next_line}-${end}"
+        .None => "${next_line}-"
+    }
+}
+
+priv fn select_read_ranges_mode(
+    text: str,
+    ranges: Vec<LineRange>,
+    raw: bool,
+    mode: ReadDisplayMode,
+    default_limit: u64,
+    selector_base: str
+) -> str {
+    let pieces: Vec<str> = text.split("\n")
+    let total_lines = read_line_count(text, raw)
+    let trailing_newline = text.ends_with("\n")
+    let limit = if default_limit == 0u64 {
+        1u64
+    } else if default_limit > READ_SELECTOR_MAX_LINES {
+        READ_SELECTOR_MAX_LINES
+    } else {
+        default_limit
+    }
+    let out = std.text.with_capacity(text.len())
+    let notices: Vec<str> = []
+    let previous_end = 0u64
+    let visible_any = false
+    let emitted_entries = 0u64
+    for range in ranges {
+        let start = range.start
+        let bound = range_bound_label(range)
+        if start > total_lines {
+            notices.push("[Range ${bound} is beyond end of file (${total_lines} lines total); skipped]")
+            continue()
+        }
+        let requested_length = match range.end {
+            .Some(end) => end - start + 1u64,
+            .None => limit,
+        }
+        let max_lines = if requested_length < READ_SELECTOR_MAX_LINES {
+            requested_length
+        } else {
+            READ_SELECTOR_MAX_LINES
+        }
+        let capped_end = if start + max_lines - 1u64 < total_lines {
+            start + max_lines - 1u64
+        } else {
+            total_lines
+        }
+        let end = match range.end {
+            .Some(value) => if value < capped_end { value } else { capped_end },
+            .None => capped_end,
+        }
+        if end < start {
+            continue()
+        }
+        let collected = end - start + 1u64
+        let next_line = start + collected
+        if (range.end is .None || requested_length > max_lines)
+            && collected == max_lines
+            && next_line <= total_lines
+        {
+            let continuation = range_continuation_bound(range, next_line)
+            let raw_prefix = if raw { "raw:" } else { "" }
+            notices.push("[Range ${bound} stopped before line ${next_line} at the ${max_lines}-line limit (${total_lines} lines total). Use ${selector_base}:${raw_prefix}${continuation} to continue]")
+        }
+        if !raw && visible_any && start > previous_end + 1u64 {
+            if emitted_entries > 0u64 {
+                out.push("\n")
+            }
+            out.push("…")
+            emitted_entries = emitted_entries + 1u64
+        }
+        let i = start - 1u64
+        let last = end
+        while i < last {
+            if raw {
+                out.push(pieces[i].clone())
+                if i + 1u64 < total_lines || trailing_newline {
+                    out.push("\n")
+                }
+            } else {
+                if emitted_entries > 0u64 {
+                    out.push("\n")
+                }
+                match mode {
+                    .HashLines => out.push("${i + 1u64}:${pieces[i]}"),
+                    .LineNumbers => out.push("${i + 1u64}|${pieces[i]}"),
+                    .Plain => out.push(pieces[i].clone()),
+                }
+                emitted_entries = emitted_entries + 1u64
+            }
+            i = i + 1u64
+        }
+        previous_end = end
+        visible_any = true
+    }
+    if notices.is_empty() {
+        return out
+    }
+    let notice_text = std.text.join(notices, "\n")
+    if out.is_empty() {
+        return notice_text
+    }
+    out.push("\n")
+    out.push(notice_text)
+    out
+}
+
+/// Apply a parsed selector using the configured display mode and default line
+/// limit, appending continuation notices for open-ended or capped ranges.
+pub fn select_read_text_mode(
+    text: str,
+    move selector: ReadSelector,
+    mode: ReadDisplayMode,
+    default_limit: u64,
+    selector_base: str
+) -> Option<str> {
+    match move selector {
+        .NoSelector => {
+            match mode {
+                .HashLines => .Some(hashline_read_rows(hashline_read_lines(text))),
+                _ => .Some(text.clone()),
+            }
+        },
+        .Raw => .Some(text.clone()),
+        .Conflicts => .None,
+        .Image => .None,
+        .Lines { ranges, raw } => {
+            let effective_mode = if raw { ReadDisplayMode.Plain } else { mode }
+            .Some(select_read_ranges_mode(text, ranges, raw, effective_mode, default_limit, selector_base))
+        },
+        .Tail { count, ranges, raw } => {
+            let effective_mode = if raw { ReadDisplayMode.Plain } else { mode }
+            let total_lines = read_line_count(text, raw)
+            let selection = RangeSelection { tail: .Some(count), ranges, raw }
+            let resolved = resolve_tail_ranges(move selection, total_lines)
+            .Some(select_read_ranges_mode(text, resolved, raw, effective_mode, default_limit, selector_base))
+        },
+    }
+}
+
+// ----- tests -----
+
+test "line range chunks parse inclusive open count and L forms" {
+    assert (parse_line_range_chunk("5")?) == .Some(LineRange { start: 5, end: .Some(5) })
+    assert (parse_line_range_chunk("5-10")?) == .Some(LineRange { start: 5, end: .Some(10) })
+    assert (parse_line_range_chunk("1+5")?) == .Some(LineRange { start: 1, end: .Some(5) })
+    assert (parse_line_range_chunk("90-")?) == .Some(LineRange { start: 90, end: .None })
+    assert (parse_line_range_chunk("1..5")?) == .Some(LineRange { start: 1, end: .Some(5) })
+    assert (parse_line_range_chunk("1..")?) == .Some(LineRange { start: 1, end: .None })
+    assert (parse_line_range_chunk("L5-10")?) == .Some(LineRange { start: 5, end: .Some(10) })
+    assert (parse_line_range_chunk("50+")?) == .None
+    assert (parse_line_range_chunk("1-L")?) == .None
+    assert (parse_line_range_chunk("1-3x")?) == .None
+}
+
+test "line range bounds fail explicitly and overflow is checked" {
+    assert range_error_label("0") == "zero"
+    assert range_error_label("5-3") == "end"
+    assert range_error_label("1+0") == "count"
+    assert range_error_label("18446744073709551616") == "overflow"
+    assert tail_error_label("-0") == "tail-zero"
+    assert tail_error_label("12") == "none"
+    assert tail_error_label("-12") == "ok"
+}
+
+test "line ranges sort merge touching and preserve open ends" {
+    assert (parse_line_ranges("5-16,1-3,4-5,20-22")?) == .Some([
+        LineRange { start: 1, end: .Some(16) },
+        LineRange { start: 20, end: .Some(22) },
+    ])
+    assert (parse_line_ranges("90-,-5")?) == .None
+    assert (parse_line_ranges("1-3,90-92,95-")?) == .Some([
+        LineRange { start: 1, end: .Some(3) },
+        LineRange { start: 90, end: .Some(92) },
+        LineRange { start: 95, end: .None },
+    ])
+    assert (parse_line_ranges("1-3,-5")?) == .None
+}
+
+test "tail selectors resolve and merge like the reference" {
+    let .Some(selection) = parse_range_or_tail("1-12,-15", false)? else { fail std.Malformed { at: 0u64 } }
+    let resolved = resolve_tail_ranges(move selection, 100u64)
+    assert resolved == [
+        LineRange { start: 1, end: .Some(12) },
+        LineRange { start: 86, end: .Some(100) },
+    ]
+    let .Some(overlapping) = parse_range_or_tail("1-12,-15", false)? else { fail std.Malformed { at: 0u64 } }
+    assert resolve_tail_ranges(move overlapping, 20u64) == [LineRange { start: 1, end: .Some(20) }]
+    let .Some(open) = parse_range_or_tail("90-,-5", false)? else { fail std.Malformed { at: 0u64 } }
+    assert resolve_tail_ranges(move open, 100u64) == [LineRange { start: 90, end: .None }]
+    let .Some(past_eof) = parse_range_or_tail("1-2,500-510,-3", false)? else { fail std.Malformed { at: 0u64 } }
+    assert resolve_tail_ranges(move past_eof, 100u64) == [
+        LineRange { start: 1, end: .Some(2) },
+        LineRange { start: 98, end: .Some(100) },
+        LineRange { start: 500, end: .Some(510) },
+    ]
+}
+
+test "range membership honors finite and open-ended bounds" {
+    let ranges: Vec<LineRange> = [LineRange { start: 2, end: .Some(4) }, LineRange { start: 10, end: .None }]
+    assert !is_line_in_ranges(1, ranges.view_of())
+    assert is_line_in_ranges(2, ranges.view_of())
+    assert is_line_in_ranges(4, ranges.view_of())
+    assert !is_line_in_ranges(5, ranges.view_of())
+    assert is_line_in_ranges(100, ranges.view_of())
+}
+
+test "split_path_and_sel peels trailing tails and line lists" {
+    assert split_path_and_sel("src/foo.ts:-60", true) == PathSelector { path: "src/foo.ts", sel: .Some("-60") }
+    assert split_path_and_sel("src/foo.ts:1-12,-15", true) == PathSelector { path: "src/foo.ts", sel: .Some("1-12,-15") }
+    assert split_path_and_sel("src/foo.ts:1-3,9", true) == PathSelector { path: "src/foo.ts", sel: .Some("1-3,9") }
+    assert split_path_and_sel("src/foo.ts:90-", true) == PathSelector { path: "src/foo.ts", sel: .Some("90-") }
+    assert split_path_and_sel("src/foo.ts:1-2,90-92,95-,-15", true) ==
+        PathSelector { path: "src/foo.ts", sel: .Some("1-2,90-92,95-,-15") }
+    assert split_path_and_sel("src/foo.ts:L5-10", true) == PathSelector { path: "src/foo.ts", sel: .Some("L5-10") }
+    assert split_path_and_sel("src/foo.ts:1+5", true) == PathSelector { path: "src/foo.ts", sel: .Some("1+5") }
+}
+
+test "split_path_and_sel peels raw, conflicts, and img forms" {
+    assert split_path_and_sel("logo.svg:img", true) == PathSelector { path: "logo.svg", sel: .Some("img") }
+    assert split_path_and_sel("a.txt:conflicts", true) == PathSelector { path: "a.txt", sel: .Some("conflicts") }
+    assert split_path_and_sel("a.txt:RAW", true) == PathSelector { path: "a.txt", sel: .Some("RAW") }
+    assert split_path_and_sel("src/foo.ts:-60:raw", true) == PathSelector { path: "src/foo.ts", sel: .Some("-60:raw") }
+    assert split_path_and_sel("src/foo.ts:raw:-60", true) == PathSelector { path: "src/foo.ts", sel: .Some("raw:-60") }
+    assert split_path_and_sel("src/foo.ts:1-3:raw,9:raw", true) == PathSelector { path: "src/foo.ts", sel: .Some("1-3,9:raw") }
+    assert split_path_and_sel("a.txt:1-3:RAW,9:raw", true) == PathSelector { path: "a.txt", sel: .Some("1-3,9:raw") }
+    assert split_path_and_sel("a.txt:raw:5,raw:9-12", true) == PathSelector { path: "a.txt", sel: .Some("5,9-12:raw") }
+    assert split_path_and_sel("a.txt:1-3,:5-6,:-3:raw", true) == PathSelector { path: "a.txt", sel: .Some("1-3,5-6,-3:raw") }
+    assert split_path_and_sel("a.txt:raw:1-3,:-3", true) == PathSelector { path: "a.txt", sel: .Some("raw:1-3,-3") }
+    assert split_path_and_sel("a.ts:raw:5,20:40", true) == PathSelector { path: "a.ts", sel: .Some("raw:5,20-40") }
+    assert split_path_and_sel("a.ts:20:40,85-90:raw", true) == PathSelector { path: "a.ts", sel: .Some("20-40,85-90:raw") }
+}
+
+test "split_path_and_sel folds colon-inside-list shapes" {
+    assert split_path_and_sel("a.txt:1-30,:-30", true) == PathSelector { path: "a.txt", sel: .Some("1-30,-30") }
+    assert split_path_and_sel("a.txt:1-30,:-30", false) == PathSelector { path: "a.txt:1-30,", sel: .Some("-30") }
+    assert split_path_and_sel("a.ts:20:40,85:100", true) == PathSelector { path: "a.ts", sel: .Some("20-40,85-100") }
+    assert split_path_and_sel("a.ts:20:40,85:100", false) == PathSelector { path: "a.ts:20:40,85", sel: .Some("100") }
+    assert split_path_and_sel("src/foo.ts:20:40,85:100", true) == PathSelector { path: "src/foo.ts", sel: .Some("20-40,85-100") }
+    assert split_path_and_sel("a.ts:20:40,85:100,165:185,510:700", true) ==
+        PathSelector { path: "a.ts", sel: .Some("20-40,85-100,165-185,510-700") }
+}
+
+test "split_path_and_sel keeps timestamp and line:column colons" {
+    assert split_path_and_sel("clip.mp4:1:30", true) == PathSelector { path: "clip.mp4:1", sel: .Some("30") }
+    assert split_path_and_sel("clip.mp4:1:30", false) == PathSelector { path: "clip.mp4:1", sel: .Some("30") }
+    assert split_path_and_sel("a.ts:12:5", true) == PathSelector { path: "a.ts:12", sel: .Some("5") }
+    assert split_path_and_sel("a.ts:12:5", false) == PathSelector { path: "a.ts:12", sel: .Some("5") }
+}
+
+test "split_path_and_sel keeps incomplete selectors on the path" {
+    assert split_path_and_sel("src/foo.ts:50+", true) == PathSelector { path: "src/foo.ts:50+", sel: .None }
+    assert split_path_and_sel("src/foo.ts:1-L", true) == PathSelector { path: "src/foo.ts:1-L", sel: .None }
+    assert split_path_and_sel("src/foo.ts:5L", true) == PathSelector { path: "src/foo.ts:5L", sel: .None }
+    assert split_path_and_sel("src/foo.ts:1-3x", true) == PathSelector { path: "src/foo.ts:1-3x", sel: .None }
+}
+
+test "split_path_and_sel keeps literal non-selector colons" {
+    assert split_path_and_sel("a:b", true) == PathSelector { path: "a:b", sel: .None }
+    assert split_path_and_sel(r"C:\dir\file.txt", true) == PathSelector { path: r"C:\dir\file.txt", sel: .None }
+    assert split_path_and_sel(":1-3", true) == PathSelector { path: ":1-3", sel: .None }
+    assert split_path_and_sel("x:", true) == PathSelector { path: "x:", sel: .None }
+    assert split_path_and_sel("a.txt:1x", true) == PathSelector { path: "a.txt:1x", sel: .None }
+    assert split_path_and_sel("", true) == PathSelector { path: "", sel: .None }
+}
+
+test "parse_read_selector handles keywords, ranges, tails, and compound raw" {
+    assert (parse_read_selector(.None)?) == .NoSelector
+    assert (parse_read_selector(.Some("RAW"))?) == .Raw
+    assert (parse_read_selector(.Some("conflicts"))?) == .Conflicts
+    assert (parse_read_selector(.Some("img"))?) == .Image
+    assert (parse_read_selector(.Some("1-3,5"))?) == .Lines {
+        ranges: [LineRange { start: 1, end: .Some(3) }, LineRange { start: 5, end: .Some(5) }],
+        raw: false,
+    }
+    assert (parse_read_selector(.Some("1-12,-15"))?) == .Tail {
+        count: 15u64,
+        ranges: .Some([LineRange { start: 1, end: .Some(12) }]),
+        raw: false,
+    }
+    assert (parse_read_selector(.Some("raw:1-3"))?) == .Lines {
+        ranges: [LineRange { start: 1, end: .Some(3) }],
+        raw: true,
+    }
+    assert (parse_read_selector(.Some("-20:raw"))?) == .Tail {
+        count: 20u64,
+        ranges: .None,
+        raw: true,
+    }
+    assert (parse_read_selector(.Some("unknown:value"))?) == .NoSelector
+}
+
+test "parse_read_selector rejects invalid compounds and bounds explicitly" {
+    let invalid = try {
+        parse_read_selector(.Some("raw:raw"))?
+        "ok"
+    } catch {
+        LineRangeError.InvalidSelector { selector } => selector,
+        error => fail error,
+    }
+    assert invalid == "raw:raw"
+    assert read_selector_error_message(LineRangeError.InvalidSelector { selector: "raw:raw" }).contains("Invalid selector ':raw:raw'")
+    let zero = try {
+        parse_read_selector(.Some("0"))?
+        "ok"
+    } catch {
+        LineRangeError.Zero => "zero",
+        error => fail error,
+    }
+    assert zero == "zero"
+    assert read_selector_error_message(LineRangeError.Zero) == "Line selector 0 is invalid; lines are 1-indexed. Use :1."
+}
+
+test "split_path_and_sel folds long repeated-colon lists" {
+    let list: str = "1"
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        list = std.text.concat(list, ",:1")
+        i += 1u64
+    }
+    let input: str = std.text.concat("a.txt:", list)
+    let folded: PathSelector = split_path_and_sel(input, true)
+    assert folded.path == "a.txt"
+    let long_x: str = std.text.concat(input, "x")
+    let no_peel: PathSelector = split_path_and_sel(long_x, true)
+    assert no_peel.path == long_x
+    assert no_peel.sel == .None
+}
+
+test "is_line_range_only accepts complete list chunks only" {
+    assert is_line_range_only("1-30")
+    assert is_line_range_only("-30")
+    assert is_line_range_only("1-12,-15")
+    assert is_line_range_only("90-")
+    assert is_line_range_only("1..5")
+    assert is_line_range_only("1..")
+    assert is_line_range_only("1-")
+    assert is_line_range_only("L5")
+    assert is_line_range_only("l5-10")
+    assert is_line_range_only("1+5")
+    assert is_line_range_only("5")
+    assert !is_line_range_only("")
+    assert !is_line_range_only("raw")
+    assert !is_line_range_only("conflicts")
+    assert !is_line_range_only("img")
+    assert !is_line_range_only("1+")
+    assert !is_line_range_only("50+")
+    assert !is_line_range_only("1-L")
+    assert !is_line_range_only("5L")
+    assert !is_line_range_only("1-3:raw")
+    assert !is_line_range_only("a:1-3")
+    assert !is_line_range_only("1-2-3")
+    assert !is_line_range_only("1x")
+    assert !is_line_range_only("+5")
+    assert !is_line_range_only("1.5")
+    assert !is_line_range_only("1-3,")
+    assert !is_line_range_only(",1-3")
+    assert !is_line_range_only("1-3,:5-6")
+}
+
+test "read selector helpers expose raw multi-range tail resolution and offset limits" {
+    let lines = parse_read_selector(.Some("1-3,5-7"))?
+    assert !is_raw_selector(lines.clone())
+    assert is_multi_range(lines.clone())
+    let raw = parse_read_selector(.Some("raw:2-3"))?
+    assert is_raw_selector(raw)
+    let tail = parse_read_selector(.Some("-2"))?
+    let resolved = resolve_tail_selector(move tail, 10u64)
+    assert resolved == parse_read_selector(.Some("9-10"))?
+    let mixed_tail = parse_read_selector(.Some("1-2,-3"))?
+    let mixed_resolved = resolve_tail_selector(move mixed_tail, 10u64)
+    assert mixed_resolved == parse_read_selector(.Some("1-2,8-10"))?
+    assert sel_to_offset_limit(parse_read_selector(.Some("20-24"))?) == .Some((20u64, .Some(5u64)))
+    assert sel_to_offset_limit(parse_read_selector(.Some("20-"))?) == .Some((20u64, .None))
+    assert sel_to_offset_limit(parse_read_selector(.Some("raw"))?) is .None
+}
+
+test "select_read_text resolves ranges tails raw terminators and gaps" {
+    let text = "a\nb\nc\nd"
+    let lines = parse_read_selector(.Some("2-3"))?
+    assert select_read_text(text, move lines) == .Some("b\nc")
+    let tail = parse_read_selector(.Some("-2"))?
+    assert select_read_text(text, move tail) == .Some("c\nd")
+    let raw = parse_read_selector(.Some("2-3:raw"))?
+    assert select_read_text(text, move raw) == .Some("b\nc\n")
+    let raw_multi = parse_read_selector(.Some("1,4:raw"))?
+    assert select_read_text(text, move raw_multi) == .Some("a\nd")
+    let plain_multi = parse_read_selector(.Some("1,4"))?
+    assert select_read_text(text, move plain_multi) == .Some("a\n…\nd")
+    let trailing_raw = parse_read_selector(.Some("-1:raw"))?
+    assert select_read_text("a\nb\n", move trailing_raw) == .Some("b\n")
+    let missing = parse_read_selector(.Some("9-10"))?
+    assert select_read_text(text, move missing) == .Some("[Range 9-10 is beyond end of file (4 lines total); skipped]")
+    assert select_read_text("x", .Conflicts) is .None
+    assert select_read_text("x", .Image) is .None
+}
+
+test "select_read_text_mode applies default limits, bounded caps, and display modes" {
+    let text = "a\nb\nc\nd\ne"
+    let open = parse_read_selector(.Some("1-"))?
+    assert select_read_text_mode(text, move open, ReadDisplayMode.Plain, 2u64, "/f") == .Some("a\nb\n[Range 1- stopped before line 3 at the 2-line limit (5 lines total). Use /f:3- to continue]")
+    let numbered = parse_read_selector(.Some("1-"))?
+    assert select_read_text_mode(text, move numbered, ReadDisplayMode.LineNumbers, 2u64, "/f") == .Some("1|a\n2|b\n[Range 1- stopped before line 3 at the 2-line limit (5 lines total). Use /f:3- to continue]")
+    let hashed = parse_read_selector(.Some("1-"))?
+    assert select_read_text_mode(text, move hashed, ReadDisplayMode.HashLines, 2u64, "/f") == .Some("1:a\n2:b\n[Range 1- stopped before line 3 at the 2-line limit (5 lines total). Use /f:3- to continue]")
+    let bounded = parse_read_selector(.Some("1-3"))?
+    assert select_read_text_mode(text, move bounded, ReadDisplayMode.Plain, 2u64, "/f") == .Some("a\nb\nc")
+    let tail = parse_read_selector(.Some("-2"))?
+    assert select_read_text_mode(text, move tail, ReadDisplayMode.LineNumbers, 2u64, "/f") == .Some("4|d\n5|e")
+    let raw = parse_read_selector(.Some("1-:raw"))?
+    let raw_out = select_read_text_mode(text, move raw, ReadDisplayMode.LineNumbers, 2u64, "/f") ?? ""
+    assert raw_out.contains("a\nb\n")
+    assert raw_out.contains("Use /f:raw:3- to continue")
+    let missing = parse_read_selector(.Some("9-10"))?
+    assert select_read_text_mode(text, move missing, ReadDisplayMode.Plain, 2u64, "/f") == .Some("[Range 9-10 is beyond end of file (5 lines total); skipped]")
+}

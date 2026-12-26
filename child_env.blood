@@ -1,0 +1,223 @@
+namespace bloodpi
+
+// Child-process environment filtering ported from
+// oh-my-pi/packages/utils/src/env.ts (GIT_REPO_LOCATION_ENV_NAMES,
+// stripGitRepoLocationEnv, and the inherited-env half of filterChildShellEnv).
+// The reference's dotenv merge/restore is deliberately NOT ported: this
+// harness has no dotenv loader, so only inherited-env filtering lives here.
+// The reference also drops `MallocStackLogging*` (macOS malloc debugging) and
+// structurally unsafe names/values; std.sys.EnvMap already rejects empty
+// keys, `=` in keys, and NUL bytes in keys or values, and the macOS-only
+// strip is out of scope for this harness.
+
+/// Git variables that pin a repository location. They describe the checkout
+/// the agent process itself was launched from (git hooks, `git --git-dir`
+/// wrappers), so forwarding them to a child shell makes `git` ignore the
+/// command's cwd and mutate the wrong worktree or index. Stripped from child
+/// envs so git rediscovers the repository from the working directory.
+/// Mirrors the reference's GIT_REPO_LOCATION_ENV_NAMES.
+pub const GIT_REPO_LOCATION_ENV_NAMES: [str; 6] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]
+
+// Matches env names under the map's case rule: POSIX env names are
+// case-sensitive (std.sys.EnvCase.Exact); Windows lookups fold ASCII case
+// (std.sys.EnvCase.AsciiFold), so a block spelled `git_dir` is just as
+// binding as `GIT_DIR` there.
+priv fn env_name_matches(name: str, target: str, mode: std.sys.EnvCase) -> bool {
+    match mode {
+        .Exact => name == target,
+        .AsciiFold => std.text.eq_ignore_ascii_case(name, target),
+    }
+}
+
+// True when `name` is one of the git repo-location variables under `mode`.
+priv fn is_git_repo_location_name(name: str, mode: std.sys.EnvCase) -> bool {
+    for git_name in GIT_REPO_LOCATION_ENV_NAMES {
+        if env_name_matches(name, git_name, mode) {
+            return true
+        }
+    }
+    false
+}
+
+/// True for the bare provider key name and any `*_API_KEY` suffix, matched
+/// ASCII-case-insensitively so OPENAI_API_KEY / ANTHROPIC_API_KEY /
+/// openai_api_key are all caught regardless of the map's case rule. Vendor
+/// secrets arrive spelled every which way; over-stripping a case variant of
+/// a secret name costs the child shell almost nothing.
+priv fn is_provider_secret_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "api_key" || lower.ends_with("_api_key")
+}
+
+// Decodes a raw entry to (name, value). Entries whose key or value is not
+// valid UTF-8 cannot be represented as `KEY=VALUE` strings and decode to
+// .None so the caller skips them (EnvMap.set_bytes can store such entries).
+priv fn decode_env_entry(key: std.bytes.Bytes, value: std.bytes.Bytes) -> Option<(str, str)> {
+    try {
+        .Some((key.to_str()?, value.to_str()?))
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Filters `env` for a child process: strips the secret env name (an empty
+/// name means no secret stripping) and the git repo-location names, keeping
+/// every other value in insertion order. Returns `KEY=VALUE` strings suitable
+/// for `std.sys.Command.env = .Some(...)`. Case behavior follows the map's
+/// own rule (std.sys.EnvMap.case_mode): exact on POSIX, ASCII-fold on
+/// Windows. Invalid UTF-8 entries are skipped.
+pub fn filter_child_env(env: view std.sys.EnvMap, secret_env_name: view str = "") -> Vec<str> {
+    let mode = env.case_mode()
+    let entries = env.entries_bytes()
+    let out: Vec<str> = []
+    for entry in entries {
+        let .Some(pair) = decode_env_entry(entry.key, entry.value) else { continue() }
+        let name = pair.0
+        let value = pair.1
+        if env_name_matches(name, secret_env_name, mode) {
+            continue()
+        }
+        if is_git_repo_location_name(name, mode) {
+            continue()
+        }
+        out.push("$name=$value")
+    }
+    out
+}
+
+/// Builds the environment for a child shell: strips provider secret names
+/// (the bare `API_KEY` plus any `*_API_KEY`, ASCII-case-insensitive), the
+/// operator-configured secret named by `HARNESS_API_KEY_ENV`, and the git
+/// repo-location names, keeping every other value in insertion order. The
+/// result is `KEY=VALUE` strings for `std.sys.Command.env = .Some(...)`,
+/// which replaces the child environment entirely. Entries whose key or value
+/// is not valid UTF-8 are skipped. `configured_secret_name` is the value of
+/// `HARNESS_API_KEY_ENV`; an empty name matches nothing.
+pub fn filter_child_shell_env(env: view std.sys.EnvMap, configured_secret_name: view str = "") -> Vec<str> {
+    let mode = env.case_mode()
+    let entries = env.entries_bytes()
+    let out: Vec<str> = []
+    for entry in entries {
+        let .Some(pair) = decode_env_entry(entry.key, entry.value) else { continue() }
+        let name = pair.0
+        let value = pair.1
+        if is_provider_secret_name(name) {
+            continue()
+        }
+        if std.text.eq_ignore_ascii_case(name, configured_secret_name) {
+            continue()
+        }
+        if is_git_repo_location_name(name, mode) {
+            continue()
+        }
+        out.push("$name=$value")
+    }
+    out
+}
+
+test "child env filter strips secret and git repo location names" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "secret-value"),
+        ("GIT_DIR", "/repo/.git"),
+        ("GIT_COMMON_DIR", "/repo/.git"),
+        ("GIT_WORK_TREE", "/repo"),
+        ("GIT_INDEX_FILE", "/repo/.git/index"),
+        ("GIT_OBJECT_DIRECTORY", "/repo/.git/objects"),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/alt"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/dev"),
+        ("Q", "a=b=c"),
+        ("EMPTY", ""),
+    ])?
+    let out = filter_child_env(env, "API_KEY")
+    assert out == [
+        "PATH=/usr/bin:/bin",
+        "HOME=/home/dev",
+        "Q=a=b=c",
+        "EMPTY=",
+    ]
+}
+
+test "child env filter exact mode keeps case-differing names" {
+    let env = std.sys.EnvMap.from_in(std.sys.EnvCase.Exact, [
+        ("api_key", "lower-secret"),
+        ("git_dir", "/lower"),
+        ("API_KEY", "secret"),
+        ("GIT_DIR", "/upper"),
+        ("PATH", "/bin"),
+    ])?
+    let out = filter_child_env(env, "API_KEY")
+    assert out == ["api_key=lower-secret", "git_dir=/lower", "PATH=/bin"]
+}
+
+test "child env filter ascii fold mode strips case-insensitively" {
+    let env = std.sys.EnvMap.from_in(std.sys.EnvCase.AsciiFold, [
+        ("git_dir", "/lower"),
+        ("Git_Work_Tree", "/mixed"),
+        ("API_KEY", "secret"),
+        ("PATH", "/bin"),
+    ])?
+    let out = filter_child_env(env, "API_KEY")
+    assert out == ["PATH=/bin"]
+}
+
+test "child env filter empty secret name strips nothing extra" {
+    let env = std.sys.EnvMap.from([("API_KEY", "secret"), ("PATH", "/bin")])?
+    let out = filter_child_env(env)
+    assert out == ["API_KEY=secret", "PATH=/bin"]
+}
+
+test "child env filter skips entries with invalid utf-8" {
+    let base = std.sys.EnvMap.from([("GOOD", "1")])?
+    let env = base.set_bytes([66u8], [0xC0u8, 0x80u8])?
+    let out = filter_child_env(env, "")
+    assert out == ["GOOD=1"]
+}
+
+test "child shell env filter strips provider secrets, configured name, and git pins" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "sk-default"),
+        ("OPENAI_API_KEY", "sk-openai"),
+        ("openai_api_key", "sk-lower"),
+        ("Anthropic_Api_Key", "sk-mixed"),
+        ("MY_TOKEN", "sk-configured"),
+        ("my_token", "sk-lower-configured"),
+        ("HARNESS_API_KEY_ENV", "MY_TOKEN"),
+        ("GIT_DIR", "/repo/.git"),
+        ("GIT_COMMON_DIR", "/repo/.git"),
+        ("GIT_WORK_TREE", "/repo"),
+        ("GIT_INDEX_FILE", "/repo/.git/index"),
+        ("GIT_OBJECT_DIRECTORY", "/repo/.git/objects"),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/alt"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/dev"),
+        ("KEYRING_PASSWORD", "keep-me"),
+    ])?
+    let out = filter_child_shell_env(env, "MY_TOKEN")
+    assert out == [
+        "HARNESS_API_KEY_ENV=MY_TOKEN",
+        "PATH=/usr/bin:/bin",
+        "HOME=/home/dev",
+        "KEYRING_PASSWORD=keep-me",
+    ]
+}
+
+test "child shell env filter without configured name keeps non-secret lookalikes" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "sk"),
+        ("OPENAI_API_KEY", "sk-openai"),
+        ("GIT_DIR", "/repo/.git"),
+        ("GIT_WORK_TREE", "/repo"),
+        ("FOO_TOKEN", "keep"),
+        ("PATH", "/bin"),
+    ])?
+    let out = filter_child_shell_env(env)
+    assert out == ["FOO_TOKEN=keep", "PATH=/bin"]
+}

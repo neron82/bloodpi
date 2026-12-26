@@ -1,0 +1,522 @@
+namespace bloodpi
+
+// Wire protocol for `omp stream`: Twitch-style live screen sharing at
+// live.omp.sh/<username>. Ported from oh-my-pi/packages/wire/src/stream.ts:
+// protocol constants, JSON frame/payload types, channel-name validation, and
+// route helpers. No network I/O lives here.
+//
+// The reference declares `StreamRow = string`; Blood has no type aliases, so
+// rows are plain `str` throughout.
+
+// ---------------------------------------------------------------------------
+// Protocol constants
+// ---------------------------------------------------------------------------
+
+/// Default stream server; its host route derives the channel from the bearer identity.
+pub const WIRE_STREAM_DEFAULT_URL: str = "https://live.omp.sh"
+
+/// Protocol version carried in `hello`/`snapshot`; the server rejects mismatches.
+pub const WIRE_STREAM_PROTO: u64 = 1
+
+/// Longest accepted stream and pane title.
+pub const WIRE_STREAM_TITLE_MAX: u64 = 120
+/// Longest accepted chat display name.
+pub const WIRE_STREAM_CHAT_NAME_MAX: u64 = 24
+/// Longest accepted chat message.
+pub const WIRE_STREAM_CHAT_TEXT_MAX: u64 = 500
+/// History rows the server retains per pane; older rows fall off the top.
+pub const WIRE_STREAM_HISTORY_LIMIT: u64 = 2000
+
+/// WebSocket close codes used by the stream server.
+pub const WIRE_STREAM_CLOSE_HOST_CONFLICT: u64 = 4009
+pub const WIRE_STREAM_CLOSE_BAD_CHANNEL: u64 = 4004
+pub const WIRE_STREAM_CLOSE_PROTO_MISMATCH: u64 = 4010
+/// Host bearer token missing, expired, or not issued by the stencil.so issuer.
+pub const WIRE_STREAM_CLOSE_UNAUTHORIZED: u64 = 4401
+/// Channel is owned by a different stencil.so account.
+pub const WIRE_STREAM_CLOSE_FORBIDDEN: u64 = 4403
+
+/// Provider id under which `/login` stores the stencil.so credential.
+pub const WIRE_STREAM_AUTH_PROVIDER: str = "stencil"
+/// Environment variable overriding the stored stencil.so credential.
+pub const WIRE_STREAM_AUTH_ENV: str = "STENCIL_API_KEY"
+
+/// Header naming the client on every Stencil Cloud `/v1/*` request: `<name>/<version> (<os>-<arch>)`.
+pub const STENCIL_CLIENT_HEADER: str = "X-Stencil-Client"
+/// Per-inference-turn Stencil Cloud speed opt-in; never an authentication or socket header.
+pub const STENCIL_SPEED_HEADER: str = "x-stencil-speed"
+/// Header carrying the agent session id on Stencil Cloud `/v1/*` requests when a session exists.
+pub const STENCIL_SESSION_HEADER: str = "X-Session-ID"
+
+/// Longest accepted clip description (runes). Titles share WIRE_STREAM_TITLE_MAX.
+pub const WIRE_STREAM_CLIP_DESCRIPTION_MAX: u64 = 5000
+
+// ---------------------------------------------------------------------------
+// Channel names
+// ---------------------------------------------------------------------------
+
+/// Shortest accepted channel name: the reference regex's leading char plus `{2,31}`.
+priv const WIRE_STREAM_CHANNEL_NAME_MIN: u64 = 3
+/// Longest accepted channel name.
+priv const WIRE_STREAM_CHANNEL_NAME_MAX: u64 = 32
+
+/// Whether `name` is a valid channel name. Channel names are stencil.so usernames:
+/// a leading lowercase letter or digit, then 2-31 lowercase letters, digits, or
+/// underscores (3-32 chars total) - the reference's
+/// `STREAM_CHANNEL_NAME_RE = /^[a-z0-9][a-z0-9_]{2,31}$/`. Only ASCII can match
+/// the reference pattern, so a byte scan is exact: non-ASCII names are rejected
+/// because every one of their UTF-8 bytes falls outside the allowed set.
+pub fn wire_stream_channel_name_valid(name: str) -> bool {
+    let len = name.len()
+    if len < WIRE_STREAM_CHANNEL_NAME_MIN || len > WIRE_STREAM_CHANNEL_NAME_MAX {
+        return false
+    }
+    let i: u64 = 0
+    while i < len {
+        let b: u8 = name.byte(i)
+        let lower: bool = b >= 97u8 && b <= 122u8
+        let digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !lower && !digit {
+                return false
+            }
+        } else if !lower && !digit && b != 95u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Routes: HTTP/WS layout of the stream server, relative to WIRE_STREAM_DEFAULT_URL
+// ---------------------------------------------------------------------------
+
+/// Channel directory: `GET /api/channels`.
+pub const WIRE_STREAM_ROUTE_CHANNELS: str = "/api/channels"
+/// One channel's directory entry: `GET /api/channels/<name>`.
+pub fn wire_stream_route_channel(name: str) -> str {
+    "/api/channels/${name}"
+}
+/// Publisher socket. The server derives the host channel from the authenticated username.
+pub const WIRE_STREAM_ROUTE_HOST: str = "/ws/host"
+/// Viewer socket for one channel.
+pub fn wire_stream_route_watch(name: str) -> str {
+    "/ws/watch/${name}"
+}
+/// Public channel page.
+pub fn wire_stream_route_page(name: str) -> str {
+    "/${name}"
+}
+/// Clip upload (bearer-authenticated `POST`).
+pub const WIRE_STREAM_ROUTE_CLIPS: str = "/api/clips"
+/// Public clip page: `<server>/c/<id>`.
+pub fn wire_stream_route_clip_page(id: str) -> str {
+    "/c/${id}"
+}
+
+// ---------------------------------------------------------------------------
+// JSON payload types
+// ---------------------------------------------------------------------------
+
+/// One chat message. `id` is monotonic per channel-session; viewers use it for
+/// de-duplication. `ts` is Unix milliseconds.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireStreamChatMessage {
+    pub id: u64
+    pub name: str
+    pub text: str
+    pub ts: u64
+    /// Set when the streamer sent it; the key is absent from JSON otherwise.
+    @std.Json(omit_empty: true)
+    pub host: Option<bool> = .None
+}
+
+/// Directory entry served by `GET /api/channels` and `GET /api/channels/<name>`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireStreamChannelInfo {
+    pub name: str
+    pub title: str
+    pub live: bool
+    pub viewers: u64
+    pub panes: u64
+    /// stencil.so username of the channel owner (the first authenticated host).
+    @std.Json(omit_empty: true)
+    pub owner: Option<str> = .None
+    /// Unix milliseconds of the current live session; absent when offline.
+    @std.Json(omit_empty: true, rename: "startedAt")
+    pub started_at: Option<u64> = .None
+}
+
+/// Materialized pane state delivered to a joining viewer.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireStreamPaneSnapshot {
+    pub id: u64
+    pub title: str
+    pub cols: u64
+    pub rows: u64
+    pub history: Vec<str>
+    pub viewport: Vec<str>
+    pub paused: bool
+}
+
+/// `POST /api/clips` answer. The body is an `.ompcast` recording (optionally
+/// `Content-Encoding: gzip`) whose header may carry `title` and `description`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireStreamClipUploadResponse {
+    pub id: str
+    /// Public clip page, `<server>/c/<id>`.
+    pub url: str
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+//
+// Every frame carries its kind in the `t` key (reference `tag: "t"`); variant
+// names are kebab-cased to the reference's wire tags (`PaneOpen` -> `pane-open`).
+
+/// The `patch` frame's `ops`: the reference's `[index, row]` tuples, a JSON
+/// array of two-element arrays. Blood tuples have no `std.Json` impl, so this
+/// newtype hand-writes and reads the array shape; the reference decoder
+/// rejects anything else.
+@derive(std.Eq, std.Show)
+pub struct WireStreamPatchOps {
+    pub ops: Vec<(u64, str)>
+}
+
+impl std.Json for WireStreamPatchOps {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for op in x.ops {
+            w.begin_array()
+            w.u64(op.0)
+            w.str(op.1)
+            w.end_array()
+        }
+        w.end_array()
+        std.json.put(mut out, mut at, w.finish())
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        // `ops` is required on every `patch` frame: there is no empty default.
+        fail std.json.Bad { at: 0u64, field: .None, expected: "an array of [index, row] pairs", found: std.json.Token.Missing }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let raw = std.json.raw_value_at(bytes, mut at, depth)?
+        let value = std.json.Value.parse(raw)?
+        if !value.is_array() {
+            fail std.json.Bad { at: 0u64, field: .None, expected: "an array of [index, row] pairs", found: std.json.Token.Other }
+        }
+        let ops: Vec<(u64, str)> = Vec.new()
+        let count = value.len()
+        let i: u64 = 0
+        while i < count {
+            let op: std.json.Value = value.at(i) catch { NotFound {} => fail std.json.Bad { at: 0u64, field: .None, expected: "a [index, row] pair", found: std.json.Token.Missing } }
+            if !op.is_array() || op.len() != 2u64 {
+                fail std.json.Bad { at: 0u64, field: .None, expected: "a [index, row] pair", found: std.json.Token.Other }
+            }
+            let index: std.json.Value = op.at(0u64) catch { NotFound {} => fail std.json.Bad { at: 0u64, field: .None, expected: "a patch index number", found: std.json.Token.Missing } }
+            let row: std.json.Value = op.at(1u64) catch { NotFound {} => fail std.json.Bad { at: 0u64, field: .None, expected: "a patch row string", found: std.json.Token.Missing } }
+            let index_u64: u64 = index.as_u64() ?? fail std.json.Bad { at: 0u64, field: .None, expected: "a patch index number", found: std.json.Token.Other }
+            let row_str: str = row.as_str() ?? fail std.json.Bad { at: 0u64, field: .None, expected: "a patch row string", found: std.json.Token.Other }
+            ops.push((index_u64, row_str))
+            i = i + 1u64
+        }
+        WireStreamPatchOps { ops }
+    }
+}
+
+/// Per-pane screen deltas. `pane` ids are assigned by the publisher and are
+/// unique for the lifetime of one host connection.
+///
+/// - `history` appends rows committed above the viewport (append-only).
+/// - `viewport` replaces the whole live viewport.
+/// - `patch` rewrites individual viewport rows; `rows` is the new viewport
+///   length (shrinks drop trailing rows, growth fills with empty rows before
+///   ops apply).
+/// - `reset` clears history and viewport (the session cleared its screen).
+///
+/// Each `patch` op is the reference's `[index, row]` tuple, a JSON array.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "t", rename_all: "kebab-case")
+pub enum WireStreamPaneFrame {
+    PaneOpen { pane: u64, title: str, cols: u64, rows: u64 }
+    PaneClose { pane: u64 }
+    Resize { pane: u64, cols: u64, rows: u64 }
+    History { pane: u64, rows: Vec<str> }
+    Viewport { pane: u64, rows: Vec<str> }
+    Patch { pane: u64, ops: WireStreamPatchOps, rows: u64 }
+    Reset { pane: u64 }
+    Paused { pane: u64, paused: bool }
+}
+
+/// Publisher -> server. `hello` is the first frame on the socket. The reference
+/// unions the pane frames into this type; Blood enums cannot extend another
+/// enum, so the pane variants are repeated here verbatim.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "t", rename_all: "kebab-case")
+pub enum WireStreamHostFrame {
+    Hello { proto: u64, title: str }
+    Title { title: str }
+    /// Message typed by the streamer; broadcast with `host: true`.
+    Chat { text: str }
+    PaneOpen { pane: u64, title: str, cols: u64, rows: u64 }
+    PaneClose { pane: u64 }
+    Resize { pane: u64, cols: u64, rows: u64 }
+    History { pane: u64, rows: Vec<str> }
+    Viewport { pane: u64, rows: Vec<str> }
+    Patch { pane: u64, ops: WireStreamPatchOps, rows: u64 }
+    Reset { pane: u64 }
+    Paused { pane: u64, paused: bool }
+}
+
+/// Server -> publisher. `user` on `welcome` is the stencil.so username the
+/// bearer resolved to; shown as the host's chat name.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "t", rename_all: "kebab-case")
+pub enum WireStreamServerToHost {
+    Welcome { proto: u64, channel: str, url: str, @std.Json(omit_empty: true) user: Option<str> = .None }
+    Viewers { n: u64 }
+    Chat { msg: WireStreamChatMessage }
+    Error { message: str }
+}
+
+/// Server -> viewer. `snapshot` is the first frame after connect and again
+/// whenever the publisher reconnects; `offline` means the publisher left and
+/// the viewer should keep the socket open for the next `snapshot`. The
+/// reference unions the pane frames into this type; as with
+/// WireStreamHostFrame, the pane variants are repeated here verbatim.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "t", rename_all: "kebab-case")
+pub enum WireStreamServerToViewer {
+    Snapshot { proto: u64, channel: WireStreamChannelInfo, panes: Vec<WireStreamPaneSnapshot>, chat: Vec<WireStreamChatMessage> }
+    Offline,
+    Title { title: str }
+    Viewers { n: u64 }
+    Chat { msg: WireStreamChatMessage }
+    PaneOpen { pane: u64, title: str, cols: u64, rows: u64 }
+    PaneClose { pane: u64 }
+    Resize { pane: u64, cols: u64, rows: u64 }
+    History { pane: u64, rows: Vec<str> }
+    Viewport { pane: u64, rows: Vec<str> }
+    Patch { pane: u64, ops: WireStreamPatchOps, rows: u64 }
+    Reset { pane: u64 }
+    Paused { pane: u64, paused: bool }
+}
+
+/// Viewer -> server. The display name travels with each message until accounts exist.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "t", rename_all: "kebab-case")
+pub enum WireStreamViewerFrame {
+    Chat { name: str, text: str }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "protocol constants match the reference wire protocol" {
+    assert WIRE_STREAM_DEFAULT_URL == "https://live.omp.sh"
+    assert WIRE_STREAM_PROTO == 1
+    assert WIRE_STREAM_TITLE_MAX == 120
+    assert WIRE_STREAM_CHAT_NAME_MAX == 24
+    assert WIRE_STREAM_CHAT_TEXT_MAX == 500
+    assert WIRE_STREAM_HISTORY_LIMIT == 2000
+    assert WIRE_STREAM_CLOSE_HOST_CONFLICT == 4009
+    assert WIRE_STREAM_CLOSE_BAD_CHANNEL == 4004
+    assert WIRE_STREAM_CLOSE_PROTO_MISMATCH == 4010
+    assert WIRE_STREAM_CLOSE_UNAUTHORIZED == 4401
+    assert WIRE_STREAM_CLOSE_FORBIDDEN == 4403
+    assert WIRE_STREAM_AUTH_PROVIDER == "stencil"
+    assert WIRE_STREAM_AUTH_ENV == "STENCIL_API_KEY"
+    assert STENCIL_CLIENT_HEADER == "X-Stencil-Client"
+    assert STENCIL_SPEED_HEADER == "x-stencil-speed"
+    assert STENCIL_SESSION_HEADER == "X-Session-ID"
+    assert WIRE_STREAM_CLIP_DESCRIPTION_MAX == 5000
+}
+
+test "routes match the reference layout" {
+    assert WIRE_STREAM_ROUTE_CHANNELS == "/api/channels"
+    assert wire_stream_route_channel("abc") == "/api/channels/abc"
+    assert WIRE_STREAM_ROUTE_HOST == "/ws/host"
+    assert wire_stream_route_watch("abc") == "/ws/watch/abc"
+    assert wire_stream_route_page("abc") == "/abc"
+    assert WIRE_STREAM_ROUTE_CLIPS == "/api/clips"
+    assert wire_stream_route_clip_page("clip-1") == "/c/clip-1"
+}
+
+test "channel names accept the stencil username alphabet at both bounds" {
+    assert wire_stream_channel_name_valid("abc")
+    assert wire_stream_channel_name_valid("a12")
+    assert wire_stream_channel_name_valid("0abc")
+    assert wire_stream_channel_name_valid("user_42")
+    assert wire_stream_channel_name_valid("z0_")
+    let shortest_ok: str = "abc"
+    assert wire_stream_channel_name_valid(shortest_ok)
+    let longest_ok: str = ""
+    for _ in 0..32 {
+        longest_ok.push("a")
+    }
+    assert longest_ok.len() == 32
+    assert wire_stream_channel_name_valid(longest_ok)
+}
+
+test "channel names reject wrong case, alphabet, and length" {
+    assert !wire_stream_channel_name_valid("")
+    assert !wire_stream_channel_name_valid("ab")
+    assert !wire_stream_channel_name_valid("Abc")
+    assert !wire_stream_channel_name_valid("aBc")
+    assert !wire_stream_channel_name_valid("_abc")
+    assert !wire_stream_channel_name_valid("abc-def")
+    assert !wire_stream_channel_name_valid("abc def")
+    assert !wire_stream_channel_name_valid("abc.def")
+    assert !wire_stream_channel_name_valid("abcé")
+    let too_long: str = ""
+    for _ in 0..33 {
+        too_long.push("a")
+    }
+    assert !wire_stream_channel_name_valid(too_long)
+}
+
+test "hello frame encodes with the t tag and round trips" {
+    let frame = WireStreamHostFrame.Hello { proto: 1, title: "my stream" }
+    let encoded = std.json.encode(frame)
+    assert encoded == "{\"t\":\"hello\",\"proto\":1,\"title\":\"my stream\"}"
+    let decoded: WireStreamHostFrame = std.json.decode(encoded)?
+    assert decoded == frame
+}
+
+test "pane frames round trip with kebab-case wire tags" {
+    let frames: Vec<WireStreamPaneFrame> = [
+        WireStreamPaneFrame.PaneOpen { pane: 1, title: "shell", cols: 80, rows: 24 },
+        WireStreamPaneFrame.PaneClose { pane: 1 },
+        WireStreamPaneFrame.Resize { pane: 1, cols: 100, rows: 30 },
+        WireStreamPaneFrame.History { pane: 1, rows: ["old row"] },
+        WireStreamPaneFrame.Viewport { pane: 1, rows: ["row a", "row b"] },
+        WireStreamPaneFrame.Patch { pane: 1, ops: WireStreamPatchOps { ops: [(3u64, "patched row")] }, rows: 10 },
+        WireStreamPaneFrame.Reset { pane: 1 },
+        WireStreamPaneFrame.Paused { pane: 1, paused: true },
+    ]
+    for frame in frames {
+        let encoded = std.json.encode(frame)
+        let decoded: WireStreamPaneFrame = std.json.decode(encoded)?
+        assert decoded == frame
+    }
+    assert std.json.encode(WireStreamPaneFrame.PaneClose { pane: 7 }) == "{\"t\":\"pane-close\",\"pane\":7}"
+    assert std.json.encode(WireStreamPaneFrame.Paused { pane: 2, paused: false }) == "{\"t\":\"paused\",\"pane\":2,\"paused\":false}"
+    // The reference patch op is a [index, row] tuple: a JSON array, not an object.
+    assert std.json.encode(WireStreamPaneFrame.Patch { pane: 2, ops: WireStreamPatchOps { ops: [(3u64, "row text")] }, rows: 10 }) == "{\"t\":\"patch\",\"pane\":2,\"ops\":[[3,\"row text\"]],\"rows\":10}"
+    let decoded_ops: WireStreamPatchOps = std.json.decode("[[0,\"a\"],[12,\"b\"]]")?
+    assert decoded_ops == WireStreamPatchOps { ops: [(0u64, "a"), (12u64, "b")] }
+    assert std.json.encode(decoded_ops) == "[[0,\"a\"],[12,\"b\"]]"
+}
+
+test "host frames decode pane frames sent by the publisher" {
+    let decoded: WireStreamHostFrame = std.json.decode("{\"t\":\"viewport\",\"pane\":1,\"rows\":[\"a\",\"b\"]}")?
+    assert decoded == WireStreamHostFrame.Viewport { pane: 1, rows: ["a", "b"] }
+    let patch: WireStreamHostFrame = WireStreamHostFrame.Patch { pane: 2, ops: WireStreamPatchOps { ops: [(0u64, "x")] }, rows: 5 }
+    let round: WireStreamHostFrame = std.json.decode(std.json.encode(patch))?
+    assert round == patch
+}
+
+test "server to host frames round trip and omit an absent user" {
+    let welcome = WireStreamServerToHost.Welcome { proto: 1, channel: "abc", url: "https://live.omp.sh/abc", user: .Some("neron") }
+    assert std.json.encode(welcome) == "{\"t\":\"welcome\",\"proto\":1,\"channel\":\"abc\",\"url\":\"https://live.omp.sh/abc\",\"user\":\"neron\"}"
+    let decoded: WireStreamServerToHost = std.json.decode(std.json.encode(welcome))?
+    assert decoded == welcome
+    let anonymous = WireStreamServerToHost.Welcome { proto: 1, channel: "abc", url: "https://live.omp.sh/abc", user: .None }
+    assert std.json.encode(anonymous) == "{\"t\":\"welcome\",\"proto\":1,\"channel\":\"abc\",\"url\":\"https://live.omp.sh/abc\"}"
+    assert std.json.encode(WireStreamServerToHost.Viewers { n: 3 }) == "{\"t\":\"viewers\",\"n\":3}"
+    let chat = WireStreamServerToHost.Chat { msg: WireStreamChatMessage { id: 7, name: "host", text: "hi", ts: 1700000000000, host: .Some(true) } }
+    let decoded_chat: WireStreamServerToHost = std.json.decode(std.json.encode(chat))?
+    assert decoded_chat == chat
+    let error = WireStreamServerToHost.Error { message: "bad channel" }
+    let decoded_error: WireStreamServerToHost = std.json.decode(std.json.encode(error))?
+    assert decoded_error == error
+}
+
+test "chat message keeps the host flag only when set" {
+    let base = WireStreamChatMessage { id: 7, name: "alice", text: "hi", ts: 1700000000000, host: .None }
+    assert std.json.encode(base) == "{\"id\":7,\"name\":\"alice\",\"text\":\"hi\",\"ts\":1700000000000}"
+    let host_true = WireStreamChatMessage { id: 8, name: "host", text: "hi", ts: 1, host: .Some(true) }
+    assert std.json.encode(host_true).contains("\"host\":true")
+    let host_false = WireStreamChatMessage { id: 9, name: "viewer", text: "hi", ts: 1, host: .Some(false) }
+    assert std.json.encode(host_false).contains("\"host\":false")
+    let decoded: WireStreamChatMessage = std.json.decode(std.json.encode(host_true))?
+    assert decoded == host_true
+}
+
+test "channel info omits absent owner and startedAt keys" {
+    let offline = WireStreamChannelInfo { name: "abc", title: "t", live: false, viewers: 0, panes: 0, owner: .None, started_at: .None }
+    assert std.json.encode(offline) == "{\"name\":\"abc\",\"title\":\"t\",\"live\":false,\"viewers\":0,\"panes\":0}"
+    let live = WireStreamChannelInfo { name: "abc", title: "t", live: true, viewers: 2, panes: 1, owner: .Some("neron"), started_at: .Some(1700000000000) }
+    assert std.json.encode(live) == "{\"name\":\"abc\",\"title\":\"t\",\"live\":true,\"viewers\":2,\"panes\":1,\"owner\":\"neron\",\"startedAt\":1700000000000}"
+    let decoded: WireStreamChannelInfo = std.json.decode(std.json.encode(live))?
+    assert decoded == live
+}
+
+test "viewer snapshot and offline frames round trip" {
+    let snapshot = WireStreamServerToViewer.Snapshot {
+        proto: 1,
+        channel: WireStreamChannelInfo { name: "abc", title: "t", live: true, viewers: 1, panes: 1, owner: .None, started_at: .None },
+        panes: [WireStreamPaneSnapshot { id: 1, title: "shell", cols: 80, rows: 24, history: ["old"], viewport: ["live"], paused: false }],
+        chat: [WireStreamChatMessage { id: 1, name: "alice", text: "hi", ts: 5, host: .None }],
+    }
+    let decoded: WireStreamServerToViewer = std.json.decode(std.json.encode(snapshot))?
+    assert decoded == snapshot
+    let offline = WireStreamServerToViewer.Offline
+    assert std.json.encode(offline) == "{\"t\":\"offline\"}"
+    let decoded_offline: WireStreamServerToViewer = std.json.decode("{\"t\":\"offline\"}")?
+    assert decoded_offline == offline
+    let paused = WireStreamServerToViewer.Paused { pane: 1, paused: true }
+    let decoded_paused: WireStreamServerToViewer = std.json.decode(std.json.encode(paused))?
+    assert decoded_paused == paused
+}
+
+test "viewer chat frame carries the display name" {
+    let frame = WireStreamViewerFrame.Chat { name: "alice", text: "hello" }
+    assert std.json.encode(frame) == "{\"t\":\"chat\",\"name\":\"alice\",\"text\":\"hello\"}"
+    let decoded: WireStreamViewerFrame = std.json.decode(std.json.encode(frame))?
+    assert decoded == frame
+}
+
+test "clip upload response round trips" {
+    let response = WireStreamClipUploadResponse { id: "clip-1", url: "https://live.omp.sh/c/clip-1" }
+    let decoded: WireStreamClipUploadResponse = std.json.decode(std.json.encode(response))?
+    assert decoded == response
+    assert std.json.encode(response) == "{\"id\":\"clip-1\",\"url\":\"https://live.omp.sh/c/clip-1\"}"
+}
+
+/// Whether decoding `text` fails with malformed JSON. Used to pin the decoder's
+/// strictness on frames the reference server would reject.
+priv fn wire_stream_decode_fails<T: std.Json>(text: str) -> bool {
+    try {
+        let _: T = std.json.decode(text)?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+}
+
+test "frames reject missing tags, unknown variants, and wrong field types" {
+    assert wire_stream_decode_fails<WireStreamHostFrame>("{\"proto\":1}")
+    assert wire_stream_decode_fails<WireStreamHostFrame>("{\"t\":\"nope\",\"pane\":1}")
+    assert wire_stream_decode_fails<WireStreamHostFrame>("{\"t\":\"hello\",\"proto\":\"1\",\"title\":\"x\"}")
+    assert wire_stream_decode_fails<WireStreamHostFrame>("{\"t\":\"hello\",\"title\":\"x\"}")
+    assert wire_stream_decode_fails<WireStreamPaneFrame>("{\"t\":\"patch\",\"pane\":1,\"ops\":[3,\"row\"],\"rows\":1}")
+    assert wire_stream_decode_fails<WireStreamPaneFrame>("{\"t\":\"patch\",\"pane\":1,\"ops\":{},\"rows\":1}")
+    assert wire_stream_decode_fails<WireStreamPaneFrame>("{\"t\":\"patch\",\"pane\":1,\"ops\":[[3]],\"rows\":1}")
+    assert wire_stream_decode_fails<WireStreamPaneFrame>("{\"t\":\"patch\",\"pane\":1,\"ops\":[[\"3\",\"row\"]],\"rows\":1}")
+    assert wire_stream_decode_fails<WireStreamPaneFrame>("{\"t\":\"patch\",\"pane\":1,\"ops\":[[3,3]],\"rows\":1}")
+    assert !wire_stream_decode_fails<WireStreamPaneFrame>("{\"t\":\"patch\",\"pane\":1,\"ops\":[],\"rows\":1}")
+    assert !wire_stream_decode_fails<WireStreamHostFrame>("{\"t\":\"hello\",\"proto\":1,\"title\":\"x\"}")
+    // Unknown keys are skipped, matching the reference decoder.
+    assert !wire_stream_decode_fails<WireStreamHostFrame>("{\"t\":\"hello\",\"proto\":1,\"title\":\"x\",\"extra\":[1]}")
+}

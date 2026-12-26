@@ -1,0 +1,1069 @@
+namespace bloodpi
+
+// Pure LSP wire helpers shared by the lsp tool: Content-Length framing, file
+// URI conversion, position mapping, the server registry table, JSON-RPC
+// message builders, and response formatting. Everything here is side-effect
+// free (no capability `needs`), so it is unit-testable without processes.
+
+// ---------------------------------------------------------------------------
+// Framing
+// ---------------------------------------------------------------------------
+
+/// Hard ceilings so a broken or hostile server cannot grow the decoder
+/// without bound: header blocks and single message bodies.
+priv const LSP_MAX_HEADER_BYTES: u64 = 16_384
+priv const LSP_MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
+
+/// Encodes one JSON-RPC payload as an LSP base-protocol frame:
+/// `Content-Length: <n>\r\n\r\n` followed by the UTF-8 body.
+pub fn lsp_encode_message(json: str) -> Vec<u8> {
+    let body = std.bytes.of_str(json)
+    let out = std.bytes.Bytes.new()
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Incremental `Content-Length` frame decoder. `start` is the offset of the
+/// first unconsumed byte; `scan` memoizes how far the header scan advanced so
+/// repeated `next` calls do not re-walk the whole buffer. `body_start`/`body_end`
+/// remember a parsed header whose body is still incomplete: servers such as
+/// pyright and rust-analyzer write the header and the body as separate writes,
+/// so the body must never be re-scanned for a header separator.
+pub struct LspFramer {
+    priv buffer: std.bytes.Bytes
+    priv start: u64
+    priv scan: u64
+    priv body_start: u64
+    priv body_end: u64
+}
+
+pub fn lsp_framer_new() -> LspFramer {
+    LspFramer { buffer: std.bytes.Bytes.new(), start: 0u64, scan: 0u64, body_start: 0u64, body_end: 0u64 }
+}
+
+pub fn LspFramer.feed(mut f: LspFramer, chunk: [u8]) {
+    f.buffer.push_bytes(chunk)
+}
+
+/// Bytes of buffered data not yet consumed into messages.
+pub fn LspFramer.pending(f: LspFramer) -> u64 {
+    f.buffer.len() - f.start
+}
+
+/// Decodes the next complete message body, or `.None` when more bytes are
+/// needed. Fails `std.Malformed` on a protocol violation: a header block
+/// without `Content-Length`, a non-numeric length, an oversized header block
+/// or body, or a body that is not valid UTF-8.
+pub fn LspFramer.next(mut f: LspFramer) -> std.Option<str> fails { std.Malformed } {
+    loop {
+        if f.body_end > f.body_start {
+            // A header is already parsed and its body is still incomplete:
+            // wait for the remaining bytes without scanning the body for a
+            // separator (the body may legitimately contain `\r\n\r\n`).
+            if f.buffer.len() < f.body_end {
+                return .None
+            }
+        } else {
+            let sep = lsp_find_header_end(f.buffer.view_of(), f.scan)
+            let .Some(sep_end) = sep else {
+                // No separator yet. Bound the header block so a server streaming
+                // garbage cannot grow the buffer without limit. The next scan
+                // resumes three bytes back: a separator may straddle the feed.
+                if f.buffer.len() - f.start > LSP_MAX_HEADER_BYTES {
+                    fail std.Malformed { at: f.start }
+                }
+                f.scan = if f.buffer.len() >= 3u64 { f.buffer.len() - 3u64 } else { 0u64 }
+                return .None
+            }
+            let header = std.text.from_utf8_slice(f.buffer.view_range(f.start, sep_end - 4u64))?
+            let .Some(length) = lsp_parse_content_length(header) else {
+                fail std.Malformed { at: f.start }
+            }
+            if length > LSP_MAX_MESSAGE_BYTES {
+                fail std.Malformed { at: f.start }
+            }
+            f.body_start = sep_end
+            f.body_end = sep_end + length
+            if f.buffer.len() < f.body_end {
+                return .None
+            }
+        }
+        let body = std.text.from_utf8_slice(f.buffer.view_range(f.body_start, f.body_end))?
+        f.start = f.body_end
+        f.body_start = 0u64
+        f.body_end = 0u64
+        if f.scan < f.start {
+            f.scan = f.start
+        }
+        if f.pending() == 0u64 {
+            f.buffer.clear()
+            f.start = 0u64
+            f.scan = 0u64
+        } else if f.start >= 65_536u64 {
+            // Compact: drop the consumed prefix so long sessions stay linear.
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(f.buffer.view_range(f.start, f.buffer.len()))
+            f.buffer = rest
+            f.start = 0u64
+            f.scan = 0u64
+        }
+        return .Some(body)
+    }
+}
+
+/// Finds the index just past the first `\r\n\r\n` at or after `from`. The
+/// caller keeps `from` at most three bytes behind the scanned prefix so a
+/// separator straddling two feeds is still found.
+priv fn lsp_find_header_end(bytes: [u8], from: u64) -> std.Option<u64> {
+    let i = from
+    let total = bytes.len()
+    while i + 4u64 <= total {
+        if bytes[i] == 13u8 && bytes[i + 1] == 10u8 && bytes[i + 2] == 13u8 && bytes[i + 3] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses `Content-Length` out of a header block (case-insensitive name,
+/// CRLF-separated lines). Fails `std.Malformed` when the header is missing or
+/// not a plain decimal number.
+priv fn lsp_parse_content_length(header: str) -> std.Option<u64> {
+    for line in std.text.split(header, "\r\n") {
+        let .Some(colon) = lsp_find_colon(line) else { continue() }
+        let name = std.text.lower(std.text.trim(line[0..colon]))
+        if name != "content-length" {
+            continue()
+        }
+        let value = std.text.trim(line[colon + 1u64..line.len()])
+        let parsed: std.Option<u64> = try {
+            .Some(std.num.parse_u64(value)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(_) {
+            match parsed {
+                .Some(length) => return .Some(length),
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn lsp_find_colon(line: str) -> std.Option<u64> {
+    let i = 0u64
+    let total = line.len()
+    while i < total {
+        if line.byte(i) == 58u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// file: URI conversion
+// ---------------------------------------------------------------------------
+
+/// Encodes an absolute POSIX path as a `file:` URI. Everything outside the
+/// RFC 3986 unreserved set (`A-Za-z0-9-._~`) plus `/` is percent-encoded with
+/// uppercase hex. Relative paths answer `.None`: LSP URIs need an absolute
+/// path, and the caller resolves against a root first.
+pub fn lsp_path_to_uri(path: view str) -> std.Option<str> {
+    if !path.starts_with("/") {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    let i = 0u64
+    let total = path.len()
+    while i < total {
+        let b = path.byte(i)
+        if lsp_is_uri_safe(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            lsp_push_hex2(mut out, b)
+        }
+        i += 1u64
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn lsp_is_uri_safe(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 46u8
+        || b == 95u8
+        || b == 126u8
+        || b == 47u8
+}
+
+priv fn lsp_push_hex2(mut out: std.bytes.Bytes, b: u8) {
+    let digits: str = "0123456789ABCDEF"
+    out.push_byte(digits.byte((b >> 4u8).to_u64()))
+    out.push_byte(digits.byte((b & 15u8).to_u64()))
+}
+
+/// Decodes a `file:` URI back to an absolute POSIX path. Answers `.None` for
+/// any other scheme, a missing absolute path, an invalid percent escape, or a
+/// body that is not valid UTF-8.
+pub fn lsp_uri_to_path(uri: view str) -> std.Option<str> {
+    if !uri.starts_with("file://") {
+        return .None
+    }
+    let rest = uri[7..]
+    if !rest.starts_with("/") {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let total = rest.len()
+    while i < total {
+        let b = rest.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= total {
+                return .None
+            }
+            let hi = match lsp_hex_value(rest.byte(i + 1u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let lo = match lsp_hex_value(rest.byte(i + 2u64)) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            out.push_byte(hi * 16u8 + lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn lsp_hex_value(b: u8) -> std.Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Positions
+// ---------------------------------------------------------------------------
+
+/// Maps a user-facing 1-based line/column to the 0-based LSP position. The
+/// character offset counts UTF-16 code units of the line prefix (servers such
+/// as rust-analyzer report `positionEncoding: utf-16`); a column past the end
+/// of the line clamps to the line length. `.None` when `line1` is 0 or beyond
+/// the last line of `text`.
+pub fn lsp_position(text: view str, line1: u64, column1: u64) -> std.Option<(u64, u64)> {
+    if line1 < 1u64 {
+        return .None
+    }
+    let source = text.to_owned()
+    let lines = std.text.split(source, "\n")
+    if line1 > lines.len() {
+        return .None
+    }
+    let line = lines[(line1 - 1u64)]
+    let line_total = line.len()
+    let has_cr = line_total > 0u64 && line.byte(line_total - 1u64) == 13u8
+    let eff = if has_cr { line_total - 1u64 } else { line_total }
+    let raw: [u8] = line
+    let units = 0u64
+    let want = if column1 >= 1u64 { column1 - 1u64 } else { 0u64 }
+    let i = 0u64
+    while i < eff && units < want {
+        let b = raw[i]
+        let seq = if b < 128u8 {
+            1u64
+        } else if b >= 240u8 {
+            4u64
+        } else if b >= 224u8 {
+            3u64
+        } else if b >= 192u8 {
+            2u64
+        } else {
+            // Stray continuation byte: treat as one unit so we never stall.
+            1u64
+        }
+        let added = if seq == 4u64 { 2u64 } else { 1u64 }
+        units += added
+        i += seq
+    }
+    .Some((line1 - 1u64, units))
+}
+
+// ---------------------------------------------------------------------------
+// Server registry table
+// ---------------------------------------------------------------------------
+
+/// One registered language server: the LSP `languageId` it expects, the file
+/// extensions routed to it (lowercase, with leading dot), the binary name to
+/// resolve on PATH, and the argv passed after the binary.
+pub struct LspServerSpec {
+    pub language: str
+    pub extensions: Vec<str>
+    pub binary: str
+    pub args: Vec<str>
+}
+
+/// The registry the lsp tool knows how to drive. Binaries are resolved at
+/// call time through `find_binary`; a missing binary is an honest tool error,
+/// never a spawn failure.
+pub fn lsp_server_specs() -> Vec<LspServerSpec> {
+    [
+        LspServerSpec {
+            language: "rust",
+            extensions: ["rs"],
+            binary: "rust-analyzer",
+            args: [],
+        },
+        LspServerSpec {
+            language: "python",
+            extensions: ["py", "pyi"],
+            binary: "pyright-langserver",
+            args: ["--stdio"],
+        },
+        LspServerSpec {
+            language: "typescript",
+            extensions: ["ts", "tsx"],
+            binary: "typescript-language-server",
+            args: ["--stdio"],
+        },
+        LspServerSpec {
+            language: "javascript",
+            extensions: ["js", "jsx", "mjs", "cjs"],
+            binary: "typescript-language-server",
+            args: ["--stdio"],
+        },
+    ]
+}
+
+/// Lowercased extension without the leading dot of `path`, or `""` when the
+/// final segment has no extension (including dotfiles like `.gitignore`).
+pub fn lsp_extension_of(path: view str) -> str {
+    let total = path.len()
+    let slash = 0u64
+    let i = 0u64
+    while i < total {
+        if path.byte(i) == 47u8 {
+            slash = i + 1u64
+        }
+        i += 1u64
+    }
+    let dot: std.Option<u64> = .None
+    let j = slash
+    while j < total {
+        if path.byte(j) == 46u8 {
+            dot = .Some(j)
+        }
+        j += 1u64
+    }
+    match dot {
+        .Some(d) if d > slash => std.text.lower(path[(d + 1u64)..total]),
+        _ => "",
+    }
+}
+
+/// The spec routed to `extension` (lowercase, without a leading dot), or
+/// `.None`.
+pub fn lsp_spec_for_extension(extension: str) -> std.Option<LspServerSpec> {
+    let specs = lsp_server_specs()
+    for spec in specs {
+        for ext in spec.extensions {
+            if ext == extension {
+                return .Some(spec.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The LSP languageId for `path`, or `.None` when no server is registered.
+pub fn lsp_language_for_path(path: view str) -> std.Option<str> {
+    let ext = lsp_extension_of(path)
+    if ext.len() == 0u64 {
+        return .None
+    }
+    match lsp_spec_for_extension(ext) {
+        .Some(spec) => .Some(spec.language),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC message builders
+// ---------------------------------------------------------------------------
+
+pub fn lsp_build_request(id: u64, method: str, params: std.json.Value) -> str {
+    let msg = std.json.object()
+    msg.push("jsonrpc", .Str { value: "2.0" })
+    msg.push("id", std.json.Value.from_u64(id))
+    msg.push("method", .Str { value: method.clone() })
+    msg.push("params", params)
+    std.json.Value.encode(std.json.ObjectBuilder.finish(msg))
+}
+
+pub fn lsp_build_notification(method: str, params: std.json.Value) -> str {
+    let msg = std.json.object()
+    msg.push("jsonrpc", .Str { value: "2.0" })
+    msg.push("method", .Str { value: method.clone() })
+    msg.push("params", params)
+    std.json.Value.encode(std.json.ObjectBuilder.finish(msg))
+}
+
+/// Reply to a server-initiated request. `result` is usually `.Null`; the
+/// session answers `workspace/configuration` with an empty list instead.
+pub fn lsp_build_response(id: u64, result: std.json.Value) -> str {
+    let msg = std.json.object()
+    msg.push("jsonrpc", .Str { value: "2.0" })
+    msg.push("id", std.json.Value.from_u64(id))
+    msg.push("result", result)
+    std.json.Value.encode(std.json.ObjectBuilder.finish(msg))
+}
+
+// ---------------------------------------------------------------------------
+// Response formatting
+// ---------------------------------------------------------------------------
+
+/// The 0-based `(line, character)` of a `Range.start`, or `(0, 0)` when absent.
+priv fn lsp_range_start(value: view std.json.Value) -> (u64, u64) {
+    let start = match value.get_view("start") {
+        .Some(v) => v,
+        .None => return (0u64, 0u64),
+    }
+    let line = match start.get_view("line") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let character = match start.get_view("character") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    (line, character)
+}
+
+/// `path:line:col` with 1-based user coordinates.
+priv fn lsp_pos_text(path: str, line: u64, character: u64) -> str {
+    let line1 = line + 1u64
+    let col1 = character + 1u64
+    "${path}:${line1}:${col1}"
+}
+
+/// The display path for a URI: the decoded `file:` path, or the raw URI when
+/// it is not one.
+priv fn lsp_uri_display_path(uri: str) -> str {
+    match lsp_uri_to_path(uri) {
+        .Some(path) => path,
+        .None => uri,
+    }
+}
+
+/// One `Location` as `path:line:col`, or "" when the uri or range is missing.
+priv fn lsp_format_location(value: view std.json.Value) -> str {
+    let uri = match value.get_view("uri") {
+        .Some(v) => v.as_str() ?? "",
+        .None => return "",
+    }
+    let range = match value.get_view("range") {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let (line, character) = lsp_range_start(range)
+    lsp_pos_text(lsp_uri_display_path(uri), line, character)
+}
+
+/// One `LocationLink` (targetUri plus targetSelectionRange/targetRange) as
+/// `path:line:col`, or "" when it carries no usable position.
+priv fn lsp_format_location_link(value: view std.json.Value) -> str {
+    let uri = match value.get_view("targetUri") {
+        .Some(v) => v.as_str() ?? "",
+        .None => return "",
+    }
+    let range = match value.get_view("targetSelectionRange") {
+        .Some(v) => v,
+        .None => match value.get_view("targetRange") {
+            .Some(v) => v,
+            .None => return "",
+        },
+    }
+    let (line, character) = lsp_range_start(range)
+    lsp_pos_text(lsp_uri_display_path(uri), line, character)
+}
+
+/// One `Location` or `LocationLink` as `path:line:col`, or "" when the value
+/// carries no usable position.
+priv fn lsp_format_one_location(value: view std.json.Value) -> str {
+    if value.get_view("targetUri") is .Some(_) {
+        return lsp_format_location_link(value)
+    }
+    lsp_format_location(value)
+}
+
+/// Formats a `publishDiagnostics` items array for one document. Each line is
+/// `path:line:col: severity: message` (plus ` [code]` when present). Empty
+/// input yields "No diagnostics.".
+pub fn lsp_format_diagnostics(items: view std.json.Value, path: str, limit: u64) -> str {
+    if !items.is_array() || items.len() == 0u64 {
+        return "No diagnostics."
+    }
+    let total = items.len()
+    let shown = if total > limit { limit } else { total }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < shown {
+        let .Some(item) = items.at_view(i) else { continue() }
+        let (line, character) = match item.get_view("range") {
+            .Some(range) => lsp_range_start(range),
+            .None => (0u64, 0u64),
+        }
+        let severity = match item.get_view("severity") {
+            .Some(v) => v.as_u64() ?? 1u64,
+            .None => 1u64,
+        }
+        let message = match item.get_view("message") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let severity_name = lsp_severity_name(severity)
+        let line1 = line + 1u64
+        let col1 = character + 1u64
+        out.push_str("${path}:${line1}:${col1}: ${severity_name}: ${message}")
+        match item.get_view("code") {
+            .Some(code) => {
+                let code_text = match code.as_str() {
+                    .Some(s) => s,
+                    .None => match code.as_u64() {
+                        .Some(n) => {
+                            let buf = std.bytes.Bytes.new()
+                            buf.push_u64(n)
+                            buf.into_str_lossy()
+                        },
+                        .None => "",
+                    },
+                }
+                if code_text.len() > 0u64 {
+                    out.push_str(" [")
+                    out.push_str(code_text)
+                    out.push_byte(93u8)
+                }
+            },
+            .None => (),
+        }
+        if i + 1u64 < shown {
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    if total > shown {
+        let omitted = total - shown
+        out.push_str("\n... ${omitted} more omitted")
+    }
+    out.into_str_lossy()
+}
+
+priv fn lsp_severity_name(severity: u64) -> str {
+    if severity == 2u64 {
+        "warning"
+    } else if severity == 3u64 {
+        "information"
+    } else if severity == 4u64 {
+        "hint"
+    } else {
+        "error"
+    }
+}
+
+/// Formats a `definition`/`type_definition`/`implementation`/`references`
+/// result: `Location`, `Location[]`, `LocationLink[]`, or null. `empty` is
+/// the message used for null or empty results.
+pub fn lsp_format_locations(value: view std.json.Value, empty: str, limit: u64) -> str {
+    if value.is_null() {
+        return empty.clone()
+    }
+    if value.is_object() {
+        // A single Location (or LocationLink).
+        let text = lsp_format_one_location(value)
+        if text.len() == 0u64 {
+            return empty.clone()
+        }
+        return text
+    }
+    if !value.is_array() || value.len() == 0u64 {
+        return empty.clone()
+    }
+    let total = value.len()
+    let shown = if total > limit { limit } else { total }
+    let out = std.bytes.Bytes.new()
+    let emitted = 0u64
+    let i = 0u64
+    while i < shown {
+        let .Some(item) = value.at_view(i) else { continue() }
+        let text = lsp_format_one_location(item)
+        if text.len() > 0u64 {
+            if emitted > 0u64 {
+                out.push_byte(10u8)
+            }
+            out.push_str(text)
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    if emitted == 0u64 {
+        return empty.clone()
+    }
+    if total > shown {
+        let omitted = total - shown
+        out.push_str("\n... ${omitted} more omitted")
+    }
+    out.into_str_lossy()
+}
+
+/// Formats a `hover` result: `Hover.contents` may be a string, a
+/// `MarkupContent` object, or an array of `MarkedString` values. Null yields
+/// `empty`.
+pub fn lsp_format_hover(value: view std.json.Value, empty: str) -> str {
+    if value.is_null() {
+        return empty.clone()
+    }
+    let contents = match value.get_view("contents") {
+        .Some(v) => v,
+        .None => return empty.clone(),
+    }
+    let text = lsp_hover_contents_text(contents)
+    if text.len() == 0u64 {
+        return empty.clone()
+    }
+    text
+}
+
+priv fn lsp_hover_contents_text(value: view std.json.Value) -> str {
+    if value.is_str() {
+        return value.as_str() ?? ""
+    }
+    if value.is_object() {
+        // MarkupContent { kind, value }
+        return match value.get_view("value") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+    }
+    if value.is_array() {
+        let parts: Vec<str> = []
+        let i = 0u64
+        let total = value.len()
+        while i < total {
+            let .Some(item) = value.at_view(i) else { continue() }
+            let text = lsp_hover_contents_text(item)
+            if text.len() > 0u64 {
+                parts.push(text)
+            }
+            i += 1u64
+        }
+        if parts.len() == 0u64 {
+            return ""
+        }
+        return std.text.join(parts, "\n")
+    }
+    ""
+}
+
+/// Formats a `documentSymbol` result: recursive `DocumentSymbol[]` or flat
+/// `SymbolInformation[]`. Entries are `name (Kind) path:line:col` with two
+/// spaces of indent per nesting depth; null or empty yields `empty`.
+pub fn lsp_format_document_symbols(value: view std.json.Value, empty: str, limit: u64) -> str {
+    if value.is_null() || !value.is_array() || value.len() == 0u64 {
+        return empty.clone()
+    }
+    let lines = lsp_collect_symbol_lines(value, 0u64, limit)
+    if lines.len() == 0u64 {
+        return empty.clone()
+    }
+    let out = std.text.join(lines, "\n")
+    if lines.len() >= limit {
+        out.push("\n... symbol limit reached")
+    }
+    out
+}
+
+/// Flattens `DocumentSymbol[]` (recursive, `range`) or `SymbolInformation[]`
+/// (flat, `location`) into `name (Kind) path:line:col` lines, two spaces of
+/// indent per nesting depth, at most `budget` entries.
+priv fn lsp_collect_symbol_lines(items: view std.json.Value, depth: u64, budget: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let used = 0u64
+    let i = 0u64
+    let total = items.len()
+    while i < total && used < budget {
+        let .Some(item) = items.at_view(i) else { continue() }
+        let name = match item.get_view("name") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let kind = match item.get_view("kind") {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let kind_name = lsp_symbol_kind_name(kind)
+        let entry = std.bytes.Bytes.new()
+        let indent = lsp_indent(depth)
+        entry.push_str(indent)
+        entry.push_str(name)
+        entry.push_str(" (")
+        entry.push_str(kind_name)
+        entry.push_byte(41u8)
+        // SymbolInformation carries `location`; DocumentSymbol carries `range`.
+        match item.get_view("location") {
+            .Some(loc) => {
+                entry.push_byte(32u8)
+                entry.push_str(lsp_format_location(loc))
+            },
+            .None => match item.get_view("range") {
+                .Some(range) => {
+                    let (line, character) = lsp_range_start(range)
+                    let line1 = line + 1u64
+                    let col1 = character + 1u64
+                    entry.push_byte(58u8)
+                    entry.push_u64(line1)
+                    entry.push_byte(58u8)
+                    entry.push_u64(col1)
+                },
+                .None => (),
+            },
+        }
+        lines.push(entry.into_str_lossy())
+        used += 1u64
+        match item.get_view("children") {
+            .Some(children) if children.is_array() && children.len() > 0u64 => {
+                if used < budget {
+                    let sub = lsp_collect_symbol_lines(children, depth + 1u64, budget - used)
+                    for text in sub {
+                        lines.push(text.clone())
+                    }
+                    used += sub.len()
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    lines
+}
+
+priv fn lsp_indent(depth: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < depth {
+        out.push_str("  ")
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn lsp_symbol_kind_name(kind: u64) -> str {
+    if kind == 1u64 {
+        "File"
+    } else if kind == 2u64 {
+        "Module"
+    } else if kind == 3u64 {
+        "Namespace"
+    } else if kind == 4u64 {
+        "Package"
+    } else if kind == 5u64 {
+        "Class"
+    } else if kind == 6u64 {
+        "Method"
+    } else if kind == 7u64 {
+        "Property"
+    } else if kind == 8u64 {
+        "Field"
+    } else if kind == 9u64 {
+        "Constructor"
+    } else if kind == 10u64 {
+        "Enum"
+    } else if kind == 11u64 {
+        "Interface"
+    } else if kind == 12u64 {
+        "Function"
+    } else if kind == 13u64 {
+        "Variable"
+    } else if kind == 14u64 {
+        "Constant"
+    } else if kind == 23u64 {
+        "Struct"
+    } else {
+        "Symbol"
+    }
+}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "lsp encode produces content-length framing" {
+    let frame = lsp_encode_message("{\"a\":1}")
+    let text = std.text.from_utf8_slice(frame.view_of())?
+    assert text.starts_with("Content-Length: 7\r\n\r\n")
+    assert text.ends_with("{\"a\":1}")
+}
+
+test "lsp framer decodes byte-at-a-time and batched feeds" {
+    let frame = lsp_encode_message("{\"a\":1}")
+    let framer = lsp_framer_new()
+    let total = frame.len()
+    let i = 0u64
+    while i < total {
+        framer.feed(frame.view_range(i, i + 1u64))
+        i += 1u64
+    }
+    match framer.next()? {
+        .Some(text) => assert text == "{\"a\":1}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    let f1 = lsp_encode_message("{\"b\":2}")
+    let f2 = lsp_encode_message("{\"c\":3}")
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(f1.view_of())
+    both.push_bytes(f2.view_of())
+    framer.feed(both.view_of())
+    match framer.next()? {
+        .Some(text) => assert text == "{\"b\":2}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    match framer.next()? {
+        .Some(text) => assert text == "{\"c\":3}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert framer.pending() == 0u64
+}
+
+test "lsp framer keeps a pending body across split feeds" {
+    // Real servers (pyright, rust-analyzer) write the header and the body as
+    // separate writes; the client may feed them in separate chunks, and the
+    // body may itself contain the header separator.
+    let framer = lsp_framer_new()
+    framer.feed(std.bytes.of_str("Content-Length: 7\r\n\r\n"))
+    match framer.next()? {
+        .Some(_) => fail std.Malformed { at: 0u64 },
+        .None => (),
+    }
+    framer.feed(std.bytes.of_str("{\"a\""))
+    match framer.next()? {
+        .Some(_) => fail std.Malformed { at: 0u64 },
+        .None => (),
+    }
+    framer.feed(std.bytes.of_str(":1}"))
+    match framer.next()? {
+        .Some(text) => assert text == "{\"a\":1}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert framer.pending() == 0u64
+    let f2 = lsp_framer_new()
+    f2.feed(std.bytes.of_str("Content-Length: 6\r\n\r\n"))
+    f2.feed(std.bytes.of_str("x\r\n"))
+    match f2.next()? {
+        .Some(_) => fail std.Malformed { at: 0u64 },
+        .None => (),
+    }
+    f2.feed(std.bytes.of_str("\r\ny"))
+    match f2.next()? {
+        .Some(text) => assert text == "x\r\n\r\ny",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert f2.pending() == 0u64
+}
+
+test "lsp framer rejects malformed frames" {
+    let framer = lsp_framer_new()
+    framer.feed(std.bytes.of_str("X-Custom: 1\r\n\r\n{}"))
+    let missing: bool = try {
+        let _msg = framer.next()?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert missing
+    let framer2 = lsp_framer_new()
+    framer2.feed(std.bytes.of_str("Content-Length: abc\r\n\r\n{}"))
+    let bad_length: bool = try {
+        let _msg = framer2.next()?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_length
+    let framer3 = lsp_framer_new()
+    let garbage = std.bytes.Bytes.new()
+    let n = 0u64
+    while n < 17_000u64 {
+        garbage.push_byte(120u8)
+        n += 1u64
+    }
+    framer3.feed(garbage.view_of())
+    let oversized: bool = try {
+        let _msg = framer3.next()?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert oversized
+    let framer4 = lsp_framer_new()
+    framer4.feed(std.bytes.of_str("Content-Length: 2\r\n\r\n"))
+    framer4.feed([255u8, 254u8])
+    let bad_utf8: bool = try {
+        let _msg = framer4.next()?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert bad_utf8
+}
+
+test "lsp uris round-trip escaped paths" {
+    let path = "/tmp/a b/c#d%e+f/你好.rs"
+    let uri = match lsp_path_to_uri(path) {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert uri.starts_with("file://")
+    assert uri.contains("a%20b")
+    assert uri.contains("%23")
+    assert uri.contains("%25")
+    assert uri.contains("%2B")
+    let back = match lsp_uri_to_path(uri) {
+        .Some(value) => value,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert back == path
+    assert lsp_path_to_uri("relative/x.rs") is .None
+    assert lsp_uri_to_path("file://host/x") is .None
+    assert lsp_uri_to_path("file:///tmp/%zz") is .None
+    assert lsp_uri_to_path("file:///tmp/%2") is .None
+}
+
+test "lsp positions map lines and utf-16 columns" {
+    let text = "abc\nhéllo\nx"
+    let (line0, col0) = match lsp_position(text, 1, 1) {
+        .Some(pair) => pair,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert line0 == 0u64 && col0 == 0u64
+    let (line1, col1) = match lsp_position(text, 2, 2) {
+        .Some(pair) => pair,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert line1 == 1u64 && col1 == 1u64
+    let emoji_text = "a😀b"
+    let (eline, ecol) = match lsp_position(emoji_text, 1, 4) {
+        .Some(pair) => pair,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert eline == 0u64 && ecol == 3u64
+    let (cline, ccol) = match lsp_position("abc", 1, 100) {
+        .Some(pair) => pair,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert cline == 0u64 && ccol == 3u64
+    let crlf_text = "ab\r\ncd"
+    let (rline, rcol) = match lsp_position(crlf_text, 1, 2) {
+        .Some(pair) => pair,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert rline == 0u64 && rcol == 1u64
+    assert lsp_position("a\nb", 3, 1) is .None
+    assert lsp_position("a\nb", 0, 1) is .None
+}
+
+test "lsp registry routes extensions to servers" {
+    let rs = match lsp_spec_for_extension("rs") {
+        .Some(spec) => spec,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert rs.language == "rust" && rs.binary == "rust-analyzer" && rs.args.len() == 0u64
+    let py = match lsp_spec_for_extension("py") {
+        .Some(spec) => spec,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert py.language == "python" && py.binary == "pyright-langserver" && py.args.len() == 1u64
+    let ts = match lsp_spec_for_extension("tsx") {
+        .Some(spec) => spec,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert ts.language == "typescript" && ts.binary == "typescript-language-server"
+    let js = match lsp_spec_for_extension("js") {
+        .Some(spec) => spec,
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert js.language == "javascript"
+    assert lsp_spec_for_extension("txt") is .None
+    assert lsp_extension_of("/a/b/c.rs") == "rs"
+    assert lsp_extension_of(".gitignore") == ""
+    assert lsp_extension_of("dir.d/file") == ""
+    assert lsp_extension_of("A.TS") == "ts"
+    assert lsp_extension_of("/x/y") == ""
+    let lang = lsp_language_for_path("/a/b/c.rs")
+    match lang {
+        .Some(value) => assert value == "rust",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "lsp formatters render diagnostics locations hovers and symbols" {
+    let items = std.json.Value.parse("[{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":9}},\"severity\":1,\"message\":\"oops\",\"code\":42}]")?
+    let diag_text = lsp_format_diagnostics(items, "/proj/a.py", 100)
+    assert diag_text.contains("/proj/a.py:1:5: error: oops [42]")
+    let empty_items = std.json.Value.parse("[]")?
+    assert lsp_format_diagnostics(empty_items, "/proj/a.py", 100) == "No diagnostics."
+    let many = std.json.Value.parse("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"severity\":2,\"message\":\"one\"},{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"severity\":2,\"message\":\"two\"},{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":1}},\"severity\":2,\"message\":\"three\"}]")?
+    let limited = lsp_format_diagnostics(many, "a.py", 1)
+    assert limited.contains("... 2 more omitted")
+    let loc = std.json.Value.parse("{\"uri\":\"file:///tmp/a.py\",\"range\":{\"start\":{\"line\":2,\"character\":3},\"end\":{\"line\":2,\"character\":7}}}")?
+    let loc_text = lsp_format_locations(loc, "none", 50)
+    assert loc_text.contains("/tmp/a.py:3:4")
+    let link = std.json.Value.parse("{\"targetUri\":\"file:///tmp/b.ts\",\"targetSelectionRange\":{\"start\":{\"line\":5,\"character\":1},\"end\":{\"line\":5,\"character\":2}}}")?
+    let link_text = lsp_format_locations(link, "none", 50)
+    assert link_text.contains("/tmp/b.ts:6:2")
+    let arr = std.json.Value.parse("[{\"uri\":\"file:///tmp/a.py\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}}},{\"uri\":\"file:///tmp/a.py\",\"range\":{\"start\":{\"line\":3,\"character\":1},\"end\":{\"line\":3,\"character\":2}}}]")?
+    let arr_text = lsp_format_locations(arr, "none", 50)
+    assert arr_text.contains("/tmp/a.py:1:1")
+    assert arr_text.contains("/tmp/a.py:4:2")
+    let null_value = std.json.Value.parse("null")?
+    assert lsp_format_locations(null_value, "nothing here", 50) == "nothing here"
+    let hover_str = std.json.Value.parse("{\"contents\":\"plain hover\"}")?
+    assert lsp_format_hover(hover_str, "none").contains("plain hover")
+    let hover_md = std.json.Value.parse("{\"contents\":{\"kind\":\"markdown\",\"value\":\"hi: (int) x\"}}")?
+    assert lsp_format_hover(hover_md, "none").contains("hi: (int) x")
+    let hover_arr = std.json.Value.parse("{\"contents\":[\"a: str\",{\"kind\":\"markdown\",\"value\":\"b: int\"}]}")?
+    let hover_arr_text = lsp_format_hover(hover_arr, "none")
+    assert hover_arr_text.contains("a: str") && hover_arr_text.contains("b: int")
+    let syms = std.json.Value.parse("[{\"name\":\"f\",\"kind\":12,\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":3,\"character\":0}},\"children\":[{\"name\":\"g\",\"kind\":13,\"range\":{\"start\":{\"line\":2,\"character\":4},\"end\":{\"line\":2,\"character\":9}}}]}]")?
+    let sym_text = lsp_format_document_symbols(syms, "none", 200)
+    assert sym_text.contains("f (Function)")
+    assert sym_text.contains("g (Variable)")
+    let flat = std.json.Value.parse("[{\"name\":\"h\",\"kind\":14,\"location\":{\"uri\":\"file:///tmp/a.py\",\"range\":{\"start\":{\"line\":4,\"character\":2},\"end\":{\"line\":4,\"character\":3}}}}]")?
+    let flat_text = lsp_format_document_symbols(flat, "none", 200)
+    assert flat_text.contains("h (Constant)")
+    assert flat_text.contains("/tmp/a.py:5:3")
+}

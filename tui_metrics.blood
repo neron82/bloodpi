@@ -1,0 +1,393 @@
+namespace bloodpi
+
+// Pure visual metrics for the TUI status bar: token accounting snapshots,
+// context-window gauges, and compact number formatting. No I/O, no state.
+//
+// Formatting conventions for format_token_count:
+//   - n < 1_000: exact digits ("0", "999").
+//   - 1_000 <= n < 100_000: K with one decimal, half-up rounding; a trailing
+//     ".0" is stripped, so 12_000 -> "12K" and 12_050 -> "12.1K".
+//   - 100_000 <= n < 1_000_000: integer K ("262144" -> "262K").
+//   - 1_000_000 <= n < 1_000_000_000: M with one decimal, ".0" stripped
+//     ("1500000" -> "1.5M", "2000000" -> "2M").
+//   - otherwise: G with one decimal, ".0" stripped ("1234567890" -> "1.2G").
+//   - Rounding carry propagates to the next unit: 99_960 -> "100K",
+//     999_999 -> "1M", 999_950_000 -> "1G".
+//
+// format_usage_segment convention: "in <prompt> · out <completion>", plus
+// " · cache <percent>%" appended when cached_tokens > 0.
+
+@derive(std.Eq, std.Show)
+pub struct TuiMetrics {
+    pub provider: str
+    pub model: str
+    pub context_window: u64
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub cached_tokens: u64
+    pub session_prompt_tokens: u64
+    pub session_completion_tokens: u64
+    pub session_cached_tokens: u64
+    pub pending_input_tokens: u64
+    pub turns: u64
+    pub tools_started: u64
+    pub tools_done: u64
+    pub errors: u64
+}
+
+pub fn TuiMetrics.new(move provider: str, move model: str, context_window: u64) -> TuiMetrics {
+    TuiMetrics {
+        provider,
+        model,
+        context_window,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        session_prompt_tokens: 0,
+        session_completion_tokens: 0,
+        session_cached_tokens: 0,
+        pending_input_tokens: 0,
+        turns: 0,
+        tools_started: 0,
+        tools_done: 0,
+        errors: 0,
+    }
+}
+
+// Rough token estimate: ceil(bytes / 4).
+pub fn estimate_tokens(bytes: u64) -> u64 {
+    (bytes + 3) / 4
+}
+
+pub fn TuiMetrics.note_user_input(mut m: TuiMetrics, text_len_bytes: u64) {
+    m.pending_input_tokens += estimate_tokens(text_len_bytes)
+}
+
+// Fold one streamed usage report into the snapshot: latest counts replace the
+// previous ones, the pending input estimate is consumed, session totals and
+// the turn counter accumulate.
+pub fn TuiMetrics.apply_usage(mut m: TuiMetrics, usage: StreamUsage) {
+    m.prompt_tokens = usage.prompt_tokens
+    m.completion_tokens = usage.completion_tokens
+    m.cached_tokens = usage.cached_tokens
+    m.pending_input_tokens = 0
+    m.session_prompt_tokens += usage.prompt_tokens
+    m.session_completion_tokens += usage.completion_tokens
+    m.session_cached_tokens += usage.cached_tokens
+    m.turns += 1
+}
+
+pub fn TuiMetrics.note_tool_started(mut m: TuiMetrics) {
+    m.tools_started += 1
+}
+
+pub fn TuiMetrics.note_tool_done(mut m: TuiMetrics) {
+    m.tools_done += 1
+}
+
+pub fn TuiMetrics.note_error(mut m: TuiMetrics) {
+    m.errors += 1
+}
+
+// Tokens currently occupying the context window: last prompt plus any user
+// input not yet reflected in a usage report.
+pub fn TuiMetrics.context_used(m: TuiMetrics) -> u64 {
+    m.prompt_tokens + m.pending_input_tokens
+}
+
+// Context fill as permille of the window, clamped to 0..1000; 0 when the
+// window is unknown (0).
+pub fn TuiMetrics.kv_permille(m: TuiMetrics) -> u64 {
+    if m.context_window == 0 {
+        return 0
+    }
+    let used = m.context_used()
+    if used >= m.context_window {
+        return 1000
+    }
+    std.num.clamp<u64>(used * 1000 / m.context_window, 0, 1000)
+}
+
+// Context fill as a whole percent (floor of the permille), 0..100; 0 when the
+// window is unknown (0).
+pub fn TuiMetrics.kv_percent(m: TuiMetrics) -> u64 {
+    m.kv_permille() / 10
+}
+
+// Cache-read share of the latest prompt, clamped to 0..100; 0 when no prompt
+// tokens are recorded.
+pub fn TuiMetrics.cache_hit_percent(m: TuiMetrics) -> u64 {
+    if m.prompt_tokens == 0 {
+        return 0
+    }
+    if m.cached_tokens >= m.prompt_tokens {
+        return 100
+    }
+    m.cached_tokens * 100 / m.prompt_tokens
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum GaugeLevel {
+    Normal,
+    Warning,
+    High,
+    Critical,
+}
+
+pub fn gauge_level(m: TuiMetrics) -> GaugeLevel {
+    let permille = m.kv_permille()
+    if permille < 500 {
+        return .Normal
+    }
+    if permille < 700 {
+        return .Warning
+    }
+    if permille < 900 {
+        return .High
+    }
+    .Critical
+}
+
+priv fn round_div(value: u64, divisor: u64) -> u64 {
+    (value + divisor / 2) / divisor
+}
+
+priv fn format_tenths(tenths: u64, suffix: str) -> str {
+    if tenths % 10 == 0 {
+        return "${tenths / 10}${suffix}"
+    }
+    "${tenths / 10}.${tenths % 10}${suffix}"
+}
+
+pub fn format_token_count(n: u64) -> str {
+    if n < 1_000 {
+        return "${n}"
+    }
+    if n < 100_000 {
+        return format_tenths(round_div(n * 10, 1_000), "K")
+    }
+    if n < 1_000_000 {
+        let k = round_div(n, 1_000)
+        if k < 1_000 {
+            return "${k}K"
+        }
+        // Rounding carried into M; fall through.
+    }
+    if n < 1_000_000_000 {
+        let tenths = round_div(n * 10, 1_000_000)
+        if tenths < 10_000 {
+            return format_tenths(tenths, "M")
+        }
+        // Rounding carried into G; fall through.
+    }
+    let whole = n / 1_000_000_000
+    let rem = n % 1_000_000_000
+    format_tenths(whole * 10 + round_div(rem * 10, 1_000_000_000), "G")
+}
+
+pub fn format_model_segment(m: TuiMetrics) -> str {
+    if m.model.is_empty() {
+        return "⬢ (no model)"
+    }
+    "⬢ ${m.model}"
+}
+
+pub fn format_gauge_segment(m: TuiMetrics) -> str {
+    let used = format_token_count(m.context_used())
+    if m.context_window == 0 {
+        return "${used}/?"
+    }
+    let permille = m.kv_permille()
+    let percent = if permille == 0u64 && (m.prompt_tokens > 0u64 || m.pending_input_tokens > 0u64) {
+        "<0.1%".clone()
+    } else {
+        "${permille / 10u64}.${permille % 10u64}%"
+    }
+    "${percent} ${used}/${format_token_count(m.context_window)}"
+}
+
+pub fn format_cache_segment(m: TuiMetrics) -> str {
+    if m.cached_tokens == 0 {
+        return ""
+    }
+    "cache ${m.cache_hit_percent()}%"
+}
+
+pub fn format_usage_segment(m: TuiMetrics) -> str {
+    let base = "in ${format_token_count(m.prompt_tokens)} · out ${format_token_count(m.completion_tokens)}"
+    if m.cached_tokens == 0 {
+        return base
+    }
+    "${base} · cache ${m.cache_hit_percent()}%"
+}
+
+test "new starts from a zeroed snapshot" {
+    let m = TuiMetrics.new("openai", "gpt-5", 128_000)
+    assert m.provider == "openai"
+    assert m.model == "gpt-5"
+    assert m.context_window == 128_000
+    assert m.prompt_tokens == 0
+    assert m.completion_tokens == 0
+    assert m.cached_tokens == 0
+    assert m.session_prompt_tokens == 0
+    assert m.session_completion_tokens == 0
+    assert m.session_cached_tokens == 0
+    assert m.pending_input_tokens == 0
+    assert m.turns == 0
+    assert m.tools_started == 0
+    assert m.tools_done == 0
+    assert m.errors == 0
+}
+
+test "estimate_tokens rounds bytes up to whole tokens" {
+    assert estimate_tokens(0) == 0
+    assert estimate_tokens(1) == 1
+    assert estimate_tokens(4) == 1
+    assert estimate_tokens(5) == 2
+    assert estimate_tokens(9) == 3
+    assert estimate_tokens(400) == 100
+}
+
+test "note_user_input accumulates pending estimates" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.note_user_input(400)
+    assert m.pending_input_tokens == 100
+    m.note_user_input(10)
+    assert m.pending_input_tokens == 103
+    assert m.context_used() == 103
+}
+
+test "apply_usage replaces latest counts and resets pending input" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.note_user_input(4_000)
+    assert m.pending_input_tokens == 1_000
+    m.apply_usage(StreamUsage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 3 })
+    assert m.prompt_tokens == 10
+    assert m.completion_tokens == 5
+    assert m.cached_tokens == 3
+    assert m.pending_input_tokens == 0
+    assert m.turns == 1
+    m.apply_usage(StreamUsage { prompt_tokens: 20, completion_tokens: 7, cached_tokens: 0 })
+    assert m.prompt_tokens == 20
+    assert m.completion_tokens == 7
+    assert m.cached_tokens == 0
+    assert m.turns == 2
+}
+
+test "apply_usage accumulates session totals" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.apply_usage(StreamUsage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 3 })
+    m.apply_usage(StreamUsage { prompt_tokens: 20, completion_tokens: 7, cached_tokens: 4 })
+    assert m.session_prompt_tokens == 30
+    assert m.session_completion_tokens == 12
+    assert m.session_cached_tokens == 7
+    assert m.turns == 2
+    assert m.prompt_tokens == 20
+}
+
+test "tool and error counters increment" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.note_tool_started()
+    m.note_tool_started()
+    m.note_tool_done()
+    m.note_error()
+    assert m.tools_started == 2
+    assert m.tools_done == 1
+    assert m.errors == 1
+}
+
+test "kv_permille and kv_percent clamp and handle a zero window" {
+    let zero = TuiMetrics.new("p", "m", 0)
+    zero.apply_usage(StreamUsage { prompt_tokens: 500, completion_tokens: 0, cached_tokens: 0 })
+    assert zero.kv_permille() == 0
+    assert zero.kv_percent() == 0
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.apply_usage(StreamUsage { prompt_tokens: 400, completion_tokens: 0, cached_tokens: 0 })
+    m.note_user_input(1_500)
+    assert m.context_used() == 400 + 375
+    assert m.kv_permille() == 775
+    assert m.kv_percent() == 77
+    m.apply_usage(StreamUsage { prompt_tokens: 1_200, completion_tokens: 0, cached_tokens: 0 })
+    assert m.kv_permille() == 1_000
+    assert m.kv_percent() == 100
+}
+
+test "cache_hit_percent clamps and handles an empty prompt" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    assert m.cache_hit_percent() == 0
+    m.apply_usage(StreamUsage { prompt_tokens: 100, completion_tokens: 0, cached_tokens: 25 })
+    assert m.cache_hit_percent() == 25
+    m.apply_usage(StreamUsage { prompt_tokens: 100, completion_tokens: 0, cached_tokens: 150 })
+    assert m.cache_hit_percent() == 100
+}
+
+test "gauge_level thresholds follow permille bands" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.apply_usage(StreamUsage { prompt_tokens: 499, completion_tokens: 0, cached_tokens: 0 })
+    assert gauge_level(m) == .Normal
+    m.apply_usage(StreamUsage { prompt_tokens: 500, completion_tokens: 0, cached_tokens: 0 })
+    assert gauge_level(m) == .Warning
+    m.apply_usage(StreamUsage { prompt_tokens: 699, completion_tokens: 0, cached_tokens: 0 })
+    assert gauge_level(m) == .Warning
+    m.apply_usage(StreamUsage { prompt_tokens: 700, completion_tokens: 0, cached_tokens: 0 })
+    assert gauge_level(m) == .High
+    m.apply_usage(StreamUsage { prompt_tokens: 899, completion_tokens: 0, cached_tokens: 0 })
+    assert gauge_level(m) == .High
+    m.apply_usage(StreamUsage { prompt_tokens: 900, completion_tokens: 0, cached_tokens: 0 })
+    assert gauge_level(m) == .Critical
+    let zero = TuiMetrics.new("p", "m", 0)
+    assert gauge_level(zero) == .Normal
+}
+
+test "format_token_count covers every unit boundary" {
+    assert format_token_count(0) == "0"
+    assert format_token_count(999) == "999"
+    assert format_token_count(1_000) == "1K"
+    assert format_token_count(12_000) == "12K"
+    assert format_token_count(12_050) == "12.1K"
+    assert format_token_count(99_949) == "99.9K"
+    assert format_token_count(99_960) == "100K"
+    assert format_token_count(262_144) == "262K"
+    assert format_token_count(999_499) == "999K"
+    assert format_token_count(999_500) == "1M"
+    assert format_token_count(1_000_000) == "1M"
+    assert format_token_count(1_500_000) == "1.5M"
+    assert format_token_count(999_949_999) == "999.9M"
+    assert format_token_count(999_950_000) == "1G"
+    assert format_token_count(1_234_567_890) == "1.2G"
+}
+
+test "format_model_segment marks a missing model" {
+    let m = TuiMetrics.new("p", "gpt-5", 1_000)
+    assert format_model_segment(m) == "⬢ gpt-5"
+    let bare = TuiMetrics.new("p", "", 1_000)
+    assert format_model_segment(bare) == "⬢ (no model)"
+}
+
+test "format_gauge_segment shows percent or an unknown window" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.apply_usage(StreamUsage { prompt_tokens: 500, completion_tokens: 0, cached_tokens: 0 })
+    assert format_gauge_segment(m) == "50.0% 500/1K"
+    let tiny = TuiMetrics.new("p", "m", 262_144)
+    tiny.apply_usage(StreamUsage { prompt_tokens: 119, completion_tokens: 0, cached_tokens: 0 })
+    assert format_gauge_segment(tiny) == "<0.1% 119/262K"
+    let unknown = TuiMetrics.new("p", "m", 0)
+    unknown.apply_usage(StreamUsage { prompt_tokens: 1_500, completion_tokens: 0, cached_tokens: 0 })
+    assert format_gauge_segment(unknown) == "1.5K/?"
+}
+
+test "format_cache_segment is empty without cached tokens" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.apply_usage(StreamUsage { prompt_tokens: 100, completion_tokens: 0, cached_tokens: 0 })
+    assert format_cache_segment(m) == ""
+    m.apply_usage(StreamUsage { prompt_tokens: 100, completion_tokens: 0, cached_tokens: 25 })
+    assert format_cache_segment(m) == "cache 25%"
+}
+
+test "format_usage_segment appends cache only when cached tokens exist" {
+    let m = TuiMetrics.new("p", "m", 1_000)
+    m.apply_usage(StreamUsage { prompt_tokens: 1_500, completion_tokens: 2_500, cached_tokens: 0 })
+    assert format_usage_segment(m) == "in 1.5K · out 2.5K"
+    m.apply_usage(StreamUsage { prompt_tokens: 1_500, completion_tokens: 2_500, cached_tokens: 375 })
+    assert format_usage_segment(m) == "in 1.5K · out 2.5K · cache 25%"
+}

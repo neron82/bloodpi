@@ -1,0 +1,3450 @@
+namespace bloodpi
+
+priv fn make_result(move call_id: str, ok: bool, move output: str, move error: str) -> ToolResult {
+    ToolResult { call_id, ok, output, error }
+}
+
+priv fn failure(move call_id: str, move message: str) -> ToolResult {
+    make_result(move call_id, false, "", move message)
+}
+
+priv fn output_failure(
+    move call_id: str,
+    move message: str,
+    move stdout: std.bytes.Bytes,
+    move stderr: std.bytes.Bytes,
+    cap: u64
+) -> ToolResult {
+    let text = std.text.join([stdout.into_str_lossy(), stderr.into_str_lossy()], "")
+    let capped = cap_output_text(text, cap)
+    make_result(move call_id, false, move capped, move message)
+}
+
+priv fn exit_result(move call_id: str, status: std.sys.Exit, move stdout: str, move stderr: str, no_match_ok: bool, cap: u64) -> ToolResult {
+    let (status_ok, status_error) = match status {
+        .Code { code } => {
+            let ok = code == 0 || (no_match_ok && code == 1)
+            (ok, if ok { "" } else { "exit $code" })
+        },
+        .Signal { number } => (false, "signal $number"),
+        .Unknown => (false, "unknown exit status"),
+    }
+    let text = std.text.join([stdout, stderr], "")
+    let capped = cap_output_text(text, cap)
+    make_result(move call_id, status_ok, move capped, status_error)
+}
+
+/// Scans newly arrived output bytes for complete lines and reports each line
+/// matching the compiled notify pattern as a live Status event. `scan` is the
+/// byte offset already consumed; the updated offset is returned. With
+/// `at_eof`, a trailing unterminated line is reported too.
+priv fn notify_scan_stream(
+    bytes: std.bytes.Bytes,
+    mut scan: u64,
+    pattern: view str,
+    literal: bool,
+    rg_path: view str,
+    notify: (move str) -> std.Result<(), AgentError> from {},
+    at_eof: bool
+) -> u64 needs { std.sys.Process } {
+    if pattern.is_empty() {
+        return bytes.len()
+    }
+    let n = bytes.len()
+    while scan < n {
+        let newline = n
+        let i = scan
+        while i < n {
+            if bytes.byte(i) == 10u8 {
+                newline = i
+                break
+            }
+            i += 1u64
+        }
+        if newline == n && !at_eof {
+            break
+        }
+        let line = std.text.from_utf8_lossy(bytes.view_range(scan, newline))
+        if notify_line_matches(pattern.clone(), literal, rg_path.clone(), line.clone()) {
+            let text = notify_status_text(pattern.clone(), line)
+            let _ = notify(text)
+        }
+        scan = if newline < n { newline + 1u64 } else { n }
+    }
+    scan
+}
+
+pub fn run_process_cancellable_notify(
+    cmd: std.sys.Command,
+    config: RunConfig,
+    move call_id: str,
+    no_match_ok: bool,
+    matcher: Option<NotifyPattern>,
+    notify: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let pattern: str = match matcher {
+        .Some(value) => value.pattern,
+        .None => "",
+    }
+    let literal: bool = match matcher {
+        .Some(value) => value.literal,
+        .None => false,
+    }
+    let rg_path: str = match matcher {
+        .Some(value) => value.rg_path,
+        .None => "",
+    }
+    run_process_internal(cmd, config, call_id, no_match_ok, pattern, literal, rg_path, notify)?
+}
+
+pub fn run_process_cancellable(
+    cmd: std.sys.Command,
+    config: RunConfig,
+    move call_id: str,
+    no_match_ok: bool
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    run_process_internal(cmd, config, call_id, no_match_ok, "", false, "", { (move _: str) -> std.Result<(), AgentError> => .Ok(()) })?
+}
+
+priv fn run_process_internal(
+    cmd: std.sys.Command,
+    config: RunConfig,
+    move call_id: str,
+    no_match_ok: bool,
+    pattern: str,
+    literal: bool,
+    rg_path: str,
+    notify: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, options)?
+    let cap = if config.max_output_bytes == 0 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_scan = 0u64
+    let stderr_scan = 0u64
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return failure(call_id.clone(), "cancelled")
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 { stdout_eof = true }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 { stderr_eof = true }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return failure(call_id.clone(), "cancelled")
+            }
+            fail error
+        }
+        if !pattern.is_empty() {
+            stdout_scan = notify_scan_stream(stdout, mut stdout_scan, pattern.clone(), literal, rg_path.clone(), notify, stdout_eof)
+            stderr_scan = notify_scan_stream(stderr, mut stderr_scan, pattern.clone(), literal, rg_path.clone(), notify, stderr_eof)
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return failure(call_id.clone(), "cancelled")
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return failure(call_id.clone(), "cancelled")
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return output_failure(call_id.clone(), "output limit reached", move stdout, move stderr, cap)
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof { break }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return failure(call_id.clone(), "cancelled")
+    }
+    if !pattern.is_empty() {
+        let _ = notify_scan_stream(stdout, mut stdout_scan, pattern.clone(), literal, rg_path.clone(), notify, true)
+        let _ = notify_scan_stream(stderr, mut stderr_scan, pattern.clone(), literal, rg_path.clone(), notify, true)
+    }
+    let exit = child.close_exit()?
+    exit_result(move call_id, exit, stdout.into_str_lossy(), stderr.into_str_lossy(), no_match_ok, cap)
+}
+
+/// Extracts a validated string argument; validation guarantees presence and type.
+priv fn arg_str(args: view std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(field) => field.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn opt_arg_str(args: view std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn opt_arg_u64(args: view std.json.Value, key: str) -> Option<u64> {
+    match args.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn opt_arg_f64(args: view std.json.Value, key: str) -> Option<f64> {
+    match args.get_view(key) {
+        .Some(field) => field.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn opt_arg_bool(args: view std.json.Value, key: str) -> Option<bool> {
+    match args.get_view(key) {
+        .Some(field) => field.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Resolves the wall-clock deadline budget, in milliseconds, for a bash call. The
+/// optional `timeout` argument (seconds, a JSON number) takes precedence over the legacy
+/// `timeout_ms` when both are supplied. A `timeout` of `0` disables the command deadline:
+/// the returned `0` is read by `run_process_cancellable` as "no deadline" (the harness has
+/// no separate `maxTimeout`, so `0` always disables here). Any other `timeout` is clamped
+/// to the reference bash bounds (1-3600 seconds) before the seconds-to-milliseconds
+/// conversion, so a huge value cannot overflow the integer cast, and is then capped at the
+/// configured tool ceiling (`max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms)`;
+/// legacy `RunConfig{}` keeps 30 s, while `Config.run_config` supplies the separate
+/// tool budget). When `timeout` is absent the legacy `timeout_ms` path is used
+/// unchanged: `0` or absent falls back to `config.timeout_ms`, and any other value
+/// is capped at that ceiling.
+priv fn bash_timeout_ms(args: view std.json.Value, config: RunConfig) -> u64 {
+    let ceiling = std.num.max<u64>(config.timeout_ms, config.tool_timeout_ms)
+    let requested = opt_arg_f64(args, "timeout")
+    if requested is .Some(seconds) {
+        if seconds == 0.0 {
+            return 0u64
+        }
+        let clamped = std.num.clamp(seconds, 1.0, 3600.0)
+        let requested_ms = std.f64.round(clamped * 1000.0).to_u64()
+        let bounded = if requested_ms > ceiling { ceiling } else { requested_ms }
+        return bounded
+    }
+    let requested_timeout = opt_arg_u64(args, "timeout_ms")
+    let timeout_ms = match requested_timeout {
+        .Some(0) => config.timeout_ms,
+        .Some(value) => value,
+        .None => config.timeout_ms,
+    }
+    if timeout_ms > ceiling { ceiling } else { timeout_ms }
+}
+
+/// Builds the `sh -c` command for the bash tool with an explicit, filtered
+/// child environment: the harness process env can carry provider API keys and
+/// git repo-location pins, so `env` (the dispatch snapshot) is filtered
+/// through `filter_child_shell_env` and attached as `cmd.env`, which replaces
+/// the child environment entirely. `HARNESS_API_KEY_ENV` names the
+/// operator-configured secret variable to strip as well. The optional `timeout`
+/// argument (seconds) takes precedence over the legacy `timeout_ms` when both
+/// are supplied; see {@link bash_timeout_ms}.
+priv fn bash_command(args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> std.sys.Command {
+    let command = arg_str(args, "command")
+    let cwd = opt_arg_str(args, "cwd")
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    if cwd is .Some(path) {
+        std.sys.in_dir(mut cmd, path)
+    }
+    cmd.timeout_ns = bash_timeout_ms(args, config) * 1000000u64
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    cmd
+}
+
+priv fn bash_pty_command(args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap, move script_path: str) -> std.sys.Command {
+    let command = arg_str(args, "command")
+    let cwd = opt_arg_str(args, "cwd")
+    let cmd = std.sys.command(script_path)
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    std.sys.arg(mut cmd, "/dev/null")
+    if cwd is .Some(path) {
+        std.sys.in_dir(mut cmd, path)
+    }
+    cmd.timeout_ns = bash_timeout_ms(args, config) * 1000000u64
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    cmd
+}
+
+/// Extracts the normalized optional service readiness object from validated
+/// bash arguments. Blank log/host values and port 0 are placeholders (absent),
+/// and timeout 0 means the default 30s.
+priv fn bash_ready_from_args(args: view std.json.Value) -> ServiceReadyArgs {
+    let log: str = ""
+    let port: u64 = 0u64
+    let host: str = ""
+    let timeout_s: f64 = 0.0
+    match args.get_view("ready") {
+        .Some(ready) => {
+            if ready.get_view("log") is .Some(value) {
+                log = service_blank_trim(value.as_str() ?? "")
+            }
+            if ready.get_view("port") is .Some(value) {
+                let raw = value.as_f64() ?? 0.0
+                if raw > 0.0 {
+                    port = std.f64.round(raw).to_u64()
+                }
+            }
+            if ready.get_view("host") is .Some(value) {
+                host = service_blank_trim(value.as_str() ?? "")
+            }
+            if ready.get_view("timeout") is .Some(value) {
+                timeout_s = value.as_f64() ?? 0.0
+            }
+        },
+        .None => {},
+    }
+    ServiceReadyArgs { log, port, host, timeout_s }
+}
+
+priv fn bash_impl(
+    call: view ToolCall,
+    args: view std.json.Value,
+    config: RunConfig,
+    env: view std.sys.EnvMap,
+    notify: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let command = arg_str(args, "command")
+    let raw_name = opt_arg_str(args, "name")
+    let name: str = match raw_name {
+        .Some(value) => service_blank_trim(value),
+        .None => "",
+    }
+    if !raw_name.is_none() && !name.is_empty() && !service_name_valid(name.clone()) {
+        return failure(call.id.clone(), SERVICE_NAME_RULE.clone())
+    }
+    let ready_raw_present = args.get_view("ready") is .Some(_)
+    let ready = bash_ready_from_args(args)
+    let ready_present = !ready.log.is_empty() || ready.port > 0u64
+    let pty_arg = opt_arg_bool(args, "pty")
+    let timeout_was_set = args.get_view("timeout") is .Some(_) || args.get_view("timeout_ms") is .Some(_)
+    let notify_raw: str = match opt_arg_str(args, "notify") {
+        .Some(value) => value,
+        .None => "",
+    }
+    if !name.is_empty() {
+        let cwd_opt = opt_arg_str(args, "cwd")
+        let service_pty = match pty_arg {
+            .Some(value) => value,
+            .None => true,
+        }
+        let result = bash_service_start(
+            call.id.clone(),
+            name.clone(),
+            command,
+            cwd_opt,
+            service_pty,
+            ready,
+            timeout_was_set,
+            notify_raw,
+            config,
+            env,
+            notify,
+        )
+        let updated = result
+        if ready_raw_present && ready_present && timeout_was_set {
+            updated = append_result_notice(move updated, "[timeout ignored: use ready.timeout]")
+        } else if ready_raw_present && !ready_present {
+            updated = append_result_notice(move updated, "[ready ignored: needs log or port]")
+        }
+        return updated
+    }
+    // o2ctl services is the embedded shell's service control namespace in
+    // OMP; intercept simple invocations before spawning a shell.
+    if is_o2ctl_services_command(command.clone()) {
+        return bash_o2ctl_services(call.id.clone(), command, config, env, notify)
+    }
+    let matcher_opt = compile_notify_pattern(notify_raw, env)
+    if !matcher_opt.error.is_empty() {
+        return failure(call.id.clone(), matcher_opt.error)
+    }
+    let matcher: Option<NotifyPattern> = matcher_opt.matcher
+    let pty_requested = pty_arg ?? false
+    let pty_notice = ""
+    let cmd = bash_command(args, config, env)
+    if pty_requested {
+        match find_binary("script", env) {
+            .Some(script_path) => {
+                cmd = bash_pty_command(args, config, env, script_path)
+            },
+            .None => {
+                pty_notice = "[pty unavailable; ran without]"
+            },
+        }
+    }
+    let result = run_process_cancellable_notify(cmd, config, call.id.clone(), false, matcher, notify)?
+    let updated = result
+    if ready_raw_present {
+        updated = append_result_notice(move updated, "[ready ignored: needs name]")
+    }
+    if !pty_notice.is_empty() {
+        updated = append_result_notice(move updated, pty_notice)
+    }
+    updated
+}
+
+priv const READ_SELECTOR_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+/// Documented safe bound for whole-file reads (read tool and edit tool): files
+/// larger than this are refused with a structured failure instead of being
+/// loaded into memory. Well above the default `max_output_bytes` (1 MiB) so
+/// normal large files read fine; output beyond the cap is truncated by
+/// `cap_output_text`, mirroring the reference `truncateHead` policy.
+priv const FILE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024
+
+/// Header window classified by {@link bytes_look_binary}; mirrors the reference
+/// `BINARY_SNIFF_BYTES` (8192, git's 8000-byte scan). Only the first window is
+/// sniffed; the rest of the file still goes through strict UTF-8 decoding.
+priv const BINARY_SNIFF_BYTES: u64 = 8192
+
+/// The reference `isProbablyBinaryHeader` rule over already-loaded bytes: the
+/// first `BINARY_SNIFF_BYTES` are binary when they contain a NUL byte (true
+/// binary, plus NUL-padded UTF-16/UTF-32 text) or are not valid UTF-8. A
+/// multibyte sequence truncated at the window boundary is tolerated — the
+/// reference decodes in streaming mode — which maps to `std.bytes.validate_utf8`
+/// failing with `at == limit` (ran off the end mid-sequence) rather than an
+/// invalid byte before the end. No extra I/O: the read paths already hold the
+/// bounded file.
+priv fn bytes_look_binary(bytes: [u8]) -> bool {
+    let limit = if bytes.len() < BINARY_SNIFF_BYTES { bytes.len() } else { BINARY_SNIFF_BYTES }
+    let header = bytes[0..limit]
+    let i = 0u64
+    while i < limit {
+        if header[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    let invalid = try {
+        std.bytes.validate_utf8(header)?
+        false
+    } catch {
+        std.Malformed { at } => at < limit
+    }
+    invalid
+}
+
+/// The reference binary read refusal (`[Cannot read binary file ...]`), adapted
+/// to a harness tool failure: the reference offers `:raw` as a bytes-verbatim
+/// escape hatch, but this harness's `:raw` selector still decodes UTF-8, so the
+/// escape-hatch clause is omitted.
+priv fn binary_read_message(path: view str, size: u64) -> str {
+    "Cannot read binary file '${path}' (${format_bytes(size)}); not valid UTF-8 text."
+}
+
+priv fn directory_impl(
+    move call_id: str,
+    path: str,
+    selector: Option<ReadSelector>,
+    config: RunConfig
+) -> ToolResult needs { std.sys.Fs, std.sys.Clock } {
+    let tree = try {
+        build_directory_tree(path.clone(), 2u64, .Some(12u64), .None)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return failure(call_id.clone(), "Cannot read directory: ${directory_io_message(kind)}")
+        }
+    };
+    let output = match selector.clone() {
+        .Some(chosen) => directory_read_output(tree, move chosen),
+        .None => directory_read_output(tree, .NoSelector),
+    }
+    let capped = cap_output_text(output, config.max_output_bytes)
+    make_result(move call_id, true, move capped, "")
+}
+
+priv fn read_path_impl(call: view ToolCall, config: RunConfig, path: str) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    if stat_opt is .Some(info) && info.kind is std.sys.FileKind.Dir {
+        return directory_impl(call.id.clone(), path, .None, config)
+    }
+    // A regular file above the documented safe bound is a structured refusal; other
+    // `Invalid` failures (FIFOs, sockets, devices) keep the generic I/O path below.
+    if stat_opt is .Some(info) && info.kind is std.sys.FileKind.File && info.len > FILE_READ_MAX_BYTES {
+        return failure(call.id.clone(), "file exceeds the bounded read limit")
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, FILE_READ_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: .IsDir, .. } => .None,
+        error => fail error
+    };
+    let bytes = match bytes_opt {
+        .Some(bytes) => bytes,
+        .None => return directory_impl(call.id.clone(), path, .None, config),
+    }
+    // Sniff before any UTF-8 materialization so binary content reports the
+    // reference refusal instead of the generic non-UTF-8 decode failure.
+    if bytes_look_binary(bytes.view_of()) {
+        return failure(call.id.clone(), binary_read_message(path, bytes.len()))
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of())?
+    let (window, shown, total) = head_read_lines(text, config.read_default_limit)
+    let more = total - shown
+    let notice = if more > 0u64 {
+        "\n\n[${more} more lines in file. Use ${path}:${shown + 1u64}- to continue]"
+    } else {
+        ""
+    }
+    if config.edit_hashline {
+        let tag = file_hash(text.clone())
+        let body = format_numbered_lines(window, 1u64)
+        let header = format_hashline_header(path.clone(), tag)
+        let output = "${header}\n${body}${notice}"
+        let capped = cap_output_text(output, config.max_output_bytes)
+        return make_result(call.id.clone(), true, move capped, "")
+    }
+    let body = format_text_with_mode(window, 1u64, if config.read_line_numbers { ReadDisplayMode.LineNumbers } else { ReadDisplayMode.Plain })
+    let output = "${body}${notice}"
+    let capped = cap_output_text(output, config.max_output_bytes)
+    make_result(call.id.clone(), true, move capped, "")
+}
+
+priv fn read_selected_path_impl(
+    call: view ToolCall,
+    config: RunConfig,
+    path: str,
+    sel: Option<str>
+) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let selector: ReadSelector = try {
+        parse_read_selector(sel)?
+    } catch {
+        LineRangeError.Zero => return failure(call.id.clone(), read_selector_error_message(.Zero)),
+        LineRangeError.Count { start, count } => return failure(call.id.clone(), read_selector_error_message(.Count { start, count })),
+        LineRangeError.End { start, end } => return failure(call.id.clone(), read_selector_error_message(.End { start, end })),
+        LineRangeError.TailZero => return failure(call.id.clone(), read_selector_error_message(.TailZero)),
+        LineRangeError.Overflow => return failure(call.id.clone(), read_selector_error_message(.Overflow)),
+        LineRangeError.InvalidSelector { selector } => return failure(call.id.clone(), read_selector_error_message(.InvalidSelector { selector })),
+        std.Malformed { .. } => return failure(call.id.clone(), "invalid selector encoding"),
+        std.Overflow { .. } => return failure(call.id.clone(), read_selector_error_message(.Overflow)),
+    }
+    if selector is .Conflicts || selector is .Image {
+        return failure(call.id.clone(), "read selector is not supported by this harness")
+    }
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    if stat_opt is .Some(info) && info.kind is std.sys.FileKind.Dir {
+        return directory_impl(call.id.clone(), path, .Some(selector), config)
+    }
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, READ_SELECTOR_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: .IsDir, .. } => .None,
+        std.sys.IoError { kind: .Invalid, .. } => return failure(call.id.clone(), "file exceeds bounded selector read limit"),
+        error => fail error
+    };
+    let bytes = match bytes_opt {
+        .Some(bytes) => bytes,
+        .None => return directory_impl(call.id.clone(), path, .Some(selector), config),
+    }
+    // Sniff before any UTF-8 materialization, including `:raw`: this harness's
+    // raw selector still decodes UTF-8, so it is not a bytes-verbatim escape.
+    if bytes_look_binary(bytes.view_of()) {
+        return failure(call.id.clone(), binary_read_message(path, bytes.len()))
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of())?
+    let raw_selector = is_raw_selector(selector.clone())
+    let use_hashline = config.edit_hashline && !raw_selector
+    let display_mode = if raw_selector {
+        ReadDisplayMode.Plain
+    } else if use_hashline {
+        ReadDisplayMode.HashLines
+    } else if config.read_line_numbers {
+        ReadDisplayMode.LineNumbers
+    } else {
+        ReadDisplayMode.Plain
+    }
+    let .Some(selected) = select_read_text_mode(text, move selector, display_mode, config.read_default_limit, path) else {
+        return failure(call.id.clone(), "read selector is not supported by this harness")
+    }
+    let output = if use_hashline {
+        let tag = file_hash(text.clone())
+        let header = format_hashline_header(path.clone(), tag)
+        "${header}\n${selected}"
+    } else {
+        selected
+    }
+    let capped = cap_output_text(output, config.max_output_bytes)
+    make_result(call.id.clone(), true, move capped, "")
+}
+
+priv fn read_impl(call: view ToolCall, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let raw_path = arg_str(args, "path")
+    let strict_split = split_path_and_sel(raw_path.clone(), true)
+    let chosen: PathSelector = if strict_split.sel is .None {
+        strict_split
+    } else if std.sys.Fs.exists(raw_path.clone())? {
+        PathSelector { path: raw_path.clone(), sel: .None }
+    } else {
+        let unfolded = split_path_and_sel(raw_path.clone(), false)
+        if unfolded.path != strict_split.path && std.sys.Fs.exists(unfolded.path.clone())? {
+            unfolded
+        } else {
+            strict_split
+        }
+    };
+    let translated = try {
+        translate_read_range_arguments_with_split(args, raw_path.clone(), chosen.path.clone(), chosen.sel.clone())?
+    } catch {
+        ReadRangeError.RawArgument { read_path } => {
+            return failure(call.id.clone(), "read takes no `raw` argument. Put `:raw` in path instead: ${read_path}:raw")
+        }
+        ReadRangeError.Refused { message } => return failure(call.id.clone(), message),
+    };
+    let path = translated
+    // A real filename containing a selector-shaped suffix always wins.
+    if std.sys.Fs.exists(path.clone())? {
+        return read_path_impl(call, config, path)?
+    }
+    let strict = split_path_and_sel(path.clone(), true)
+    if strict.sel is .None {
+        return read_path_impl(call, config, path)?
+    }
+    // If folding colon lists exposed a real literal path, preserve that path
+    // and its shorter selector just as the reference literal-first split does.
+    let unfolded = split_path_and_sel(path.clone(), false)
+    if unfolded.path != strict.path && std.sys.Fs.exists(unfolded.path.clone())? {
+        return read_selected_path_impl(call, config, unfolded.path, unfolded.sel)?
+    }
+    read_selected_path_impl(call, config, strict.path, strict.sel)?
+}
+
+@derive(Copy)
+priv struct WriteConvention {
+    pub bom: bool
+    pub crlf: bool
+}
+
+priv fn write_has_bom(text: str) -> bool {
+    text.len() >= 3u64 && text.byte(0u64) == 239u8 && text.byte(1u64) == 187u8 && text.byte(2u64) == 191u8
+}
+
+priv fn write_read_convention(path: str) -> Option<WriteConvention> needs { std.sys.Fs } {
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, 65536u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    };
+    let .Some(bytes) = bytes_opt else {
+        return .None
+    }
+    let all = bytes.view_of()
+    let bom = write_has_bom(std.text.from_utf8_lossy(all))
+    let scan_limit = if all.len() < 8192u64 { all.len() } else { 8192u64 }
+    let i = 0u64
+    while i < scan_limit {
+        if all[i] == 0u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let crlf = false
+    let i = 0u64
+    while i < all.len() {
+        if all[i] == 10u8 {
+            crlf = i > 0u64 && all[i - 1u64] == 13u8
+            break
+        }
+        i += 1u64
+    }
+    .Some(WriteConvention { bom, crlf })
+}
+
+priv fn write_selector_misfire(path: str, content: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let segments = path.split(";")
+    let segment_count = segments.len()
+    if segment_count > 1u64 {
+        let all_selectors = true
+        let all_nonempty = true
+        for segment in segments {
+            let trimmed = std.text.trim(segment)
+            if trimmed.is_empty() {
+                all_nonempty = false
+                all_selectors = false
+            } else if split_path_and_sel(trimmed, true).sel is .None {
+                all_selectors = false
+            }
+        }
+        if all_nonempty && all_selectors {
+            return .Some("write target '${path}' is a semicolon-joined list of ${segment_count} read-tool selectors, not a filesystem path — refusing to create it. write creates a single file; issue one read() per path to read these ranges (e.g. read({ path: \"<one path>:<range>\" })).")
+        }
+    }
+    if content.is_empty() {
+        let split = split_path_and_sel(path, true)
+        if split.sel is .Some(sel) {
+            return .Some("write target '${path}' ends with a read-tool selector ':${sel}' and no such file exists — refusing to create a literal file by that name. If you meant to read it, use read({ path: \"${path}\" }). If you truly intend to create this file, pass its contents in `content` (a non-empty write is never blocked).")
+        }
+    }
+    .None
+}
+
+priv fn write_windows_absolute(path: str) -> bool {
+    path.len() >= 3u64
+        && std.text.is_ascii_alpha(path.byte(0u64))
+        && path.byte(1u64) == 58u8
+        && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
+}
+
+priv fn write_known_scheme(scheme: str) -> bool {
+    scheme == "local"
+        || scheme == "skill"
+        || scheme == "rule"
+        || scheme == "memory"
+        || scheme == "agent"
+        || scheme == "history"
+        || scheme == "session"
+        || scheme == "proc"
+        || scheme == "cfg"
+        || scheme == "ssh"
+        || scheme == "security"
+        || scheme == "vault"
+        || scheme == "issue"
+        || scheme == "pr"
+        || scheme == "mr"
+        || scheme == "git"
+        || scheme == "mcp"
+        || scheme == "omp"
+        || scheme == "help"
+        || scheme == "attachment"
+        || scheme == "conflict"
+}
+
+priv fn write_uri_like_scheme(path: str) -> Option<(str, str, bool)> {
+    let n = path.len()
+    if n < 3u64 || !std.text.is_ascii_alpha(path.byte(0u64)) {
+        return .None
+    }
+    let i = 1u64
+    while i < n {
+        let b = path.byte(i)
+        if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            break
+        }
+        i += 1u64
+    }
+    if i + 1u64 >= n || path.byte(i) != 58u8 || path.byte(i + 1u64) != 47u8 {
+        return .None
+    }
+    let double_slash = i + 2u64 < n && path.byte(i + 2u64) == 47u8
+    let rest_start = if double_slash { i + 3u64 } else { i + 2u64 }
+    let scheme = std.text.ascii_lower_str(path[0..i].clone())
+    .Some((scheme, path[rest_start..].clone(), double_slash))
+}
+
+priv fn write_uri_guard(path: str) -> Option<str> {
+    let trimmed = std.text.trim(path)
+    if write_windows_absolute(trimmed) {
+        return .None
+    }
+    let .Some(parts) = write_uri_like_scheme(trimmed) else {
+        return .None
+    }
+    let (scheme, rest, double_slash) = parts
+    if scheme == "local" {
+        return .None
+    }
+    if write_known_scheme(scheme) && double_slash {
+        return .None
+    }
+    let suggestion = if write_known_scheme(scheme) {
+        " Did you mean '${scheme}://${rest}'?"
+    } else {
+        ""
+    }
+    .Some("Unknown URI-like write target '${trimmed}'.${suggestion} Prefix the path with './' to write it as a filesystem path.")
+}
+
+/// The bounded-read ceiling for the write-time read-projection guard: 64 MiB, the same bound the
+/// hashline file hash uses, so guard reads never exceed the store's regular-file limit.
+priv const WRITE_PROJECTION_MAX_BYTES: u64 = 67108864u64
+
+/// ASCII whitespace byte, matching [[std.text.trim]]'s trailing-side notion of whitespace.
+priv fn write_is_ascii_space_byte(byte: u8) -> bool {
+    byte == 0x20u8 || (byte >= 0x09u8 && byte <= 0x0Du8)
+}
+
+/// JavaScript `text.trimEnd().length`: the byte length up to the last non-whitespace byte.
+priv fn write_trim_end_len(text: str) -> u64 {
+    let end = text.len()
+    while end > 0u64 && write_is_ascii_space_byte(text.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    end
+}
+
+/// The last index `< limit` whose byte equals `target`, mirroring JS `lastIndexOf(needle, limit - 1)`;
+/// .None when the byte does not occur before `limit`. Callers pass `limit <= text.len()`.
+priv fn write_last_byte_before(text: str, target: u8, limit: u64) -> Option<u64> {
+    let index = limit
+    while index > 0u64 {
+        index = index - 1u64
+        if text.byte(index) == target {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+/// The first index `>= from` whose byte equals `target`, mirroring JS `indexOf(needle, from)`;
+/// .None when the byte does not occur at or after `from`.
+priv fn write_find_byte_from(text: str, target: u8, from: u64) -> Option<u64> {
+    let index = from
+    while index < text.len() {
+        if text.byte(index) == target {
+            return .Some(index)
+        }
+        index = index + 1u64
+    }
+    .None
+}
+
+/// UTF-16 code-unit length of `text`, matching JS `.length`: astral scalar values count two.
+priv fn write_utf16_len(text: str) -> u64 {
+    let units = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if decoded.c > std.text.Char(65535u32) {
+            units = units + 2u64
+        } else {
+            units = units + 1u64
+        }
+        at = at + decoded.len
+    }
+    units
+}
+
+/// The reference `lfNormalizedLength`: the UTF-16 length minus every non-overlapping `"\r\n"` pair.
+priv fn write_lf_normalized_length(text: str) -> u64 {
+    let units = write_utf16_len(text)
+    let at = 0u64
+    while at + 1u64 < text.len() {
+        if text.byte(at) == 0x0Du8 && text.byte(at + 1u64) == 0x0Au8 {
+            units = units - 1u64
+            at = at + 2u64
+        } else {
+            at = at + 1u64
+        }
+    }
+    units
+}
+
+/// The reference `lastContentLine`: the raw content's last line — the slice after the last CR or LF
+/// before the trailing-whitespace boundary, extended to the next CR or LF. .None when the content is
+/// entirely whitespace.
+priv fn write_last_content_line(content: str) -> Option<str> {
+    let content_end = write_trim_end_len(content)
+    if content_end == 0u64 {
+        return .None
+    }
+    let lf_at = write_last_byte_before(content, 0x0Au8, content_end)
+    let cr_at = write_last_byte_before(content, 0x0Du8, content_end)
+    let start = if lf_at is .Some(lf) {
+        if cr_at is .Some(cr) {
+            if lf > cr { lf + 1u64 } else { cr + 1u64 }
+        } else {
+            lf + 1u64
+        }
+    } else if cr_at is .Some(cr) {
+        cr + 1u64
+    } else {
+        0u64
+    }
+    let end = content_end
+    while end < content.len() && content.byte(end) != 0x0Au8 && content.byte(end) != 0x0Du8 {
+        end = end + 1u64
+    }
+    .Some(content[start..end].clone())
+}
+
+/// The Rust `is_read_truncation_notice` shapes: showing-range, more-lines, elided, oversized-line.
+priv fn write_is_read_truncation_notice(line: str) -> bool {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() < 2u64 || !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return false
+    }
+    let body = trimmed[1..trimmed.len() - 1u64].clone()
+    let showing = body.starts_with("Showing ")
+        && (body.contains(" line") || body.contains("lines ") || body.contains("bytes "))
+        && (body.contains(" of ") || body.contains(" elided"))
+    let found_at: Option<u64> = try { .Some(body.find(" more line")?) } catch { std.NotFound { .. } => .None }
+    let count_parses = if found_at is .Some(at) {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(body[0..at].clone())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        parsed is .Some(_)
+    } else {
+        false
+    }
+    let more = (body.starts_with("More lines in ") || count_parses)
+        && body.contains(" in ")
+        && body.contains(". Use ")
+        && body.ends_with(" to continue")
+    let elided = (body.starts_with("\u{2026}") || body.starts_with("..."))
+        && body.contains("ln elided;")
+        && body.contains("re-read needed ranges")
+    let oversized = body.starts_with("Line ") && body.contains(" exceeds ") && body.contains(" limit.")
+    showing || more || elided || oversized
+}
+
+/// The reference `COLUMN_TRUNCATION_CLAUSE` tail at `at` in `body`:
+/// `Some lines truncated to -?\d+(\.\d+)?(e[+-]\d+)? (chars|bytes)` then end or `". " + rest`.
+priv fn write_column_clause_at(body: str, at: u64) -> bool {
+    let prefix = "Some lines truncated to "
+    if !body[at..].starts_with(prefix) {
+        return false
+    }
+    let index = at + prefix.len()
+    if index < body.len() && body.byte(index) == 0x2Du8 {
+        index = index + 1u64
+    }
+    let digits = 0u64
+    while index < body.len() && std.text.is_ascii_digit(body.byte(index)) {
+        index = index + 1u64
+        digits = digits + 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    if index < body.len() && body.byte(index) == 0x2Eu8 {
+        index = index + 1u64
+        let fraction = 0u64
+        while index < body.len() && std.text.is_ascii_digit(body.byte(index)) {
+            index = index + 1u64
+            fraction = fraction + 1u64
+        }
+        if fraction == 0u64 {
+            return false
+        }
+    }
+    if index < body.len() && body.byte(index) == 0x65u8 {
+        index = index + 1u64
+        if index >= body.len() || (body.byte(index) != 0x2Bu8 && body.byte(index) != 0x2Du8) {
+            return false
+        }
+        index = index + 1u64
+        let exponent = 0u64
+        while index < body.len() && std.text.is_ascii_digit(body.byte(index)) {
+            index = index + 1u64
+            exponent = exponent + 1u64
+        }
+        if exponent == 0u64 {
+            return false
+        }
+    }
+    if index >= body.len() || body.byte(index) != 0x20u8 {
+        return false
+    }
+    index = index + 1u64
+    if body[index..].starts_with("chars") {
+        index = index + 5u64
+    } else if body[index..].starts_with("bytes") {
+        index = index + 5u64
+    } else {
+        return false
+    }
+    index == body.len() || body[index..].starts_with(". ")
+}
+
+/// The reference `isColumnTruncationNotice`: the whole trimmed line is exactly the clause.
+priv fn write_is_column_truncation_notice(line: str) -> bool {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() < 2u64 || !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return false
+    }
+    write_column_clause_at(trimmed[1..trimmed.len() - 1u64].clone(), 0u64)
+}
+
+/// The reference `hasColumnTruncationClause`: the clause alone, or after joined parts ending ". ".
+priv fn write_has_column_truncation_clause(line: str) -> bool {
+    let trimmed = std.text.trim(line)
+    if trimmed.len() < 2u64 || !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return false
+    }
+    let body = trimmed[1..trimmed.len() - 1u64].clone()
+    if write_column_clause_at(body, 0u64) {
+        return true
+    }
+    let prefix = "Some lines truncated to "
+    let from = 0u64
+    loop {
+        let found_at: Option<u64> = try { .Some(body.find_from(prefix, from)?) } catch { std.NotFound { .. } => .None }
+        let .Some(at) = found_at else {
+            return false
+        }
+        if at >= 2u64 && body.byte(at - 2u64) == 0x2Eu8 && body.byte(at - 1u64) == 0x20u8 && write_column_clause_at(body, at) {
+            return true
+        }
+        from = at + 1u64
+    }
+}
+
+/// `isReadProjectionNotice`: a read truncation notice or a column-cap notice.
+priv fn write_is_read_projection_notice(line: str) -> bool {
+    write_is_read_truncation_notice(line) || write_is_column_truncation_notice(line)
+}
+
+/// The reference `readProjectionPayloadLength`: the UTF-16 length of the payload before a trailing
+/// read-projection notice, over LF-normalized bytes; .None when the content does not end with a
+/// projection notice.
+priv fn write_read_projection_payload_length(content: str) -> Option<u64> {
+    let text = if content.contains("\r") { std.text.replace(content, "\r\n", "\n") } else { content.clone() }
+    let content_end = write_trim_end_len(text)
+    if content_end == 0u64 {
+        return .None
+    }
+    let notice_start = match write_last_byte_before(text, 0x0Au8, content_end) {
+        .Some(at) => at + 1u64,
+        .None => 0u64,
+    }
+    let notice_end = write_find_byte_from(text, 0x0Au8, content_end)
+    let notice = match notice_end {
+        .Some(at) => text[notice_start..at].clone(),
+        .None => text[notice_start..text.len()].clone(),
+    }
+    if !write_is_read_projection_notice(notice) {
+        return .None
+    }
+    let payload_end = write_trim_end_len(text[0..notice_start].clone())
+    if payload_end == 0u64 {
+        return .Some(0u64)
+    }
+    // The LF bounding the payload's last line exists at or after `payload_end`: the notice's own
+    // preceding LF sits at `notice_start - 1`, which the trimmed payload never passes.
+    let lf_at = match write_find_byte_from(text, 0x0Au8, payload_end) {
+        .Some(at) => at,
+        .None => notice_start - 1u64,
+    }
+    .Some(write_utf16_len(text[0..lf_at]))
+}
+
+/// The write target's current text for the projection guard: .None when absent (ENOENT), the
+/// lossily-decoded regular-file content otherwise; other I/O errors fail the write, matching the
+/// reference's throwing `readCurrentWriteSource`.
+priv fn write_read_current_source(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, WRITE_PROJECTION_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error
+    }
+    match bytes {
+        .Some(raw) => .Some(std.text.from_utf8_lossy(raw.view_of())),
+        .None => .None,
+    }
+}
+
+/// The reference `assertCompleteReadProjection` as a refusal message: when the content ends with a
+/// read truncation/column-cap notice, refuse creating or clobbering a source that would lose unseen
+/// content; .None lets the write proceed.
+priv fn write_read_projection_guard(path: str, content: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(last_line) = write_last_content_line(content) else {
+        return .None
+    }
+    if !write_is_read_projection_notice(last_line) {
+        return .None
+    }
+    let current = write_read_current_source(path)?
+    let .Some(raw_payload_length) = write_read_projection_payload_length(content) else {
+        return .None
+    }
+    let .Some(current_text) = current else {
+        return .Some("Refusing to create '${path}' from an incomplete read projection: the content ends with an omp read truncation notice, so the new file would be missing the omitted content and contain the notice. Re-read the omitted ranges and write the complete file.")
+    }
+    let column_cut = write_has_column_truncation_clause(last_line)
+    if !column_cut {
+        // This port persists the content as given (no hashline cleanup), so the reference's
+        // `writeContent === rawContent` branch applies: the payload length is the raw payload length.
+        if raw_payload_length >= write_lf_normalized_length(current_text) {
+            return .None
+        }
+    }
+    if column_cut {
+        return .Some("Refusing to overwrite '${path}' with an incomplete read projection: the content ends with an omp read column-cap notice, so its cut lines would replace the full ones. Re-read the cut lines in raw mode and write the complete file, or use edit for a partial change.")
+    }
+    .Some("Refusing to overwrite '${path}' with an incomplete read projection: the content ends with an omp read truncation notice and covers less than the current source, so it would discard unseen content. Re-read the omitted ranges and write the complete file, or use edit for a partial change.")
+}
+
+priv fn write_impl(call: view ToolCall, args: view std.json.Value) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = arg_str(args, "path")
+    let content = arg_str(args, "content")
+    if write_uri_guard(path) is .Some(message) {
+        return failure(call.id.clone(), message)
+    }
+    if write_selector_misfire(path, content)? is .Some(message) {
+        return failure(call.id.clone(), message)
+    }
+    if write_read_projection_guard(path, content)? is .Some(message) {
+        return failure(call.id.clone(), message)
+    }
+    let convention: Option<WriteConvention> = if std.sys.Fs.exists(path)? {
+        write_read_convention(path)
+    } else {
+        .None
+    }
+    let conv_bom = if convention is .Some(value) { value.bom } else { false }
+    let conv_crlf = if convention is .Some(value) { value.crlf } else { false }
+    let crlf = conv_crlf && content.contains("\n") && !content.contains("\r")
+    let text: str = if crlf {
+        std.text.replace(content, "\n", "\r\n")
+    } else {
+        content.clone()
+    }
+    let bom = conv_bom && text.len() > 0u64 && !write_has_bom(text)
+    let persisted: str = if bom {
+        let prefix = std.text.from_utf8_lossy(b"\xEF\xBB\xBF")
+        let combined: str = std.text.with_capacity(prefix.len() + text.len())
+        combined.push(prefix)
+        combined.push(text)
+        combined
+    } else {
+        text
+    }
+    std.sys.Fs.write_atomic(path, persisted)?
+    let summary = "wrote ${content.len()} bytes"
+    if crlf || bom {
+        let kept = ""
+        if crlf {
+            kept.push("CRLF line endings")
+        }
+        if bom {
+            if !kept.is_empty() {
+                kept.push(" and ")
+            }
+            kept.push("UTF-8 BOM")
+        }
+        summary.push("\nNote: kept the replaced file's ${kept}.")
+    }
+    make_result(call.id.clone(), true, move summary, "")
+}
+
+priv fn artifact_read_path(artifact_dir: view str, url: str) -> Option<str> {
+    if artifact_dir.is_empty() || !url.starts_with("local://") {
+        return .None
+    }
+    let name = url[8..]
+    if name.len() <= 4u64 || !name.ends_with(".log") {
+        return .None
+    }
+    let id = name[0..name.len() - 4u64]
+    if id.is_empty() {
+        return .None
+    }
+    let i = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let path: str = std.path.join(artifact_dir.to_owned(), name.clone())
+    .Some(path)
+}
+
+/// Honest disabled-gate errors for the config-gated tools: their names stay
+/// known to dispatch, so a stray call learns exactly which knob to flip
+/// instead of getting a not-found.
+priv const WEB_SEARCH_DISABLED_MESSAGE: str = "web_search is disabled in this run; enable web_search_enabled (or HARNESS_WEB_SEARCH_ENABLED=1) to use it"
+priv const GITHUB_DISABLED_MESSAGE: str = "github is disabled in this run; enable github_enabled (or HARNESS_GITHUB_ENABLED=1) to use it"
+priv const LSP_DISABLED_MESSAGE: str = "lsp is disabled in this run; enable lsp_enabled (or HARNESS_LSP_ENABLED=1) to use it"
+priv const AST_GREP_DISABLED_MESSAGE: str = "ast_grep is disabled in this run; enable ast_grep_enabled (or HARNESS_AST_GREP_ENABLED=1) to use it"
+// `ask`'s disabled message lives in ask_tool.blood (ASK_DISABLED_MESSAGE).
+// The five memory tools (retain/recall/memory_edit/reflect/learn) share one
+// knob, so they share one disabled message.
+priv const MEMORY_DISABLED_MESSAGE: str = "retain, recall, memory_edit, reflect, and learn are disabled in this run; enable memory_enabled (or HARNESS_MEMORY_ENABLED=1) to use them"
+
+/// Suggestion candidates for not-found diagnostics: the implemented tools in
+/// builtin presentation order, minus gated tools whose knob is off — a
+/// suggestion must name a tool this run can actually execute. Unimplemented
+/// reference-inventory names are never suggested.
+priv fn tool_suggestion_candidates(config: RunConfig) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in implemented_tool_names() {
+        let gated_off = (name == "web_search" && !config.web_search_enabled) || (name == "github" && !config.github_enabled) || (name == "ast_grep" && !config.ast_grep_enabled) || (name == "lsp" && !config.lsp_enabled) || (name == "debug" && !config.debug_enabled) || (name == "ask" && !config.ask_enabled) || ((name == "retain" || name == "recall" || name == "memory_edit" || name == "reflect" || name == "learn") && !config.memory_enabled)
+        if !gated_off {
+            names.push(name.clone())
+        }
+    }
+    // Enabled, valid custom tools join the candidates: a suggestion must
+    // name a tool this run can actually execute.
+    for def in config.custom_tools {
+        if custom_tool_advertised(def) {
+            names.push(def.name.clone())
+        }
+    }
+    names
+}
+
+// --- Memory tools (retain / recall / memory_edit / reflect / learn) ----------
+//
+// The gated long-term memory tools backed by the project JSONL store
+// (memory_store.blood). All five resolve the store through
+// {@link memory_store_path_from_pwd} (env `PWD`, falling back to "."), the
+// same resolution the system-prompt recall block uses, so they can never
+// disagree with each other or the injected block. Validation runs before
+// dispatch via {@link retain_validate_arguments} /
+// {@link recall_validate_arguments} / {@link memory_edit_validate_arguments} /
+// {@link reflect_validate_arguments} / {@link learn_validate_arguments};
+// retained and learned content passes through the store's neutralize +
+// redact + bound pipeline inside `memory_record_new`, so secrets never reach
+// the file. `memory://<id>` reads on the `read` tool share the same knob and
+// store path ({@link memory_url_read}).
+
+/// Default `kind` for retained memories when the caller omits one.
+priv const MEMORY_RETAIN_DEFAULT_KIND: str = "note"
+/// Default `kind` for lessons captured by `learn` (OMP's learn tool stores
+/// reusable lessons; the reference local backend's file is `learned.md`).
+priv const MEMORY_LEARN_DEFAULT_KIND: str = "lesson"
+/// Importance OMP `learn` stamps on a captured lesson (mnemopi/local paths).
+priv const MEMORY_LEARN_IMPORTANCE: f64 = 0.8
+/// Upper bound on the `recall` limit. The store caps entries at
+/// MEMORY_MAX_ENTRIES and each rendered line is bounded, so this keeps one
+/// recall response inside the default max-output budget. `reflect` reuses
+/// the same cap for its blended rendering.
+priv const MEMORY_RECALL_LIMIT_CAP: u64 = 100
+
+/// Validates parsed `retain` arguments: `content` required non-blank string,
+/// `kind`/`context` optional strings, `tags` an optional array of strings.
+/// Mirrors the wire schema in wire.blood (`retain_schema_value`).
+pub fn retain_validate_arguments(arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(content) = arguments.get_view("content") else {
+        return .Some("missing required argument: content")
+    }
+    if !content.is_str() {
+        return .Some("argument 'content' must be a string")
+    }
+    let text = content.as_str() ?? ""
+    if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+        return .Some("argument 'content' must not be empty")
+    }
+    let kind = arguments.get_view("kind")
+    if kind is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'kind' must be a string")
+        }
+    }
+    let context = arguments.get_view("context")
+    if context is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'context' must be a string")
+        }
+    }
+    match arguments.get_view("tags") {
+        .Some(tags) => {
+            if !tags.is_array() {
+                return .Some("argument 'tags' must be an array of strings")
+            }
+            let i = 0u64
+            while i < tags.len() {
+                match tags.at_view(i) {
+                    .Some(item) => {
+                        if !item.is_str() {
+                            return .Some("argument 'tags' items must be strings")
+                        }
+                    },
+                    .None => return .Some("argument 'tags' items must be strings"),
+                }
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+/// Validates parsed `recall` arguments: `query` required non-blank string,
+/// `limit` an optional non-negative integer (0 falls back to the store's
+/// default recall limit at run time).
+pub fn recall_validate_arguments(arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(query) = arguments.get_view("query") else {
+        return .Some("missing required argument: query")
+    }
+    if !query.is_str() {
+        return .Some("argument 'query' must be a string")
+    }
+    let text = query.as_str() ?? ""
+    if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+        return .Some("argument 'query' must not be empty")
+    }
+    let limit = arguments.get_view("limit")
+    if limit is .Some(value) {
+        if !value.is_number() {
+            return .Some("argument 'limit' must be an integer")
+        }
+        if value.as_u64() is .None {
+            match value.as_i64() {
+                .Some(number) if number < 0 => return .Some("argument 'limit' must not be negative"),
+                _ => return .Some("argument 'limit' must be a non-negative integer"),
+            }
+        }
+    }
+    .None
+}
+
+/// Validates parsed `memory_edit` arguments: `op` required and one of
+/// `update`/`forget`/`invalidate` (the OMP operation set), `id` required
+/// non-blank string, `content`/`replacement_id` optional strings (`content`
+/// non-blank when present), `importance` an optional number (the store
+/// clamps it into 0..1, OMP-style). `update` requires `content` or
+/// `importance` — the OMP rule, message included. Mirrors the wire schema in
+/// wire.blood (`memory_edit_schema_value`).
+pub fn memory_edit_validate_arguments(arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(op) = arguments.get_view("op") else {
+        return .Some("missing required argument: op")
+    }
+    if !op.is_str() {
+        return .Some("argument 'op' must be a string")
+    }
+    let op_text: str = op.as_str() ?? ""
+    if op_text != "update" && op_text != "forget" && op_text != "invalidate" {
+        return .Some("argument 'op' must be one of: update, forget, invalidate")
+    }
+    let .Some(id) = arguments.get_view("id") else {
+        return .Some("missing required argument: id")
+    }
+    if !id.is_str() {
+        return .Some("argument 'id' must be a string")
+    }
+    let id_text: str = id.as_str() ?? ""
+    if std.text.trim_matches(id_text, " \t\n\r").len() == 0u64 {
+        return .Some("argument 'id' must not be empty")
+    }
+    if arguments.get_view("content") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'content' must be a string")
+        }
+        let text: str = value.as_str() ?? ""
+        if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+            return .Some("argument 'content' must not be empty")
+        }
+    }
+    if arguments.get_view("importance") is .Some(value) {
+        if !value.is_number() {
+            return .Some("argument 'importance' must be a number")
+        }
+    }
+    if arguments.get_view("replacement_id") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'replacement_id' must be a string")
+        }
+    }
+    if op_text == "update" && arguments.get_view("content") is .None && arguments.get_view("importance") is .None {
+        return .Some("memory_edit update requires content or importance.")
+    }
+    .None
+}
+
+/// Validates parsed `reflect` arguments: `query` required non-blank string,
+/// `context` an optional string (the OMP `reflect` schema; `context` focuses
+/// the synthesis on an angle and is appended to the recall query).
+pub fn reflect_validate_arguments(arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(query) = arguments.get_view("query") else {
+        return .Some("missing required argument: query")
+    }
+    if !query.is_str() {
+        return .Some("argument 'query' must be a string")
+    }
+    let text: str = query.as_str() ?? ""
+    if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+        return .Some("argument 'query' must not be empty")
+    }
+    if arguments.get_view("context") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'context' must be a string")
+        }
+    }
+    .None
+}
+
+/// Validates parsed `learn` arguments: `memory` required non-blank string
+/// (the durable, self-contained lesson), `context` an optional string. The
+/// OMP `skill` payload and a `global` scope do not exist in this harness (no
+/// managed skills; the store is project-only), so both are refused honestly
+/// instead of silently dropped. Mirrors the wire schema in wire.blood
+/// (`learn_schema_value`).
+pub fn learn_validate_arguments(arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(memory) = arguments.get_view("memory") else {
+        return .Some("missing required argument: memory")
+    }
+    if !memory.is_str() {
+        return .Some("argument 'memory' must be a string")
+    }
+    let text: str = memory.as_str() ?? ""
+    if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+        return .Some("argument 'memory' must not be empty")
+    }
+    if arguments.get_view("context") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'context' must be a string")
+        }
+    }
+    if arguments.get_view("skill") is .Some(_) {
+        return .Some("argument 'skill' is not supported: this harness has no managed skills")
+    }
+    match arguments.get_view("scope") {
+        .Some(value) => {
+            if !value.is_str() {
+                return .Some("argument 'scope' must be a string")
+            }
+            let scope_text: str = value.as_str() ?? ""
+            if scope_text != "project" {
+                return .Some("Global memory scope is not available; this harness's memory store is project-only.")
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+/// Extracts the optional `tags` array. Validation ({@link
+/// retain_validate_arguments}) already rejected non-array and non-string
+/// forms before this runs; non-string items are skipped defensively.
+priv fn memory_tags_arg(args: view std.json.Value) -> Option<Vec<str>> {
+    match args.get_view("tags") {
+        .Some(tags) => {
+            if !tags.is_array() {
+                return .None
+            }
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            while i < tags.len() {
+                match tags.at_view(i) {
+                    .Some(item) => {
+                        match item.as_str() {
+                            .Some(tag) => out.push(tag),
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+/// Stores one retained memory in the project memory store. Content runs
+/// through the store's neutralize + redact + bound pipeline inside
+/// `memory_record_new`; the record is appended under the bounded entry cap
+/// (oldest pruned past it). The output text names the stored record id.
+priv fn retain_run(move call_id: str, args: view std.json.Value, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let content: str = arg_str(args, "content")
+    let kind: str = opt_arg_str(args, "kind") ?? MEMORY_RETAIN_DEFAULT_KIND.clone()
+    let context: Option<str> = opt_arg_str(args, "context")
+    let tags: Option<Vec<str>> = memory_tags_arg(args)
+    let path: str = memory_store_path_from_pwd(env.get("PWD"))
+    let record_id: str = "m-${std.time.wall_ns()}"
+    let ts: str = memory_now_ts()
+    match memory_record_new(record_id, ts, kind, content, context, tags) {
+        .Ok { value: record } => {
+            let stored_id: str = record.id.clone()
+            let outcome = memory_store_append_bounded(path, record, MEMORY_MAX_ENTRIES)?
+            let output: str = "Stored memory ${stored_id}."
+            if outcome.pruned > 0u64 {
+                output.push(" Pruned ${outcome.pruned} older entries to stay within the ${MEMORY_MAX_ENTRIES}-entry cap.")
+            }
+            make_result(call_id, true, output, "")
+        },
+        .Err { error } => failure(call_id, error),
+    }
+}
+
+/// Searches the project memory store and renders the OMP recall text. Zero
+/// matches yields the exact empty wording with `useless: true` (the OMP
+/// recall contract: the harness can drop useless results). `as_of` is empty:
+/// the block renders without a timestamp clause, so no Clock is needed.
+priv fn recall_run(move call_id: str, args: view std.json.Value, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let query: str = arg_str(args, "query")
+    let requested: u64 = opt_arg_u64(args, "limit") ?? 0u64
+    let limit: u64 = std.num.min<u64>(requested, MEMORY_RECALL_LIMIT_CAP)
+    let path: str = memory_store_path_from_pwd(env.get("PWD"))
+    let loaded = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+    let records: Vec<MemoryRecord> = match loaded {
+        .Some(store) => store.records,
+        .None => [],
+    }
+    let recall = memory_store_recall(records, query, limit, "")
+    let useless: Option<bool> = if recall.useless { .Some(true) } else { .None }
+    ToolResult { call_id: call_id, ok: true, output: recall.text, error: "", details: .None, useless: useless }
+}
+
+/// Applies one `memory_edit` operation to the project store and renders the
+/// OMP-style result text. Every state check (unknown id, invalidated record,
+/// replacement validity, empty replacement content, the update-needs-content
+/// rule) lives in {@link memory_store_edit}, which rewrites the file
+/// atomically or refuses without touching it; this arm only maps the outcome
+/// to text. `update` replaces content wholesale — the OMP prompt warns to
+/// `read memory://<id>` first so the unseen tail is not deleted; the
+/// readback arm below serves exactly that.
+priv fn memory_edit_run(move call_id: str, args: view std.json.Value, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let op_text: str = arg_str(args, "op")
+    let id: str = arg_str(args, "id")
+    let content: Option<str> = opt_arg_str(args, "content")
+    let importance: Option<f64> = opt_arg_f64(args, "importance")
+    let replacement: Option<str> = opt_arg_str(args, "replacement_id")
+    // Validation ({@link memory_edit_validate_arguments}) already refused
+    // any other op, so the fallback is unreachable.
+    let op: MemoryEditOp = if op_text == "update" {
+        .Update
+    } else if op_text == "forget" {
+        .Forget
+    } else {
+        .Invalidate
+    }
+    let path: str = memory_store_path_from_pwd(env.get("PWD"))
+    let applied = memory_store_edit(path, id, op, content, importance, replacement)?
+    match applied {
+        .Ok { .. } => {},
+        .Err { error } => return failure(call_id, error),
+    }
+    let output: str = if op is .Update {
+        "Memory ${id} updated."
+    } else if op is .Forget {
+        "Memory ${id} forgotten."
+    } else {
+        match replacement {
+            .Some(value) => "Memory ${id} invalidated; replaced by ${value}.",
+            .None => "Memory ${id} invalidated.",
+        }
+    }
+    make_result(call_id, true, output, "")
+}
+
+/// Synthesizes an answer from the project memory store — the local
+/// deterministic portion of OMP `reflect` (whose mnemopi path recalls the
+/// matching memories and blends them under a header; the hindsight path is
+/// server-side LLM synthesis this harness has no counterpart for). The
+/// optional `context` focuses the recall exactly like the reference (it is
+/// appended to the query under an "Additional context:" clause). Zero
+/// matches yields the exact nothing-found wording.
+priv fn reflect_run(move call_id: str, args: view std.json.Value, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let query: str = arg_str(args, "query")
+    let search_query: str = match opt_arg_str(args, "context") {
+        .Some(extra) => {
+            let trimmed: str = std.text.trim_matches(extra, " \t\n\r")
+            if trimmed.len() == 0u64 {
+                query
+            } else {
+                "${query}\n\nAdditional context:\n${trimmed}"
+            }
+        },
+        .None => query,
+    }
+    let path: str = memory_store_path_from_pwd(env.get("PWD"))
+    let loaded = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+    let records: Vec<MemoryRecord> = match loaded {
+        .Some(store) => store.records,
+        .None => [],
+    }
+    let text: str = memory_store_reflect(records, search_query, MEMORY_RECALL_LIMIT_CAP)
+    let useless: Option<bool> = if text == MEMORY_REFLECT_NOTHING_FOUND { .Some(true) } else { .None }
+    ToolResult { call_id: call_id, ok: true, output: text, error: "", details: .None, useless: useless }
+}
+
+/// Captures a reusable lesson (OMP `learn`): stores the lesson text with the
+/// OMP learn importance through the same bounded, redacted store pipeline as
+/// `retain`. The output names the stored record id so the lesson can be
+/// edited (`memory_edit`) or read back (`memory://<id>`). The OMP `skill`
+/// payload and `global` scope are refused by
+/// {@link learn_validate_arguments}; this harness has neither managed skills
+/// nor a global store.
+priv fn learn_run(move call_id: str, args: view std.json.Value, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let content: str = arg_str(args, "memory")
+    let context: Option<str> = opt_arg_str(args, "context")
+    let path: str = memory_store_path_from_pwd(env.get("PWD"))
+    let record_id: str = "m-${std.time.wall_ns()}"
+    let ts: str = memory_now_ts()
+    match memory_record_new(record_id, ts, MEMORY_LEARN_DEFAULT_KIND, content, context, .None) {
+        .Ok { value: record } => {
+            let stored_id: str = record.id.clone()
+            let lesson: MemoryRecord = record
+            lesson.importance = .Some(MEMORY_LEARN_IMPORTANCE)
+            let outcome = memory_store_append_bounded(path, lesson, MEMORY_MAX_ENTRIES)?
+            let output: str = "Lesson stored as ${stored_id}."
+            if outcome.pruned > 0u64 {
+                output.push(" Pruned ${outcome.pruned} older entries to stay within the ${MEMORY_MAX_ENTRIES}-entry cap.")
+            }
+            make_result(call_id, true, output, "")
+        },
+        .Err { error } => failure(call_id, error),
+    }
+}
+
+/// Serves a `memory://` read on the `read` tool: the bare URL lists the
+/// store (bounded previews, invalidated records marked), and
+/// `memory://<id>` renders one record with the OMP-style front-matter header
+/// ({@link memory_record_readback}). The `memory_enabled` gate is checked by
+/// the dispatch caller (the read tool itself is ungated); the id is matched
+/// exactly against the project store — a missing id is an explicit not-found
+/// error. A selector on a memory URL is refused: memory ids never contain
+/// ':', so a colon means the caller meant a file read.
+priv fn memory_url_read(move call_id: str, path: str, env: view std.sys.EnvMap, config: RunConfig) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rest: str = path[9..].clone()
+    if rest.contains(":") {
+        return failure(call_id, "memory:// reads take a bare memory id; a memory URL carries no selector")
+    }
+    let id: str = std.text.trim(rest)
+    let store_path: str = memory_store_path_from_pwd(env.get("PWD"))
+    let loaded = memory_store_load(store_path, MEMORY_DEFAULT_MAX_BYTES)?
+    let records: Vec<MemoryRecord> = match loaded {
+        .Some(store) => store.records,
+        .None => [],
+    }
+    if id.len() == 0u64 {
+        let listing: str = memory_store_listing(records)
+        let capped = cap_output_text(listing, config.max_output_bytes)
+        return make_result(call_id, true, move capped, "")
+    }
+    let .Some(index) = memory_store_find(records, id) else {
+        return failure(call_id, "Memory ${id} was not found.")
+    }
+    let record: MemoryRecord = match records.get_cloned(index) {
+        .Some(value) => value,
+        .None => return failure(call_id, "Memory ${id} was not found."),
+    }
+    let text: str = memory_record_readback(record)
+    let capped = cap_output_text(text, config.max_output_bytes)
+    make_result(call_id, true, move capped, "")
+}
+
+/// The outcome of the approval-policy gate for one dispatch. An empty settings
+/// text is the documented default (Yolo: every tool allowed) and skips the
+/// policy entirely; a settings document that fails to parse fails closed — a
+/// broken policy must never widen access. A call resolving to `prompt` becomes
+/// {@link ApprovalGateOutcome.PromptRequired}: dispatch then confirms through
+/// the interactive broker when a channel exists, and denies fail-closed
+/// ({@link prompt_unavailable_error}) when it does not.
+enum ApprovalGateOutcome {
+    Proceed,
+    Blocked { error: str },
+    PromptRequired,
+}
+
+priv fn approval_gate_outcome(config: RunConfig, tool_name: str) -> ApprovalGateOutcome {
+    approval_gate_outcome_for_call(config, tool_name, "")
+}
+
+/// Argument-aware approval gate: the debug tool's inspection actions are read
+/// tier while launching/stepping/evaluating/memory writes are exec tier, like
+/// OMP's debug approval callback. Other tools ignore `arguments`.
+priv fn approval_gate_outcome_for_call(config: RunConfig, tool_name: str, arguments: str) -> ApprovalGateOutcome {
+    if config.tool_approval.is_empty() {
+        return .Proceed
+    }
+    match parse_approval_settings(config.tool_approval) {
+        .Ok(settings) => {
+            let tier = if tool_name == "debug" { debug_action_tier_from_json(arguments.clone()) } else { tool_tier(tool_name) }
+            let resolution = resolve_approval(settings.mode, tier, tool_name, settings.policies)
+            if resolution.decision is .Prompt {
+                .PromptRequired
+            } else {
+                // Allow proceeds; Deny keeps the existing fail-closed denial text.
+                match enforce_approval(resolution, tool_name, false) {
+                    .Some(error) => .Blocked { error },
+                    .None => .Proceed,
+                }
+            }
+        },
+        .Err(error) => .Blocked { error: approval_settings_error_message(error) },
+    }
+}
+
+/// Runs the interactive approval confirmation for one gated call: writes the
+/// approval request (`id`, from {@link new_interactive_request_id}) to the
+/// broker and waits for the user's allow/deny answer. .Some(message) is the
+/// fail-closed denial text; .None means the user allowed the call. Every
+/// non-allow outcome (deny, cancel, timeout, malformed answer) denies: an
+/// approval that cannot be confirmed must never proceed.
+priv fn confirm_tool_approval_interactive(dir: str, id: str, tool_name: str, arguments: str, config: RunConfig) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let summary = tool_call_summary(tool_name, arguments)
+    let prompt = if summary.is_empty() {
+        "Approve tool call '${tool_name}'?"
+    } else {
+        "Approve tool call?\n${tool_name}: ${summary}"
+    }
+    let request = InteractiveRequestFile { id: id.clone(), kind: interactive_kind_name(.Approval), prompt, options: [INTERACTIVE_ALLOW_ANSWER.clone(), INTERACTIVE_DENY_ANSWER.clone()] }
+    let written = try {
+        write_interactive_request(dir, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        return .Some("could not write the approval request to the interactive broker directory; denying (fail-closed)")
+    }
+    match wait_interactive_answer(dir, id, config.tool_timeout_ms, INTERACTIVE_POLL_MS) {
+        .Ok(answer) => {
+            if answer == INTERACTIVE_ALLOW_ANSWER {
+                .None
+            } else if answer == INTERACTIVE_CANCEL_ANSWER {
+                .Some("Tool '${tool_name}' approval was cancelled; denying (fail-closed)")
+            } else {
+                .Some("Tool '${tool_name}' approval was declined; denying (fail-closed)")
+            }
+        },
+        .Err(.TimedOut) => .Some("Tool '${tool_name}' approval timed out waiting for an answer; denying (fail-closed)"),
+        .Err(.Cancelled) => .Some("Tool '${tool_name}' approval was cancelled; denying (fail-closed)"),
+        .Err(.Malformed) => .Some("Tool '${tool_name}' approval answer was malformed; denying (fail-closed)"),
+    }
+}
+
+/// Honest text for a rejected approval-settings document: name what is wrong
+/// and deny the call (fail closed).
+priv fn approval_settings_error_message(error: ApprovalSettingsError) -> str {
+    match error {
+        ApprovalSettingsError.MalformedJson => "tool_approval settings are not valid JSON; denying (fail-closed)",
+        ApprovalSettingsError.UnknownField { field } => "tool_approval settings contain unknown field '${field}'; denying (fail-closed)",
+        ApprovalSettingsError.ModeNotString => "tool_approval settings field 'mode' must be a string; denying (fail-closed)",
+        ApprovalSettingsError.UnknownMode { value } => "tool_approval settings field 'mode' has unknown value '${value}'; denying (fail-closed)",
+        ApprovalSettingsError.PoliciesNotObject => "tool_approval settings field 'approval' must be an object; denying (fail-closed)",
+        ApprovalSettingsError.PolicyNotString { tool } => "tool_approval policy for '${tool}' must be a string; denying (fail-closed)",
+        ApprovalSettingsError.UnknownPolicy { tool, value } => "tool_approval policy for '${tool}' has unknown value '${value}'; denying (fail-closed)",
+    }
+}
+
+/// Execution knobs for the web_search arm: the provider base URL, the staged
+/// timeouts {@link web_search_request_timeout} computed for search requests,
+/// and the harness output cap.
+priv fn web_search_execute_options(config: RunConfig) -> WebSearchExecuteOptions {
+    WebSearchExecuteOptions {
+        searxng_base: config.web_search_searxng_url.clone(),
+        timeout: config.web_search_timeout,
+        max_output_bytes: config.max_output_bytes,
+    }
+}
+
+/// Routes one call to its implementation. The call name is canonicalized first
+/// via {@link resolve_tool_name}, so case variants and legacy/Claude aliases
+/// (`search` -> `grep`, `Agent` -> `task`, ...) dispatch to the target tool.
+/// Unknown tools, malformed JSON, and schema violations fail here with a
+/// specific message, before any tool runs; the implementation receives the
+/// already-parsed arguments. Two gates run before parsing: the approval policy
+/// ({@link approval_gate_outcome}, fail-closed; `prompt` resolutions confirm
+/// through the interactive broker when a channel exists) and the config knobs
+/// of the gated tools (`ask`, `web_search`, `github`, `ast_grep`, `lsp`,
+/// `retain` + `recall` + `memory_edit` + `reflect` + `learn`), whose names
+/// stay known so a stray call gets the honest disabled error instead of a
+/// not-found.
+priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap, notify: (move str) -> std.Result<(), AgentError> from {}) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError, std.Malformed } {
+    let is_mcp = call.name.starts_with("mcp__")
+    let name = if is_mcp { call.name.clone() } else { resolve_tool_name(call.name) }
+    if !is_known_tool(name) && !is_mcp {
+        // Custom tools dispatch on exact names only (no case folding, no
+        // alias mapping), and only when the name is not a known built-in:
+        // the built-in registry always wins its names. A disabled or invalid
+        // def answers with an honest error from custom_tool_dispatch instead
+        // of running.
+        if find_custom_tool(config.custom_tools.view_of(), call.name) is .Some(def) {
+            return custom_tool_dispatch(call, def, config, artifact_dir, env)?
+        }
+        let names = tool_suggestion_candidates(config)
+        return failure(call.id.clone(), format_tool_not_found(call.name, names.view_of()))
+    }
+    match approval_gate_outcome_for_call(config, name, call.arguments.clone()) {
+        .Proceed => {},
+        .Blocked { error } => return failure(call.id.clone(), error),
+        .PromptRequired => {
+            // A `prompt` resolution needs an answer from the user. Interactive
+            // runs confirm through the broker; any other run denies fail-closed
+            // rather than hanging on a request nobody watches.
+            if !interactive_enabled(env) {
+                return failure(call.id.clone(), prompt_unavailable_error(name))
+            }
+            let .Some(dir) = interactive_broker_dir(artifact_dir, env) else {
+                return failure(call.id.clone(), prompt_unavailable_error(name))
+            }
+            let approval_id = new_interactive_request_id(call.id, std.sys.Clock.now())
+            if confirm_tool_approval_interactive(dir, approval_id, name, call.arguments.clone(), config) is .Some(error) {
+                return failure(call.id.clone(), error)
+            }
+        },
+    }
+    if name == "ask" && !config.ask_enabled {
+        return failure(call.id.clone(), ASK_DISABLED_MESSAGE.clone())
+    }
+    if name == "web_search" && !config.web_search_enabled {
+        return failure(call.id.clone(), WEB_SEARCH_DISABLED_MESSAGE.clone())
+    }
+    if name == "github" && !config.github_enabled {
+        return failure(call.id.clone(), GITHUB_DISABLED_MESSAGE.clone())
+    }
+    if name == "ast_grep" && !config.ast_grep_enabled {
+        return failure(call.id.clone(), AST_GREP_DISABLED_MESSAGE.clone())
+    }
+    if name == "lsp" && !config.lsp_enabled {
+        return failure(call.id.clone(), LSP_DISABLED_MESSAGE.clone())
+    }
+    if name == "debug" && !config.debug_enabled {
+        return failure(call.id.clone(), DEBUG_DISABLED_MESSAGE.clone())
+    }
+    if (name == "retain" || name == "recall" || name == "memory_edit" || name == "reflect" || name == "learn") && !config.memory_enabled {
+        return failure(call.id.clone(), MEMORY_DISABLED_MESSAGE.clone())
+    }
+    if is_mcp {
+        return mcp_bridge_dispatch(call, config, env)
+    }
+    let .Some(parsed) = parse_tool_arguments(call.arguments) else {
+        return failure(call.id.clone(), "tool arguments are not valid JSON")
+    }
+    if validate_tool_arguments(name, parsed) is .Some(error) {
+        return failure(call.id.clone(), error)
+    }
+    if name == "eval" {
+        if eval_validate_arguments(parsed) is .Some(error) {
+            return failure(call.id.clone(), error)
+        }
+    }
+    if name == "read" {
+        let path = arg_str(parsed, "path")
+        if path.starts_with("memory://") {
+            // The memory tools share one knob: a memory:// read is gated
+            // like retain/recall (documented choice — the readback reads
+            // the same store the gated tools write), and the disabled
+            // message names it honestly.
+            if !config.memory_enabled {
+                return failure(call.id.clone(), MEMORY_DISABLED_MESSAGE.clone())
+            }
+            return memory_url_read(call.id.clone(), path, env, config)?
+        }
+        if path.starts_with("skill://") {
+            let split = split_path_and_sel(path.clone(), true)
+            if split.sel is .Some(_) {
+                return failure(call.id.clone(), "skill:// reads return the complete SKILL.md without a line selector")
+            }
+            let name = split.path[8u64..].clone()
+            let root = skills_root(env)
+            return match resolve_skill_read_configured(root, config.skills_dirs.clone(), config.skills_enabled.clone(), config.skills_disabled.clone(), name) {
+                .Ok(text) => {
+                    let capped = cap_output_text(text, config.max_output_bytes)
+                    make_result(call.id.clone(), true, move capped, "")
+                },
+                .Err(error) => failure(call.id.clone(), skill_error_message(error)),
+            }
+        }
+        if !artifact_dir.is_empty() && path.starts_with("local://") {
+            let split = split_path_and_sel(path.clone(), true)
+            let translated = try {
+                translate_read_range_arguments_with_split(parsed, path.clone(), split.path.clone(), split.sel.clone())?
+            } catch {
+                ReadRangeError.RawArgument { read_path } => {
+                    return failure(call.id.clone(), "read takes no `raw` argument. Put `:raw` in path instead: ${read_path}:raw")
+                }
+                ReadRangeError.Refused { message } => return failure(call.id.clone(), message),
+            };
+            let target = split_path_and_sel(translated, true)
+            let .Some(resolved) = artifact_read_path(artifact_dir, target.path) else {
+                return failure(call.id.clone(), "invalid artifact URL or unavailable artifact store")
+            }
+            if target.sel is .None {
+                return read_path_impl(call, config, resolved)?
+            }
+            return read_selected_path_impl(call, config, resolved, target.sel)?
+        }
+    }
+    if name == "bash" {
+        bash_impl(call, parsed, config, env, notify)?
+    } else if name == "read" {
+        read_impl(call, parsed, config)?
+    } else if name == "write" {
+        write_impl(call, parsed)?
+    } else if name == "glob" {
+        glob_run_with_artifact_dir_env(call.id, parsed, config, artifact_dir, env)
+    } else if name == "grep" {
+        grep_run(call.id, parsed, config)?
+    } else if name == "todo" {
+        todo_run(call.id.clone(), parsed, artifact_dir)
+    } else if name == "task" {
+        task_run(call.id.clone(), parsed, config, artifact_dir, env)?
+    } else if name == "wait" {
+        wait_run(call.id.clone(), parsed, config, artifact_dir)
+    } else if name == "eval" {
+        eval_run(call, parsed, config, artifact_dir, env)?
+    } else if name == "web_search" {
+        // The disabled gate above already returned; this arm runs the live
+        // search through the injected HTTP client.
+        web_search_execute(call.id.clone(), parsed, web_search_execute_options(config))
+    } else if name == "github" {
+        github_run(call, parsed, config, env)?
+    } else if name == "ast_grep" {
+        ast_grep_run(call, parsed, config, env)?
+    } else if name == "lsp" {
+        let workspace_root = match env.get("PWD") {
+            .Some(value) => if value.starts_with("/") { value } else { "/".clone() },
+            .None => "/".clone(),
+        }
+        lsp_run(call.id.clone(), parsed, workspace_root, config.timeout_ms, config.max_output_bytes, env)
+    } else if name == "debug" {
+        debug_run(call.id.clone(), parsed, config, env)
+    } else if name == "ask" {
+        // The disabled gate above already returned; interactive runs ask the
+        // user through the broker, headless runs fail honestly (ask_run).
+        ask_run(call.id.clone(), parsed, config, artifact_dir, env)
+    } else if name == "retain" {
+        // The disabled gate above already returned; the store write is
+        // bounded and secret-redacted by the memory_store pipeline.
+        retain_run(call.id.clone(), parsed, env)?
+    } else if name == "recall" {
+        // The disabled gate above already returned; a missing store file is
+        // an empty store, not an error.
+        recall_run(call.id.clone(), parsed, env)?
+    } else if name == "memory_edit" {
+        // The disabled gate above already returned; the store edit is
+        // atomic, and every state check answers with honest text.
+        memory_edit_run(call.id.clone(), parsed, env)?
+    } else if name == "reflect" {
+        // The disabled gate above already returned; a missing store file is
+        // an empty store, not an error.
+        reflect_run(call.id.clone(), parsed, env)?
+    } else if name == "learn" {
+        // The disabled gate above already returned; the lesson write is
+        // bounded and secret-redacted by the memory_store pipeline.
+        learn_run(call.id.clone(), parsed, env)?
+    } else {
+        // is_known_tool and the gated arms above guarantee "edit" is the
+        // only remaining registry name.
+        edit_run(call.id, parsed, config)?
+    }
+}
+
+/// Dispatch for one exact-match custom tool call. Custom names are not in
+/// any tier table, so the approval policy classifies them as exec tier (the
+/// fail-closed default): custom tools prompt or deny under the
+/// `always-ask`/`write` modes like `bash`, and a per-tool policy
+/// (`{"approval": {"<name>": "deny"}}`) applies by exact name. The order
+/// mirrors the built-in arms: approval gate, then the honest disabled error,
+/// then the fail-closed invalid-def error, then argument parsing and schema
+/// validation, then the bounded shell execution. A disabled or invalid
+/// custom tool never executes.
+priv fn custom_tool_dispatch(
+    call: view ToolCall,
+    def: view CustomToolDef,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let name = def.name.clone()
+    match approval_gate_outcome(config, name) {
+        .Proceed => {},
+        .Blocked { error } => return failure(call.id.clone(), error),
+        .PromptRequired => {
+            // A `prompt` resolution needs an answer from the user; without an
+            // interactive channel the call denies fail-closed like bash.
+            if !interactive_enabled(env) {
+                return failure(call.id.clone(), prompt_unavailable_error(name))
+            }
+            let .Some(dir) = interactive_broker_dir(artifact_dir, env) else {
+                return failure(call.id.clone(), prompt_unavailable_error(name))
+            }
+            let approval_id = new_interactive_request_id(call.id, std.sys.Clock.now())
+            if confirm_tool_approval_interactive(dir, approval_id, name, call.arguments.clone(), config) is .Some(error) {
+                return failure(call.id.clone(), error)
+            }
+        },
+    }
+    if !custom_tool_enabled(def) {
+        return failure(call.id.clone(), custom_tool_disabled_message(name))
+    }
+    let errors = custom_tool_def_errors(def)
+    if errors.len() > 0u64 {
+        return failure(call.id.clone(), custom_tool_invalid_message(name, std.text.join(errors, "; ")))
+    }
+    let .Some(parsed) = parse_tool_arguments(call.arguments) else {
+        return failure(call.id.clone(), "tool arguments are not valid JSON")
+    }
+    if custom_tool_validate_arguments(def, parsed) is .Some(error) {
+        return failure(call.id.clone(), error)
+    }
+    custom_tool_run(call.id.clone(), def, parsed, config, env)?
+}
+
+priv fn io_kind_failure(move call_id: str, kind: std.sys.IoKind) -> ToolResult {
+    let message = if kind is std.sys.IoKind.TimedOut { "timed out" } else { "tool I/O error" }
+    failure(call_id, message)
+}
+
+priv fn execute_tool_internal(call: ToolCall, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap, notify: (move str) -> std.Result<(), AgentError> from {}) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let call_id: str = call.id.clone()
+    let tool_name: str = call.name.clone()
+    let tool_arguments: str = call.arguments.clone()
+    if std.tasks.scope_cancelled() {
+        return failure(call_id.clone(), "cancelled")
+    }
+    if !tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), tool_name.clone()) {
+        return failure(call_id.clone(), "tool '${tool_name}' is disabled by configuration (tools_enabled/tools_disabled)")
+    }
+    if config.plan_mode {
+        let canonical = resolve_tool_name(tool_name.clone())
+        let call_tier = if canonical == "debug" {
+            debug_action_tier_from_json(tool_arguments.clone())
+        } else {
+            tool_tier(canonical)
+        }
+        if call_tier != ToolTier.Read {
+            return failure(call_id.clone(), "plan mode: tool '${tool_name}' is disabled (read-only plan mode; use /plan off to leave)")
+        }
+    }
+    if hooks_pre_tool(tool_name, tool_arguments, env) is .Some(message) {
+        return failure(call_id.clone(), message)
+    }
+    let result = try {
+        dispatch_with_artifact_dir_env(call, config, artifact_dir, env, notify)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if std.tasks.scope_cancelled() {
+                failure(call_id.clone(), "cancelled")
+            } else {
+                io_kind_failure(call_id.clone(), kind)
+            }
+        },
+        std.Malformed { .. } => failure(call_id.clone(), "tool output is not UTF-8"),
+    }
+    let post = hooks_post_tool(tool_name, tool_arguments, env)
+    let result = match post.block {
+        .Some(message) => failure(call_id.clone(), message),
+        .None => {
+            let updated = result
+            for note in post.notes.view_of() {
+                if note.len() == 0u64 {
+                    continue
+                }
+                if updated.ok {
+                    let separator: str = if updated.output.is_empty() { "" } else { "\n" }
+                    updated.output = "${updated.output}${separator}${note}"
+                } else {
+                    let separator: str = if updated.error.is_empty() { "" } else { "\n" }
+                    updated.error = "${updated.error}${separator}${note}"
+                }
+            }
+            updated
+        },
+    }
+    if std.tasks.scope_cancelled() {
+        failure(call_id, "cancelled")
+    } else {
+        result
+    }
+}
+
+pub fn execute_tool(call: ToolCall, config: RunConfig) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let env = std.sys.Env.snapshot()
+    execute_tool_internal(call, config, "", env, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) })
+}
+
+pub fn execute_tool_with_artifact_dir(call: ToolCall, config: RunConfig, artifact_dir: view str) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let env = std.sys.Env.snapshot()
+    execute_tool_internal(call, config, artifact_dir, env, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) })
+}
+
+pub fn execute_tool_with_artifact_dir_env(call: ToolCall, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    execute_tool_internal(call, config, artifact_dir, env, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) })
+}
+
+pub fn execute_tool_with_artifact_dir_env_notify(
+    call: ToolCall,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+    notify: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    execute_tool_internal(call, config, artifact_dir, env, notify)
+}
+
+test "glob dispatch validates arguments and returns correlated results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        let result = execute_tool(ToolCall { id: "glob-ok", name: "glob", arguments: "{\"path\":\"src/*.ts\"}" }, RunConfig {})
+        assert result.ok && result.call_id == "glob-ok" && result.output == "src/a.ts"
+        let bad = execute_tool(ToolCall { id: "glob-bad", name: "glob", arguments: "{\"path\":\"src/*.ts\",\"limit\":-1}" }, RunConfig {})
+        assert !bad.ok && bad.call_id == "glob-bad" && bad.error == "argument 'limit' must not be negative"
+        let bad_hidden = execute_tool(ToolCall { id: "glob-hidden-bad", name: "glob", arguments: "{\"path\":\"src/*.ts\",\"hidden\":\"no\"}" }, RunConfig {})
+        assert !bad_hidden.ok && bad_hidden.error == "argument 'hidden' must be a boolean"
+    }
+}
+
+test "process output caps preserve errors and add an elision notice" {
+    let stdout = std.bytes.Bytes.new()
+    stdout.push_str("abc")
+    let stderr = std.bytes.Bytes.new()
+    stderr.push_str("defghijklmnopqrstuvwxyz")
+    let failed = output_failure("failed", "output limit reached", stdout, stderr, 10u64)
+    assert !failed.ok && failed.error == "output limit reached"
+    assert failed.output == "abcdef\n[…18B elided…]\nyz"
+    let completed = exit_result("completed", std.sys.Exit.Code { code: 0 }, "abcdefghijklmnopqrstuvwxyz", "", false, 10u64)
+    assert completed.ok && completed.output == "abcdef\n[…18B elided…]\nyz"
+}
+
+test "timeout I/O errors have a specific tool result" {
+    let result = io_kind_failure("c1", std.sys.IoKind.TimedOut)
+    assert !result.ok && result.error == "timed out"
+    let other = io_kind_failure("c2", std.sys.IoKind.NotFound)
+    assert !other.ok && other.error == "tool I/O error"
+}
+
+test "read lists directories deterministically with line selectors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/dir/sub")?
+        std.sys.Fs.write_atomic("/dir/b.txt", "b")?
+        std.sys.Fs.write_atomic("/dir/a.txt", "a")?
+        std.sys.Fs.make_dir_all("/empty")?
+        let listing = execute_tool(ToolCall { id: "dir", name: "read", arguments: "{\"path\":\"/dir\"}" }, RunConfig {})
+        assert listing.ok && listing.output == ".\n  - a.txt\n  - b.txt\n  - sub/"
+        let ranged = execute_tool(ToolCall { id: "dir-range", name: "read", arguments: "{\"path\":\"/dir\",\"offset\":2,\"limit\":1}" }, RunConfig {})
+        assert ranged.ok && ranged.output == "  - a.txt\n\n[2 more lines in listing. Use :3- to continue]"
+        let empty = execute_tool(ToolCall { id: "dir-empty", name: "read", arguments: "{\"path\":\"/empty\"}" }, RunConfig {})
+        assert empty.ok && empty.output == "(empty directory)"
+        let zero_limit = execute_tool(ToolCall { id: "dir-zero", name: "read", arguments: "{\"path\":\"/dir\",\"limit\":0}" }, RunConfig {})
+        assert !zero_limit.ok && zero_limit.error == "read takes no `limit` argument. Put the line range in path instead: /dir:A-B"
+    }
+}
+
+test "read and write tools round trip through MemFs" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let written = execute_tool(ToolCall {
+            id: "w1",
+            name: "write",
+            arguments: "{\"path\":\"/note.txt\",\"content\":\"hello\"}",
+        }, RunConfig {})
+        assert written.ok
+        let read = execute_tool(ToolCall {
+            id: "r1",
+            name: "read",
+            arguments: "{\"path\":\"/note.txt\"}",
+        }, RunConfig {})
+        assert read.ok && read.output == "hello"
+        let range = execute_tool(ToolCall {
+            id: "r2",
+            name: "read",
+            arguments: "{\"path\":\"/note.txt\",\"offset\":1,\"limit\":3}",
+        }, RunConfig {})
+        assert range.ok && range.output == "hello"
+    }
+}
+
+test "read resolves skill:// URLs from the configured skills root" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/skills/hello")?
+        std.sys.Fs.write_atomic("/skills/hello/SKILL.md", "---\nname: hello\n---\nHello skill body")?
+        let env = std.sys.EnvMap.from([("HARNESS_SKILLS_DIR", "/skills")])?
+        let ok = execute_tool_with_artifact_dir_env(ToolCall { id: "s1", name: "read", arguments: "{\"path\":\"skill://hello\"}" }, RunConfig {}, "", env)
+        assert ok.ok
+        assert ok.output.contains("Hello skill body")
+        let missing = execute_tool_with_artifact_dir_env(ToolCall { id: "s2", name: "read", arguments: "{\"path\":\"skill://missing\"}" }, RunConfig {}, "", env)
+        assert !missing.ok
+        assert missing.error == "skill not found"
+        let traversal = execute_tool_with_artifact_dir_env(ToolCall { id: "s3", name: "read", arguments: "{\"path\":\"skill://../hello\"}" }, RunConfig {}, "", env)
+        assert !traversal.ok
+        assert traversal.error == "invalid skill name"
+        let selector = execute_tool_with_artifact_dir_env(ToolCall { id: "s4", name: "read", arguments: "{\"path\":\"skill://hello:1-2\"}" }, RunConfig {}, "", env)
+        assert !selector.ok
+        assert selector.error == "skill:// reads return the complete SKILL.md without a line selector"
+    }
+}
+
+test "read translates range and raw arguments into line selectors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/lines.txt", "a\nb\nc\nd\n")?
+        let range = execute_tool(ToolCall {
+            id: "range",
+            name: "read",
+            arguments: "{\"path\":\"/lines.txt\",\"offset\":2,\"limit\":2}",
+        }, RunConfig {})
+        assert range.ok && range.output == "b\nc"
+        let start_end = execute_tool(ToolCall {
+            id: "start-end",
+            name: "read",
+            arguments: "{\"path\":\"/lines.txt\",\"start_line\":1,\"end_line\":2}",
+        }, RunConfig {})
+        assert start_end.ok && start_end.output == "a\nb"
+        let raw = execute_tool(ToolCall {
+            id: "raw-range",
+            name: "read",
+            arguments: "{\"path\":\"/lines.txt\",\"offset\":2,\"limit\":2,\"raw\":true}",
+        }, RunConfig {})
+        assert raw.ok && raw.output == "b\nc\n"
+        let numeric = execute_tool(ToolCall {
+            id: "numeric-range",
+            name: "read",
+            arguments: "{\"path\":\"/lines.txt\",\"offset\":\"3\",\"limit\":\"1\"}",
+        }, RunConfig {})
+        assert numeric.ok && numeric.output == "c"
+        std.sys.Fs.write_atomic("/notes:1-5", "a\nb\nc\nd\n")?
+        let literal = execute_tool(ToolCall {
+            id: "literal-range",
+            name: "read",
+            arguments: "{\"path\":\"/notes:1-5\",\"offset\":2,\"limit\":2,\"raw\":true}",
+        }, RunConfig {})
+        assert literal.ok && literal.output == "b\nc\n"
+        let conflict = execute_tool(ToolCall {
+            id: "conflict-range",
+            name: "read",
+            arguments: "{\"path\":\"/lines.txt:1-2\",\"offset\":3,\"limit\":1}",
+        }, RunConfig {})
+        assert !conflict.ok && conflict.error == "read takes no `offset`, `limit` argument. Put the line range in path instead: /lines.txt:3-3"
+    }
+}
+
+test "write refuses unknown URI-like schemes and suggests known single-slash forms" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let unknown = execute_tool(ToolCall {
+            id: "uri-unknown",
+            name: "write",
+            arguments: "{\"path\":\"foo://bar\",\"content\":\"x\"}",
+        }, RunConfig {})
+        assert !unknown.ok && unknown.error == "Unknown URI-like write target 'foo://bar'. Prefix the path with './' to write it as a filesystem path."
+        let http = execute_tool(ToolCall {
+            id: "uri-http",
+            name: "write",
+            arguments: "{\"path\":\"http://x/y\",\"content\":\"x\"}",
+        }, RunConfig {})
+        assert !http.ok && http.error == "Unknown URI-like write target 'http://x/y'. Prefix the path with './' to write it as a filesystem path."
+        let single = execute_tool(ToolCall {
+            id: "uri-single",
+            name: "write",
+            arguments: "{\"path\":\"vault:/note.md\",\"content\":\"x\"}",
+        }, RunConfig {})
+        assert !single.ok && single.error == "Unknown URI-like write target 'vault:/note.md'. Did you mean 'vault://note.md'? Prefix the path with './' to write it as a filesystem path."
+        assert write_uri_guard("local://notes.md") is .None
+        assert write_uri_guard("local:/notes.md") is .None
+        assert write_uri_guard("vault://note.md") is .None
+        assert write_uri_guard("C:/work/note.md") is .None
+    }
+}
+
+test "write preserves existing BOM and CRLF conventions" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/win.txt", b"\xEF\xBB\xBFalpha\r\n")?
+        let first = execute_tool(ToolCall {
+            id: "w-conv-1",
+            name: "write",
+            arguments: "{\"path\":\"/win.txt\",\"content\":\"beta\\n\"}",
+        }, RunConfig {})
+        assert first.ok
+        assert first.output.contains("kept the replaced file's CRLF line endings and UTF-8 BOM.")
+        let expected = std.text.from_utf8_lossy(b"\xEF\xBB\xBFbeta\r\n")
+        assert std.sys.Fs.read_text("/win.txt")? == expected
+        let second = execute_tool(ToolCall {
+            id: "w-conv-2",
+            name: "write",
+            arguments: "{\"path\":\"/win.txt\",\"content\":\"gamma\\r\\n\"}",
+        }, RunConfig {})
+        assert second.ok
+        assert second.output.contains("kept the replaced file's UTF-8 BOM.")
+        assert !second.output.contains("CRLF line endings")
+        let expected_two = std.text.from_utf8_lossy(b"\xEF\xBB\xBFgamma\r\n")
+        assert std.sys.Fs.read_text("/win.txt")? == expected_two
+    }
+}
+
+test "write refuses read-selector misfires unless the literal target exists" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let missing = execute_tool(ToolCall {
+            id: "w-misfire-empty",
+            name: "write",
+            arguments: "{\"path\":\"src/selector.tsx:1-260:raw\",\"content\":\"\"}",
+        }, RunConfig {})
+        assert !missing.ok
+        assert missing.error.contains("ends with a read-tool selector ':1-260:raw'")
+        assert !std.sys.Fs.exists("src/selector.tsx:1-260:raw")?
+        std.sys.Fs.make_dir_all("src")?
+        let deliberate = execute_tool(ToolCall {
+            id: "w-misfire-nonempty",
+            name: "write",
+            arguments: "{\"path\":\"src/selector.tsx:1-260:raw\",\"content\":\"hi\"}",
+        }, RunConfig {})
+        assert deliberate.ok
+        assert std.sys.Fs.read_text("src/selector.tsx:1-260:raw")? == "hi"
+        std.sys.Fs.write_atomic("log:1-5", "old")?
+        let existing = execute_tool(ToolCall {
+            id: "w-misfire-existing",
+            name: "write",
+            arguments: "{\"path\":\"log:1-5\",\"content\":\"\"}",
+        }, RunConfig {})
+        assert existing.ok
+        assert std.sys.Fs.read_text("log:1-5")? == ""
+        let list = execute_tool(ToolCall {
+            id: "w-misfire-list",
+            name: "write",
+            arguments: "{\"path\":\"a.txt:1-2;b/c.txt:3-4\",\"content\":\"{}\"}",
+        }, RunConfig {})
+        assert !list.ok
+        assert list.error.contains("semicolon-joined list of 2 read-tool selectors")
+        assert !std.sys.Fs.exists("a.txt:1-2;b/c.txt:3-4")?
+        let plain = execute_tool(ToolCall {
+            id: "w-misfire-plain",
+            name: "write",
+            arguments: "{\"path\":\"notes;draft.txt\",\"content\":\"hi\"}",
+        }, RunConfig {})
+        assert plain.ok
+        assert std.sys.Fs.read_text("notes;draft.txt")? == "hi"
+        std.sys.Fs.write_atomic("report:1-2;archive:3-4", "old")?
+        let existing_list = execute_tool(ToolCall {
+            id: "w-misfire-existing-list",
+            name: "write",
+            arguments: "{\"path\":\"report:1-2;archive:3-4\",\"content\":\"new\"}",
+        }, RunConfig {})
+        assert existing_list.ok
+        assert std.sys.Fs.read_text("report:1-2;archive:3-4")? == "new"
+    }
+}
+
+test "write accepts content above the previous output cap" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let big = std.text.with_capacity(1500000u64)
+        let i = 0u64
+        while i < 150000u64 {
+            big.push("abcdefghij")
+            i = i + 1u64
+        }
+        let arguments = "{\"path\":\"/big.txt\",\"content\":\"${big}\"}"
+        let written = execute_tool(ToolCall { id: "w-big", name: "write", arguments: arguments }, RunConfig {})
+        assert written.ok && written.output == "wrote 1500000 bytes"
+        assert std.sys.Fs.read_text("/big.txt")?.len() == 1500000u64
+    }
+}
+
+test "write refuses creating a file from an incomplete read projection" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let refused = execute_tool(ToolCall {
+            id: "w-proj-create",
+            name: "write",
+            arguments: "{\"path\":\"/fresh.txt\",\"content\":\"line 1\\nline 2\\n\\n[3 more lines in file. Use /fresh.txt:3- to continue]\"}",
+        }, RunConfig {})
+        assert !refused.ok
+        assert refused.error == "Refusing to create '/fresh.txt' from an incomplete read projection: the content ends with an omp read truncation notice, so the new file would be missing the omitted content and contain the notice. Re-read the omitted ranges and write the complete file."
+        assert !std.sys.Fs.exists("/fresh.txt")?
+    }
+}
+
+test "write refuses overwriting a larger source with a smaller read projection" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/src.txt", "line 1\nline 2\nline 3\nline 4\nline 5\n")?
+        let projection = "{\"path\":\"/src.txt\",\"content\":\"line 1\\nline 2\\n\\n[3 more lines in file. Use /src.txt:3- to continue]\"}"
+        let refused = execute_tool(ToolCall { id: "w-proj-short", name: "write", arguments: projection }, RunConfig {})
+        assert !refused.ok
+        assert refused.error == "Refusing to overwrite '/src.txt' with an incomplete read projection: the content ends with an omp read truncation notice and covers less than the current source, so it would discard unseen content. Re-read the omitted ranges and write the complete file, or use edit for a partial change."
+        assert std.sys.Fs.read_text("/src.txt")? == "line 1\nline 2\nline 3\nline 4\nline 5\n"
+        std.sys.Fs.write_atomic("/small.txt", "ab\n")?
+        let wider = "{\"path\":\"/small.txt\",\"content\":\"abcdefgh\\n\\n[9 more lines in file. Use /small.txt:3- to continue]\"}"
+        let kept = execute_tool(ToolCall { id: "w-proj-wide", name: "write", arguments: wider }, RunConfig {})
+        assert kept.ok
+        assert std.sys.Fs.read_text("/small.txt")? == "abcdefgh\n\n[9 more lines in file. Use /small.txt:3- to continue]"
+    }
+}
+
+test "write refuses a read column-cap projection even when the payload is long" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/wide.txt", "x\n")?
+        let refused = execute_tool(ToolCall {
+            id: "w-proj-column",
+            name: "write",
+            arguments: "{\"path\":\"/wide.txt\",\"content\":\"short\\n\\n[Some lines truncated to 768 chars]\"}",
+        }, RunConfig {})
+        assert !refused.ok
+        assert refused.error == "Refusing to overwrite '/wide.txt' with an incomplete read projection: the content ends with an omp read column-cap notice, so its cut lines would replace the full ones. Re-read the cut lines in raw mode and write the complete file, or use edit for a partial change."
+        assert std.sys.Fs.read_text("/wide.txt")? == "x\n"
+    }
+}
+
+test "write allows content whose last line only resembles a truncation notice" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let written = execute_tool(ToolCall {
+            id: "w-proj-plain",
+            name: "write",
+            arguments: "{\"path\":\"/plain.txt\",\"content\":\"abc\\n\\n[3 more lines in file. Use /plain.txt:3- to continue\"}",
+        }, RunConfig {})
+        assert written.ok
+        assert std.sys.Fs.read_text("/plain.txt")? == "abc\n\n[3 more lines in file. Use /plain.txt:3- to continue"
+    }
+}
+
+test "write projection guard helpers match the reference notice shapes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        assert write_is_read_truncation_notice("[Showing lines 1-50 of 120 lines]")
+        assert write_is_read_truncation_notice("[5 more lines in file. Use /x.txt:6- to continue]")
+        assert write_is_read_truncation_notice("[More lines in file. Use /x.txt:6- to continue]")
+        assert write_is_read_truncation_notice("[… 3 ln elided; re-read needed ranges]")
+        assert write_is_read_truncation_notice("[Line 42 exceeds the 40 line limit.]")
+        assert !write_is_read_truncation_notice("[abc more lines in file. Use /x.txt:6- to continue]")
+        assert !write_is_read_truncation_notice("[5 more lines in file. Use /x.txt:6- to continue")
+        assert !write_is_read_truncation_notice("[]")
+        assert !write_is_read_truncation_notice("plain text")
+        assert write_is_column_truncation_notice("[Some lines truncated to 768 chars]")
+        assert write_is_column_truncation_notice("[Some lines truncated to 1.5e+3 bytes]")
+        assert write_is_column_truncation_notice("[Some lines truncated to 768 chars. Read the rest.]")
+        assert !write_is_column_truncation_notice("[Some lines truncated to chars]")
+        assert !write_is_column_truncation_notice("[Some lines truncated to 768 lines]")
+        assert !write_is_column_truncation_notice("[Some lines truncated to 768 charsX]")
+        assert write_has_column_truncation_clause("[Showing lines 1-10. Some lines truncated to 768 chars. Read the rest.]")
+        assert !write_has_column_truncation_clause("[Showing lines 1-10Some lines truncated to 768 chars.]")
+        assert write_trim_end_len("  a  \t\n") == 3u64
+        assert write_trim_end_len("   ") == 0u64
+        assert (write_last_content_line("a\nb\n") ?? "") == "b"
+        assert (write_last_content_line("a\r\nb\r") ?? "") == "b"
+        assert (write_last_content_line("a\nb\nc  \n") ?? "") == "c  "
+        assert write_last_content_line("   \n ") is .None
+        assert write_utf16_len("abc") == 3u64
+        assert write_utf16_len("\u{1F600}") == 2u64
+        assert write_utf16_len("") == 0u64
+        assert write_lf_normalized_length("a\r\nb") == 3u64
+        assert write_lf_normalized_length("a\nb") == 3u64
+        assert write_lf_normalized_length("a\r\rb") == 4u64
+        assert write_lf_normalized_length("") == 0u64
+        assert (write_read_projection_payload_length("line 1\nline 2\n\n[5 more lines in file. Use /x.txt:3- to continue]") ?? 0u64) == 13u64
+        assert (write_read_projection_payload_length("a\r\nb\r\n\r\n[5 more lines in file. Use /x.txt:3- to continue]") ?? 0u64) == 3u64
+        assert (write_read_projection_payload_length("\u{1F600}\n\u{1F600}\n\n[5 more lines in file. Use /x.txt:3- to continue]") ?? 0u64) == 5u64
+        assert write_read_projection_payload_length("abc") is .None
+        assert write_read_projection_payload_length("   ") is .None
+    }
+}
+
+test "edit tool is available through dispatch" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let written = execute_tool(ToolCall {
+            id: "w1",
+            name: "write",
+            arguments: "{\"path\":\"/note.txt\",\"content\":\"hello\"}",
+        }, RunConfig {})
+        assert written.ok
+        let edited = execute_tool(ToolCall {
+            id: "e1",
+            name: "edit",
+            arguments: "{\"path\":\"/note.txt\",\"old_string\":\"hello\",\"new_string\":\"goodbye\"}",
+        }, RunConfig {})
+        assert edited.ok
+        let read = execute_tool(ToolCall {
+            id: "r1",
+            name: "read",
+            arguments: "{\"path\":\"/note.txt\"}",
+        }, RunConfig {})
+        assert read.ok && read.output == "goodbye"
+    }
+}
+
+test "bad arguments and unknown tools are structured failures" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let bad = execute_tool(ToolCall { id: "b1", name: "read", arguments: "not json" }, RunConfig {})
+        assert !bad.ok && bad.error == "tool arguments are not valid JSON"
+        let unknown = execute_tool(ToolCall { id: "u1", name: "missing", arguments: "{}" }, RunConfig {})
+        assert !unknown.ok && unknown.error == "Tool missing not found"
+        let unknown_bad_args = execute_tool(ToolCall { id: "u2", name: "missing", arguments: "not json" }, RunConfig {})
+        assert !unknown_bad_args.ok && unknown_bad_args.error == "Tool missing not found"
+        let suggested = execute_tool(ToolCall { id: "u3", name: "missing_read", arguments: "{}" }, RunConfig {})
+        assert !suggested.ok && suggested.error == "Tool missing_read not found. Did you mean read?"
+    }
+}
+
+test "dispatch normalizes call names for case and aliases" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/note.txt", "hello")?
+        let upper = execute_tool(ToolCall { id: "n1", name: "READ", arguments: "{\"path\":\"/note.txt\"}" }, RunConfig {})
+        assert upper.ok && upper.output == "hello"
+        let aliased = execute_tool(ToolCall { id: "n2", name: "Write", arguments: "{\"path\":\"/note2.txt\",\"content\":\"x\"}" }, RunConfig {})
+        assert aliased.ok
+        let read_back = execute_tool(ToolCall { id: "n3", name: "read", arguments: "{\"path\":\"/note2.txt\"}" }, RunConfig {})
+        assert read_back.ok && read_back.output == "x"
+        let search_alias = execute_tool(ToolCall { id: "n4", name: "Search", arguments: "{\"pattern\":\" \\t\"}" }, RunConfig {})
+        assert !search_alias.ok && search_alias.error == "Pattern must not be empty"
+        let todo_alias = execute_tool(ToolCall { id: "n5", name: "TodoWrite", arguments: "{\"op\":\"nope\"}" }, RunConfig {})
+        assert !todo_alias.ok && todo_alias.error == "Invalid todo arguments: unknown op 'nope'"
+        let unknown = execute_tool(ToolCall { id: "n6", name: "Nope", arguments: "{}" }, RunConfig {})
+        assert !unknown.ok && unknown.error == "Tool Nope not found"
+        let gated_alias = execute_tool(ToolCall { id: "n7", name: "WebSearch", arguments: "{}" }, RunConfig {})
+        assert !gated_alias.ok && gated_alias.error == WEB_SEARCH_DISABLED_MESSAGE
+    }
+}
+
+test "gated tool dispatch refuses disabled tools with the honest knob error" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // The gate answers before argument parsing: even "{}" gets the knob
+        // error, not a validation failure.
+        let search = execute_tool(ToolCall { id: "g1", name: "web_search", arguments: "{}" }, RunConfig {})
+        assert !search.ok && search.error == WEB_SEARCH_DISABLED_MESSAGE
+        let gh = execute_tool(ToolCall { id: "g2", name: "github", arguments: "{}" }, RunConfig {})
+        assert !gh.ok && gh.error == GITHUB_DISABLED_MESSAGE
+        // Gated names resolve through the Claude aliases too.
+        let aliased = execute_tool(ToolCall { id: "g3", name: "WebSearch", arguments: "{}" }, RunConfig {})
+        assert !aliased.ok && aliased.error == WEB_SEARCH_DISABLED_MESSAGE
+        let lsp = execute_tool(ToolCall { id: "g4", name: "lsp", arguments: "{}" }, RunConfig {})
+        assert !lsp.ok && lsp.error == LSP_DISABLED_MESSAGE
+        let lsp_bad = execute_tool(ToolCall { id: "g5", name: "lsp", arguments: "{\"action\":\"nope\",\"file\":\"x.rs\"}" }, RunConfig { lsp_enabled: true })
+        assert !lsp_bad.ok && lsp_bad.error.contains("argument 'action' must be one of")
+        let ag = execute_tool(ToolCall { id: "g6", name: "ast_grep", arguments: "{}" }, RunConfig {})
+        assert !ag.ok && ag.error == AST_GREP_DISABLED_MESSAGE
+        let retain_off = execute_tool(ToolCall { id: "g7", name: "retain", arguments: "{}" }, RunConfig {})
+        assert !retain_off.ok && retain_off.error == MEMORY_DISABLED_MESSAGE
+        let recall_off = execute_tool(ToolCall { id: "g8", name: "recall", arguments: "{}" }, RunConfig {})
+        assert !recall_off.ok && recall_off.error == MEMORY_DISABLED_MESSAGE
+        // The rest of the memory family shares the same knob and message.
+        let edit_off = execute_tool(ToolCall { id: "g9", name: "memory_edit", arguments: "{}" }, RunConfig {})
+        assert !edit_off.ok && edit_off.error == MEMORY_DISABLED_MESSAGE
+        let reflect_off = execute_tool(ToolCall { id: "g10", name: "reflect", arguments: "{}" }, RunConfig {})
+        assert !reflect_off.ok && reflect_off.error == MEMORY_DISABLED_MESSAGE
+        let learn_off = execute_tool(ToolCall { id: "g11", name: "learn", arguments: "{}" }, RunConfig {})
+        assert !learn_off.ok && learn_off.error == MEMORY_DISABLED_MESSAGE
+        // A memory:// read on the (ungated) read tool is gated too.
+        let read_off = execute_tool(ToolCall { id: "g12", name: "read", arguments: "{\"path\":\"memory://m-1\"}" }, RunConfig {})
+        assert !read_off.ok && read_off.error == MEMORY_DISABLED_MESSAGE
+    }
+}
+
+test "suggestion candidates exclude memory tools when the knob is off" {
+    let off = tool_suggestion_candidates(RunConfig {})
+    assert !off.contains("retain".clone()) && !off.contains("recall".clone())
+    assert !off.contains("memory_edit".clone()) && !off.contains("reflect".clone()) && !off.contains("learn".clone())
+    let on = tool_suggestion_candidates(RunConfig { memory_enabled: true })
+    assert on.contains("retain".clone()) && on.contains("recall".clone())
+    assert on.contains("memory_edit".clone()) && on.contains("reflect".clone()) && on.contains("learn".clone())
+}
+
+test "suggestion candidates include enabled custom tools" {
+    let off = tool_suggestion_candidates(RunConfig { custom_tools: [CustomToolDef { name: "off_tool", description: "", command: "x", enabled: .Some(false) }] })
+    assert !off.contains("off_tool".clone())
+    let on = tool_suggestion_candidates(RunConfig { custom_tools: [CustomToolDef { name: "my_tool", description: "", command: "x" }] })
+    assert on.contains("my_tool".clone())
+    // A near-miss of a custom name suggests it through the shared candidates.
+    assert format_tool_not_found("extra_tool", on.view_of()) == "Tool extra_tool not found. Did you mean my_tool?"
+}
+
+test "custom tool dispatch refuses disabled and invalid defs without executing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let disabled = CustomToolDef { name: "off_tool", description: "Off", command: "echo off", enabled: .Some(false) }
+        let disabled_cfg = RunConfig { custom_tools: [disabled] }
+        let result = execute_tool(ToolCall { id: "ct1", name: "off_tool", arguments: "{}" }, disabled_cfg)
+        assert !result.ok
+        assert result.error == custom_tool_disabled_message("off_tool")
+        // Case and near-miss names do not exact-match the def.
+        let near_miss = execute_tool(ToolCall { id: "ct3", name: "OFF_TOOL", arguments: "{}" }, disabled_cfg)
+        assert !near_miss.ok && near_miss.error == "Tool OFF_TOOL not found"
+        let invalid = CustomToolDef { name: "bad_tool", description: "Bad", command: "" }
+        let invalid_cfg = RunConfig { custom_tools: [invalid] }
+        let invalid_result = execute_tool(ToolCall { id: "ct2", name: "bad_tool", arguments: "{}" }, invalid_cfg)
+        assert !invalid_result.ok
+        assert invalid_result.error == custom_tool_invalid_message("bad_tool", "custom tool 'bad_tool' must declare a non-empty command")
+    }
+}
+
+test "custom tool dispatch validates arguments against the declared schema" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let declared: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+        let def = CustomToolDef { name: "path_tool", description: "d", command: "cat", parameters: .Some(declared) }
+        let config = RunConfig { custom_tools: [def] }
+        let missing = execute_tool(ToolCall { id: "ctv1", name: "path_tool", arguments: "{}" }, config)
+        assert !missing.ok && missing.error == "missing required argument: path"
+        let wrong = execute_tool(ToolCall { id: "ctv2", name: "path_tool", arguments: "{\"path\":42}" }, config)
+        assert !wrong.ok && wrong.error == "argument 'path' must be a string"
+        let bad_json = execute_tool(ToolCall { id: "ctv3", name: "path_tool", arguments: "not json" }, config)
+        assert !bad_json.ok && bad_json.error == "tool arguments are not valid JSON"
+        let arr = execute_tool(ToolCall { id: "ctv4", name: "path_tool", arguments: "[1]" }, config)
+        assert !arr.ok && arr.error == "tool arguments must be a JSON object"
+    }
+}
+
+test "custom tool dispatch routes through the approval policy gate" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let def = CustomToolDef { name: "my_tool", description: "Mine", command: "echo hi" }
+        // Custom names classify as exec tier: always-ask prompts, and with no
+        // approval channel the prompt fails closed like bash.
+        let config = RunConfig { custom_tools: [def.clone()], tool_approval: "{\"mode\":\"always-ask\"}" }
+        let prompted = execute_tool(ToolCall { id: "cta1", name: "my_tool", arguments: "{}" }, config)
+        assert !prompted.ok && prompted.error == prompt_unavailable_error("my_tool")
+        // An explicit per-tool deny policy blocks with the denial text.
+        let denied_cfg = RunConfig { custom_tools: [def.clone()], tool_approval: "{\"approval\":{\"my_tool\":\"deny\"}}" }
+        let denied = execute_tool(ToolCall { id: "cta2", name: "my_tool", arguments: "{}" }, denied_cfg)
+        assert !denied.ok && denied.error == denial_error("my_tool", .UserPolicy)
+        // An explicit per-tool allow proceeds; the spawn then fails under the
+        // test process backend, proving the gate let the call through.
+        let allowed_cfg = RunConfig { custom_tools: [def], tool_approval: "{\"mode\":\"always-ask\",\"approval\":{\"my_tool\":\"allow\"}}" }
+        let allowed = execute_tool(ToolCall { id: "cta3", name: "my_tool", arguments: "{}" }, allowed_cfg)
+        assert !allowed.ok && allowed.error.starts_with("could not start custom tool")
+    }
+}
+
+test "custom tool dispatch reports spawn failure honestly under the test process backend" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let def = CustomToolDef { name: "spawn_tool", description: "d", command: "echo hi" }
+        let result = execute_tool(ToolCall { id: "cts0", name: "spawn_tool", arguments: "{}" }, RunConfig { custom_tools: [def] })
+        assert !result.ok && result.error.starts_with("could not start custom tool")
+    }
+}
+
+test "custom tool dispatch runs the shell command with stdin JSON and reports exits" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let echo_def = CustomToolDef { name: "echo_args", description: "Echo the arguments", command: "cat" }
+        let config = RunConfig { custom_tools: [echo_def] }
+        let echoed = execute_tool(ToolCall { id: "cts1", name: "echo_args", arguments: "{\"greeting\":\"hi\",\"n\":3}" }, config)
+        assert echoed.ok && echoed.call_id == "cts1"
+        assert echoed.output == "{\"greeting\":\"hi\",\"n\":3}"
+        let failed_cfg = RunConfig { custom_tools: [CustomToolDef { name: "fail_tool", description: "d", command: "exit 3" }] }
+        let failed = execute_tool(ToolCall { id: "cts2", name: "fail_tool", arguments: "{}" }, failed_cfg)
+        assert !failed.ok && failed.error == "exit 3"
+        let noisy_cfg = RunConfig { custom_tools: [CustomToolDef { name: "noisy_tool", description: "d", command: "echo oops >&2; exit 1" }] }
+        let noisy = execute_tool(ToolCall { id: "cts3", name: "noisy_tool", arguments: "{}" }, noisy_cfg)
+        assert !noisy.ok && noisy.error == "exit 1" && noisy.output.contains("oops")
+    }
+}
+
+test "custom tool timeout aborts the child and reports a timeout" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let slow = CustomToolDef { name: "slow_tool", description: "d", command: "sleep 30", timeout_ms: .Some(300) }
+        let result = execute_tool(ToolCall { id: "ctt1", name: "slow_tool", arguments: "{}" }, RunConfig { custom_tools: [slow] })
+        assert !result.ok && result.error == "timed out"
+    }
+}
+
+test "custom tool dispatch honors the def cwd" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let dir = "/tmp/blood-custom-tool-cwd-test"
+        let marker = "${dir}/marker.txt"
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(marker, "cwd-ok")?
+        let def = CustomToolDef { name: "cwd_tool", description: "d", command: "cat marker.txt", cwd: .Some(dir.clone()) }
+        let result = execute_tool(ToolCall { id: "ctc1", name: "cwd_tool", arguments: "{}" }, RunConfig { custom_tools: [def] })
+        assert result.ok && result.output == "cwd-ok"
+        let missing_cfg = RunConfig { custom_tools: [CustomToolDef { name: "cwd_tool2", description: "d", command: "true", cwd: .Some("/tmp/blood-custom-tool-cwd-missing") }] }
+        let missing = execute_tool(ToolCall { id: "ctc2", name: "cwd_tool2", arguments: "{}" }, missing_cfg)
+        assert !missing.ok && missing.error == "custom tool 'cwd_tool2' cwd '/tmp/blood-custom-tool-cwd-missing' does not exist"
+        let _ = try { std.sys.Fs.remove(marker)?; std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "custom tool child env is filtered like the bash tool env" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("MY_TOKEN", "sk-secret")
+        std.sys.Env.Test.set("HARNESS_API_KEY_ENV", "MY_TOKEN")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let def = CustomToolDef { name: "env_tool", description: "d", command: "echo T=$$MY_TOKEN" }
+        let result = execute_tool(ToolCall { id: "cte1", name: "env_tool", arguments: "{}" }, RunConfig { custom_tools: [def] })
+        assert result.ok
+        assert !result.output.contains("sk-secret")
+        assert result.output.contains("T=")
+    }
+}
+
+test "custom tool dispatch wraps in PreToolUse hooks like every tool" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let hook_path = "/tmp/blood-custom-tool-hooks.json"
+        let marker = "/tmp/blood-custom-tool-hooks-marker.txt"
+        let _ = try { std.sys.Fs.remove(hook_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(marker)?; true } catch { std.sys.IoError { .. } => false }
+        let config_text = r#"{"hooks":{"PreToolUse":[{"matcher":"hook_tool","hooks":[{"command":"printf '{\"decision\":\"block\",\"reason\":\"no custom tool\"}'","timeout":5}]}]}}"#
+        std.sys.Fs.write_atomic(hook_path, config_text)?
+        let env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", hook_path.clone())])?
+        let def = CustomToolDef { name: "hook_tool", description: "d", command: "touch /tmp/blood-custom-tool-hooks-marker.txt" }
+        let blocked = execute_tool_with_artifact_dir_env(ToolCall { id: "cth1", name: "hook_tool", arguments: "{}" }, RunConfig { custom_tools: [def] }, "", env)
+        assert !blocked.ok && blocked.error == "no custom tool"
+        assert !std.sys.Fs.exists(marker)?
+        let _ = try { std.sys.Fs.remove(hook_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "retain and recall dispatch store, search, and redact project memory" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let env = std.sys.EnvMap.from([("PWD", "/workspace")])?
+        let enabled = RunConfig { memory_enabled: true }
+        let stored = execute_tool_with_artifact_dir_env(ToolCall { id: "mem1", name: "retain", arguments: r#"{"content":"Prefer MemFs for tests","kind":"lesson","context":"repo","tags":["testing","blood"]}"# }, enabled, "", env)
+        assert stored.ok && stored.output.starts_with("Stored memory m-")
+        let loaded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 1u64
+        assert loaded.records[0].kind == "lesson"
+        assert loaded.records[0].tags is .Some(tags) && tags.len() == 2u64
+        let found = execute_tool_with_artifact_dir_env(ToolCall { id: "mem2", name: "recall", arguments: r#"{"query":"memfs"}"# }, enabled, "", env)
+        assert found.ok && found.output.contains("Prefer MemFs for tests")
+        assert found.useless is .None
+        let miss = execute_tool_with_artifact_dir_env(ToolCall { id: "mem3", name: "recall", arguments: r#"{"query":"nonexistent term"}"# }, enabled, "", env)
+        assert miss.ok && miss.output == MEMORY_NO_MEMORIES_TEXT && miss.useless is .Some(true)
+        // Secrets never reach the store: the token is redacted on retain.
+        let secret = execute_tool_with_artifact_dir_env(ToolCall { id: "mem4", name: "retain", arguments: r#"{"content":"api key sk-abcdefghijklmnopqrstuvwx"}"# }, enabled, "", env)
+        assert secret.ok
+        let reloaded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(reloaded) = reloaded_opt else { assert false; return }
+        assert reloaded.records.len() == 2u64
+        assert !reloaded.records[1].content.contains("sk-abcdefghijklmnopqrstuvwx")
+        assert reloaded.records[1].content.contains("[redacted]")
+        // Validation failures surface as honest call errors.
+        let blank = execute_tool_with_artifact_dir_env(ToolCall { id: "mem5", name: "retain", arguments: r#"{"content":"   "}"# }, enabled, "", env)
+        assert !blank.ok && blank.error == "argument 'content' must not be empty"
+        let no_query = execute_tool_with_artifact_dir_env(ToolCall { id: "mem6", name: "recall", arguments: "{}" }, enabled, "", env)
+        assert !no_query.ok && no_query.error == "missing required argument: query"
+        // A missing store file is an empty store, not an error.
+        let fresh = std.sys.EnvMap.from([("PWD", "/empty-place")])?
+        let cold = execute_tool_with_artifact_dir_env(ToolCall { id: "mem7", name: "recall", arguments: r#"{"query":"anything"}"# }, enabled, "", fresh)
+        assert cold.ok && cold.output == MEMORY_NO_MEMORIES_TEXT && cold.useless is .Some(true)
+    }
+}
+
+test "memory_edit dispatch updates forgets and invalidates project memory" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let env = std.sys.EnvMap.from([("PWD", "/workspace")])?
+        let enabled = RunConfig { memory_enabled: true }
+        let stored = execute_tool_with_artifact_dir_env(ToolCall { id: "me1", name: "retain", arguments: r#"{"content":"Prefer MemFs for tests","kind":"lesson"}"# }, enabled, "", env)
+        assert stored.ok && stored.output.starts_with("Stored memory m-")
+        let seeded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(seeded) = seeded_opt else { assert false; return }
+        let id: str = seeded.records[0].id.clone()
+        // unknown id: honest not-found, no rewrite
+        let missing = execute_tool_with_artifact_dir_env(ToolCall { id: "me2", name: "memory_edit", arguments: r#"{"op":"forget","id":"m-nope"}"# }, enabled, "", env)
+        assert !missing.ok && missing.error == "Memory m-nope was not found."
+        // update: content replaces wholesale, importance clamps
+        let updated = execute_tool_with_artifact_dir_env(ToolCall { id: "me3", name: "memory_edit", arguments: "{\"op\":\"update\",\"id\":\"${id}\",\"content\":\"Prefer MemFs and blood check\",\"importance\":1.5}" }, enabled, "", env)
+        assert updated.ok && updated.output == "Memory ${id} updated."
+        let loaded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 1u64
+        assert loaded.records[0].content == "Prefer MemFs and blood check"
+        assert loaded.records[0].importance is .Some(imp) && imp == 1.0
+        // recall shows the updated content; the old content is gone
+        let found = execute_tool_with_artifact_dir_env(ToolCall { id: "me4", name: "recall", arguments: r#"{"query":"blood check"}"# }, enabled, "", env)
+        assert found.ok && found.output.contains("Prefer MemFs and blood check")
+        // validation: unknown op, update without content/importance
+        let bad_op = execute_tool_with_artifact_dir_env(ToolCall { id: "me5", name: "memory_edit", arguments: "{\"op\":\"delete\",\"id\":\"${id}\"}" }, enabled, "", env)
+        assert !bad_op.ok && bad_op.error == "argument 'op' must be one of: update, forget, invalidate"
+        let bare_update = execute_tool_with_artifact_dir_env(ToolCall { id: "me6", name: "memory_edit", arguments: "{\"op\":\"update\",\"id\":\"${id}\"}" }, enabled, "", env)
+        assert !bare_update.ok && bare_update.error == "memory_edit update requires content or importance."
+        // invalidate: soft supersede; recall drops it, readback keeps it
+        let invalidated = execute_tool_with_artifact_dir_env(ToolCall { id: "me7", name: "memory_edit", arguments: "{\"op\":\"invalidate\",\"id\":\"${id}\"}" }, enabled, "", env)
+        assert invalidated.ok && invalidated.output == "Memory ${id} invalidated."
+        let after_invalid = execute_tool_with_artifact_dir_env(ToolCall { id: "me8", name: "recall", arguments: r#"{"query":"memfs"}"# }, enabled, "", env)
+        assert after_invalid.ok && after_invalid.output == MEMORY_NO_MEMORIES_TEXT
+        let readback = execute_tool_with_artifact_dir_env(ToolCall { id: "me9", name: "read", arguments: "{\"path\":\"memory://${id}\"}" }, enabled, "", env)
+        assert readback.ok && readback.output.contains("id: ${id}") && readback.output.contains("invalidated: true")
+        // re-invalidate and update-on-invalidated are refused
+        let twice = execute_tool_with_artifact_dir_env(ToolCall { id: "me10", name: "memory_edit", arguments: "{\"op\":\"invalidate\",\"id\":\"${id}\"}" }, enabled, "", env)
+        assert !twice.ok && twice.error == "Memory ${id} is already invalidated."
+        let update_bad = execute_tool_with_artifact_dir_env(ToolCall { id: "me11", name: "memory_edit", arguments: "{\"op\":\"update\",\"id\":\"${id}\",\"content\":\"x\"}" }, enabled, "", env)
+        assert !update_bad.ok && update_bad.error == "Memory ${id} is invalidated; forget it or store a replacement instead."
+        // forget: hard delete; the id is gone for good
+        let forgotten = execute_tool_with_artifact_dir_env(ToolCall { id: "me12", name: "memory_edit", arguments: "{\"op\":\"forget\",\"id\":\"${id}\"}" }, enabled, "", env)
+        assert forgotten.ok && forgotten.output == "Memory ${id} forgotten."
+        let gone = execute_tool_with_artifact_dir_env(ToolCall { id: "me13", name: "read", arguments: "{\"path\":\"memory://${id}\"}" }, enabled, "", env)
+        assert !gone.ok && gone.error == "Memory ${id} was not found."
+    }
+}
+
+test "memory_edit invalidate replacement_id must name an existing active memory" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let env = std.sys.EnvMap.from([("PWD", "/workspace")])?
+        let enabled = RunConfig { memory_enabled: true }
+        let first = execute_tool_with_artifact_dir_env(ToolCall { id: "mr1", name: "retain", arguments: r#"{"content":"old convention"}"# }, enabled, "", env)
+        assert first.ok
+        let second = execute_tool_with_artifact_dir_env(ToolCall { id: "mr2", name: "retain", arguments: r#"{"content":"new convention"}"# }, enabled, "", env)
+        assert second.ok
+        let pairs_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(pairs) = pairs_opt else { assert false; return }
+        let first_id: str = pairs.records[0].id.clone()
+        let second_id: str = pairs.records[1].id.clone()
+        // unknown replacement is refused; self-replacement is refused
+        let bad_replacement = execute_tool_with_artifact_dir_env(ToolCall { id: "mr3", name: "memory_edit", arguments: "{\"op\":\"invalidate\",\"id\":\"${first_id}\",\"replacement_id\":\"m-nope\"}" }, enabled, "", env)
+        assert !bad_replacement.ok && bad_replacement.error == "Replacement memory m-nope was not found."
+        let self_swap = execute_tool_with_artifact_dir_env(ToolCall { id: "mr4", name: "memory_edit", arguments: "{\"op\":\"invalidate\",\"id\":\"${first_id}\",\"replacement_id\":\"${first_id}\"}" }, enabled, "", env)
+        assert !self_swap.ok && self_swap.error == "Memory ${first_id} cannot supersede itself."
+        // valid replacement: the old memory points at the new one
+        let swapped = execute_tool_with_artifact_dir_env(ToolCall { id: "mr5", name: "memory_edit", arguments: "{\"op\":\"invalidate\",\"id\":\"${first_id}\",\"replacement_id\":\"${second_id}\"}" }, enabled, "", env)
+        assert swapped.ok && swapped.output == "Memory ${first_id} invalidated; replaced by ${second_id}."
+        let readback = execute_tool_with_artifact_dir_env(ToolCall { id: "mr6", name: "read", arguments: "{\"path\":\"memory://${first_id}\"}" }, enabled, "", env)
+        assert readback.ok && readback.output.contains("superseded_by: ${second_id}")
+    }
+}
+
+test "reflect and learn dispatch blend memories and capture lessons" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let env = std.sys.EnvMap.from([("PWD", "/workspace")])?
+        let enabled = RunConfig { memory_enabled: true }
+        // learn: stores a lesson with the OMP importance and names the id
+        let learned = execute_tool_with_artifact_dir_env(ToolCall { id: "ln1", name: "learn", arguments: r#"{"memory":"Run blood check before handing off","context":"repo convention"}"# }, enabled, "", env)
+        assert learned.ok && learned.output.starts_with("Lesson stored as m-")
+        let loaded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 1u64
+        assert loaded.records[0].kind == "lesson"
+        assert loaded.records[0].context is .Some(ctx) && ctx == "repo convention"
+        assert loaded.records[0].importance is .Some(imp) && imp == 0.8
+        // learn redaction: secrets never reach the store
+        let secret = execute_tool_with_artifact_dir_env(ToolCall { id: "ln2", name: "learn", arguments: r#"{"memory":"token ghp_0123456789abcdef0123456789abcdef0123"}"# }, enabled, "", env)
+        assert secret.ok
+        let reloaded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(reloaded) = reloaded_opt else { assert false; return }
+        assert reloaded.records.len() == 2u64
+        assert !reloaded.records[1].content.contains("ghp_0123456789")
+        assert reloaded.records[1].content.contains("[redacted]")
+        // learn validation: blank lesson, unsupported skill/scope payloads
+        let blank = execute_tool_with_artifact_dir_env(ToolCall { id: "ln3", name: "learn", arguments: r#"{"memory":"   "}"# }, enabled, "", env)
+        assert !blank.ok && blank.error == "argument 'memory' must not be empty"
+        let with_skill = execute_tool_with_artifact_dir_env(ToolCall { id: "ln4", name: "learn", arguments: r#"{"memory":"x","skill":{"action":"create","name":"n","description":"d","body":"b"}}"# }, enabled, "", env)
+        assert !with_skill.ok && with_skill.error == "argument 'skill' is not supported: this harness has no managed skills"
+        let global_scope = execute_tool_with_artifact_dir_env(ToolCall { id: "ln5", name: "learn", arguments: r#"{"memory":"x","scope":"global"}"# }, enabled, "", env)
+        assert !global_scope.ok && global_scope.error == "Global memory scope is not available; this harness's memory store is project-only."
+        // reflect: blends the matches under the header
+        let blended = execute_tool_with_artifact_dir_env(ToolCall { id: "ln6", name: "reflect", arguments: r#"{"query":"blood check"}"# }, enabled, "", env)
+        assert blended.ok && blended.output.starts_with("Based on recalled memories:\n\n")
+        assert blended.output.contains("Run blood check before handing off")
+        assert blended.useless is .None
+        // reflect with context focuses the recall (no match -> exact empty wording)
+        let focused = execute_tool_with_artifact_dir_env(ToolCall { id: "ln7", name: "reflect", arguments: r#"{"query":"nonexistent","context":"something"}"# }, enabled, "", env)
+        assert focused.ok && focused.output == MEMORY_REFLECT_NOTHING_FOUND && focused.useless is .Some(true)
+        // reflect validation
+        let no_query = execute_tool_with_artifact_dir_env(ToolCall { id: "ln8", name: "reflect", arguments: "{}" }, enabled, "", env)
+        assert !no_query.ok && no_query.error == "missing required argument: query"
+        let bad_context = execute_tool_with_artifact_dir_env(ToolCall { id: "ln9", name: "reflect", arguments: r#"{"query":"x","context":42}"# }, enabled, "", env)
+        assert !bad_context.ok && bad_context.error == "argument 'context' must be a string"
+    }
+}
+
+test "memory:// read serves readback and listing, gated like the tools" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let env = std.sys.EnvMap.from([("PWD", "/workspace")])?
+        let enabled = RunConfig { memory_enabled: true }
+        // empty store: the bare URL lists nothing, explicitly
+        let empty_listing = execute_tool_with_artifact_dir_env(ToolCall { id: "mu1", name: "read", arguments: "{\"path\":\"memory://\"}" }, enabled, "", env)
+        assert empty_listing.ok && empty_listing.output == "No memories stored."
+        let stored = execute_tool_with_artifact_dir_env(ToolCall { id: "mu2", name: "retain", arguments: r#"{"content":"Prefer MemFs for tests","kind":"lesson","context":"repo"}"# }, enabled, "", env)
+        assert stored.ok
+        let seeded_opt = memory_store_load("/workspace/.blood/memory.jsonl", MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(seeded) = seeded_opt else { assert false; return }
+        let id: str = seeded.records[0].id.clone()
+        // readback: front matter + content
+        let readback = execute_tool_with_artifact_dir_env(ToolCall { id: "mu3", name: "read", arguments: "{\"path\":\"memory://${id}\"}" }, enabled, "", env)
+        assert readback.ok
+        assert readback.output.starts_with("---\nid: ${id}\n")
+        assert readback.output.contains("kind: lesson\n")
+        assert readback.output.contains("context: repo\n")
+        assert readback.output.contains("---\n\nPrefer MemFs for tests")
+        // listing: every record with a bounded preview
+        let listing = execute_tool_with_artifact_dir_env(ToolCall { id: "mu4", name: "read", arguments: "{\"path\":\"memory://\"}" }, enabled, "", env)
+        assert listing.ok && listing.output.starts_with("1 memory stored:\n")
+        assert listing.output.contains("- ${id} [lesson]: Prefer MemFs for tests\n")
+        // missing id: explicit not-found
+        let missing = execute_tool_with_artifact_dir_env(ToolCall { id: "mu5", name: "read", arguments: "{\"path\":\"memory://m-nope\"}" }, enabled, "", env)
+        assert !missing.ok && missing.error == "Memory m-nope was not found."
+        // a selector on a memory URL is refused
+        let selected = execute_tool_with_artifact_dir_env(ToolCall { id: "mu6", name: "read", arguments: "{\"path\":\"memory://${id}:5\"}" }, enabled, "", env)
+        assert !selected.ok && selected.error == "memory:// reads take a bare memory id; a memory URL carries no selector"
+        // the gate answers before the store is touched
+        let disabled = execute_tool_with_artifact_dir_env(ToolCall { id: "mu7", name: "read", arguments: "{\"path\":\"memory://${id}\"}" }, RunConfig {}, "", env)
+        assert !disabled.ok && disabled.error == MEMORY_DISABLED_MESSAGE
+        // a missing store file is an empty store, not an error
+        let fresh = std.sys.EnvMap.from([("PWD", "/empty-place")])?
+        let cold = execute_tool_with_artifact_dir_env(ToolCall { id: "mu8", name: "read", arguments: "{\"path\":\"memory://\"}" }, enabled, "", fresh)
+        assert cold.ok && cold.output == "No memories stored."
+    }
+}
+
+test "ast_grep dispatch gates on the knob and reports a missing binary honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // Env.Empty has no PATH, so the ast-grep lookup fails once the gate is open.
+        let missing = execute_tool(ToolCall { id: "ag1", name: "ast_grep", arguments: r#"{"pat":"console.log($$$)"}"# }, RunConfig { ast_grep_enabled: true })
+        assert !missing.ok && missing.error == AST_GREP_INSTALL_MESSAGE
+        // Validation runs through ast_grep_validate_arguments before execution.
+        let blank = execute_tool(ToolCall { id: "ag2", name: "ast_grep", arguments: r#"{"pat":"  "}"# }, RunConfig { ast_grep_enabled: true })
+        assert !blank.ok && blank.error.contains("non-empty")
+    }
+}
+
+test "web_search dispatch runs the search through the HTTP client when enabled" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let story_url = web_search_hn_search_url("blood language", "story", 10, .None)
+        let comment_url = web_search_hn_search_url("blood language", "comment", 10, .None)
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: story_url.clone() }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"hits":[{"objectID":"1","author":"ada","created_at":"2026-12-20T10:00:00Z","created_at_i":1797760800,"title":"Blood Lang","url":"https://example.com/x","story_text":"<p>Hi</p>","points":42,"num_comments":7}]}"#) }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Url { url: comment_url.clone() }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"hits":[]}"#) }
+        })
+        let result = execute_tool(ToolCall { id: "ws1", name: "web_search", arguments: r#"{"query":"blood language"}"# }, RunConfig { web_search_enabled: true })
+        assert result.ok && result.call_id == "ws1"
+        assert result.output.contains("[1] Blood Lang")
+        assert http.ClientStubCtrl.request_count() == 2u64
+        // The disabled gate still answers when the arguments would be invalid.
+        let disabled = execute_tool(ToolCall { id: "ws2", name: "web_search", arguments: r#"{"query":""}"# }, RunConfig {})
+        assert !disabled.ok && disabled.error == WEB_SEARCH_DISABLED_MESSAGE
+    }
+}
+
+test "github dispatch gates on the knob and reports a missing gh honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // Env.Empty has no PATH, so the gh lookup fails once the gate is open.
+        let missing_gh = execute_tool(ToolCall { id: "h1", name: "github", arguments: r#"{"op":"repo_view"}"# }, RunConfig { github_enabled: true })
+        assert !missing_gh.ok && missing_gh.error == GITHUB_INSTALL_MESSAGE
+        // Validation runs through github_validate_arguments before execution.
+        let bad_op = execute_tool(ToolCall { id: "h2", name: "github", arguments: r#"{"op":"nope"}"# }, RunConfig { github_enabled: true })
+        assert !bad_op.ok && bad_op.error.contains("must be one of")
+    }
+}
+
+test "approval policy gates dispatch before the tool runs" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/note.txt", "hello")?
+        // The empty settings text is the documented Yolo default: every tool runs.
+        let yolo = execute_tool(ToolCall { id: "a1", name: "read", arguments: r#"{"path":"/note.txt"}"# }, RunConfig {})
+        assert yolo.ok && yolo.output == "hello"
+        // An explicit allow policy proceeds like yolo.
+        let allowed = execute_tool(ToolCall { id: "a2", name: "read", arguments: r#"{"path":"/note.txt"}"# }, RunConfig { tool_approval: "{\"mode\":\"always-ask\",\"approval\":{\"read\":\"allow\"}}" })
+        assert allowed.ok && allowed.output == "hello"
+        // A deny policy blocks with the honest denial message.
+        let denied = execute_tool(ToolCall { id: "a3", name: "read", arguments: r#"{"path":"/note.txt"}"# }, RunConfig { tool_approval: "{\"approval\":{\"read\":\"deny\"}}" })
+        assert !denied.ok && denied.error == denial_error("read", .UserPolicy)
+        // always-ask prompts for exec-tier tools; without an approval channel
+        // the prompt fails closed.
+        let prompted = execute_tool(ToolCall { id: "a4", name: "bash", arguments: r#"{"command":"true"}"# }, RunConfig { tool_approval: "{\"mode\":\"always-ask\"}" })
+        assert !prompted.ok && prompted.error == prompt_unavailable_error("bash")
+        // A broken settings document fails closed instead of widening access.
+        let broken = execute_tool(ToolCall { id: "a5", name: "read", arguments: r#"{"path":"/note.txt"}"# }, RunConfig { tool_approval: "{not json" })
+        assert !broken.ok && broken.error == "tool_approval settings are not valid JSON; denying (fail-closed)"
+        // Unknown top-level fields are rejected, not silently ignored.
+        let typo = execute_tool(ToolCall { id: "a6", name: "read", arguments: r#"{"path":"/note.txt"}"# }, RunConfig { tool_approval: "{\"mode\":\"yolo\",\"approve\":{\"read\":\"deny\"}}" })
+        assert !typo.ok && typo.error == "tool_approval settings contain unknown field 'approve'; denying (fail-closed)"
+    }
+}
+
+test "approval gate outcome distinguishes proceed block and prompt" {
+    // The empty settings text is the documented Yolo default: no gate at all.
+    match approval_gate_outcome(RunConfig {}, "bash") {
+        .Proceed => {},
+        _ => assert false,
+    }
+    // always-ask prompts for an exec-tier tool.
+    let asked = approval_gate_outcome(RunConfig { tool_approval: "{\"mode\":\"always-ask\"}" }, "bash")
+    match asked {
+        .PromptRequired => {},
+        _ => assert false,
+    }
+    // An explicit allow policy proceeds; a deny policy blocks with the denial text.
+    match approval_gate_outcome(RunConfig { tool_approval: "{\"mode\":\"always-ask\",\"approval\":{\"bash\":\"allow\"}}" }, "bash") {
+        .Proceed => {},
+        _ => assert false,
+    }
+    let blocked = approval_gate_outcome(RunConfig { tool_approval: "{\"mode\":\"yolo\",\"approval\":{\"bash\":\"deny\"}}" }, "bash")
+    match blocked {
+        .Blocked { .. } => {},
+        _ => assert false,
+    }
+    // A broken settings document fails closed.
+    match approval_gate_outcome(RunConfig { tool_approval: "{not json" }, "read") {
+        .Blocked { .. } => {},
+        _ => assert false,
+    }
+}
+
+test "interactive approval confirmation allows and denies through the broker" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs } {
+        // A pre-written allow answer lets the call proceed.
+        write_interactive_answer("/broker", "appr-1", INTERACTIVE_ALLOW_ANSWER)?
+        let allowed = confirm_tool_approval_interactive("/broker", "appr-1", "bash", r#"{"command":"ls"}"#, RunConfig { tool_timeout_ms: 2_000 })
+        assert allowed.is_none()
+        // A deny answer blocks with the honest denial text.
+        write_interactive_answer("/broker", "appr-2", INTERACTIVE_DENY_ANSWER)?
+        let denied = confirm_tool_approval_interactive("/broker", "appr-2", "bash", "{}", RunConfig { tool_timeout_ms: 2_000 })
+        if denied is .Some(message) {
+            assert message.contains("declined")
+        } else {
+            assert false
+        }
+        // No answer at all: the bounded wait times out and still denies.
+        let timed_out = confirm_tool_approval_interactive("/broker", "appr-3", "bash", "{}", RunConfig { tool_timeout_ms: 40 })
+        if timed_out is .Some(message) {
+            assert message.contains("timed out")
+        } else {
+            assert false
+        }
+        // A cancel answer denies too (Esc at the prompt).
+        write_interactive_answer("/broker", "appr-4", INTERACTIVE_CANCEL_ANSWER)?
+        let cancelled = confirm_tool_approval_interactive("/broker", "appr-4", "bash", "{}", RunConfig { tool_timeout_ms: 2_000 })
+        if cancelled is .Some(message) {
+            assert message.contains("cancelled")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "tool argument validation returns specific failures" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let written = execute_tool(ToolCall {
+            id: "w1",
+            name: "write",
+            arguments: "{\"path\":\"/note.txt\",\"content\":\"hello\"}",
+        }, RunConfig {})
+        assert written.ok
+        let missing = execute_tool(ToolCall { id: "v1", name: "bash", arguments: "{}" }, RunConfig {})
+        assert !missing.ok && missing.error == "missing required argument: command"
+        let wrong_type = execute_tool(ToolCall { id: "v2", name: "read", arguments: "{\"path\":42}" }, RunConfig {})
+        assert !wrong_type.ok && wrong_type.error == "argument 'path' must be a string"
+        let negative = execute_tool(ToolCall { id: "v3", name: "read", arguments: "{\"path\":\"/note.txt\",\"offset\":-1}" }, RunConfig {})
+        assert negative.ok && negative.output == "hello"
+        let fraction = execute_tool(ToolCall { id: "v4", name: "read", arguments: "{\"path\":\"/note.txt\",\"limit\":2.5}" }, RunConfig {})
+        assert !fraction.ok && fraction.error == "read takes no `limit` argument. Put the line range in path instead: /note.txt:A-B"
+        let not_object = execute_tool(ToolCall { id: "v5", name: "write", arguments: "[1,2]" }, RunConfig {})
+        assert !not_object.ok && not_object.error == "tool arguments must be a JSON object"
+        let blank = execute_tool(ToolCall { id: "v6", name: "write", arguments: "   " }, RunConfig {})
+        assert !blank.ok && blank.error == "missing required argument: path"
+        let bad_bool = execute_tool(ToolCall {
+            id: "v7",
+            name: "edit",
+            arguments: "{\"path\":\"/note.txt\",\"old_string\":\"hello\",\"new_string\":\"bye\",\"replace_all\":\"yes\"}",
+        }, RunConfig {})
+        assert !bad_bool.ok && bad_bool.error == "argument 'replace_all' must be a boolean"
+        let valid = execute_tool(ToolCall { id: "v8", name: "read", arguments: "{\"path\":\"/note.txt\",\"raw\":false}" }, RunConfig {})
+        assert valid.ok && valid.output == "hello"
+        let zero_offset = execute_tool(ToolCall { id: "v9", name: "read", arguments: "{\"path\":\"/note.txt\",\"offset\":0,\"limit\":5}" }, RunConfig {})
+        assert !zero_offset.ok && zero_offset.error == "read takes no `offset`, `limit` argument. Put the line range in path instead: /note.txt:A-B"
+    }
+}
+
+test "bash tool builds an explicit filtered child env" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "sk-default"),
+        ("OPENAI_API_KEY", "sk-openai"),
+        ("MY_TOKEN", "sk-configured"),
+        ("HARNESS_API_KEY_ENV", "MY_TOKEN"),
+        ("GIT_DIR", "/repo/.git"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/dev"),
+        ("KEYRING_PASSWORD", "keep-me"),
+    ])?
+    let .Some(args) = parse_tool_arguments("{\"command\":\"echo hi\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let cmd = bash_command(args, RunConfig {}, env)
+    let .Some(entries) = cmd.env else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert entries == [
+        "HARNESS_API_KEY_ENV=MY_TOKEN",
+        "PATH=/usr/bin:/bin",
+        "HOME=/home/dev",
+        "KEYRING_PASSWORD=keep-me",
+    ]
+}
+
+test "bash tool child shell sees only the filtered env" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("API_KEY", "sk-secret")
+        std.sys.Env.Test.set("OPENAI_API_KEY", "sk-openai")
+        std.sys.Env.Test.set("MY_TOKEN", "sk-configured")
+        std.sys.Env.Test.set("HARNESS_API_KEY_ENV", "MY_TOKEN")
+        std.sys.Env.Test.set("GIT_DIR", "/repo/.git")
+        std.sys.Env.Test.set("KEEP_VAR", "keep-value")
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let result = execute_tool(ToolCall { id: "env-1", name: "bash", arguments: "{\"command\":\"echo K=$$KEEP_VAR A=$$API_KEY O=$$OPENAI_API_KEY C=$$MY_TOKEN G=$$GIT_DIR\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("K=keep-value")
+        assert !result.output.contains("sk-secret")
+        assert !result.output.contains("sk-openai")
+        assert !result.output.contains("sk-configured")
+        assert !result.output.contains("/repo/.git")
+    }
+}
+
+test "bash timeout seconds are clamped to the reference bounds and configured ceiling" {
+    let .Some(whole) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":30}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(whole, RunConfig {}) == 30_000u64
+    let .Some(sub_second) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":0.5}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(sub_second, RunConfig {}) == 1_000u64
+    let .Some(huge) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":999999}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(huge, RunConfig {}) == 30_000u64
+    assert bash_timeout_ms(huge, RunConfig { timeout_ms: 3_600_000 }) == 3_600_000u64
+    assert bash_timeout_ms(huge, RunConfig { tool_timeout_ms: 120_000 }) == 120_000u64
+    let mapped = (Config { timeout_ms: 30_000u64, timeout_tool_ms: 120_000u64, ..Config.default() }).run_config()
+    assert mapped.tool_timeout_ms == 120_000u64
+    assert bash_timeout_ms(huge, mapped) == 120_000u64
+    let .Some(reference_default) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":300}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(reference_default, RunConfig {}) == 30_000u64
+    let .Some(overflow) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":1e300}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(overflow, RunConfig {}) == 30_000u64
+}
+
+test "bash timeout zero disables the deadline" {
+    let .Some(args) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":0}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(args, RunConfig {}) == 0u64
+}
+
+test "bash timeout takes precedence and legacy timeout_ms behavior is preserved" {
+    let config = RunConfig {}
+    let .Some(both) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":5,\"timeout_ms\":6000}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(both, config) == 5_000u64
+    let .Some(legacy) = parse_tool_arguments("{\"command\":\"true\",\"timeout_ms\":5000}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(legacy, config) == 5_000u64
+    let .Some(legacy_zero) = parse_tool_arguments("{\"command\":\"true\",\"timeout_ms\":0}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(legacy_zero, config) == 30_000u64
+    let .Some(legacy_missing) = parse_tool_arguments("{\"command\":\"true\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(legacy_missing, config) == 30_000u64
+    let .Some(legacy_over) = parse_tool_arguments("{\"command\":\"true\",\"timeout_ms\":50000}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert bash_timeout_ms(legacy_over, config) == 30_000u64
+}
+
+test "bash command timeout_ns reflects the resolved timeout" {
+    let env = std.sys.EnvMap.from([("PATH", "/bin")])?
+    let .Some(args) = parse_tool_arguments("{\"command\":\"true\",\"timeout\":30}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let cmd = bash_command(args, RunConfig {}, env)
+    assert cmd.timeout_ns == 30_000_000_000u64
+}
+
+test "search aliases grep validation and bounded regex behavior" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let blank = execute_tool(ToolCall { id: "s1", name: "search", arguments: "{\"pattern\":\" \\t\"}" }, RunConfig {})
+        assert !blank.ok && blank.error == "Pattern must not be empty"
+        let bad_case = execute_tool(ToolCall { id: "s2", name: "search", arguments: "{\"pattern\":\"x\",\"case\":\"no\"}" }, RunConfig {})
+        assert !bad_case.ok && bad_case.error == "argument 'case' must be a boolean"
+    }
+}
+
+test "artifact read URLs are validated and scoped to their session" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/session.json.artifacts")?
+        std.sys.Fs.write_atomic("/session.json.artifacts/1.log", "full output")?
+        let good = execute_tool_with_artifact_dir(ToolCall { id: "artifact", name: "read", arguments: "{\"path\":\"local://1.log\"}" }, RunConfig {}, "/session.json.artifacts")
+        assert good.ok && good.output == "full output"
+        let bad = execute_tool_with_artifact_dir(ToolCall { id: "bad-artifact", name: "read", arguments: "{\"path\":\"local://../1.log\"}" }, RunConfig {}, "/session.json.artifacts")
+        assert !bad.ok && bad.error == "invalid artifact URL or unavailable artifact store"
+        let raw = execute_tool(ToolCall { id: "raw-artifact", name: "read", arguments: "{\"path\":\"local://1.log\"}" }, RunConfig {})
+        assert !raw.ok
+        std.sys.Fs.write_atomic("/session.json.artifacts/2.log", "a\nb\nc\n")?
+        let ranged = execute_tool_with_artifact_dir(ToolCall {
+            id: "artifact-range",
+            name: "read",
+            arguments: "{\"path\":\"local://2.log\",\"offset\":2,\"limit\":1}",
+        }, RunConfig {}, "/session.json.artifacts")
+        assert ranged.ok && ranged.output == "b"
+    }
+}
+
+test "read executes path selectors with literal preference and directory ranges" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/note.txt", "a\nb\nc\nd")?
+        let range = execute_tool(ToolCall { id: "selector-range", name: "read", arguments: "{\"path\":\"/note.txt:2-3\"}" }, RunConfig {})
+        assert range.ok && range.output == "b\nc"
+        let tail = execute_tool(ToolCall { id: "selector-tail", name: "read", arguments: "{\"path\":\"/note.txt:-2\"}" }, RunConfig {})
+        assert tail.ok && tail.output == "c\nd"
+        let raw = execute_tool(ToolCall { id: "selector-raw", name: "read", arguments: "{\"path\":\"/note.txt:2-3:raw\"}" }, RunConfig {})
+        assert raw.ok && raw.output == "b\nc\n"
+        let raw_multi = execute_tool(ToolCall { id: "selector-raw-multi", name: "read", arguments: "{\"path\":\"/note.txt:1,4:raw\"}" }, RunConfig {})
+        assert raw_multi.ok && raw_multi.output == "a\nd"
+        let bad = execute_tool(ToolCall { id: "selector-zero", name: "read", arguments: "{\"path\":\"/note.txt:0\"}" }, RunConfig {})
+        assert !bad.ok && bad.error == "Line selector 0 is invalid; lines are 1-indexed. Use :1."
+        let unsupported = execute_tool(ToolCall { id: "selector-image", name: "read", arguments: "{\"path\":\"/note.txt:img\"}" }, RunConfig {})
+        assert !unsupported.ok && unsupported.error == "read selector is not supported by this harness"
+        std.sys.Fs.write_atomic("/note.txt:2-3", "literal")?
+        let literal = execute_tool(ToolCall { id: "selector-literal", name: "read", arguments: "{\"path\":\"/note.txt:2-3\"}" }, RunConfig {})
+        assert literal.ok && literal.output == "literal"
+        std.sys.Fs.make_dir_all("/dir")?
+        std.sys.Fs.write_atomic("/dir/a.txt", "a")?
+        std.sys.Fs.write_atomic("/dir/b.txt", "b")?
+        std.sys.Fs.write_atomic("/dir/c.txt", "c")?
+        let directory = execute_tool(ToolCall { id: "selector-directory", name: "read", arguments: "{\"path\":\"/dir:2-3\"}" }, RunConfig {})
+        assert directory.ok && directory.output == "  - a.txt\n  - b.txt\n\n[1 more lines in listing. Use :4- to continue]"
+    }
+}
+
+test "read applies whole-file line limits, numbering, and continuation notices" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let source = std.text.with_capacity(4096u64)
+        let i = 1u64
+        while i <= 305u64 {
+            if i > 1u64 {
+                source.push("\n")
+            }
+            source.push("line ${i}")
+            i = i + 1u64
+        }
+        source.push("\n")
+        std.sys.Fs.write_atomic("/many.txt", source.clone())?
+        let whole = execute_tool(ToolCall { id: "many", name: "read", arguments: "{\"path\":\"/many.txt\"}" }, RunConfig { read_default_limit: 300u64 })
+        assert whole.ok
+        assert whole.output.starts_with("line 1\nline 2\n") && !whole.output.starts_with("1|line 1")
+        assert whole.output.ends_with("line 300\n\n[5 more lines in file. Use /many.txt:301- to continue]")
+        let numbered = execute_tool(ToolCall { id: "numbered", name: "read", arguments: "{\"path\":\"/many.txt\"}" }, RunConfig { read_line_numbers: true, read_default_limit: 300u64 })
+        assert numbered.ok
+        assert numbered.output.starts_with("1|line 1\n2|line 2\n")
+        assert numbered.output.ends_with("300|line 300\n\n[5 more lines in file. Use /many.txt:301- to continue]")
+        let roomy = execute_tool(ToolCall { id: "roomy", name: "read", arguments: "{\"path\":\"/many.txt\"}" }, RunConfig {})
+        assert roomy.ok
+        assert roomy.output.starts_with("line 1\n") && roomy.output.ends_with("line 305") && !roomy.output.contains("more lines")
+        let hashed = execute_tool(ToolCall { id: "hashed", name: "read", arguments: "{\"path\":\"/many.txt\"}" }, RunConfig { read_default_limit: 300u64, edit_hashline: true })
+        assert hashed.ok
+        assert hashed.output.starts_with("[/many.txt#") && hashed.output.contains("\n300:line 300\n\n[5 more lines in file. Use /many.txt:301- to continue]")
+        let selected = execute_tool(ToolCall { id: "selected-open", name: "read", arguments: "{\"path\":\"/many.txt:1-\"}" }, RunConfig { read_default_limit: 300u64 })
+        assert selected.ok
+        assert selected.output.starts_with("line 1\nline 2\n")
+        assert selected.output.ends_with("line 300\n[Range 1- stopped before line 301 at the 300-line limit (305 lines total). Use /many.txt:301- to continue]")
+        let selected_numbered = execute_tool(ToolCall { id: "selected-numbered", name: "read", arguments: "{\"path\":\"/many.txt:1-\"}" }, RunConfig { read_line_numbers: true, read_default_limit: 300u64 })
+        assert selected_numbered.ok
+        assert selected_numbered.output.starts_with("1|line 1\n2|line 2\n")
+        assert selected_numbered.output.ends_with("300|line 300\n[Range 1- stopped before line 301 at the 300-line limit (305 lines total). Use /many.txt:301- to continue]")
+        let selected_hashed = execute_tool(ToolCall { id: "selected-hashed", name: "read", arguments: "{\"path\":\"/many.txt:1-\"}" }, RunConfig { read_default_limit: 300u64, edit_hashline: true })
+        assert selected_hashed.ok
+        assert selected_hashed.output.starts_with("[/many.txt#") && selected_hashed.output.contains("\n300:line 300\n[Range 1- stopped before line 301 at the 300-line limit (305 lines total). Use /many.txt:301- to continue]")
+        let selected_bounded = execute_tool(ToolCall { id: "selected-bounded", name: "read", arguments: "{\"path\":\"/many.txt:1-3:raw\"}" }, RunConfig { read_default_limit: 2u64 })
+        assert selected_bounded.ok && selected_bounded.output == "line 1\nline 2\nline 3\n"
+    }
+}
+
+test "read truncates instead of failing above the output cap" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let source = std.text.with_capacity(8192u64)
+        let i = 1u64
+        while i <= 500u64 {
+            if i > 1u64 {
+                source.push("\n")
+            }
+            source.push("line ${i}")
+            i = i + 1u64
+        }
+        std.sys.Fs.write_atomic("/big.txt", source.clone())?
+        // The window output exceeds the small cap; the read must still succeed
+        // with an elision marker rather than fail on the bounded-read size.
+        let result = execute_tool(ToolCall { id: "big", name: "read", arguments: "{\"path\":\"/big.txt\"}" }, RunConfig { max_output_bytes: 2048u64 })
+        assert result.ok && result.error == ""
+        assert result.output.starts_with("line 1\n")
+        assert result.output.contains("elided")
+    }
+}
+
+test "read refuses binary and non-UTF-8 files with a reference-compatible failure" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // NUL byte inside the sniff window: true binary (or NUL-padded UTF-16/32 text).
+        std.sys.Fs.write_atomic("/blob.bin", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")?
+        let nul = execute_tool(ToolCall { id: "bin-nul", name: "read", arguments: "{\"path\":\"/blob.bin\"}" }, RunConfig {})
+        assert !nul.ok && nul.error == "Cannot read binary file '/blob.bin' (16B); not valid UTF-8 text."
+        // Invalid UTF-8 without a NUL: a stray continuation byte.
+        std.sys.Fs.write_atomic("/bad.txt", b"abc\xC3\x28def")?
+        let invalid = execute_tool(ToolCall { id: "bin-invalid", name: "read", arguments: "{\"path\":\"/bad.txt\"}" }, RunConfig {})
+        assert !invalid.ok && invalid.error == "Cannot read binary file '/bad.txt' (8B); not valid UTF-8 text."
+        // Line selectors and `:raw` also refuse: the raw selector decodes UTF-8 too.
+        let ranged = execute_tool(ToolCall { id: "bin-range", name: "read", arguments: "{\"path\":\"/blob.bin:1-2\"}" }, RunConfig {})
+        assert !ranged.ok && ranged.error == "Cannot read binary file '/blob.bin' (16B); not valid UTF-8 text."
+        let raw = execute_tool(ToolCall { id: "bin-raw", name: "read", arguments: "{\"path\":\"/blob.bin:raw\"}" }, RunConfig {})
+        assert !raw.ok && raw.error == "Cannot read binary file '/blob.bin' (16B); not valid UTF-8 text."
+    }
+}
+
+test "read keeps valid UTF-8 text and tolerates the sniff window boundary" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/emoji.txt", "hello \u{1F600} w\u{F6}rld\n")?
+        let emoji = execute_tool(ToolCall { id: "txt-emoji", name: "read", arguments: "{\"path\":\"/emoji.txt\"}" }, RunConfig {})
+        assert emoji.ok && emoji.output == "hello \u{1F600} w\u{F6}rld"
+        // A multibyte sequence split across the 8192-byte window is tolerated:
+        // the window ends mid-sequence, the file as a whole is valid UTF-8.
+        let split = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < 8191u64 {
+            split.push_byte(0x61u8)
+            i += 1u64
+        }
+        split.push_bytes(b"\xC3\xA9")
+        split.push_str("z")
+        std.sys.Fs.write_atomic("/split.txt", split.view_of())?
+        let boundary = execute_tool(ToolCall { id: "txt-boundary", name: "read", arguments: "{\"path\":\"/split.txt\"}" }, RunConfig {})
+        assert boundary.ok && boundary.output.contains("\u{E9}z")
+        // The sniff window is bounded: a NUL at byte 8191 is binary, one at
+        // byte 8192 is past the window and the file still reads.
+        let near = std.bytes.Bytes.new()
+        let j = 0u64
+        while j < 8191u64 {
+            near.push_byte(0x61u8)
+            j += 1u64
+        }
+        near.push_byte(0u8)
+        std.sys.Fs.write_atomic("/near.bin", near.view_of())?
+        let inside_nul = execute_tool(ToolCall { id: "bin-nul-edge", name: "read", arguments: "{\"path\":\"/near.bin\"}" }, RunConfig {})
+        assert !inside_nul.ok && inside_nul.error == "Cannot read binary file '/near.bin' (${format_bytes(8192u64)}); not valid UTF-8 text."
+        let far = std.bytes.Bytes.new()
+        let k = 0u64
+        while k < 8192u64 {
+            far.push_byte(0x61u8)
+            k += 1u64
+        }
+        far.push_byte(0u8)
+        std.sys.Fs.write_atomic("/far.bin", far.view_of())?
+        let outside_nul = execute_tool(ToolCall { id: "txt-nul-edge", name: "read", arguments: "{\"path\":\"/far.bin\"}" }, RunConfig {})
+        assert outside_nul.ok
+    }
+}
+
+test "read formats hashline headers and numbered rows in hashline mode" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/note.txt", "a\nb\n")?
+        let tag = file_hash("a\nb\n")
+        let whole = execute_tool(ToolCall { id: "hl-whole", name: "read", arguments: "{\"path\":\"/note.txt\"}" }, RunConfig { edit_hashline: true })
+        assert whole.ok && whole.output == "[/note.txt#${tag}]\n1:a\n2:b"
+        let range = execute_tool(ToolCall { id: "hl-range", name: "read", arguments: "{\"path\":\"/note.txt:2-2\"}" }, RunConfig { edit_hashline: true })
+        assert range.ok && range.output == "[/note.txt#${tag}]\n2:b"
+        let raw = execute_tool(ToolCall { id: "hl-raw", name: "read", arguments: "{\"path\":\"/note.txt:raw\"}" }, RunConfig { edit_hashline: true })
+        assert raw.ok && raw.output == "a\nb\n"
+        std.sys.Fs.write_atomic("/empty.txt", "")?
+        let empty_tag = file_hash("")
+        let empty = execute_tool(ToolCall { id: "hl-empty", name: "read", arguments: "{\"path\":\"/empty.txt\"}" }, RunConfig { edit_hashline: true })
+        assert empty.ok && empty.output == "[/empty.txt#${empty_tag}]\n1:"
+    }
+}
+
+test "plan mode allows read-tier tools and blocks write/exec dispatch" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/plan-note.txt", "hello")?
+        let plan = RunConfig { plan_mode: true }
+        let read = execute_tool(ToolCall { id: "plan-read", name: "read", arguments: "{\"path\":\"/plan-note.txt\"}" }, plan)
+        assert read.ok && read.output.contains("hello")
+        let write = execute_tool(ToolCall { id: "plan-write", name: "write", arguments: "{\"path\":\"/plan-new.txt\",\"content\":\"x\"}" }, plan)
+        assert !write.ok && write.error.contains("plan mode: tool 'write' is disabled")
+        assert !std.sys.Fs.exists("/plan-new.txt")?
+        let bash = execute_tool(ToolCall { id: "plan-bash", name: "bash", arguments: "{\"command\":\"echo hi\"}" }, plan)
+        assert !bash.ok && bash.error.contains("plan mode: tool 'bash' is disabled")
+        let todo = execute_tool(ToolCall { id: "plan-todo", name: "todo", arguments: "{\"op\":\"view\"}" }, plan)
+        assert todo.ok
+    }
+}
+
+test "todo dispatch persists state and reports validation failures" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let init = execute_tool(ToolCall { id: "todo-init", name: "todo", arguments: "{\"op\":\"init\",\"items\":[\"a\"]}" }, RunConfig {})
+        assert init.ok && init.output.contains("Active phase 1/1 \"Tasks\" (0/1).")
+        let view = execute_tool(ToolCall { id: "todo-view", name: "todo", arguments: "{\"op\":\"view\"}" }, RunConfig {})
+        assert view.ok && view.output.contains("  - [ ] a (in progress)")
+        let bad = execute_tool(ToolCall { id: "todo-bad", name: "todo", arguments: "{\"op\":\"nope\"}" }, RunConfig {})
+        assert !bad.ok && bad.error == "Invalid todo arguments: unknown op 'nope'"
+    }
+}

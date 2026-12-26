@@ -1,0 +1,816 @@
+namespace bloodpi
+
+// Pure provider/model registry types and discovery-JSON parsers, ported from
+// oh-my-pi's provider catalog shapes (packages/catalog provider-models and
+// docs/providers.md). Everything here is string/JSON-in, value-out: no
+// network, filesystem, or environment access. The HTTP probes that would
+// consume `local_probe_candidates` live in the transport layer.
+//
+// Conservative fallback policy (mirrors the reference discovery defaults):
+// - A discovered model row that omits its context window falls back to
+//   DISCOVERY_DEFAULT_CONTEXT_WINDOW (128_000), matching
+//   OPENAI_COMPAT_DISCOVERY_DEFAULT_CONTEXT_WINDOW.
+// - A row that omits its output cap falls back to
+//   DISCOVERY_DEFAULT_MAX_TOKENS (32_768), matching
+//   OPENAI_COMPAT_DISCOVERY_DEFAULT_MAX_TOKENS.
+// - Ollama `/api/tags` rows carry no context metadata at all (the reference
+//   learns it from a per-model `/api/show` call, which is out of scope for a
+//   pure parser), so tags parsing uses OLLAMA_FALLBACK_CONTEXT_WINDOW
+//   (128_000) and OLLAMA_FALLBACK_MAX_TOKENS (8_192) unless the row happens
+//   to advertise `context_length`/`num_ctx`/`max_tokens` itself.
+// - Non-positive or wrong-typed numeric fields are treated as absent and
+//   fall back; they never fail the parse. Rows without a usable `id` are
+//   skipped. Unknown envelope keys yield an empty roster, not an error.
+
+pub const DISCOVERY_DEFAULT_CONTEXT_WINDOW: u64 = 128000
+pub const DISCOVERY_DEFAULT_MAX_TOKENS: u64 = 32768
+pub const OLLAMA_FALLBACK_CONTEXT_WINDOW: u64 = 128000
+pub const OLLAMA_FALLBACK_MAX_TOKENS: u64 = 8192
+
+@derive(std.Eq, std.Show)
+pub enum ProviderKind {
+    // Local engines: reached over loopback, keyless by default.
+    Ollama,
+    LlamaCpp,
+    LmStudio,
+    Vllm,
+    OpenAiCompatible,
+    // Cloud providers: remote endpoints, normally credentialed.
+    OpenAi,
+    Anthropic,
+    Google,
+    OpenRouter,
+}
+
+pub fn ProviderKind.as_str(kind: ProviderKind) -> str {
+    match kind {
+        .Ollama => "ollama",
+        .LlamaCpp => "llama_cpp",
+        .LmStudio => "lm_studio",
+        .Vllm => "vllm",
+        .OpenAiCompatible => "openai_compatible",
+        .OpenAi => "openai",
+        .Anthropic => "anthropic",
+        .Google => "google",
+        .OpenRouter => "openrouter",
+    }
+}
+
+/// Parse a provider kind name. Accepts the canonical `as_str` spellings plus
+/// tolerant variants so hand-written configs and settings presets never
+/// silently miss: ASCII case folding, `-`/`_` interchange (the shipped
+/// config.json carries `"openai-compatible"`), and the legacy snake_case
+/// names older builds emitted (`open_ai`, `open_ai_compatible`,
+/// `open_router`). Unknown names stay `.None` so callers fall back or fail
+/// loudly instead of guessing.
+pub fn ProviderKind.from_str(name: str) -> Option<ProviderKind> {
+    let normalized = std.text.replace(std.text.ascii_lower_str(name), "-", "_")
+    if normalized == "ollama" {
+        return .Some(ProviderKind.Ollama)
+    }
+    if normalized == "llama_cpp" {
+        return .Some(ProviderKind.LlamaCpp)
+    }
+    if normalized == "lm_studio" {
+        return .Some(ProviderKind.LmStudio)
+    }
+    if normalized == "vllm" {
+        return .Some(ProviderKind.Vllm)
+    }
+    if normalized == "openai_compatible" || normalized == "open_ai_compatible" {
+        return .Some(ProviderKind.OpenAiCompatible)
+    }
+    if normalized == "openai" || normalized == "open_ai" {
+        return .Some(ProviderKind.OpenAi)
+    }
+    if normalized == "anthropic" {
+        return .Some(ProviderKind.Anthropic)
+    }
+    if normalized == "google" {
+        return .Some(ProviderKind.Google)
+    }
+    if normalized == "openrouter" || normalized == "open_router" {
+        return .Some(ProviderKind.OpenRouter)
+    }
+    .None
+}
+
+/// Decode a provider kind from its JSON/text spelling. `from_str` now folds
+/// case, hyphens, and the legacy snake_case names itself, so this stays as
+/// the explicit JSON-decode entry point shared by the manual `std.Json`
+/// codec below.
+pub fn provider_kind_decode_name(name: str) -> Option<ProviderKind> {
+    ProviderKind.from_str(name)
+}
+
+// Manual `std.Json` codec: encodes the canonical `as_str` spelling and
+// decodes both canonical and legacy names (see `provider_kind_decode_name`).
+// The removed derive emitted `open_ai` / `open_ai_compatible` / `open_router`
+// for the OpenAI-shaped variants, which existing config files on disk carry.
+impl std.Json for ProviderKind {
+    fn absent() -> ProviderKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a provider kind", found: std.json.Token.Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ProviderKind fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ProviderKind fails { std.json.Bad } {
+        let start: u64 = at
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        match value {
+            .Str { value } => {
+                match provider_kind_decode_name(value) {
+                    .Some(kind) => kind,
+                    .None => fail std.json.Bad { at: start, field: .None, expected: "a provider kind name (canonical or legacy snake_case spelling)", found: std.json.Token.Other },
+                }
+            },
+            _ => fail std.json.Bad { at: start, field: .None, expected: "a provider kind string", found: std.json.Token.Other },
+        }
+    }
+    fn to_json(x: ProviderKind, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, ProviderKind.as_str(x))
+    }
+}
+
+/// Local kinds are exactly the five engine variants; cloud kinds are the rest.
+pub fn provider_kind_is_local(kind: ProviderKind) -> bool {
+    match kind {
+        .Ollama => true,
+        .LlamaCpp => true,
+        .LmStudio => true,
+        .Vllm => true,
+        // The generic compatible kind covers both local and cloud endpoints;
+        // locality is enforced by the concrete endpoint/bearer rules below.
+        .OpenAiCompatible => false,
+        .OpenAi => false,
+        .Anthropic => false,
+        .Google => false,
+        .OpenRouter => false,
+    }
+}
+
+/// Wire-shape verdict: which provider kinds this build can actually talk to.
+/// Ollama, llama.cpp, LM Studio, vLLM, generic OpenAI-compatible endpoints,
+/// OpenAI itself, and OpenRouter all serve the OpenAI `/chat/completions`
+/// request/response shape. Anthropic (`/v1/messages`) and Google
+/// (`generateContent`) use different shapes that this build does not implement,
+/// so the transport refuses them before any request is built instead of
+/// silently sending an OpenAI-shaped body they cannot parse.
+pub fn provider_wire_kind_supported(kind: ProviderKind) -> bool {
+    match kind {
+        .Ollama => true,
+        .LlamaCpp => true,
+        .LmStudio => true,
+        .Vllm => true,
+        .OpenAiCompatible => true,
+        .OpenAi => true,
+        .OpenRouter => true,
+        .Anthropic => false,
+        .Google => false,
+    }
+}
+
+/// User-facing explanation for a provider kind whose wire shape is not
+/// implemented. Names the kind and the shape that is supported, so the error
+/// is actionable instead of a generic provider failure.
+pub fn provider_unsupported_wire_message(kind: ProviderKind) -> str {
+    let name = ProviderKind.as_str(kind)
+    "unsupported provider kind '${name}': this build only implements the OpenAI-compatible /chat/completions wire shape"
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+}
+
+/// One named provider profile in the unified configuration. Disabled entries
+/// remain in the JSON document (so a higher scope can explicitly disable an
+/// inherited provider) but are ignored by resolution and validation.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct ProviderProfile {
+    pub id: str
+    pub kind: ProviderKind
+    pub base_url: str
+    @std.Json(omit_empty: true) pub api_key_env: Option<str> = .None
+    @std.Json(omit_empty: true) pub display_name: str = ""
+    @std.Json(omit_empty: true) pub api_key_file: Option<str> = .None
+    pub headers: Vec<HeaderEntry> = []
+    @std.Json(raw: true, omit_empty: true) pub request_params: str = ""
+    @std.Json(omit_empty: true) pub timeout_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub retry_attempts: Option<u64> = .None
+    pub disabled: bool = false
+}
+
+/// One named model profile. Generation settings and arbitrary provider
+/// parameters live on the same model entry; `aliases` resolve to the canonical
+/// id before wire requests and role/profile lookups.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct ModelProfile {
+    pub id: str
+    pub context_window: u64
+    pub max_output_tokens: u64
+    pub local: bool
+    @std.Json(omit_empty: true) pub display_name: str = ""
+    pub aliases: Vec<str> = []
+    @std.Json(omit_empty: true) pub provider: Option<str> = .None
+    @std.Json(omit_empty: true) pub temperature: Option<f64> = .None
+    @std.Json(omit_empty: true) pub top_p: Option<f64> = .None
+    @std.Json(omit_empty: true) pub seed: Option<u64> = .None
+    @std.Json(omit_empty: true) pub reasoning_effort: Option<str> = .None
+    @std.Json(omit_empty: true) pub supports_tools: Option<bool> = .None
+    @std.Json(omit_empty: true) pub supports_vision: Option<bool> = .None
+    @std.Json(omit_empty: true) pub vision_model: Option<str> = .None
+    @std.Json(raw: true, omit_empty: true) pub request_params: str = ""
+    pub disabled: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub enum ProviderProfileError {
+    EmptyId,
+    EmptyBaseUrl,
+    InvalidBaseUrl,
+    LocalProviderNotLoopback,
+    InvalidApiKeyEnv,
+    InsecureBearer,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub enum ModelProfileError {
+    EmptyId,
+    ZeroContextWindow,
+    ZeroMaxOutputTokens,
+    MaxOutputExceedsContext,
+}
+
+/// One implicit local-engine probe: which engine to look for, the default
+/// base URL, and the environment variable that overrides it. `url_env` is
+/// empty when the reference defines no override (vLLM has none documented).
+/// Probing itself is transport work; this is only the candidate roster.
+@derive(std.Json, std.Eq, std.Show)
+pub struct LocalProbeCandidate {
+    pub kind: ProviderKind
+    pub name: str
+    pub base_url: str
+    pub url_env: str
+}
+
+/// Default implicit local-engine probes, in reference discovery order:
+/// ollama (OLLAMA_BASE_URL), llama.cpp (LLAMA_CPP_BASE_URL), and LM Studio
+/// (LM_STUDIO_BASE_URL), plus vLLM at its conventional port with no env
+/// override. Base URLs match docs/providers.md and the catalog defaults.
+pub fn local_probe_candidates() -> Vec<LocalProbeCandidate> {
+    [
+        LocalProbeCandidate { kind: ProviderKind.Ollama, name: "ollama", base_url: "http://127.0.0.1:11434/v1", url_env: "OLLAMA_BASE_URL" },
+        LocalProbeCandidate { kind: ProviderKind.LlamaCpp, name: "llama.cpp", base_url: "http://127.0.0.1:8080/v1", url_env: "LLAMA_CPP_BASE_URL" },
+        LocalProbeCandidate { kind: ProviderKind.LmStudio, name: "lm-studio", base_url: "http://127.0.0.1:1234/v1", url_env: "LM_STUDIO_BASE_URL" },
+        LocalProbeCandidate { kind: ProviderKind.Vllm, name: "vllm", base_url: "http://127.0.0.1:8000/v1", url_env: "" },
+    ]
+}
+
+/// Validate a provider profile. Rules, mirroring the reference security
+/// policy in `config_security.blood`:
+/// - `id` must be non-empty;
+/// - `base_url` must be non-empty with an http or https scheme;
+/// - a local kind must point at a loopback host (localhost / 127.0.0.1 /
+///   [::1], port suffix tolerated);
+/// - a present `api_key_env` must be a strict shell identifier
+///   (`is_valid_env_name`);
+/// - a cloud kind carrying an API key — via `api_key_env` or `api_key_file` —
+///   must pass the bearer policy (`provider_url_safe_for_bearer`): https, or
+///   http without a key.
+pub fn validate_provider_profile(profile: ProviderProfile) -> Result<(), ProviderProfileError> {
+    if profile.disabled {
+        return .Ok(())
+    }
+    if profile.id.is_empty() {
+        return .Err(ProviderProfileError.EmptyId)
+    }
+    if profile.base_url.is_empty() {
+        return .Err(ProviderProfileError.EmptyBaseUrl)
+    }
+    let scheme = provider_url_scheme(profile.base_url)
+    if scheme is .None {
+        return .Err(ProviderProfileError.InvalidBaseUrl)
+    }
+    if profile.api_key_env is .Some(name) {
+        if !is_valid_env_name(name) {
+            return .Err(ProviderProfileError.InvalidApiKeyEnv)
+        }
+    }
+    // A key carried over any credential source still trips the bearer policy.
+    let has_api_key = profile.api_key_env is .Some(_) || profile.api_key_file is .Some(_)
+    if provider_kind_is_local(profile.kind) {
+        let host = provider_url_host(profile.base_url)
+        let loopback = if host is .Some(h) {
+            let name = host_name_without_port(h)
+            if name is .Some(n) {
+                is_loopback_host(n)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !loopback {
+            return .Err(ProviderProfileError.LocalProviderNotLoopback)
+        }
+        return .Ok(())
+    }
+    // Cloud kind: a bearer key over plain http to a non-loopback host is refused.
+    if has_api_key {
+        if !provider_url_safe_for_bearer(profile.base_url, true) {
+            return .Err(ProviderProfileError.InsecureBearer)
+        }
+    }
+    .Ok(())
+}
+
+/// Validate a model profile: non-empty id, positive context window and
+/// output cap, and an output cap no larger than the context window (the
+/// reference treats `maxTokens` as a request ceiling under `contextWindow`).
+pub fn validate_model_profile(model: ModelProfile) -> Result<(), ModelProfileError> {
+    if model.disabled {
+        return .Ok(())
+    }
+    if model.id.is_empty() {
+        return .Err(ModelProfileError.EmptyId)
+    }
+    if model.context_window == 0 {
+        return .Err(ModelProfileError.ZeroContextWindow)
+    }
+    if model.max_output_tokens == 0 {
+        return .Err(ModelProfileError.ZeroMaxOutputTokens)
+    }
+    if model.max_output_tokens > model.context_window {
+        return .Err(ModelProfileError.MaxOutputExceedsContext)
+    }
+    .Ok(())
+}
+
+/// Exact-id lookup; `.None` when absent. Matching is case-sensitive and
+/// single-pass, so results are deterministic for a given roster order.
+pub fn find_model(models: Vec<ModelProfile>, id: str) -> Option<ModelProfile> {
+    for model in models {
+        if model.disabled {
+            continue()
+        }
+        if model.id == id {
+            return .Some(model.clone())
+        }
+        for alias in model.aliases {
+            if alias == id {
+                return .Some(model.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Selection over a preferred-id list: the first preferred id that exists in
+/// the roster wins (preference order beats roster order). No fallback to
+/// unlisted models — callers decide what an empty result means.
+pub fn select_model(models: Vec<ModelProfile>, preferred: Vec<str>) -> Option<ModelProfile> {
+    for want in preferred {
+        for model in models {
+            if model.id == want {
+                return .Some(model.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// First positive u64 among `keys`, or `.None`. Wrong-typed, negative,
+/// overflowing, or absent fields all count as absent (conservative).
+priv fn first_positive_u64(cursor: std.json.Cursor, keys: Vec<str>) -> Option<u64> fails { std.json.Bad } {
+    for key in keys {
+        let field = cursor.opt_field(key)?
+        if field is .Some(value) && value.kind()? is .Number {
+            let parsed: u64 = try {
+                value.as_u64()?
+            } catch {
+                std.json.Bad { .. } => 0u64,
+            }
+            if parsed > 0 {
+                return .Some(parsed)
+            }
+        }
+    }
+    .None
+}
+
+/// Parse one OpenAI-compatible `/v1/models` row into a ModelProfile. Rows
+/// without a non-empty string `id` are skipped (`.None`). Context precedence:
+/// `context_length`, `max_model_len` (vLLM/LM Studio), `max_context_length`,
+/// `context_window`. Output-cap precedence: `max_completion_tokens`,
+/// `max_output_length`, `max_tokens`, then `top_provider.max_completion_tokens`
+/// (OpenRouter shape). Absent/non-positive values fall back to the discovery
+/// defaults.
+pub fn parse_openai_model_row(entry: std.json.Cursor, local: bool) -> Option<ModelProfile> fails { std.json.Bad } {
+    let id = entry.opt_str("id")? ?? ""
+    if id.is_empty() {
+        return .None
+    }
+    let context_window_opt = first_positive_u64(entry, ["context_length", "max_model_len", "max_context_length", "context_window"])?
+    let context_window: u64 = match context_window_opt {
+        .Some(value) => value,
+        .None => DISCOVERY_DEFAULT_CONTEXT_WINDOW,
+    }
+    let max_output_tokens: Option<u64> = first_positive_u64(entry, ["max_completion_tokens", "max_output_length", "max_tokens"])?
+    if max_output_tokens is .None {
+        let top = entry.opt_field("top_provider")?
+        if top is .Some(provider) && provider.kind()? is .Object {
+            max_output_tokens = first_positive_u64(provider, ["max_completion_tokens"])?
+        }
+    }
+    let max_output: u64 = match max_output_tokens {
+        .Some(value) => value,
+        .None => DISCOVERY_DEFAULT_MAX_TOKENS,
+    }
+    .Some(ModelProfile { id, context_window, max_output_tokens: max_output, local })
+}
+
+/// Parse an OpenAI-compatible models payload into a roster. Tolerates the
+/// envelope variants the reference accepts: a top-level array, or an object
+/// whose `data`, `models`, `result`, or `items` key holds the array (first
+/// match wins). An object without any of those keys yields an empty roster.
+/// `local` stamps every row with the caller's locality verdict.
+pub fn parse_openai_models(text: str, local: bool) -> Vec<ModelProfile> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let kind = root.kind()?
+    let list = root
+    if kind is .Object {
+        let found = false
+        for key in ["data", "models", "result", "items"] {
+            let field = root.opt_field(key)?
+            if field is .Some(value) && value.kind()? is .Array {
+                list = value
+                found = true
+                break
+            }
+        }
+        if !found {
+            return []
+        }
+    } else if !(kind is .Array) {
+        return []
+    }
+    let models: Vec<ModelProfile> = []
+    loop {
+        let .Some(entry) = list.next_elem()? else {
+            break
+        }
+        if entry.kind()? is .Object {
+            let parsed_row = parse_openai_model_row(entry, local)?
+            if parsed_row is .Some(model) {
+                models.push(model)
+            }
+        }
+    }
+    models
+}
+
+/// Parse an Ollama `/api/tags` payload. The reference shape is
+/// `{ "models": [ { "name": str, "model": str } ] }`; the model id is
+/// `model` falling back to `name`. Tags rows normally carry no context
+/// metadata, so absent fields fall back to the Ollama defaults; a row that
+/// does advertise `context_length`/`num_ctx` or `max_tokens` is honored.
+/// A bare array payload is accepted for tolerance. Rows are kept in payload
+/// order (no sorting; the reference sorts, but ordering is the transport
+/// layer's concern).
+pub fn parse_ollama_tags(text: str) -> Vec<ModelProfile> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let kind = root.kind()?
+    let list = root
+    if kind is .Object {
+        let field = root.opt_field("models")?
+        if field is .Some(value) && value.kind()? is .Array {
+            list = value
+        } else {
+            return []
+        }
+    } else if !(kind is .Array) {
+        return []
+    }
+    let models: Vec<ModelProfile> = []
+    loop {
+        let .Some(entry) = list.next_elem()? else {
+            break
+        }
+        if !(entry.kind()? is .Object) {
+            continue
+        }
+        let id = entry.opt_str("model")? ?? entry.opt_str("name")? ?? ""
+        if id.is_empty() {
+            continue
+        }
+        let context_window_opt = first_positive_u64(entry, ["context_length", "num_ctx"])?
+        let context_window: u64 = match context_window_opt {
+            .Some(value) => value,
+            .None => OLLAMA_FALLBACK_CONTEXT_WINDOW,
+        }
+        let max_output_opt = first_positive_u64(entry, ["max_tokens"])?
+        let max_output_tokens: u64 = match max_output_opt {
+            .Some(value) => value,
+            .None => OLLAMA_FALLBACK_MAX_TOKENS,
+        }
+        models.push(ModelProfile { id, context_window, max_output_tokens, local: true })
+    }
+    models
+}
+
+test "provider kind round-trips through its string form" {
+    for kind in [
+        ProviderKind.Ollama,
+        ProviderKind.LlamaCpp,
+        ProviderKind.LmStudio,
+        ProviderKind.Vllm,
+        ProviderKind.OpenAiCompatible,
+        ProviderKind.OpenAi,
+        ProviderKind.Anthropic,
+        ProviderKind.Google,
+        ProviderKind.OpenRouter,
+    ] {
+        assert ProviderKind.from_str(ProviderKind.as_str(kind)) == .Some(kind)
+    }
+    assert ProviderKind.from_str("nope") == .None
+    assert provider_kind_is_local(ProviderKind.Ollama)
+    assert !provider_kind_is_local(ProviderKind.OpenRouter)
+}
+
+test "provider kind parsing accepts hyphenated, legacy, and case variants" {
+    assert ProviderKind.from_str("openai-compatible") == .Some(ProviderKind.OpenAiCompatible)
+    assert ProviderKind.from_str("OpenAI-Compatible") == .Some(ProviderKind.OpenAiCompatible)
+    assert ProviderKind.from_str("open_ai_compatible") == .Some(ProviderKind.OpenAiCompatible)
+    assert ProviderKind.from_str("openai") == .Some(ProviderKind.OpenAi)
+    assert ProviderKind.from_str("OpenAI") == .Some(ProviderKind.OpenAi)
+    assert ProviderKind.from_str("open_ai") == .Some(ProviderKind.OpenAi)
+    assert ProviderKind.from_str("openrouter") == .Some(ProviderKind.OpenRouter)
+    assert ProviderKind.from_str("open_router") == .Some(ProviderKind.OpenRouter)
+    assert ProviderKind.from_str("OPEN_ROUTER") == .Some(ProviderKind.OpenRouter)
+    assert ProviderKind.from_str("llama-cpp") == .Some(ProviderKind.LlamaCpp)
+    assert ProviderKind.from_str("lm-studio") == .Some(ProviderKind.LmStudio)
+    assert ProviderKind.from_str("nope") == .None
+    assert ProviderKind.from_str("") == .None
+    assert provider_kind_decode_name("openai-compatible") == .Some(ProviderKind.OpenAiCompatible)
+    let encoded: str = std.json.encode(ProviderKind.OpenAiCompatible)
+    assert encoded == "\"openai_compatible\""
+    let decoded: ProviderKind = std.json.decode("\"open-ai-compatible\"")?
+    assert decoded == ProviderKind.OpenAiCompatible
+}
+
+test "wire kind support covers OpenAI-shaped kinds and refuses Anthropic and Google" {
+    for kind in [
+        ProviderKind.Ollama,
+        ProviderKind.LlamaCpp,
+        ProviderKind.LmStudio,
+        ProviderKind.Vllm,
+        ProviderKind.OpenAiCompatible,
+        ProviderKind.OpenAi,
+        ProviderKind.OpenRouter,
+    ] {
+        assert provider_wire_kind_supported(kind)
+    }
+    assert !provider_wire_kind_supported(ProviderKind.Anthropic)
+    assert !provider_wire_kind_supported(ProviderKind.Google)
+    let anthropic_message = provider_unsupported_wire_message(ProviderKind.Anthropic)
+    assert anthropic_message.contains("anthropic")
+    assert anthropic_message.contains("/chat/completions")
+    let google_message = provider_unsupported_wire_message(ProviderKind.Google)
+    assert google_message.contains("google")
+    assert google_message.contains("/chat/completions")
+}
+
+test "provider kind JSON accepts canonical and legacy spellings" {
+    let canonical: ProviderKind = std.json.decode(r#""openai""#)?
+    assert canonical == ProviderKind.OpenAi
+    let compat: ProviderKind = std.json.decode(r#""openai_compatible""#)?
+    assert compat == ProviderKind.OpenAiCompatible
+    let router: ProviderKind = std.json.decode(r#""openrouter""#)?
+    assert router == ProviderKind.OpenRouter
+    // Legacy snake_case spellings emitted by the old derived codec still decode.
+    let legacy_openai: ProviderKind = std.json.decode(r#""open_ai""#)?
+    assert legacy_openai == ProviderKind.OpenAi
+    let legacy_compat: ProviderKind = std.json.decode(r#""open_ai_compatible""#)?
+    assert legacy_compat == ProviderKind.OpenAiCompatible
+    let legacy_router: ProviderKind = std.json.decode(r#""open_router""#)?
+    assert legacy_router == ProviderKind.OpenRouter
+}
+
+test "provider kind JSON encodes canonical spellings and rejects unknown kinds" {
+    assert std.json.encode(ProviderKind.OpenAi) == r#""openai""#
+    assert std.json.encode(ProviderKind.OpenAiCompatible) == r#""openai_compatible""#
+    assert std.json.encode(ProviderKind.OpenRouter) == r#""openrouter""#
+    // A profile carrying a legacy kind on disk decodes and re-encodes canonically.
+    let legacy_json = r#"{"id":"local","kind":"open_ai_compatible","base_url":"http://127.0.0.1:8080/v1"}"#
+    let profile: ProviderProfile = std.json.decode(legacy_json)?
+    assert profile.kind == ProviderKind.OpenAiCompatible
+    assert std.json.encode(profile).contains(r#""openai_compatible""#)
+    let rejected = try {
+        let junk: ProviderKind = std.json.decode(r#""not_a_kind""#)?
+        junk == ProviderKind.OpenAi
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert rejected
+}
+priv fn provider_err(profile: ProviderProfile) -> Option<ProviderProfileError> {
+    match validate_provider_profile(profile) {
+        .Ok(()) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn model_err(model: ModelProfile) -> Option<ModelProfileError> {
+    match validate_model_profile(model) {
+        .Ok(()) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "provider and model profiles round-trip deterministically through JSON" {
+    let profile = ProviderProfile {
+        id: "ollama",
+        kind: ProviderKind.Ollama,
+        base_url: "http://127.0.0.1:11434/v1",
+        api_key_env: .None,
+    }
+    let encoded = std.json.encode(profile)
+    assert encoded == std.json.encode(profile)
+    let decoded: ProviderProfile = std.json.decode(encoded)?
+    assert decoded == profile
+    assert !encoded.contains("api_key_env")
+
+    let keyed = ProviderProfile { id: "openai", kind: ProviderKind.OpenAi, base_url: "https://api.openai.com/v1", api_key_env: .Some("OPENAI_API_KEY") }
+    let keyed_round: ProviderProfile = std.json.decode(std.json.encode(keyed))?
+    assert keyed_round == keyed
+    assert std.json.encode(keyed_round).contains("OPENAI_API_KEY")
+
+    let model = ModelProfile { id: "llama3:8b", context_window: 8192, max_output_tokens: 4096, local: true }
+    let model_round: ModelProfile = std.json.decode(std.json.encode(model))?
+    assert model_round == model
+}
+
+test "provider profile validation enforces locality and bearer policy" {
+    let local_ok = ProviderProfile { id: "ollama", kind: ProviderKind.Ollama, base_url: "http://127.0.0.1:11434/v1", api_key_env: .None }
+    assert provider_err(local_ok) == .None
+
+    let local_bad = ProviderProfile { id: "ollama", kind: ProviderKind.Ollama, base_url: "http://example.com/v1", api_key_env: .None }
+    assert provider_err(local_bad) == .Some(ProviderProfileError.LocalProviderNotLoopback)
+
+    let no_scheme = ProviderProfile { id: "x", kind: ProviderKind.OpenAiCompatible, base_url: "127.0.0.1:8080/v1", api_key_env: .None }
+    assert provider_err(no_scheme) == .Some(ProviderProfileError.InvalidBaseUrl)
+
+    let empty_id = ProviderProfile { id: "", kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8000/v1", api_key_env: .None }
+    assert provider_err(empty_id) == .Some(ProviderProfileError.EmptyId)
+
+    let cloud_https = ProviderProfile { id: "openai", kind: ProviderKind.OpenAi, base_url: "https://api.openai.com/v1", api_key_env: .Some("OPENAI_API_KEY") }
+    assert provider_err(cloud_https) == .None
+
+    let cloud_http_key = ProviderProfile { id: "openai", kind: ProviderKind.OpenAi, base_url: "http://api.openai.com/v1", api_key_env: .Some("OPENAI_API_KEY") }
+    assert provider_err(cloud_http_key) == .Some(ProviderProfileError.InsecureBearer)
+
+    let cloud_http_keyless = ProviderProfile { id: "gateway", kind: ProviderKind.OpenAiCompatible, base_url: "http://gateway.example.com/v1", api_key_env: .None }
+    assert provider_err(cloud_http_keyless) == .None
+
+    // The bearer policy is keyed off *any* credential source: an
+    // `api_key_file` on http to a non-loopback host is refused just like
+    // `api_key_env`, while loopback http with a key file stays allowed.
+    let cloud_http_key_file = ProviderProfile { id: "openai", kind: ProviderKind.OpenAi, base_url: "http://api.openai.com/v1", api_key_file: .Some("/run/secrets/openai") }
+    assert provider_err(cloud_http_key_file) == .Some(ProviderProfileError.InsecureBearer)
+
+    let loopback_http_key_file = ProviderProfile { id: "vllm", kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8000/v1", api_key_file: .Some("/run/secrets/key") }
+    assert provider_err(loopback_http_key_file) == .None
+
+    // A malformed `api_key_env` is refused regardless of scheme or kind.
+    let bad_env_lower = ProviderProfile { id: "openai", kind: ProviderKind.OpenAi, base_url: "https://api.openai.com/v1", api_key_env: .Some("OPENAI_API_KEY") }
+    assert provider_err(bad_env_lower) == .None
+    let bad_env_digit = ProviderProfile { id: "openai", kind: ProviderKind.OpenAi, base_url: "https://api.openai.com/v1", api_key_env: .Some("9LIVES") }
+    assert provider_err(bad_env_digit) == .Some(ProviderProfileError.InvalidApiKeyEnv)
+    let bad_env_dash = ProviderProfile { id: "gw", kind: ProviderKind.OpenAiCompatible, base_url: "http://gateway.example.com/v1", api_key_env: .Some("has-dash") }
+    assert provider_err(bad_env_dash) == .Some(ProviderProfileError.InvalidApiKeyEnv)
+}
+
+test "model profile validation rejects degenerate token budgets" {
+    let ok = ModelProfile { id: "m", context_window: 1000, max_output_tokens: 100, local: false }
+    assert model_err(ok) == .None
+    assert model_err(ModelProfile { id: "", context_window: 1000, max_output_tokens: 100, local: false }) == .Some(ModelProfileError.EmptyId)
+    assert model_err(ModelProfile { id: "m", context_window: 0, max_output_tokens: 100, local: false }) == .Some(ModelProfileError.ZeroContextWindow)
+    assert model_err(ModelProfile { id: "m", context_window: 1000, max_output_tokens: 0, local: false }) == .Some(ModelProfileError.ZeroMaxOutputTokens)
+    assert model_err(ModelProfile { id: "m", context_window: 100, max_output_tokens: 200, local: false }) == .Some(ModelProfileError.MaxOutputExceedsContext)
+}
+
+test "openai models parser handles envelope variants and field fallbacks" {
+    let enveloped = r#"{"data":[{"id":"gpt-4o","context_length":128000,"max_completion_tokens":16384},{"id":"plain"}]}"#
+    let roster = parse_openai_models(enveloped, false)?
+    assert roster.len() == 2
+    assert roster[0].id == "gpt-4o"
+    assert roster[0].context_window == 128000
+    assert roster[0].max_output_tokens == 16384
+    assert !roster[0].local
+    assert roster[1].context_window == DISCOVERY_DEFAULT_CONTEXT_WINDOW
+    assert roster[1].max_output_tokens == DISCOVERY_DEFAULT_MAX_TOKENS
+
+    let variants = r#"{"models":[{"id":"a"}]}"#
+    assert parse_openai_models(variants, true)?.len() == 1
+    let bare = r#"[{"id":"b","max_model_len":32768}]"#
+    let bare_roster = parse_openai_models(bare, true)?
+    assert bare_roster[0].context_window == 32768
+    assert bare_roster[0].local
+
+    // Non-positive and wrong-typed numbers are treated as absent.
+    let junk = r#"{"data":[{"id":"c","context_length":0,"max_tokens":-5,"context_length_bad":"x"},{"id":""},{"object":"model"}]}"#
+    let junk_roster = parse_openai_models(junk, false)?
+    assert junk_roster.len() == 1
+    assert junk_roster[0].id == "c"
+    assert junk_roster[0].context_window == DISCOVERY_DEFAULT_CONTEXT_WINDOW
+
+    // OpenRouter-style nested output cap.
+    let nested = r#"{"data":[{"id":"d","top_provider":{"max_completion_tokens":8192}}]}"#
+    assert parse_openai_models(nested, false)?[0].max_output_tokens == 8192
+
+    // Unknown envelope shape yields an empty roster, not an error.
+    let unexpected = parse_openai_models(r#"{"unexpected":true}"#, false)?
+    assert unexpected.is_empty()
+    // Malformed JSON still fails.
+    let malformed = try {
+        parse_openai_models("{", false)?
+        false
+    } catch {
+        std.json.Bad { .. } => true
+    }
+    assert malformed
+}
+
+test "ollama tags parser uses model-then-name ids and fallback budgets" {
+    let payload = r#"{"models":[{"name":"llama3:8b","model":"llama3:8b"},{"name":"qwen3:4b"}]}"#
+    let roster = parse_ollama_tags(payload)?
+    assert roster.len() == 2
+    assert roster[0].id == "llama3:8b"
+    assert roster[0].context_window == OLLAMA_FALLBACK_CONTEXT_WINDOW
+    assert roster[0].max_output_tokens == OLLAMA_FALLBACK_MAX_TOKENS
+    assert roster[0].local
+    assert roster[1].id == "qwen3:4b"
+
+    // Advertised fields win over the fallbacks.
+    let explicit = r#"{"models":[{"name":"m","context_length":4096,"max_tokens":512}]}"#
+    let explicit_roster = parse_ollama_tags(explicit)?
+    assert explicit_roster[0].context_window == 4096
+    assert explicit_roster[0].max_output_tokens == 512
+
+    // Rows without either id key are skipped; missing "models" yields [].
+    assert parse_ollama_tags(r#"{"models":[{"size":123}]}"#)?.is_empty()
+    assert parse_ollama_tags(r#"{"other":[]}"#)?.is_empty()
+    assert parse_ollama_tags(r#"[]"#)?.is_empty()
+}
+
+test "local and cloud parsing produce identical token metadata for the same row" {
+    let row = r#"{"data":[{"id":"same","context_length":16384,"max_completion_tokens":2048}]}"#
+    let local = parse_openai_models(row, true)?
+    let cloud = parse_openai_models(row, false)?
+    assert local.len() == 1 && cloud.len() == 1
+    assert local[0].id == cloud[0].id
+    assert local[0].context_window == cloud[0].context_window
+    assert local[0].max_output_tokens == cloud[0].max_output_tokens
+    assert local[0].local && !cloud[0].local
+    // Both flavors validate under the same model rules.
+    assert model_err(local[0]) == .None
+    assert model_err(cloud[0]) == .None
+}
+
+test "lookup and selection are deterministic" {
+    let roster: Vec<ModelProfile> = [
+        ModelProfile { id: "alpha", context_window: 8192, max_output_tokens: 1024, local: true },
+        ModelProfile { id: "beta", context_window: 4096, max_output_tokens: 512, local: false },
+    ]
+    let found_beta = find_model(roster.clone(), "beta")
+    assert found_beta is .Some(value) && value.id == "beta"
+    assert find_model(roster.clone(), "gamma") is .None
+    // Preference order beats roster order.
+    let preferred_beta = select_model(roster.clone(), ["beta", "alpha"])
+    assert preferred_beta is .Some(value) && value.id == "beta"
+    let preferred_alpha = select_model(roster.clone(), ["alpha", "beta"])
+    assert preferred_alpha is .Some(value) && value.id == "alpha"
+    assert select_model(roster.clone(), ["gamma"]) is .None
+    assert select_model(roster.clone(), []) is .None
+}
+
+test "local probe candidates match reference defaults" {
+    let candidates = local_probe_candidates()
+    assert candidates.len() == 4
+    assert candidates[0].kind is .Ollama
+    assert candidates[0].base_url == "http://127.0.0.1:11434/v1"
+    assert candidates[0].url_env == "OLLAMA_BASE_URL"
+    assert candidates[1].url_env == "LLAMA_CPP_BASE_URL"
+    assert candidates[2].url_env == "LM_STUDIO_BASE_URL"
+    assert candidates[3].url_env == ""
+    for candidate in candidates {
+        assert provider_kind_is_local(candidate.kind)
+        let profile = ProviderProfile { id: candidate.name.clone(), kind: candidate.kind, base_url: candidate.base_url.clone(), api_key_env: .None }
+        assert provider_err(profile) == .None
+    }
+}

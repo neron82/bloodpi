@@ -1,0 +1,108 @@
+namespace bloodpi
+
+// XML escaping ported from oh-my-pi/packages/utils/src/sanitize-text.ts
+// (escapeXmlText / escapeXmlAttribute / escapeXml). The reference escapes only
+// the ASCII characters `&`, `<`, `>` (plus `"` in attribute mode), returns the
+// input unchanged when nothing needs escaping, and never escapes apostrophes.
+// Blood strings are valid UTF-8, and every escapable character is ASCII, so
+// byte-wise scanning matches the reference's UTF-16 code-unit semantics.
+
+// Escape `&`, `<`, `>` (and `"` when `quotes`), returning `input` itself when
+// nothing needs escaping.
+priv fn escape_xml(input: str, quotes: bool) -> str {
+    let first_at: u64 = input.len()
+    let found = false
+    let i = 0u64
+    while i < input.len() {
+        let byte = input.byte(i)
+        if byte == 38u8 || byte == 60u8 || byte == 62u8 || (quotes && byte == 34u8) {
+            first_at = i
+            found = true
+            break()
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return input.clone()
+    }
+    let out = std.text.with_capacity(input.len())
+    if first_at > 0u64 {
+        out.push(input[0..first_at].clone())
+    }
+    let pos = first_at
+    while pos < input.len() {
+        let decoded = std.text.decode_char(input, pos)
+        let ch = decoded.c
+        if ch == 38u32 {
+            out.push("&amp;")
+        } else if ch == 60u32 {
+            out.push("&lt;")
+        } else if ch == 62u32 {
+            out.push("&gt;")
+        } else if quotes && ch == 34u32 {
+            out.push("&quot;")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+        pos = pos + decoded.len
+    }
+    out
+}
+
+/// Escape the three XML-significant characters (`&`, `<`, `>`) in text destined
+/// for an XML/markup element body. Quotes are left as-is — use it for element
+/// text, not attribute values. Returns the input unchanged when nothing needs
+/// escaping.
+pub fn escape_xml_text(input: str) -> str {
+    escape_xml(input, false)
+}
+
+/// Escape XML-significant characters for an attribute value: the three body
+/// characters (`&`, `<`, `>`) plus the double quote (`"` -> `&quot;`) that
+/// would otherwise close the attribute. Apostrophes are not escaped, matching
+/// the reference. Returns the input unchanged when nothing needs escaping.
+pub fn escape_xml_attribute(input: str) -> str {
+    escape_xml(input, true)
+}
+
+test "escape xml text escapes ampersand, less-than, and greater-than" {
+    assert escape_xml_text("a & b") == "a &amp; b"
+    assert escape_xml_text("x < y > z") == "x &lt; y &gt; z"
+    assert escape_xml_text("&<>") == "&amp;&lt;&gt;"
+}
+
+test "escape xml text leaves quotes and apostrophes intact" {
+    assert escape_xml_text("say \"hi\" and 'bye'") == "say \"hi\" and 'bye'"
+    assert escape_xml_text("\"'") == "\"'"
+}
+
+test "escape xml attribute escapes double quote" {
+    assert escape_xml_attribute("say \"hi\"") == "say &quot;hi&quot;"
+    assert escape_xml_attribute("<a & b>") == "&lt;a &amp; b&gt;"
+    assert escape_xml_attribute("&\"<>") == "&amp;&quot;&lt;&gt;"
+}
+
+test "escape xml attribute does not escape apostrophes" {
+    assert escape_xml_attribute("don't") == "don't"
+    assert escape_xml_attribute("'") == "'"
+}
+
+test "escape xml returns input unchanged when nothing needs escaping" {
+    assert escape_xml_text("plain text") == "plain text"
+    assert escape_xml_text("") == ""
+    assert escape_xml_attribute("") == ""
+    assert escape_xml_attribute("plain") == "plain"
+}
+
+test "escape xml preserves non-ascii text and re-escapes existing entities" {
+    assert escape_xml_text("café <b> naïve") == "café &lt;b&gt; naïve"
+    // Already-escaped entities are escaped again, like the reference (no
+    // entity-aware skipping).
+    assert escape_xml_text("&amp;") == "&amp;amp;"
+}
+
+test "escape xml handles mixed content and entity boundaries" {
+    assert escape_xml_attribute("value=\"1\" & 'x'") == "value=&quot;1&quot; &amp; 'x'"
+    assert escape_xml_text("<<<") == "&lt;&lt;&lt;"
+    assert escape_xml_text("a&&b") == "a&amp;&amp;b"
+}

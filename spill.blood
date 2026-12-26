@@ -1,0 +1,333 @@
+namespace bloodpi
+
+// Output spill: the final defense at the tool-result boundary. When a successful
+// tool output grows past the inline budget, the full text is saved as an artifact
+// on disk and the inline output becomes a bounded head/tail window plus a
+// provider-visible recovery notice. The defaults mirror the reference policy
+// (oh-my-pi streaming-output.ts): a 51200-byte spill threshold, 20480-byte head
+// and tail windows, and a 500-line tail cap. Streaming-sink capture and
+// per-line column caps are not part of this slice.
+
+@derive(Copy)
+pub struct SpillConfig {
+    pub threshold_bytes: u64 = 51200
+    pub head_bytes: u64 = 20480
+    pub tail_bytes: u64 = 20480
+    pub tail_lines: u64 = 500
+}
+
+// Artifact storage is owned by one session. An empty session disables spill;
+// otherwise the directory is derived from that session's path, never global.
+@derive(std.Eq, std.Show)
+pub struct ArtifactContext {
+    pub dir: str
+    pub next_id: u64
+    pub enabled: bool
+}
+
+pub fn ArtifactContext.disabled() -> ArtifactContext {
+    ArtifactContext { dir: "", next_id: 0, enabled: false }
+}
+
+pub fn ArtifactContext.for_session(session_path: str) -> ArtifactContext {
+    if session_path.is_empty() {
+        return ArtifactContext.disabled()
+    }
+    ArtifactContext {
+        dir: "${session_path}.artifacts".clone(),
+        next_id: 0,
+        enabled: true,
+    }
+}
+
+/// What middle truncation dropped from one output.
+@derive(std.Eq, std.Show)
+pub struct SpillSummary {
+    pub truncated: bool
+    pub total_bytes: u64
+    pub total_lines: u64
+    pub elided_bytes: u64
+    pub elided_lines: u64
+}
+
+/// The marker standing in for an elided middle: a line count when more than one
+/// line was dropped, a byte count otherwise (a 0/1-line elision would otherwise
+/// read as "[…0ln elided…]").
+pub fn format_middle_marker(elided_lines: u64, elided_bytes: u64) -> str {
+    if elided_lines > 1 {
+        "[…${elided_lines}ln elided…]"
+    } else {
+        "[…${elided_bytes}B elided…]"
+    }
+}
+
+/// Cuts `text` to a head window of `head_bytes` and a tail window of `tail_bytes`,
+/// both on UTF-8 and line boundaries via the shared head_window/tail_window
+/// helpers, joined by an elision marker. `max_lines` caps the lines kept in the
+/// tail window (0 keeps all of them). Output the windows already cover in full
+/// comes back unchanged with `truncated: false`.
+pub fn truncate_middle(text: str, head_bytes: u64, tail_bytes: u64, max_lines: u64) -> (str, SpillSummary) {
+    let total = text.len()
+    let keep = head_window(text, head_bytes)
+    let cut = tail_window(text, tail_bytes)
+    // Line accounting needs no separate whole-text scan while the windows are
+    // disjoint: head, elided middle, and tail partition the text, so the three
+    // region counts sum to the total. Overlapping windows only arise when the
+    // text is shorter than both budgets; there a plain count is cheapest.
+    let nl_head = std.text.count(text[0..keep], "\n")
+    let nl_tail = std.text.count(text[cut..], "\n")
+    let total_nl = if keep <= cut {
+        nl_head + std.text.count(text[keep..cut], "\n") + nl_tail
+    } else {
+        std.text.count(text, "\n")
+    }
+    let total_lines = total_nl + 1u64
+    let head_lines = if keep > 0u64 { nl_head + 1u64 } else { 0u64 }
+    // The tail line cap never materializes the window: one bounded scan finds
+    // where the kept lines start, and their count follows from the cap (the
+    // kept region holds exactly max_lines - 1 newlines, so it is max_lines
+    // lines whenever it is non-empty).
+    let kept_start = cut
+    if cut < total && max_lines > 0u64 && nl_tail + 1u64 > max_lines {
+        let drop_count = nl_tail + 1u64 - max_lines
+        let at = cut
+        let dropped = 0u64
+        while dropped < drop_count {
+            let found = std.bytes.find_byte(text, at, total, '\n')
+            if found >= total {
+                break
+            }
+            at = found + 1u64
+            dropped += 1
+        }
+        kept_start = at
+    }
+    let tail_kept_lines = if kept_start >= total {
+        0u64
+    } else if kept_start > cut {
+        max_lines
+    } else {
+        nl_tail + 1u64
+    }
+    let tail_kept = total - kept_start
+    let kept_bytes = keep + tail_kept
+    let elided_bytes = if kept_bytes < total { total - kept_bytes } else { 0u64 }
+    if elided_bytes == 0 {
+        return (text.clone(), SpillSummary {
+            truncated: false,
+            total_bytes: total,
+            total_lines: total_lines,
+            elided_bytes: 0,
+            elided_lines: 0,
+        })
+    }
+    let kept_lines = head_lines + tail_kept_lines
+    let elided_lines = if kept_lines < total_lines { total_lines - kept_lines } else { 0u64 }
+    let marker = format_middle_marker(elided_lines, elided_bytes)
+    let out = std.bytes.Bytes.new()
+    out.grow(keep + 2u64 + marker.len() + tail_kept)
+    out.push_str_range(text, 0u64, keep)
+    out.push_str("\n")
+    out.push_str(marker)
+    out.push_str("\n")
+    out.push_str_range(text, kept_start, tail_kept)
+    let preview = out.into_str_lossy()
+    (preview, SpillSummary {
+        truncated: true,
+        total_bytes: total,
+        total_lines: total_lines,
+        elided_bytes: elided_bytes,
+        elided_lines: elided_lines,
+    })
+}
+
+priv fn artifact_path(dir: str, id: u64) -> str {
+    std.path.join(dir, "${id}.log")
+}
+
+priv fn allocate_artifact_id(dir: str, next_id: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = next_id
+    loop {
+        if !std.sys.Fs.exists(artifact_path(dir, id))? { break }
+        id = id + 1u64
+    }
+    id
+}
+
+/// Saves full text without overwriting an existing artifact. Returns the actual
+/// id and the next id to try on the following allocation.
+pub fn save_artifact_with_id(dir: str, text: str, next_id: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let id = allocate_artifact_id(dir, next_id)?
+    std.sys.Fs.write_atomic(artifact_path(dir, id), text)?
+    (id, id + 1u64)
+}
+
+/// Compatibility wrapper returning only the next free id.
+pub fn save_artifact(dir: str, text: str, next_id: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (_, next) = save_artifact_with_id(dir, text, next_id)?
+    next
+}
+
+/// The recovery URL of the artifact saved under id `id`.
+pub fn artifact_url(id: u64) -> str {
+    "local://${id}.log"
+}
+
+/// Applies the spill policy to one tool result. Output of a successful call
+/// larger than `cfg.threshold_bytes` is saved in full via [[save_artifact]] and
+/// replaced inline with the bounded head/tail window plus a recovery notice;
+/// when the save fails the output is still truncated, but without an artifact
+/// link, and the call still succeeds. Returns the result and the next free
+/// artifact id (unchanged when nothing spilled or the save failed).
+pub fn apply_spill(move result: ToolResult, cfg: SpillConfig, dir: str, next_id: u64) -> (ToolResult, u64) needs { std.sys.Fs } {
+    let ToolResult { call_id, ok, output, error, details, useless } = result
+    if !ok || output.len() <= cfg.threshold_bytes {
+        let passthrough = ToolResult { call_id: call_id, ok: ok, output: output, error: error, details: details, useless: useless }
+        return (passthrough, next_id)
+    }
+    let (inline, _summary) = truncate_middle(output, cfg.head_bytes, cfg.tail_bytes, cfg.tail_lines)
+    let saved: Option<(u64, u64)> = try {
+        .Some(save_artifact_with_id(dir, output, next_id)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let (preview, updated_id) = match saved {
+        .Some((id, updated)) => {
+            let url = artifact_url(id)
+            let composed = std.bytes.Bytes.new()
+            composed.push_str(inline)
+            if !inline.ends_with("\n") {
+                composed.push_str("\n")
+            }
+            composed.push_str("Read $url for full output")
+            let made = composed.into_str_lossy()
+            (made, updated)
+        },
+        .None => (inline, next_id),
+    }
+    (ToolResult { call_id: call_id, ok: ok, output: preview, error: error, details: details, useless: useless }, updated_id)
+}
+
+// Applies spill in result order on the parent side. Workers never share the
+// allocator; next_id advances only after each ordered result is processed.
+pub fn apply_spills(move results: Vec<ToolResult>, cfg: SpillConfig, mut artifacts: ArtifactContext) -> Vec<ToolResult> needs { std.sys.Fs } {
+    if !artifacts.enabled {
+        return results
+    }
+    let transformed: Vec<ToolResult> = []
+    results.drain_with { move result => {
+        let (spilled, next) = apply_spill(result, cfg, artifacts.dir.clone(), artifacts.next_id)
+        artifacts.next_id = next
+        transformed.push(spilled)
+    } }
+    transformed
+}
+
+test "spill passes fitting and failed results through untouched" {
+    provide { std.sys.MemFs } {
+        let small = ToolResult { call_id: "c1", ok: true, output: "small output", error: "" }
+        let (kept, next) = apply_spill(small, SpillConfig {}, "/spill", 0)
+        assert kept.output == "small output" && kept.ok && kept.call_id == "c1"
+        assert next == 0
+        assert !std.sys.Fs.exists("/spill")?
+        let big = std.text.repeat("line of output\n", 6000)
+        let failed = ToolResult { call_id: "c2", ok: false, output: big.clone(), error: "boom" }
+        let (untouched, next2) = apply_spill(failed, SpillConfig {}, "/spill", 2)
+        assert !untouched.ok && untouched.error == "boom" && untouched.output == big
+        assert next2 == 2
+        assert !std.sys.Fs.exists("/spill/2.log")?
+    }
+}
+
+test "oversize spill saves the full artifact and notices recovery" {
+    provide { std.sys.MemFs } {
+        let big = std.text.repeat("line of output\n", 6000)
+        let result = ToolResult { call_id: "c1", ok: true, output: big.clone(), error: "" }
+        let (out, next) = apply_spill(result, SpillConfig {}, "/spill", 7)
+        assert next == 8
+        let saved = std.sys.Fs.read_text("/spill/7.log")?
+        assert saved == big
+        assert out.ok && out.call_id == "c1" && out.error == ""
+        assert out.output.starts_with("line of output\n")
+        assert out.output.len() < big.len()
+        assert out.output.contains("ln elided")
+        assert out.output.ends_with("Read local://7.log for full output")
+        assert artifact_url(7) == "local://7.log"
+    }
+}
+
+test "middle marker switches between line and byte counts" {
+    let multiline = "a\nb\nc\nd\ne\nf\ng\nh"
+    let (cut, summary) = truncate_middle(multiline, 2, 2, 0)
+    assert cut == "a\n[…6ln elided…]\nh"
+    assert summary.truncated && summary.elided_lines == 6 && summary.elided_bytes == 13
+    assert summary.total_lines == 8 && summary.total_bytes == 15
+    let single = std.text.repeat("x", 100)
+    let (byte_cut, byte_summary) = truncate_middle(single, 10, 10, 0)
+    assert byte_cut == "xxxxxxxxxx\n[…80B elided…]\nxxxxxxxxxx"
+    assert byte_summary.elided_lines == 0 && byte_summary.elided_bytes == 80
+    assert format_middle_marker(2, 500) == "[…2ln elided…]"
+    assert format_middle_marker(1, 500) == "[…500B elided…]"
+    assert format_middle_marker(0, 500) == "[…500B elided…]"
+}
+
+test "tail window keeps at most max_lines lines" {
+    let text = std.text.repeat("t\n", 20)
+    let (cut, summary) = truncate_middle(text, 4, 40, 3)
+    assert cut == "t\nt\n[…16ln elided…]\nt\nt\n"
+    assert summary.elided_lines == 16 && summary.elided_bytes == 33
+}
+
+test "tail line cap can drop every line of the tail window" {
+    let (cut, summary) = truncate_middle("a\nb\nc\n", 2, 4, 1)
+    assert cut == "a\n[…3ln elided…]\n"
+    assert summary.truncated && summary.total_bytes == 6 && summary.total_lines == 4
+    assert summary.elided_bytes == 5 && summary.elided_lines == 3
+    let (wide, wide_summary) = truncate_middle("a\nb\nc\n", 2, 4, 5)
+    assert wide == "a\n[…3B elided…]\nc\n"
+    assert wide_summary.elided_lines == 1 && wide_summary.elided_bytes == 3
+    assert wide_summary.total_lines == 4 && wide_summary.total_bytes == 6
+}
+
+test "spill windows never split UTF-8 scalars" {
+    let text = "a€b🙂cdefgh"
+    let (head_cut, _) = truncate_middle(text, 2, 1, 0)
+    assert head_cut == "a\n[…13B elided…]\nh"
+    let (tail_cut, _) = truncate_middle(text, 2, 8, 0)
+    assert tail_cut == "a\n[…8B elided…]\ncdefgh"
+}
+
+test "spill truncates without an artifact link when the save fails" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/blocker", "x")?
+        let big = std.text.repeat("line of output\n", 6000)
+        let result = ToolResult { call_id: "c1", ok: true, output: big.clone(), error: "" }
+        let (out, next) = apply_spill(result, SpillConfig {}, "/blocker", 3)
+        assert next == 3
+        assert out.ok && out.call_id == "c1"
+        assert out.output.len() < big.len()
+        assert out.output.starts_with("line of output\n")
+        assert out.output.contains("elided")
+        assert !out.output.contains("local://")
+        assert out.output.ends_with("line of output\n")
+    }
+}
+
+test "artifact ids skip existing files and session contexts are scoped" {
+    provide { std.sys.MemFs } {
+        let disabled = ArtifactContext.disabled()
+        assert !disabled.enabled && disabled.next_id == 0
+        let context = ArtifactContext.for_session("/session.json")
+        assert context.enabled && context.dir == "/session.json.artifacts" && context.next_id == 0
+        std.sys.Fs.make_dir_all("/session.json.artifacts")?
+        std.sys.Fs.write_atomic("/session.json.artifacts/0.log", "old")?
+        let big = std.text.repeat("line of output\n", 6000)
+        let result = ToolResult { call_id: "c1", ok: true, output: big.clone(), error: "" }
+        let (out, next) = apply_spill(result, SpillConfig {}, context.dir, 0)
+        assert next == 2
+        assert out.output.ends_with("Read local://1.log for full output")
+        assert std.sys.Fs.read_text("/session.json.artifacts/0.log")? == "old"
+        assert std.sys.Fs.read_text("/session.json.artifacts/1.log")? == big
+    }
+}

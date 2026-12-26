@@ -1,0 +1,258 @@
+namespace bloodpi
+
+// Port of oh-my-pi/packages/utils/src/format.ts: the six core string-format
+// utilities (duration, age, bytes, count, pluralize, truncate). Only these
+// six are ported; formatNumber, trim1, romanNumeral, countNewlines,
+// flattenLine, formatPercent, normalizePremiumRequests and formatCompactAge
+// are intentionally omitted.
+//
+// Numeric domain: the reference takes JS numbers, but every input here is a
+// non-negative integer count (milliseconds, seconds, bytes, item counts), so
+// the domain is u64 and the JS guards (!Number.isFinite(x) || x <= 0,
+// !ageSeconds, Number.isFinite(count) ? count : 0) collapse to the == 0 case.
+//
+// truncate counts codepoints via std.text.char_count, not UTF-16 code units
+// (Blood strings are valid UTF-8, so the JS lone-surrogate guard is
+// unnecessary). The only observable divergence is astral characters: JS
+// counts each emoji as 2 units, Blood counts 1 codepoint.
+
+/// Format a millisecond duration the way the reference does:
+/// 0 -> "0ms"; <1000 -> "999ms"; <60s -> tenths "1.5s" (or "1m" at the
+/// rounding boundary); <1h -> "1m30s"/"1m"; <24h -> "1h1m"/"1h"; else
+/// "2d1h"/"2d".
+pub fn format_duration(ms: u64) -> str {
+    if ms == 0u64 {
+        return "0ms"
+    }
+    if ms < 1000u64 {
+        return "${ms}ms"
+    }
+    if ms < 60000u64 {
+        // Math.round(ms/100) == round-half-up == (ms + 50) / 100.
+        let tenths = (ms + 50u64) / 100u64
+        if tenths < 600u64 {
+            return "${tenths / 10u64}.${tenths % 10u64}s"
+        }
+        return "1m"
+    }
+    if ms < 3600000u64 {
+        let mins = ms / 60000u64
+        let secs = (ms % 60000u64) / 1000u64
+        if secs > 0u64 {
+            return "${mins}m${secs}s"
+        }
+        return "${mins}m"
+    }
+    if ms < 86400000u64 {
+        let hours = ms / 3600000u64
+        let mins = (ms % 3600000u64) / 60000u64
+        if mins > 0u64 {
+            return "${hours}h${mins}m"
+        }
+        return "${hours}h"
+    }
+    let days = ms / 86400000u64
+    let hours = (ms % 86400000u64) / 3600000u64
+    if hours > 0u64 {
+        return "${days}d${hours}h"
+    }
+    "${days}d"
+}
+
+/// Format an age in whole seconds the way the reference does: 0 -> "";
+/// years > "1y ago", then months ("12mo ago"), weeks, days, hours, minutes,
+/// else "just now".
+pub fn format_age(age_seconds: u64) -> str {
+    if age_seconds == 0u64 {
+        return ""
+    }
+    let mins = age_seconds / 60u64
+    let hours = mins / 60u64
+    let days = hours / 24u64
+    let weeks = days / 7u64
+    let months = days / 30u64
+    let years = days / 365u64
+    if years > 0u64 {
+        return "${years}y ago"
+    }
+    if months > 0u64 {
+        return "${months}mo ago"
+    }
+    if weeks > 0u64 {
+        return "${weeks}w ago"
+    }
+    if days > 0u64 {
+        return "${days}d ago"
+    }
+    if hours > 0u64 {
+        return "${hours}h ago"
+    }
+    if mins > 0u64 {
+        return "${mins}m ago"
+    }
+    "just now"
+}
+
+/// Format a byte count: <1024 -> "512B"; else promote KB/MB/GB with one
+/// decimal ("1.0KB", "2.3MB"). Same structure as directory_format_bytes.
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "${bytes}B"
+    }
+    let value = std.u64.to_f64(bytes) / 1024.0
+    let unit = 0u64
+    while unit < 2u64 && std.f64.round(value * 10.0) / 10.0 >= 1024.0 {
+        value = value / 1024.0
+        unit = unit + 1u64
+    }
+    let suffix = if unit == 0u64 {
+        "KB"
+    } else if unit == 1u64 {
+        "MB"
+    } else {
+        "GB"
+    }
+    "${std.text.fmt_f64_fixed(value, 1u64)}${suffix}"
+}
+
+/// Format a labeled count: "1 file", "0 files", "3 files".
+pub fn format_count(label: str, count: u64) -> str {
+    "${count} ${pluralize(label, count)}"
+}
+
+/// Pluralize a label for a count: count 1 keeps the label; words ending in
+/// ch/sh/s/x/z (case-insensitive) take "es"; consonant+y takes "ies";
+/// otherwise "s". A non-ASCII codepoint before y counts as a consonant
+/// (matching the JS [^aeiou] rule), so "日y" -> "日ies".
+pub fn pluralize(label: str, count: u64) -> str {
+    if count == 1u64 {
+        return label.clone()
+    }
+    let n = label.len()
+    if n == 0u64 {
+        return "s"
+    }
+    let last = lower_ascii_byte(label.byte(n - 1u64))
+    if last == 115u8 || last == 120u8 || last == 122u8 {
+        return "${label}es"
+    }
+    if last == 104u8 && n >= 2u64 {
+        let prev = lower_ascii_byte(label.byte(n - 2u64))
+        if prev == 99u8 || prev == 115u8 {
+            return "${label}es"
+        }
+    }
+    if last == 121u8 && n >= 2u64 {
+        let prev_byte = label.byte(n - 2u64)
+        if prev_byte >= 128u8 || !is_ascii_vowel_byte(prev_byte) {
+            return "${label[0..n - 1u64]}ies"
+        }
+    }
+    "${label}s"
+}
+
+/// Truncate to at most max_len codepoints, appending ellipsis (default "…")
+/// when the text is longer. A slice that would split a codepoint is never
+/// produced: the cut walks whole codepoints.
+pub fn truncate(text: str, max_len: u64, ellipsis: str = "…") -> str {
+    if std.text.char_count(text) <= max_len {
+        return text.clone()
+    }
+    let ellipsis_len = std.text.char_count(ellipsis)
+    let slice_len = if max_len > ellipsis_len {
+        max_len - ellipsis_len
+    } else {
+        0u64
+    }
+    let pos = 0u64
+    let seen = 0u64
+    while seen < slice_len {
+        let d = text.decode_char(pos)
+        pos = pos + d.len
+        seen = seen + 1u64
+    }
+    "${text[0..pos]}${ellipsis}"
+}
+
+priv fn lower_ascii_byte(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 {
+        return byte + 32u8
+    }
+    byte
+}
+
+priv fn is_ascii_vowel_byte(byte: u8) -> bool {
+    let lower = lower_ascii_byte(byte)
+    lower == 97u8 || lower == 101u8 || lower == 105u8 || lower == 111u8 || lower == 117u8
+}
+
+test "format_duration boundary vectors" {
+    assert format_duration(0u64) == "0ms"
+    assert format_duration(500u64) == "500ms"
+    assert format_duration(999u64) == "999ms"
+    assert format_duration(1000u64) == "1.0s"
+    assert format_duration(1500u64) == "1.5s"
+    assert format_duration(59940u64) == "59.9s"
+    assert format_duration(59960u64) == "1m"
+    assert format_duration(60000u64) == "1m"
+    assert format_duration(90000u64) == "1m30s"
+    assert format_duration(119600u64) == "1m59s"
+    assert format_duration(3600000u64) == "1h"
+    assert format_duration(3660000u64) == "1h1m"
+    assert format_duration(86400000u64) == "1d"
+    assert format_duration(176400000u64) == "2d1h"
+}
+
+test "format_age threshold chain" {
+    assert format_age(0u64) == ""
+    assert format_age(59u64) == "just now"
+    assert format_age(60u64) == "1m ago"
+    assert format_age(3600u64) == "1h ago"
+    assert format_age(86400u64) == "1d ago"
+    assert format_age(604800u64) == "1w ago"
+    assert format_age(364u64 * 86400u64) == "12mo ago"
+    assert format_age(365u64 * 86400u64) == "1y ago"
+    assert format_age(8600u64 * 86400u64) == "23y ago"
+}
+
+test "format_bytes unit promotion" {
+    assert format_bytes(0u64) == "0B"
+    assert format_bytes(512u64) == "512B"
+    assert format_bytes(1023u64) == "1023B"
+    assert format_bytes(1024u64) == "1.0KB"
+    assert format_bytes(1536u64) == "1.5KB"
+    assert format_bytes(1024u64 * 1023u64) == "1023.0KB"
+    assert format_bytes(1024u64 * 1024u64 - 1u64) == "1.0MB"
+    assert format_bytes(1024u64 * 1024u64 * 1024u64 - 1u64) == "1.0GB"
+    assert format_bytes(2411725u64) == "2.3MB"
+}
+
+test "format_count and pluralize suffix rules" {
+    assert format_count("file", 1u64) == "1 file"
+    assert format_count("file", 0u64) == "0 files"
+    assert format_count("file", 3u64) == "3 files"
+    assert pluralize("box", 2u64) == "boxes"
+    assert pluralize("BOX", 2u64) == "BOXes"
+    assert pluralize("dish", 2u64) == "dishes"
+    assert pluralize("church", 2u64) == "churches"
+    assert pluralize("city", 2u64) == "cities"
+    assert pluralize("CITY", 2u64) == "CITies"
+    assert pluralize("day", 2u64) == "days"
+    assert pluralize("y", 2u64) == "ys"
+    assert pluralize("", 2u64) == "s"
+    assert pluralize("file", 1u64) == "file"
+    assert pluralize("日y", 2u64) == "日ies"
+    assert pluralize("日", 2u64) == "日s"
+}
+
+test "truncate codepoint semantics" {
+    assert truncate("abcdef", 4u64) == "abc…"
+    assert truncate("abc", 5u64) == "abc"
+    assert truncate("abc", 3u64) == "abc"
+    assert truncate("", 3u64) == ""
+    assert truncate("日本語テキスト", 4u64) == "日本語…"
+    assert truncate("abcdef", 2u64, "...") == "..."
+    assert truncate("abcdef", 5u64, "...") == "ab..."
+    // Codepoint (not UTF-16) counting: JS would give "ab…" here.
+    assert truncate("ab😀cd", 4u64) == "ab😀…"
+}

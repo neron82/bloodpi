@@ -1,0 +1,584 @@
+namespace bloodpi
+
+// Port of the oh-my-pi coding-agent lang-from-path module
+// (`packages/coding-agent/src/utils/lang-from-path.ts`): the `EXTENSION_LANG`
+// extension table (190 entries mapping an extension segment to
+// `[highlight, lsp]` language ids) plus the three exported lookups
+// `getLanguageFromPath` / `isMarkdownPath` / `detectLanguageId`.
+//
+// Path handling follows the posix `node:path` semantics (the harness runs on
+// Linux, where the reference's `node:path` resolves to posix): `path_basename`
+// and `path_extname` are byte-faithful ports of the posix `basename` (no
+// suffix) and `extname` algorithms, quirks included — trailing `/` runs are
+// skipped before the basename is taken, dotfiles like `.bashrc` have no
+// extension, `..` / `...` segments have none, and `x.tar.gz` exposes only
+// `.gz`. Windows semantics (backslash separators, drive letters, UNC roots)
+// are deliberately not ported. `/` (47) and `.` (46) are ASCII, so byte
+// scanning is equivalent to the reference's UTF-16 code-unit scan, and every
+// slice endpoint lands on an ASCII byte or a string end.
+//
+// The reference's asymmetries are preserved on purpose:
+//   - `get_language_from_path` has no makefile/gnumakefile case, so a bare
+//     `Makefile` resolves through the table (the no-dot theme key is the whole
+//     lowercased path: `Makefile` -> "make", `/x/Makefile` -> no match), while
+//     `detect_language_id` maps the basenames `makefile` / `gnumakefile` to
+//     "makefile".
+//   - `detect_language_id` has no `.env.` case, so `.env.local` highlights as
+//     "env" but detects as "plaintext".
+//
+// Case folding uses `std.text.lower` (simple Unicode lowercase). JS
+// `String.prototype.toLowerCase` differs for a few codepoints (e.g. U+0130
+// `İ` folds to `i` + combining dot in JS, `i` here); every table key is
+// `[a-z0-9]+`, so no observable lookup outcome depends on the difference.
+
+// One `EXTENSION_LANG` row: the extension segment (lowercase `[a-z0-9]+`)
+// mapped to its tree-sitter/highlighter id and LSP language id.
+priv struct LangPair {
+    ext: str,
+    highlight: str,
+    lsp: str,
+}
+
+// Extension -> `[highlight, lsp]` language ids, sorted by extension for the
+// binary search in `extension_lang`. Ported from the reference's
+// `EXTENSION_LANG` record (190 entries; the reference's shared `GLSL` tuple
+// covers the sixteen shader extensions).
+priv const EXTENSION_LANG: [LangPair; 190] = [
+    LangPair { ext: "adoc", highlight: "asciidoc", lsp: "asciidoc" },
+    LangPair { ext: "astro", highlight: "astro", lsp: "astro" },
+    LangPair { ext: "bash", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "bat", highlight: "bat", lsp: "bat" },
+    LangPair { ext: "bats", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "bzl", highlight: "starlark", lsp: "plaintext" },
+    LangPair { ext: "c", highlight: "c", lsp: "c" },
+    LangPair { ext: "cc", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "cfg", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "cgi", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "cjs", highlight: "javascript", lsp: "javascript" },
+    LangPair { ext: "clj", highlight: "clojure", lsp: "clojure" },
+    LangPair { ext: "cljc", highlight: "clojure", lsp: "clojure" },
+    LangPair { ext: "cljs", highlight: "clojure", lsp: "clojure" },
+    LangPair { ext: "cmake", highlight: "cmake", lsp: "cmake" },
+    LangPair { ext: "cmd", highlight: "bat", lsp: "bat" },
+    LangPair { ext: "command", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "comp", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "conf", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "config", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "containerfile", highlight: "dockerfile", lsp: "dockerfile" },
+    LangPair { ext: "cpp", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "cppm", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "cr", highlight: "crystal", lsp: "crystal" },
+    LangPair { ext: "cs", highlight: "csharp", lsp: "csharp" },
+    LangPair { ext: "css", highlight: "css", lsp: "css" },
+    LangPair { ext: "csv", highlight: "csv", lsp: "plaintext" },
+    LangPair { ext: "cts", highlight: "typescript", lsp: "typescript" },
+    LangPair { ext: "cu", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "cuh", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "cxx", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "d", highlight: "d", lsp: "d" },
+    LangPair { ext: "dart", highlight: "dart", lsp: "dart" },
+    LangPair { ext: "diff", highlight: "diff", lsp: "plaintext" },
+    LangPair { ext: "dockerfile", highlight: "dockerfile", lsp: "dockerfile" },
+    LangPair { ext: "editorconfig", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "edn", highlight: "clojure", lsp: "clojure" },
+    LangPair { ext: "el", highlight: "emacs-lisp", lsp: "emacs-lisp" },
+    LangPair { ext: "elm", highlight: "elm", lsp: "elm" },
+    LangPair { ext: "env", highlight: "env", lsp: "plaintext" },
+    LangPair { ext: "erb", highlight: "erb", lsp: "erb" },
+    LangPair { ext: "erl", highlight: "erlang", lsp: "erlang" },
+    LangPair { ext: "eslintignore", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "eslintrc", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "ex", highlight: "elixir", lsp: "elixir" },
+    LangPair { ext: "exs", highlight: "elixir", lsp: "elixir" },
+    LangPair { ext: "fcgi", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "fish", highlight: "fish", lsp: "fish" },
+    LangPair { ext: "frag", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "fs", highlight: "fsharp", lsp: "fsharp" },
+    LangPair { ext: "fsh", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "gemspec", highlight: "ruby", lsp: "ruby" },
+    LangPair { ext: "geom", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "gitattributes", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "gitignore", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "gitmodules", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "glsl", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "go", highlight: "go", lsp: "go" },
+    LangPair { ext: "gql", highlight: "graphql", lsp: "graphql" },
+    LangPair { ext: "graphql", highlight: "graphql", lsp: "graphql" },
+    LangPair { ext: "groovy", highlight: "groovy", lsp: "groovy" },
+    LangPair { ext: "h", highlight: "c", lsp: "c" },
+    LangPair { ext: "handlebars", highlight: "handlebars", lsp: "plaintext" },
+    LangPair { ext: "hbs", highlight: "handlebars", lsp: "plaintext" },
+    LangPair { ext: "hcl", highlight: "hcl", lsp: "hcl" },
+    LangPair { ext: "hh", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "hpp", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "hrl", highlight: "erlang", lsp: "erlang" },
+    LangPair { ext: "hs", highlight: "haskell", lsp: "haskell" },
+    LangPair { ext: "hsb", highlight: "handlebars", lsp: "plaintext" },
+    LangPair { ext: "htm", highlight: "html", lsp: "html" },
+    LangPair { ext: "html", highlight: "html", lsp: "html" },
+    LangPair { ext: "hxx", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "ini", highlight: "ini", lsp: "ini" },
+    LangPair { ext: "inl", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "ino", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "ipp", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "ipynb", highlight: "ipynb", lsp: "plaintext" },
+    LangPair { ext: "ixx", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "java", highlight: "java", lsp: "java" },
+    LangPair { ext: "jl", highlight: "julia", lsp: "julia" },
+    LangPair { ext: "js", highlight: "javascript", lsp: "javascript" },
+    LangPair { ext: "json", highlight: "json", lsp: "json" },
+    LangPair { ext: "jsonc", highlight: "jsonc", lsp: "jsonc" },
+    LangPair { ext: "jsx", highlight: "javascript", lsp: "javascriptreact" },
+    LangPair { ext: "justfile", highlight: "just", lsp: "plaintext" },
+    LangPair { ext: "ksh", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "kt", highlight: "kotlin", lsp: "kotlin" },
+    LangPair { ext: "ktm", highlight: "kotlin", lsp: "kotlin" },
+    LangPair { ext: "kts", highlight: "kotlin", lsp: "kotlin" },
+    LangPair { ext: "less", highlight: "less", lsp: "less" },
+    LangPair { ext: "lisp", highlight: "lisp", lsp: "lisp" },
+    LangPair { ext: "log", highlight: "log", lsp: "plaintext" },
+    LangPair { ext: "lsp", highlight: "lisp", lsp: "lisp" },
+    LangPair { ext: "lua", highlight: "lua", lsp: "lua" },
+    LangPair { ext: "m", highlight: "objc", lsp: "plaintext" },
+    LangPair { ext: "mak", highlight: "make", lsp: "plaintext" },
+    LangPair { ext: "makefile", highlight: "make", lsp: "plaintext" },
+    LangPair { ext: "markdown", highlight: "markdown", lsp: "markdown" },
+    LangPair { ext: "md", highlight: "markdown", lsp: "markdown" },
+    LangPair { ext: "mdc", highlight: "markdown", lsp: "markdown" },
+    LangPair { ext: "mdown", highlight: "markdown", lsp: "markdown" },
+    LangPair { ext: "mdx", highlight: "markdown", lsp: "markdown" },
+    LangPair { ext: "mesh", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "mjs", highlight: "javascript", lsp: "javascript" },
+    LangPair { ext: "mk", highlight: "make", lsp: "plaintext" },
+    LangPair { ext: "mkd", highlight: "markdown", lsp: "markdown" },
+    LangPair { ext: "ml", highlight: "ocaml", lsp: "ocaml" },
+    LangPair { ext: "mli", highlight: "ocaml", lsp: "ocaml" },
+    LangPair { ext: "mm", highlight: "objc", lsp: "plaintext" },
+    LangPair { ext: "mts", highlight: "typescript", lsp: "typescript" },
+    LangPair { ext: "nim", highlight: "nim", lsp: "nim" },
+    LangPair { ext: "nix", highlight: "nix", lsp: "nix" },
+    LangPair { ext: "npmrc", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "odin", highlight: "odin", lsp: "plaintext" },
+    LangPair { ext: "pas", highlight: "pascal", lsp: "pascal" },
+    LangPair { ext: "patch", highlight: "diff", lsp: "plaintext" },
+    LangPair { ext: "perl", highlight: "perl", lsp: "perl" },
+    LangPair { ext: "php", highlight: "php", lsp: "php" },
+    LangPair { ext: "pl", highlight: "perl", lsp: "perl" },
+    LangPair { ext: "plist", highlight: "xml", lsp: "xml" },
+    LangPair { ext: "pm", highlight: "perl", lsp: "perl" },
+    LangPair { ext: "pp", highlight: "pascal", lsp: "pascal" },
+    LangPair { ext: "prettierignore", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "prettierrc", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "properties", highlight: "conf", lsp: "plaintext" },
+    LangPair { ext: "proto", highlight: "protobuf", lsp: "protobuf" },
+    LangPair { ext: "ps1", highlight: "powershell", lsp: "powershell" },
+    LangPair { ext: "psm1", highlight: "powershell", lsp: "powershell" },
+    LangPair { ext: "py", highlight: "python", lsp: "python" },
+    LangPair { ext: "pyi", highlight: "python", lsp: "python" },
+    LangPair { ext: "r", highlight: "r", lsp: "r" },
+    LangPair { ext: "rahit", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "rb", highlight: "ruby", lsp: "ruby" },
+    LangPair { ext: "rbw", highlight: "ruby", lsp: "ruby" },
+    LangPair { ext: "rcall", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "rchit", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "rgen", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "rint", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "rkt", highlight: "racket", lsp: "racket" },
+    LangPair { ext: "rmiss", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "rs", highlight: "rust", lsp: "rust" },
+    LangPair { ext: "rst", highlight: "restructuredtext", lsp: "restructuredtext" },
+    LangPair { ext: "sass", highlight: "sass", lsp: "sass" },
+    LangPair { ext: "sbt", highlight: "scala", lsp: "scala" },
+    LangPair { ext: "sc", highlight: "scala", lsp: "scala" },
+    LangPair { ext: "scala", highlight: "scala", lsp: "scala" },
+    LangPair { ext: "scm", highlight: "scheme", lsp: "scheme" },
+    LangPair { ext: "scss", highlight: "scss", lsp: "scss" },
+    LangPair { ext: "sh", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "sol", highlight: "solidity", lsp: "plaintext" },
+    LangPair { ext: "sql", highlight: "sql", lsp: "sql" },
+    LangPair { ext: "star", highlight: "starlark", lsp: "plaintext" },
+    LangPair { ext: "sv", highlight: "verilog", lsp: "plaintext" },
+    LangPair { ext: "svelte", highlight: "svelte", lsp: "svelte" },
+    LangPair { ext: "svg", highlight: "xml", lsp: "xml" },
+    LangPair { ext: "svh", highlight: "verilog", lsp: "plaintext" },
+    LangPair { ext: "swift", highlight: "swift", lsp: "swift" },
+    LangPair { ext: "task", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "tesc", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "tese", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "tex", highlight: "latex", lsp: "latex" },
+    LangPair { ext: "text", highlight: "text", lsp: "plaintext" },
+    LangPair { ext: "tf", highlight: "hcl", lsp: "terraform" },
+    LangPair { ext: "tfvars", highlight: "hcl", lsp: "hcl" },
+    LangPair { ext: "tla", highlight: "tlaplus", lsp: "tlaplus" },
+    LangPair { ext: "tlaplus", highlight: "tlaplus", lsp: "tlaplus" },
+    LangPair { ext: "tmux", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "toml", highlight: "toml", lsp: "toml" },
+    LangPair { ext: "tool", highlight: "bash", lsp: "shellscript" },
+    LangPair { ext: "tpp", highlight: "cpp", lsp: "cpp" },
+    LangPair { ext: "ts", highlight: "typescript", lsp: "typescript" },
+    LangPair { ext: "tsv", highlight: "tsv", lsp: "plaintext" },
+    LangPair { ext: "tsx", highlight: "tsx", lsp: "typescriptreact" },
+    LangPair { ext: "txt", highlight: "text", lsp: "plaintext" },
+    LangPair { ext: "v", highlight: "verilog", lsp: "v" },
+    LangPair { ext: "vb", highlight: "vb", lsp: "vb" },
+    LangPair { ext: "vert", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "vh", highlight: "verilog", lsp: "plaintext" },
+    LangPair { ext: "vim", highlight: "vim", lsp: "plaintext" },
+    LangPair { ext: "vsh", highlight: "glsl", lsp: "glsl" },
+    LangPair { ext: "vue", highlight: "vue", lsp: "vue" },
+    LangPair { ext: "xhtml", highlight: "html", lsp: "html" },
+    LangPair { ext: "xml", highlight: "xml", lsp: "xml" },
+    LangPair { ext: "xsl", highlight: "xml", lsp: "xml" },
+    LangPair { ext: "xslt", highlight: "xml", lsp: "xml" },
+    LangPair { ext: "yaml", highlight: "yaml", lsp: "yaml" },
+    LangPair { ext: "yml", highlight: "yaml", lsp: "yaml" },
+    LangPair { ext: "zig", highlight: "zig", lsp: "zig" },
+    LangPair { ext: "zsh", highlight: "bash", lsp: "shellscript" },
+]
+
+// Binary search over the sorted table — the reference's `EXTENSION_LANG[key]`
+// record lookup.
+priv fn extension_lang(key: str) -> Option<LangPair> {
+    let lo: u64 = 0
+    let hi: u64 = EXTENSION_LANG.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let entry = EXTENSION_LANG[mid]
+        if entry.ext == key {
+            return .Some(entry)
+        }
+        if entry.ext < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+// posix `basename` without a suffix argument, ported from node's `path.js`:
+// trailing `/` runs are skipped, then the segment after the last `/` before
+// the final non-slash byte is returned; `""` for empty or all-slash input.
+priv fn path_basename(p: str) -> str {
+    let n = p.len()
+    let start: u64 = 0
+    let end: u64 = 0
+    let has_end = false
+    let matched_slash = true
+    let i = n
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == 47u8 {
+            if !matched_slash {
+                start = i + 1
+                break()
+            }
+        } else if !has_end {
+            matched_slash = false
+            end = i + 1
+            has_end = true
+        }
+    }
+    if !has_end {
+        return ""
+    }
+    p[start..end].clone()
+}
+
+// posix `extname`, ported from node's `path.js`: the extension of the final
+// path segment. `""` when the segment has no dot, is a dotfile with no
+// second dot (`.bashrc`), or consists only of dots (`.` / `..`).
+// `pre_dot_state` mirrors the reference: 0 = no dot yet, 1 = dot run,
+// -1 = dot followed by a non-dot (a real extension).
+priv fn path_extname(p: str) -> str {
+    let n = p.len()
+    let start_dot: u64 = 0
+    let has_start_dot = false
+    let start_part: u64 = 0
+    let end: u64 = 0
+    let has_end = false
+    let matched_slash = true
+    let pre_dot_state: i64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = p.byte(i)
+        if b == 47u8 {
+            if !matched_slash {
+                start_part = i + 1
+                break()
+            }
+        } else {
+            if !has_end {
+                matched_slash = false
+                end = i + 1
+                has_end = true
+            }
+            if b == 46u8 {
+                if !has_start_dot {
+                    start_dot = i
+                    has_start_dot = true
+                } else if pre_dot_state != 1 {
+                    pre_dot_state = 1
+                }
+            } else if has_start_dot {
+                pre_dot_state = -1
+            }
+        }
+    }
+    if !has_start_dot || !has_end || pre_dot_state == 0 {
+        return ""
+    }
+    if pre_dot_state == 1 && start_dot == end - 1 && start_dot == start_part + 1 {
+        return ""
+    }
+    p[start_dot..end].clone()
+}
+
+// The reference's `themeExtensionKey`: everything after the last `.` in the
+// whole path, lowercased; with no dot at all, the whole lowercased path (so
+// a bare `Makefile` matches the table's `makefile` row but `/x/Makefile`
+// does not).
+priv fn theme_extension_key(file_path: str) -> str {
+    let n = file_path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if file_path.byte(i) == 46u8 {
+            return std.text.lower(file_path[(i + 1)..n])
+        }
+    }
+    std.text.lower(file_path)
+}
+
+// The reference's `lspExtensionKey`: the lowercased `extname` with its
+// leading dot stripped; `""` when there is no extension.
+priv fn lsp_extension_key(file_path: str) -> str {
+    let ext = std.text.lower(path_extname(file_path))
+    if ext.starts_with(".") {
+        return ext[1..ext.len()].clone()
+    }
+    ""
+}
+
+// Language id for syntax highlighting and UI (icons, read tool), or `None`
+// when unknown — the reference's `getLanguageFromPath`. Special basenames
+// (`.env.*`, `dockerfile*`, `containerfile`, `.emacs`, `justfile`,
+// `cmakelists.txt`) win over the extension table; note there is no
+// makefile/gnumakefile case here (see header).
+pub fn get_language_from_path(file_path: str) -> Option<str> {
+    let base_name = std.text.lower(path_basename(file_path))
+    if base_name.starts_with(".env.") {
+        return .Some("env")
+    }
+    if base_name == "dockerfile" || base_name.starts_with("dockerfile.") || base_name == "containerfile" {
+        return .Some("dockerfile")
+    }
+    if base_name == ".emacs" {
+        return .Some("emacs-lisp")
+    }
+    if base_name == "justfile" {
+        return .Some("just")
+    }
+    if base_name == "cmakelists.txt" {
+        return .Some("cmake")
+    }
+    if extension_lang(theme_extension_key(file_path)) is .Some(pair) {
+        return .Some(pair.highlight)
+    }
+    .None
+}
+
+// The reference's `isMarkdownPath`: true when the path highlights as
+// markdown.
+pub fn is_markdown_path(file_path: str) -> bool {
+    if get_language_from_path(file_path) is .Some(lang) {
+        return lang == "markdown"
+    }
+    false
+}
+
+// LSP language identifier, falling back to `"plaintext"` — the reference's
+// `detectLanguageId`. Note there is no `.env.` case here (see header).
+pub fn detect_language_id(file_path: str) -> str {
+    let base_name = std.text.lower(path_basename(file_path))
+    if base_name == "dockerfile" || base_name.starts_with("dockerfile.") || base_name == "containerfile" {
+        return "dockerfile"
+    }
+    if base_name == ".emacs" {
+        return "emacs-lisp"
+    }
+    if base_name == "makefile" || base_name == "gnumakefile" {
+        return "makefile"
+    }
+    if base_name == "justfile" {
+        return "just"
+    }
+    let lsp_ext = lsp_extension_key(file_path)
+    if base_name == "cmakelists.txt" || lsp_ext == "cmake" {
+        return "cmake"
+    }
+    if extension_lang(lsp_ext) is .Some(pair) {
+        return pair.lsp
+    }
+    "plaintext"
+}
+
+test "special basenames win over the extension table" {
+    assert get_language_from_path(".env") == .Some("env")
+    assert get_language_from_path(".env.local") == .Some("env")
+    assert get_language_from_path(".env.Production") == .Some("env")
+    assert get_language_from_path("config/.env.staging") == .Some("env")
+    assert get_language_from_path("Dockerfile") == .Some("dockerfile")
+    assert get_language_from_path("dockerfile.dev") == .Some("dockerfile")
+    assert get_language_from_path("Containerfile") == .Some("dockerfile")
+    assert get_language_from_path(".emacs") == .Some("emacs-lisp")
+    assert get_language_from_path("justfile") == .Some("just")
+    assert get_language_from_path("JUSTFILE") == .Some("just")
+    assert get_language_from_path("CMakeLists.txt") == .Some("cmake")
+    assert get_language_from_path("cmakelists.txt") == .Some("cmake")
+}
+
+test "makefile and .env asymmetries are preserved" {
+    // get_language_from_path has no makefile case: a bare `Makefile` hits
+    // the table's `makefile` row through the no-dot whole-path theme key;
+    // a path-qualified one does not.
+    assert get_language_from_path("Makefile") == .Some("make")
+    assert get_language_from_path("makefile") == .Some("make")
+    assert get_language_from_path("/x/Makefile") == .None
+    assert get_language_from_path("GNUmakefile") == .None
+    // detect_language_id maps the basenames to "makefile" regardless.
+    assert detect_language_id("Makefile") == "makefile"
+    assert detect_language_id("/x/makefile") == "makefile"
+    assert detect_language_id("GNUmakefile") == "makefile"
+    assert detect_language_id("gnumakefile") == "makefile"
+    // ... and has no `.env.` case, unlike get_language_from_path.
+    assert get_language_from_path(".env.local") == .Some("env")
+    assert detect_language_id(".env.local") == "plaintext"
+}
+
+test "extension table samples" {
+    assert get_language_from_path("src/app.ts") == .Some("typescript")
+    assert get_language_from_path("a.CTS") == .Some("typescript")
+    assert get_language_from_path("x.tsx") == .Some("tsx")
+    assert detect_language_id("x.tsx") == "typescriptreact"
+    assert get_language_from_path("x.js") == .Some("javascript")
+    assert get_language_from_path("x.jsx") == .Some("javascript")
+    assert detect_language_id("x.jsx") == "javascriptreact"
+    assert get_language_from_path("main.rs") == .Some("rust")
+    assert get_language_from_path("x.go") == .Some("go")
+    assert get_language_from_path("x.c") == .Some("c")
+    assert get_language_from_path("x.h") == .Some("c")
+    assert get_language_from_path("x.cpp") == .Some("cpp")
+    assert get_language_from_path("x.py") == .Some("python")
+    assert get_language_from_path("shader.vert") == .Some("glsl")
+    assert get_language_from_path("shader.frag") == .Some("glsl")
+    assert detect_language_id("shader.vert") == "glsl"
+    assert get_language_from_path("README.md") == .Some("markdown")
+    assert get_language_from_path("notes.adoc") == .Some("asciidoc")
+    assert get_language_from_path("x.sol") == .Some("solidity")
+    assert detect_language_id("x.sol") == "plaintext"
+    assert get_language_from_path("x.m") == .Some("objc")
+    assert detect_language_id("x.m") == "plaintext"
+    assert get_language_from_path("x.d") == .Some("d")
+    assert detect_language_id("x.d") == "d"
+    assert get_language_from_path("x.v") == .Some("verilog")
+    assert detect_language_id("x.v") == "v"
+    assert get_language_from_path("x.r") == .Some("r")
+    assert get_language_from_path("x.txt") == .Some("text")
+    assert detect_language_id("x.txt") == "plaintext"
+    assert get_language_from_path("x.conf") == .Some("conf")
+    assert detect_language_id("x.conf") == "plaintext"
+    assert get_language_from_path("x.cmake") == .Some("cmake")
+    assert detect_language_id("x.cmake") == "cmake"
+    assert get_language_from_path("x.makefile") == .Some("make")
+    assert detect_language_id("x.makefile") == "plaintext"
+    assert get_language_from_path("x.justfile") == .Some("just")
+    assert detect_language_id("x.justfile") == "plaintext"
+    assert get_language_from_path("x.env") == .Some("env")
+    assert detect_language_id("x.env") == "plaintext"
+    assert get_language_from_path("noext") == .None
+    assert detect_language_id("noext") == "plaintext"
+    assert get_language_from_path("") == .None
+    assert detect_language_id("") == "plaintext"
+}
+
+test "markdown path detection" {
+    assert is_markdown_path("README.md") == true
+    assert is_markdown_path("readme.MD") == true
+    assert is_markdown_path("Readme.Md") == true
+    assert is_markdown_path("docs/guide.markdown") == true
+    assert is_markdown_path("notes.adoc") == false
+    assert is_markdown_path("x.txt") == false
+    assert is_markdown_path("dir.md/file") == false
+    assert is_markdown_path("Dockerfile") == false
+}
+
+test "posix basename and extname edge cases" {
+    // Trailing slashes are stripped before the basename is taken.
+    assert get_language_from_path("trail.d/") == .None
+    assert detect_language_id("trail.d/") == "d"
+    assert detect_language_id("trailing/") == "plaintext"
+    assert get_language_from_path("dir.d/file") == .None
+    assert get_language_from_path("dir.d/file.ts") == .Some("typescript")
+    assert detect_language_id("dir.d/file.ts") == "typescript"
+    // A dot before a slash is not an extension.
+    assert get_language_from_path("a./b") == .None
+    assert detect_language_id("a./b") == "plaintext"
+    // Only the last dot counts.
+    assert get_language_from_path("x.tar.gz") == .None
+    assert detect_language_id("x.tar.gz") == "plaintext"
+    assert get_language_from_path("a.b.c") == .Some("c")
+    assert detect_language_id("a.b.c") == "c"
+    // Dot-only segments and dotfiles have no extension.
+    assert get_language_from_path(".") == .None
+    assert get_language_from_path("..") == .None
+    assert get_language_from_path("...") == .None
+    assert get_language_from_path("....") == .None
+    assert get_language_from_path("a/..") == .None
+    assert get_language_from_path("a/.") == .None
+    assert get_language_from_path("x/...") == .None
+    assert detect_language_id("x/...") == "plaintext"
+    assert get_language_from_path("foo.") == .None
+    assert get_language_from_path("foo..") == .None
+    assert get_language_from_path("foo...") == .None
+    assert detect_language_id("foo.") == "plaintext"
+    // Dotfiles: the whole name is the theme key when there is no other dot.
+    assert get_language_from_path(".hidden") == .None
+    assert get_language_from_path(".hidden.ts") == .Some("typescript")
+    assert get_language_from_path(".x.y") == .None
+    assert detect_language_id(".x.y") == "plaintext"
+    assert get_language_from_path(".bashrc") == .None
+    assert detect_language_id(".bashrc") == "plaintext"
+    assert get_language_from_path("/") == .None
+    assert get_language_from_path("//") == .None
+}
+
+test "case folding and unicode paths" {
+    assert get_language_from_path("X.TS") == .Some("typescript")
+    assert get_language_from_path("READ.MD") == .Some("markdown")
+    assert is_markdown_path("É.MD") == true
+    assert detect_language_id("É.MD") == "markdown"
+    assert get_language_from_path("MiXeD.CsE") == .None
+    assert detect_language_id("MiXeD.CsE") == "plaintext"
+    assert get_language_from_path("é.ts") == .Some("typescript")
+    assert get_language_from_path("中文.sh") == .Some("bash")
+    assert detect_language_id("中文.sh") == "shellscript"
+    // U+0130 folds to `i` under simple case folding; neither `i` nor JS's
+    // `i` + combining dot is a table key, so the outcome matches the
+    // reference regardless (ground truth: null / plaintext).
+    assert get_language_from_path("x.İ") == .None
+    assert detect_language_id("x.İ") == "plaintext"
+    assert get_language_from_path("x.K") == .None
+    assert detect_language_id("x.K") == "plaintext"
+    assert get_language_from_path("x.Σ") == .None
+    assert detect_language_id("x.Σ") == "plaintext"
+}
+
+test "every table extension round-trips" {
+    for entry in EXTENSION_LANG {
+        let name = "file.${entry.ext}"
+        assert get_language_from_path(name) == .Some(entry.highlight.clone())
+        assert detect_language_id(name) == entry.lsp
+    }
+}

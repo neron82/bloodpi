@@ -1,0 +1,409 @@
+namespace bloodpi
+
+// Initial dependency-free TSP wire slice from oh-my-pi/packages/wire/src/tsp.ts.
+// Media, ops, queries, replies, and events are separate slices.
+
+pub const TSP_VERSION: u64 = 1
+pub const TSP_APC_ID: str = "tsp"
+pub const TSP_DEFAULT_APC_LIMIT: u64 = 65_536
+pub const TSP_DEFAULT_CREDITS: u64 = 2
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspVerb {
+    Q,
+    O,
+    F,
+    B,
+    S,
+    X,
+    R,
+    E,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspStylesheet {
+    @std.Json(omit_empty: true) pub sf: Option<str> = .None
+    pub name: str
+    // Required nullable CSS: null removes a stylesheet; an empty string does too.
+    pub css: Option<str>
+}
+
+pub const TSP_KINDS: [str; 52] = [
+    "col", "row", "card", "section", "rule", "spacer", "text", "md", "code", "diff", "ansi", "math",
+    "image", "media", "web", "attachment", "kv", "table", "tree", "json", "badge", "kbd", "icon", "spinner",
+    "shimmer", "elapsed", "progress", "rate", "list", "item", "tabs", "editor", "input", "button", "buttons",
+    "menu", "doc", "status", "seg", "overlay", "toast", "rows", "picker", "prefs", "tool", "checklist",
+    "agent", "chart", "meter", "effort", "shell", "el",
+]
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspKind {
+    Col, Row, Card, Section, Rule, Spacer, Text, Md, Code, Diff, Ansi, Math, Image, Media, Web, Attachment,
+    Kv, Table, Tree, Json, Badge, Kbd, Icon, Spinner, Shimmer, Elapsed, Progress, Rate, List, Item, Tabs,
+    Editor, Input, Button, Buttons, Menu, Doc, Status, Seg, Overlay, Toast, Rows, Picker, Prefs, Tool,
+    Checklist, Agent, Chart, Meter, Effort, Shell, El,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTone { Neutral, Accent, Info, Success, Warning, Error, Pending, Muted, User }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspSpace { None, Xs, Sm, Md, Lg }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspEffect { Shimmer, Pulse, None }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspMark { Pick, Drop }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspChatPart { Prompt, Reply, Thought, Note, Working, Hud, Queue, Welcome, Notice }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspWrap { Word, Char, None }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTruncate { End, Start, Middle }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspCardStatus { Pending, Running, Done, Error, Cancelled }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTrayItem { Agent, Job, Done }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTrayStatus { Failed, Queued, Running, Done, Stopped }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspFleetKind { Agent, Job }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTapeState { Run, Ok, Err }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTrayMain { Idle, Working, Waiting }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspHostChip { Place, Git, Pull }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspTapeCommand {
+    pub t0: u64
+    @std.Json(omit_empty: true) pub t1: Option<u64> = .None
+    pub state: TspTapeState
+    @std.Json(omit_empty: true) pub name: Option<str> = .None
+    pub label: str
+    @std.Json(omit_empty: true) pub runs: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspFleetTargetKind { File, Agent, Job, Url }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspFleetTarget {
+    pub kind: TspFleetTargetKind
+    pub value: str
+    @std.Json(omit_empty: true) pub line: Option<u64> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspPropNode {
+    pub k: TspKind
+    // Kind-specific props stay opaque at the recursive node boundary.
+    @std.Json(omit_empty: true) pub p: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub c: Option<Vec<TspPropNode>> = .None
+    @std.Json(omit_empty: true) pub key: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspNode {
+    pub id: str
+    pub k: TspKind
+    @std.Json(omit_empty: true) pub p: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub c: Option<Vec<TspNode>> = .None
+}
+
+test "TSP recursive prop and wire nodes preserve children and keys" {
+    let prop = TspPropNode {
+        k: TspKind.Card,
+        p: .Some(std.json.Value.parse(r#"{"title":"details"}"#)?),
+        c: .Some([TspPropNode {
+            k: TspKind.Text,
+            p: .Some(std.json.Value.parse(r#"{"text":"hello"}"#)?),
+            key: .Some("child".clone()),
+        }]),
+        key: .Some("hover".clone()),
+    }
+    let encoded = std.json.encode(prop.clone())
+    assert encoded == r#"{"k":"card","p":{"title":"details"},"c":[{"k":"text","p":{"text":"hello"},"key":"child"}],"key":"hover"}"#
+    let decoded: TspPropNode = std.json.decode(encoded)?
+    assert decoded == prop
+    let node = TspNode {
+        id: "root".clone(),
+        k: TspKind.Col,
+        c: .Some([TspNode { id: "child".clone(), k: TspKind.Text }]),
+    }
+    let node_json = std.json.encode(node.clone())
+    assert node_json == r#"{"id":"root","k":"col","c":[{"id":"child","k":"text"}]}"#
+    let decoded_node: TspNode = std.json.decode(node_json)?
+    assert decoded_node == node
+    let bad: Option<TspPropNode> = try { .Some(std.json.decode(r#"{"k":"card","c":[42]}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad is .None
+}
+
+test "TSP tape and fleet target shapes preserve wire fields" {
+    let command = TspTapeCommand {
+        t0: 10,
+        state: TspTapeState.Run,
+        label: "rg -n main src".clone(),
+    }
+    assert std.json.encode(command.clone()) == r#"{"t0":10,"state":"run","label":"rg -n main src"}"#
+    let decoded: TspTapeCommand = std.json.decode(std.json.encode(command))?
+    assert decoded.t0 == 10 && decoded.state == TspTapeState.Run
+    let target = TspFleetTarget { kind: TspFleetTargetKind.Url, value: "https://example.test".clone() }
+    assert std.json.encode(target) == r#"{"kind":"url","value":"https://example.test"}"#
+}
+
+test "TSP vocabulary preserves exact JSON names" {
+    assert TSP_KINDS.len() == 52
+    assert TSP_KINDS[0] == "col" && TSP_KINDS[51] == "el"
+    assert std.json.encode(TspKind.Md) == r#""md""#
+    assert std.json.encode(TspKind.Kbd) == r#""kbd""#
+    assert std.json.encode(TspTone.Warning) == r#""warning""#
+    assert std.json.encode(TspSpace.Xs) == r#""xs""#
+    assert std.json.encode(TspEffect.None) == r#""none""#
+    assert std.json.encode(TspChatPart.Working) == r#""working""#
+    assert std.json.encode(TspCardStatus.Cancelled) == r#""cancelled""#
+    assert std.json.encode(TspTrayStatus.Stopped) == r#""stopped""#
+    assert std.json.encode(TspTapeState.Err) == r#""err""#
+    let kind: TspKind = std.json.decode(r#""checklist""#)?
+    assert kind == TspKind.Checklist
+}
+test "TSP protocol constants and verbs match the wire vocabulary" {
+    assert TSP_VERSION == 1
+    assert TSP_APC_ID == "tsp"
+    assert TSP_DEFAULT_APC_LIMIT == 65_536
+    assert TSP_DEFAULT_CREDITS == 2
+    assert std.json.encode(TspVerb.Q) == r#""q""#
+    assert std.json.encode(TspVerb.S) == r#""s""#
+    assert std.json.encode(TspVerb.E) == r#""e""#
+    let verb: TspVerb = std.json.decode(r#""x""#)?
+    assert verb == TspVerb.X
+}
+
+test "TSP stylesheets preserve optional surface and nullable CSS" {
+    let sheet = TspStylesheet {
+        name: "main".clone(),
+        css: .None,
+    }
+    let encoded = std.json.encode(sheet.clone())
+    assert encoded == r#"{"name":"main","css":null}"#
+    let decoded: TspStylesheet = std.json.decode(encoded)?
+    assert decoded == sheet
+    let themed = TspStylesheet {
+        sf: .Some("dock".clone()),
+        name: "theme".clone(),
+        css: .Some("".clone()),
+    }
+    let themed_json = std.json.encode(themed.clone())
+    assert themed_json.contains(r#""sf":"dock""#)
+    assert themed_json.contains(r#""css":"""#)
+    let decoded_themed: TspStylesheet = std.json.decode(themed_json)?
+    assert decoded_themed == themed
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspSpan {
+    pub t: str
+    @std.Json(rename: "from", omit_empty: true) pub r#from: Option<u64> = .None
+    @std.Json(omit_empty: true) pub to: Option<u64> = .None
+    @std.Json(omit_empty: true) pub s: Option<str> = .None
+    @std.Json(omit_empty: true) pub fg: Option<str> = .None
+    @std.Json(omit_empty: true) pub fx: Option<TspEffect> = .None
+    @std.Json(omit_empty: true) pub href: Option<str> = .None
+    @std.Json(omit_empty: true) pub status: Option<TspTrayStatus> = .None
+    // Recursive hovercard nodes use the typed wire codec.
+    @std.Json(omit_empty: true) pub hovercard: Option<TspPropNode> = .None
+    @std.Json(omit_empty: true) pub expansion: Option<str> = .None
+}
+
+test "TSP spans preserve ranges, effects, status, and recursive hovercards" {
+    let span = TspSpan {
+        t: "hello".clone(),
+        r#from: .Some(0),
+        to: .Some(5),
+        s: .Some("strong".clone()),
+        fg: .Some("#ffb366".clone()),
+        fx: .Some(TspEffect.Pulse),
+        href: .Some("agent://a".clone()),
+        status: .Some(TspTrayStatus.Running),
+        expansion: .Some("full text".clone()),
+    }
+    let encoded = std.json.encode(span.clone())
+    assert encoded.contains(r#""from":0"#)
+    assert encoded.contains(r#""to":5"#)
+    assert encoded.contains(r#""fx":"pulse""#)
+    assert encoded.contains(r#""status":"running""#)
+    assert !encoded.contains("hovercard")
+    let decoded: TspSpan = std.json.decode(encoded)?
+    assert decoded == span
+    let hovered = TspSpan {
+        t: "mark".clone(),
+        hovercard: .Some(TspPropNode { k: TspKind.Card }),
+    }
+    assert std.json.encode(hovered).contains(r#""hovercard":{"k":"card"}"#)
+}
+
+@derive(std.Eq, std.Show)
+pub enum TspText {
+    Plain(str)
+    Spans(Vec<TspSpan>)
+}
+
+pub fn encode_tsp_text(move text: TspText) -> str {
+    match move text {
+        .Plain(value) => std.json.encode(value),
+        .Spans(spans) => std.json.encode(spans),
+    }
+}
+
+pub fn decode_tsp_text(raw: str) -> TspText fails { std.json.Bad } {
+    let value = std.json.Value.parse(raw)?
+    if value.is_str() {
+        return TspText.Plain(value.as_str() ?? "")
+    }
+    let spans: Vec<TspSpan> = std.json.decode(raw)?
+    TspText.Spans(spans)
+}
+
+test "TSP text union uses plain strings and span arrays on the wire" {
+    let plain = TspText.Plain("hello".clone())
+    assert encode_tsp_text(plain.clone()) == r#""hello""#
+    let decoded_plain = decode_tsp_text(r#""hello""#)?
+    assert decoded_plain == plain
+    let spans = TspText.Spans([TspSpan { t: "x".clone() }])
+    assert encode_tsp_text(spans.clone()) == r#"[{"t":"x"}]"#
+    let decoded_spans = decode_tsp_text(r#"[{"t":"x"}]"#)?
+    assert decoded_spans == spans
+    let invalid = try {
+        decode_tsp_text("42")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert invalid
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspMenuHeader {
+    pub header: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspMenuRow {
+    // TspAction is an open string in the reference protocol.
+    pub id: str
+    @std.Json(omit_empty: true) pub label: Option<str> = .None
+    @std.Json(omit_empty: true) pub icon: Option<str> = .None
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None
+    // Boolean or string, as declared by the reference union.
+    @std.Json(omit_empty: true) pub disabled: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) pub danger: Option<bool> = .None
+    @std.Json(omit_empty: true) pub hidden: Option<bool> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum TspMenuEntry {
+    Action(str)
+    Header(TspMenuHeader)
+    Row(TspMenuRow)
+}
+
+pub fn encode_tsp_menu_entry(move entry: TspMenuEntry) -> str {
+    match move entry {
+        .Action(action) => std.json.encode(action),
+        .Header(header) => std.json.encode(header),
+        .Row(row) => std.json.encode(row),
+    }
+}
+
+pub fn decode_tsp_menu_entry(raw: str) -> TspMenuEntry fails { std.json.Bad } {
+    let value = std.json.Value.parse(raw)?
+    if value.is_str() {
+        return TspMenuEntry.Action(value.as_str() ?? "")
+    }
+    if value.is_object() {
+        let header: Option<TspMenuHeader> = try { .Some(std.json.decode(raw)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if header is .Some(header) {
+            return TspMenuEntry.Header(header)
+        }
+        let row: Option<TspMenuRow> = try { .Some(std.json.decode(raw)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if row is .Some(row) {
+            return TspMenuEntry.Row(row)
+        }
+    }
+    fail std.json.Bad { at: 0u64, field: .None, expected: "a TSP menu action, header, or row", found: std.json.Token.Other }
+}
+
+test "TSP menu entries preserve action header and row JSON unions" {
+    let action = TspMenuEntry.Action("copy".clone())
+    assert encode_tsp_menu_entry(action.clone()) == r#""copy""#
+    assert decode_tsp_menu_entry(r#""copy""#)? == action
+    let header = TspMenuEntry.Header(TspMenuHeader { header: "More".clone() })
+    assert encode_tsp_menu_entry(header.clone()) == r#"{"header":"More"}"#
+    assert decode_tsp_menu_entry(r#"{"header":"More"}"#)? == header
+    let row = TspMenuEntry.Row(TspMenuRow {
+        id: "copy".clone(),
+        label: .Some("Copy".clone()),
+        disabled: .Some(std.json.Value.parse(r#""locked""#)?),
+        danger: .Some(true),
+        hidden: .Some(false),
+    })
+    let encoded = encode_tsp_menu_entry(row.clone())
+    assert encoded.contains(r#""id":"copy""#)
+    assert encoded.contains(r#""disabled":"locked""#)
+    assert encoded.contains(r#""danger":true"#)
+    assert encoded.contains(r#""hidden":false"#)
+    assert decode_tsp_menu_entry(encoded)? == row
+}
+
+test "TSP menu entry decoder rejects non-union JSON" {
+    let invalid = try {
+        decode_tsp_menu_entry("42")?
+        false
+    } catch {
+        std.json.Bad { .. } => true,
+    }
+    assert invalid
+}

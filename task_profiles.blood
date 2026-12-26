@@ -1,0 +1,226 @@
+namespace bloodpi
+
+// Task profiles route a task's model, agent, and resource budgets. This
+// module is the pure routing half: it decides which model string wins and
+// which profile a task resolves to. No IO, no env reads, no config parsing
+// — the caller supplies every layer as plain values.
+//
+// Model precedence, highest first:
+//   1. Request model (per-call override)
+//   2. Profile model (the task profile's `model`)
+//   3. Agent override (the subagent/role's pinned model)
+//   4. Role default (the role's fallback model)
+//   5. Config default (the global `task_profiles[].model` default)
+//
+// Empty strings are ignored at every layer: `Some("")` counts as absent and
+// falls through to the next layer. When every layer is empty the model is
+// disabled (empty string, `.Disabled` origin).
+//
+// Profile selection is exact-name only. `resolve_profile` prefers the
+// requested name, falls back to the default name, and never partial-matches.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TaskProfile {
+    pub name: str
+    @std.Json(omit_empty: true) pub model: Option<str> = .None
+    @std.Json(omit_empty: true) pub agent: Option<str> = .None
+    @std.Json(omit_empty: true) pub max_turns: Option<u64> = .None
+    @std.Json(omit_empty: true) pub workers: Option<u64> = .None
+}
+
+/// Where a resolved task model came from.
+@derive(std.Eq, std.Show)
+pub enum ModelOrigin {
+    Request,
+    Profile,
+    AgentOverride,
+    RoleDefault,
+    ConfigDefault,
+    Disabled,
+}
+
+/// A resolved task model plus its provenance. `profile` carries the profile
+/// name only when `origin` is `.Profile`; every other origin reports `.None`.
+@derive(std.Eq, std.Show)
+pub struct ResolvedTaskModel {
+    pub model: str
+    pub origin: ModelOrigin
+    pub profile: Option<str>
+}
+
+/// Resolve the winning task model from the five layers, highest first.
+/// Empty strings are ignored everywhere; total emptiness disables the model.
+pub fn resolve_model(request_model: Option<str>, profile: Option<TaskProfile>, agent_override: Option<str>, role_model: Option<str>, config_default: str) -> ResolvedTaskModel {
+    let requested = request_model ?? ""
+    if !requested.is_empty() {
+        return ResolvedTaskModel { model: requested.clone(), origin: .Request, profile: .None }
+    }
+    if profile is .Some(p) {
+        let profiled = p.model ?? ""
+        if !profiled.is_empty() {
+            return ResolvedTaskModel { model: profiled.clone(), origin: .Profile, profile: .Some(p.name.clone()) }
+        }
+    }
+    let override_model = agent_override ?? ""
+    if !override_model.is_empty() {
+        return ResolvedTaskModel { model: override_model.clone(), origin: .AgentOverride, profile: .None }
+    }
+    let role = role_model ?? ""
+    if !role.is_empty() {
+        return ResolvedTaskModel { model: role.clone(), origin: .RoleDefault, profile: .None }
+    }
+    if !config_default.is_empty() {
+        return ResolvedTaskModel { model: config_default.clone(), origin: .ConfigDefault, profile: .None }
+    }
+    ResolvedTaskModel { model: "", origin: .Disabled, profile: .None }
+}
+
+/// Resolve a task profile by exact name. The requested name wins when found;
+/// otherwise the default name is tried; no match yields `.None`.
+pub fn resolve_profile(profiles: Vec<TaskProfile>, requested: Option<str>, default_name: str) -> Option<TaskProfile> {
+    let wanted = requested ?? ""
+    if !wanted.is_empty() {
+        for profile in profiles {
+            if profile.name == wanted {
+                return .Some(profile.clone())
+            }
+        }
+    }
+    if default_name.is_empty() {
+        return .None
+    }
+    for profile in profiles {
+        if profile.name == default_name {
+            return .Some(profile.clone())
+        }
+    }
+    .None
+}
+
+/// Assign `model` to the named task profile: an existing profile with that
+/// name gets its model replaced (`.None` clears it back to inherit),
+/// otherwise a new profile is appended. The profile order of existing
+/// entries is preserved. Used by the TUI profile surface so assignment
+/// never duplicates or reorders profiles.
+pub fn assign_profile_model(move profiles: Vec<TaskProfile>, name: str, model: Option<str>) -> Vec<TaskProfile> {
+    let trimmed = name.trim()
+    let out = profiles
+    let i = 0u64
+    while i < out.len() {
+        if out[i].name == trimmed {
+            out[i].model = model.clone()
+            return out
+        }
+        i = i + 1u64
+    }
+    out.push(TaskProfile { name: trimmed.clone(), model: model.clone() })
+    out
+}
+
+/// Stable snake_case label for a model origin, for config and log surfaces.
+pub fn model_origin_label(origin: ModelOrigin) -> str {
+    match origin {
+        .Request => "request",
+        .Profile => "profile",
+        .AgentOverride => "agent_override",
+        .RoleDefault => "role_default",
+        .ConfigDefault => "config_default",
+        .Disabled => "disabled",
+    }
+}
+
+test "request model outranks every lower layer" {
+    let profile = TaskProfile { name: "fast", model: .Some("profile-model") }
+    let res = resolve_model(.Some("request-model"), .Some(profile), .Some("agent-model"), .Some("role-model"), "config-model")
+    assert res.model == "request-model"
+    assert res.origin is .Request
+    assert res.profile is .None
+}
+
+test "profile model outranks agent override, role default, and config default" {
+    let profile = TaskProfile { name: "fast", model: .Some("profile-model") }
+    let res = resolve_model(.None, .Some(profile), .Some("agent-model"), .Some("role-model"), "config-model")
+    assert res.model == "profile-model"
+    assert res.origin is .Profile
+    assert res.profile is .Some("fast")
+}
+
+test "agent override, role default, and config default fall through in order" {
+    let res = resolve_model(.None, .None, .Some("agent-model"), .Some("role-model"), "config-model")
+    assert res.model == "agent-model"
+    assert res.origin is .AgentOverride
+
+    let role_res = resolve_model(.None, .None, .None, .Some("role-model"), "config-model")
+    assert role_res.model == "role-model"
+    assert role_res.origin is .RoleDefault
+
+    let config_res = resolve_model(.None, .None, .None, .None, "config-model")
+    assert config_res.model == "config-model"
+    assert config_res.origin is .ConfigDefault
+}
+
+test "empty strings are ignored and total emptiness disables" {
+    let empty_profile = TaskProfile { name: "empty", model: .Some("") }
+    let res = resolve_model(.Some(""), .Some(empty_profile), .Some(""), .Some(""), "")
+    assert res.model == ""
+    assert res.origin is .Disabled
+    assert res.profile is .None
+
+    let role_res = resolve_model(.Some(""), .None, .Some(""), .Some("role-model"), "")
+    assert role_res.model == "role-model"
+    assert role_res.origin is .RoleDefault
+}
+
+test "resolve_profile prefers the requested name and falls back to the default" {
+    let profiles: Vec<TaskProfile> = [TaskProfile { name: "fast" }, TaskProfile { name: "deep" }]
+    let requested = resolve_profile(profiles, .Some("deep"), "fast")
+    assert match requested { .Some(profile) => profile.name == "deep", .None => false }
+
+    let missing = resolve_profile(profiles, .Some("missing"), "fast")
+    assert match missing { .Some(fallback) => fallback.name == "fast", .None => false }
+
+    let none_requested = resolve_profile(profiles, .None, "deep")
+    assert match none_requested { .Some(defaulted) => defaulted.name == "deep", .None => false }
+}
+
+test "resolve_profile misses return .None and empty requested is ignored" {
+    let profiles: Vec<TaskProfile> = [TaskProfile { name: "fast" }]
+    assert resolve_profile(profiles, .Some("nope"), "also-nope") is .None
+    let empty_requested = resolve_profile(profiles, .Some(""), "fast")
+    assert match empty_requested { .Some(profile) => profile.name == "fast", .None => false }
+    assert resolve_profile(profiles, .None, "") is .None
+}
+
+test "assign_profile_model replaces, appends, and clears without reordering" {
+    let profiles: Vec<TaskProfile> = [
+        TaskProfile { name: "fast", model: .Some("old-model") },
+        TaskProfile { name: "deep" },
+    ]
+    let replaced = assign_profile_model(profiles.clone(), "fast", .Some("new-model"))
+    assert replaced.len() == 2u64
+    assert replaced[0].name == "fast"
+    assert (replaced[0].model ?? "") == "new-model"
+    // clearing an existing profile model falls back to inherit
+    let cleared = assign_profile_model(replaced.clone(), "fast", .None)
+    assert cleared[0].model.is_none()
+    // assigning a new name appends and keeps existing order
+    let appended = assign_profile_model(cleared, "tiny", .Some("tiny-model"))
+    assert appended.len() == 3u64
+    assert appended[1].name == "deep"
+    assert appended[2].name == "tiny"
+    assert (appended[2].model ?? "") == "tiny-model"
+    // an appended profile with no model still records the name
+    let bare = assign_profile_model(appended, "plan", .None)
+    assert bare.len() == 4u64
+    assert bare[3].name == "plan"
+    assert bare[3].model.is_none()
+}
+
+test "task profile JSON omits unset optionals" {
+    let profile = TaskProfile { name: "fast", model: .Some("gpt-x") }
+    let encoded = std.json.encode(profile)
+    assert encoded.contains(r#""name":"fast""#)
+    assert encoded.contains(r#""model":"gpt-x""#)
+    assert !encoded.contains("max_turns")
+    assert !encoded.contains("workers")
+}

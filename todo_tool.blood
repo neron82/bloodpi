@@ -1,0 +1,1052 @@
+namespace bloodpi
+
+// Stateful todo tool ported from oh-my-pi/packages/coding-agent/src/tools/todo.ts.
+// The reference keeps todo phases in the session; here they persist beside the
+// session artifacts (or in a working-directory file for standalone tool calls).
+
+priv struct TodoInitPhase {
+    name: str,
+    items: Vec<str>,
+}
+
+priv struct TodoEntry {
+    op: TodoOperation,
+    list: Vec<TodoInitPhase>,
+    task: TodoTaskInput,
+    phase: Option<str>,
+    items: Vec<str>,
+}
+
+priv fn parse_todo_op(text: str) -> Option<TodoOperation> {
+    if text == "init" {
+        .Some(.Init)
+    } else if text == "start" {
+        .Some(.Start)
+    } else if text == "done" {
+        .Some(.Done)
+    } else if text == "rm" {
+        .Some(.Rm)
+    } else if text == "drop" {
+        .Some(.Drop)
+    } else if text == "append" {
+        .Some(.Append)
+    } else if text == "view" {
+        .Some(.View)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_todo_string_array(value: view std.json.Value) -> Result<Vec<str>, str> {
+    if !value.is_array() {
+        return .Err("argument must be an array of strings")
+    }
+    let items: Vec<str> = []
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return .Err("argument must be an array of strings")
+        }
+        if !item.is_str() {
+            return .Err("argument must be an array of strings")
+        }
+        let .Some(text) = item.as_str() else {
+            return .Err("argument must be an array of strings")
+        }
+        items.push(text.clone())
+        i = i + 1u64
+    }
+    .Ok(items)
+}
+
+priv fn infer_todo_op(args: view std.json.Value, has_existing: bool) -> Option<TodoOperation> {
+    if args.get_view("list") is .Some(list) {
+        if list.is_array() && list.len() > 0u64 {
+            return .Some(.Init)
+        }
+    }
+    if args.get_view("items") is .Some(items) {
+        if items.is_array() && items.len() > 0u64 {
+            if args.get_view("phase") is .Some(phase) {
+                if phase.is_str() {
+                    let .Some(name) = phase.as_str() else { return .None }
+                    if !std.text.trim(name).is_empty() {
+                        return .Some(.Append)
+                    }
+                }
+            }
+            if !has_existing {
+                return .Some(.Init)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_todo_op(args: view std.json.Value, has_existing: bool) -> Result<TodoOperation, str> {
+    if args.get_view("op") is .Some(value) {
+        if !value.is_str() {
+            return .Err("argument 'op' must be a string")
+        }
+        let .Some(text) = value.as_str() else {
+            return .Err("argument 'op' must be a string")
+        }
+        if parse_todo_op(text) is .Some(op) {
+            return .Ok(op)
+        }
+        return .Err("Invalid todo arguments: unknown op '${text}'".clone())
+    }
+    if infer_todo_op(args, has_existing) is .Some(op) {
+        return .Ok(op)
+    }
+    .Err("Invalid todo arguments: missing op")
+}
+
+/// The reference schema declares exactly these keys (`TODO_FIELDS`); for the
+/// ops that reject unknown fields, everything else is undeclared.
+priv fn todo_field_allowed(key: str) -> bool {
+    key == "op" || key == "list" || key == "task" || key == "phase" || key == "items"
+}
+
+priv fn todo_unknown_fields(args: view std.json.Value) -> Vec<str> {
+    let unknown: Vec<str> = []
+    match args {
+        .Object { keys, .. } => {
+            let i = 0u64
+            while i < keys.len() {
+                let key = keys[i]
+                if !todo_field_allowed(key) {
+                    unknown.push(key.clone())
+                }
+                i = i + 1u64
+            }
+        },
+        _ => {},
+    }
+    unknown
+}
+
+/// The trimmed `op` string when it looks like a JSON-encoded operation payload
+/// (reference `unwrapEncodedOp` guard: a string starting with `{`).
+priv fn todo_encoded_op_text(args: view std.json.Value) -> Option<str> {
+    let .Some(op_value) = args.get_view("op") else {
+        return .None
+    }
+    if !op_value.is_str() {
+        return .None
+    }
+    let .Some(text) = op_value.as_str() else {
+        return .None
+    }
+    let trimmed = std.text.trim(text)
+    if trimmed.starts_with("{") {
+        .Some(trimmed)
+    } else {
+        .None
+    }
+}
+
+/// The index of `key` in the builder's keys, if present.
+priv fn todo_builder_index(merged: std.json.ObjectBuilder, key: str) -> Option<u64> {
+    let i: u64 = 0
+    let n: u64 = merged.keys.len()
+    while i < n {
+        if merged.keys.get(i) == key {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Merge a parsed encoded payload into the outer arguments, mirroring the
+/// reference `{ ...outerWithoutOp, ...parsed }`: outer keys keep their positions
+/// (minus the encoded `op`), parsed values win on duplicate keys.
+priv fn todo_merge_encoded(outer: std.json.Value, encoded: std.json.Value) -> std.json.Value {
+    let merged: std.json.ObjectBuilder = std.json.object()
+    match outer {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                if key != "op" {
+                    merged.push(key, values.get(i))
+                }
+                i = i + 1
+            }
+        },
+        _ => {},
+    }
+    match encoded {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                let parsed_value: std.json.Value = values.get(i).clone()
+                if todo_builder_index(merged, key) is .Some(at) {
+                    merged.values[at] = parsed_value
+                } else {
+                    merged.push(key, parsed_value)
+                }
+                i = i + 1
+            }
+        },
+        _ => {},
+    }
+    std.json.ObjectBuilder.finish(merged)
+}
+
+/// Reference `MAX_ENCODED_OP_DEPTH = 3`: models occasionally JSON-encode the
+/// whole operation into `op`; unwrap up to three nested payloads. `.None` means
+/// no unwrap happened (missing/non-string `op`, no `{` prefix, unparseable text,
+/// or a parsed non-object) and the caller parses the original arguments.
+priv fn todo_unwrap_encoded_op(args: view std.json.Value) -> Option<std.json.Value> {
+    if todo_encoded_op_text(args) is .None {
+        return .None
+    }
+    let current: std.json.Value = args.to_owned()
+    let depth: u64 = 0u64
+    while depth < 3u64 {
+        let maybe_encoded: Option<str> = todo_encoded_op_text(current)
+        let .Some(encoded_text) = maybe_encoded else {
+            break
+        }
+        let parsed: Option<std.json.Value> = try {
+            std.Option.Some(std.json.Value.parse(encoded_text)?)
+        } catch {
+            std.json.Bad { .. } => std.Option.None,
+        }
+        let .Some(parsed) = parsed else {
+            break
+        }
+        if !parsed.is_object() {
+            break
+        }
+        current = todo_merge_encoded(current, parsed)
+        depth = depth + 1u64
+    }
+    .Some(current)
+}
+
+/// Reference unknown-key rejection: only `init`/`append` reject undeclared keys
+/// (the schema drops extras silently for other ops), checked on the post-unwrap
+/// arguments with the reference hint texts.
+priv fn todo_reject_unknown_fields(args: view std.json.Value) -> Option<str> {
+    let op_text: Option<str> = .None
+    if args.get_view("op") is .Some(value) {
+        if value.is_str() {
+            op_text = value.as_str()
+        }
+    }
+    let .Some(op) = op_text else {
+        return .None
+    }
+    if op != "init" && op != "append" {
+        return .None
+    }
+    let unknown = todo_unknown_fields(args)
+    if unknown.len() == 0u64 {
+        return .None
+    }
+    let quoted: Vec<str> = []
+    for key in unknown {
+        quoted.push(std.text.concat("\"", std.text.concat(key, "\"")))
+    }
+    let names = std.text.join(quoted, ", ")
+    let hint = if op == "init" {
+        "init wants list: [{\"phase\": \"Name\", \"items\": [\"task\", ...]}] or flat items: [\"task\", ...] (JSON arrays, not strings)"
+    } else {
+        "append wants items: [\"task\", ...] and optional phase"
+    }
+    .Some("Invalid todo arguments: unknown field ${names}; ${hint}".clone())
+}
+
+priv fn parse_todo_task(args: view std.json.Value) -> Result<TodoTaskInput, str> {
+    if args.get_view("task") is .Some(value) {
+        if value.is_str() {
+            let .Some(content) = value.as_str() else {
+                return .Err("argument 'task' must be a string or an array of strings")
+            }
+            return .Ok(.One { content: content.clone() })
+        }
+        if value.is_array() {
+            let items = parse_todo_string_array(value)?
+            return .Ok(.Many { items })
+        }
+        return .Err("argument 'task' must be a string or an array of strings")
+    }
+    .Ok(.None)
+}
+
+priv fn parse_todo_phase(args: view std.json.Value) -> Result<Option<str>, str> {
+    if args.get_view("phase") is .Some(value) {
+        if !value.is_str() {
+            return .Err("argument 'phase' must be a string")
+        }
+        let .Some(text) = value.as_str() else {
+            return .Err("argument 'phase' must be a string")
+        }
+        return .Ok(.Some(text.clone()))
+    }
+    .Ok(.None)
+}
+
+priv fn parse_todo_items(args: view std.json.Value) -> Result<Vec<str>, str> {
+    if args.get_view("items") is .Some(value) {
+        return parse_todo_string_array(value)
+    }
+    .Ok([])
+}
+
+priv fn parse_todo_list(args: view std.json.Value) -> Result<Vec<TodoInitPhase>, str> {
+    if args.get_view("list") is .Some(value) {
+        if !value.is_array() {
+            return .Err("argument 'list' must be an array")
+        }
+        let entries: Vec<TodoInitPhase> = []
+        let i = 0u64
+        while i < value.len() {
+            let .Some(item) = value.at_view(i) else {
+                return .Err("argument 'list' must contain objects")
+            }
+            if !item.is_object() {
+                return .Err("argument 'list' must contain objects")
+            }
+            let name = if item.get_view("phase") is .Some(phase) {
+                if !phase.is_str() {
+                    return .Err("argument 'list[].phase' must be a string")
+                }
+                let .Some(text) = phase.as_str() else {
+                    return .Err("argument 'list[].phase' must be a string")
+                }
+                text.clone()
+            } else {
+                ""
+            }
+            let .Some(items_view) = item.get_view("items") else {
+                return .Err("argument 'list[].items' must be an array")
+            }
+            let items = parse_todo_string_array(items_view)?
+            if items.len() == 0u64 {
+                return .Err("argument 'list[].items' must contain at least one task")
+            }
+            entries.push(TodoInitPhase { name, items })
+            i = i + 1u64
+        }
+        return .Ok(entries)
+    }
+    .Ok([])
+}
+
+priv fn parse_todo_entry(args: view std.json.Value, has_existing: bool) -> Result<TodoEntry, str> {
+    if !args.is_object() {
+        return .Err("tool arguments must be a JSON object")
+    }
+    let .Some(merged) = todo_unwrap_encoded_op(args) else {
+        return parse_todo_entry_fields(args, has_existing)
+    }
+    parse_todo_entry_fields(merged, has_existing)
+}
+
+/// Field parsing after the encoded-`op` unwrap: the reference rejects unknown
+/// keys for `init`/`append` before schema validation, then resolves `op`.
+priv fn parse_todo_entry_fields(args: view std.json.Value, has_existing: bool) -> Result<TodoEntry, str> {
+    if todo_reject_unknown_fields(args) is .Some(message) {
+        return .Err(message)
+    }
+    let op = resolve_todo_op(args, has_existing)?
+    let list = if op is .Init { parse_todo_list(args)? } else { [] }
+    let items = parse_todo_items(args)?
+    let task = parse_todo_task(args)?
+    let phase = parse_todo_phase(args)?
+    .Ok(TodoEntry { op, list, task, phase, items })
+}
+
+/// Validate execute-time todo arguments (including recoverable missing `op`).
+pub fn todo_validate_arguments(args: view std.json.Value) -> Option<str> {
+    match parse_todo_entry(args, false) {
+        .Ok(_) => .None,
+        .Err(message) => .Some(message),
+    }
+}
+
+priv fn todo_state_path(artifact_dir: view str) -> str {
+    if artifact_dir.is_empty() {
+        ".harness-todo.json"
+    } else {
+        "${artifact_dir}/todo.json"
+    }
+}
+
+priv fn load_todo_phases(path: str) -> Vec<TodoPhase> needs { std.sys.Fs } {
+    let bytes: Option<std.bytes.Bytes> = try {
+        std.Option.Some(std.sys.Fs.read_regular_bounded(path, 1024u64 * 1024u64)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    let .Some(bytes) = bytes else { return [] }
+    let text: Option<str> = try {
+        std.Option.Some(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+    }
+    let .Some(text) = text else { return [] }
+    let parsed: Option<Vec<TodoPhase>> = try {
+        std.Option.Some(std.json.decode<Vec<TodoPhase>>(text)?)
+    } catch {
+        std.json.Bad { .. } => std.Option.None,
+    }
+    let .Some(phases) = parsed else { return [] }
+    phases
+}
+
+priv fn save_todo_phases(path: str, artifact_dir: view str, phases: Vec<TodoPhase>) -> bool needs { std.sys.Fs } {
+    if !artifact_dir.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(artifact_dir.to_owned())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return false
+        }
+    }
+    let encoded = std.json.encode(phases)
+    let written = try {
+        std.sys.Fs.write_atomic(path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    written
+}
+
+priv fn clone_todo_phases(phases: [TodoPhase]) -> Vec<TodoPhase> {
+    let out: Vec<TodoPhase> = []
+    for phase in phases {
+        let tasks: Vec<TodoItem> = []
+        for task in phase.tasks {
+            tasks.push(task.clone())
+        }
+        out.push(TodoPhase { name: phase.name.clone(), tasks })
+    }
+    out
+}
+
+priv fn find_todo_task(phases: [TodoPhase], content: str) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i < phases.len() {
+        let j = 0u64
+        while j < phases[i].tasks.len() {
+            if phases[i].tasks[j].content == content {
+                return .Some((i, j))
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn find_todo_phase(phases: [TodoPhase], name: str) -> Option<u64> {
+    let i = 0u64
+    while i < phases.len() {
+        if phases[i].name == name {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn looks_like_task_index(content: str) -> bool {
+    let text = if content.starts_with("task-") {
+        content[5u64..]
+    } else {
+        content
+    }
+    if text.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte < 48u8 || byte > 57u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn todo_not_found_hint(phases: [TodoPhase], missing: [str]) -> str {
+    let total = 0u64
+    let open: Vec<str> = []
+    for phase in phases {
+        for task in phase.tasks {
+            total = total + 1u64
+            if task.status is .Pending || task.status is .InProgress {
+                open.push(task.content.clone())
+            }
+        }
+    }
+    if total == 0u64 {
+        return "The todo list is empty — was it replaced or not yet created?"
+    }
+    let by_index = for content in missing {
+        if looks_like_task_index(content) {
+            break true
+        }
+    } else {
+        false
+    }
+    let lead = if by_index {
+        "Tasks are referenced by their exact text, not by index or ID (task-1)."
+    } else {
+        "`task` must be a task's exact text."
+    }
+    if open.len() == 0u64 {
+        return "${lead} No open tasks remain; use view to list all tasks.".clone()
+    }
+    let shown: Vec<str> = []
+    let limit = if open.len() < 5u64 { open.len() } else { 5u64 }
+    let i = 0u64
+    while i < limit {
+        shown.push(std.json.encode(open[i].clone()))
+        i = i + 1u64
+    }
+    let joined = std.text.join(shown, ", ")
+    let more = if open.len() > 5u64 {
+        " (+${open.len() - 5u64} more; use view)".clone()
+    } else {
+        ""
+    }
+    "${lead} Open tasks: ${joined}${more}".clone()
+}
+
+priv fn resolve_todo_contents(
+    phases: [TodoPhase],
+    contents: Vec<str>,
+    mut errors: Vec<str>,
+) -> Vec<(u64, u64)> {
+    if contents.len() == 0u64 {
+        errors.push("Missing task content")
+        return []
+    }
+    let hits: Vec<(u64, u64)> = []
+    let missing: Vec<str> = []
+    for content in contents {
+        if find_todo_task(phases, content) is .Some(hit) {
+            hits.push(hit)
+        } else {
+            errors.push("Task \"${content}\" not found".clone())
+            missing.push(content.clone())
+        }
+    }
+    if missing.len() > 0u64 {
+        errors.push(todo_not_found_hint(phases, missing.view_of()))
+    }
+    hits
+}
+
+priv fn todo_named_contents(phases: [TodoPhase], move task: TodoTaskInput, move items: Vec<str>) -> Vec<str> {
+    let targets = todo_task_targets(phases, task)
+    if targets.len() > 0u64 {
+        targets
+    } else {
+        items
+    }
+}
+
+priv fn apply_todo_init(
+    phases: Vec<TodoPhase>,
+    move list: Vec<TodoInitPhase>,
+    move phase: Option<str>,
+    move items: Vec<str>,
+    mut errors: Vec<str>,
+) -> Vec<TodoPhase> {
+    let entries: Vec<TodoInitPhase> = if list.len() > 0u64 {
+        list
+    } else if items.len() > 0u64 {
+        let name = if phase is .Some(name) && !std.text.trim(name).is_empty() {
+            name
+        } else {
+            "Tasks"
+        }
+        let flat: Vec<TodoInitPhase> = [TodoInitPhase { name, items }]
+        flat
+    } else {
+        errors.push("Missing list for init operation; init wants list: [{\"phase\": \"Name\", \"items\": [\"task\", ...]}] or flat items: [\"task\", ...] (JSON arrays, not strings)")
+        return []
+    }
+    let built: Vec<TodoPhase> = []
+    let seen_tasks: Vec<str> = []
+    for entry in entries {
+        let name = if std.text.trim(entry.name).is_empty() {
+            "Tasks"
+        } else {
+            entry.name.clone()
+        }
+        let duplicate_phase = for existing in built {
+            if existing.name == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if duplicate_phase {
+            errors.push("Duplicate phase \"${name}\" in init list".clone())
+        }
+        let tasks: Vec<TodoItem> = []
+        for content in entry.items {
+            let duplicate = for seen in seen_tasks {
+                if seen == content {
+                    break true
+                }
+            } else {
+                false
+            }
+            if duplicate {
+                errors.push("Duplicate task \"${content}\" in init list".clone())
+            }
+            seen_tasks.push(content.clone())
+            tasks.push(TodoItem { content: content.clone(), status: .Pending, details: .None, notes: .None })
+        }
+        built.push(TodoPhase { name, tasks })
+    }
+    built
+}
+
+priv fn apply_todo_start(
+    mut phases: Vec<TodoPhase>,
+    move task: TodoTaskInput,
+    mut errors: Vec<str>,
+) {
+    let contents = todo_task_targets(phases.view_of(), task)
+    if contents.len() > 1u64 {
+        errors.push("start takes a single task: only one task can be in progress")
+        return
+    }
+    let hits = resolve_todo_contents(phases.view_of(), contents, mut errors)
+    if hits.len() == 0u64 {
+        return
+    }
+    let (phase_idx, task_idx) = hits[0]
+    let i = 0u64
+    while i < phases.len() {
+        let j = 0u64
+        while j < phases[i].tasks.len() {
+            if phases[i].tasks[j].status is .InProgress && !(i == phase_idx && j == task_idx) {
+                phases[i].tasks[j].status = .Pending
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    phases[phase_idx].tasks[task_idx].status = .InProgress
+}
+
+priv fn apply_todo_status(
+    mut phases: Vec<TodoPhase>,
+    move task: TodoTaskInput,
+    move phase: Option<str>,
+    move items: Vec<str>,
+    status: TodoStatus,
+    op_name: str,
+    mut errors: Vec<str>,
+) {
+    let contents = todo_named_contents(phases.view_of(), task, items)
+    if contents.len() > 0u64 {
+        let hits = resolve_todo_contents(phases.view_of(), contents, mut errors)
+        for (phase_idx, task_idx) in hits {
+            phases[phase_idx].tasks[task_idx].status = status
+        }
+    } else if phase is .Some(name) && !name.is_empty() {
+        let phase_idx = find_todo_phase(phases.view_of(), name)
+        if phase_idx is .Some(index) {
+            let j = 0u64
+            while j < phases[index].tasks.len() {
+                phases[index].tasks[j].status = status
+                j = j + 1u64
+            }
+        } else {
+            errors.push("Phase \"${name}\" not found".clone())
+        }
+    } else {
+        errors.push("${op_name} needs a task, items or a phase".clone())
+    }
+}
+
+priv fn apply_todo_rm(
+    mut phases: Vec<TodoPhase>,
+    move task: TodoTaskInput,
+    move phase: Option<str>,
+    move items: Vec<str>,
+    mut errors: Vec<str>,
+) {
+    let contents = todo_named_contents(phases.view_of(), task, items)
+    if contents.len() > 0u64 {
+        let hits = resolve_todo_contents(phases.view_of(), contents, mut errors)
+        for content in contents {
+            if find_todo_task(phases.view_of(), content) is .Some((phase_idx, task_idx)) {
+                phases[phase_idx].tasks.try_remove(task_idx)
+            }
+        }
+        let _ = hits
+    } else if phase is .Some(name) && !name.is_empty() {
+        let phase_idx = find_todo_phase(phases.view_of(), name)
+        if phase_idx is .Some(index) {
+            phases[index].tasks.clear()
+        } else {
+            errors.push("Phase \"${name}\" not found".clone())
+        }
+    } else {
+        errors.push("rm needs a task, items or a phase")
+    }
+}
+
+priv fn apply_todo_append(
+    mut phases: Vec<TodoPhase>,
+    move phase: Option<str>,
+    items: Vec<str>,
+    mut errors: Vec<str>,
+) {
+    if items.len() == 0u64 {
+        errors.push("Missing items for append operation")
+        return
+    }
+    let duplicate = false
+    let seen: Vec<str> = []
+    for content in items {
+        let exists = false
+        for existing in phases {
+            for task in existing.tasks {
+                if task.content == content {
+                    exists = true
+                    break
+                }
+            }
+            if exists {
+                break
+            }
+        }
+        let already_exists = exists
+        for prior in seen {
+            if prior == content {
+                already_exists = true
+            }
+        }
+        if already_exists {
+            duplicate = true
+            errors.push("Task \"${content}\" already exists".clone())
+        }
+        seen.push(content.clone())
+    }
+    if duplicate {
+        return
+    }
+    let requested: Option<str> = if phase is .Some(name) && !std.text.trim(name).is_empty() {
+        std.Option.Some(name.clone())
+    } else {
+        std.Option.None
+    }
+    let name = if requested is .Some(requested_name) {
+        requested_name
+    } else if next_actionable_task(phases.view_of()) is .Some(active) {
+        let active_phase = ""
+        for existing in phases {
+            for task in existing.tasks {
+                if task.content == active.content {
+                    active_phase = existing.name.clone()
+                    break
+                }
+            }
+            if !active_phase.is_empty() {
+                break
+            }
+        }
+        if active_phase.is_empty() {
+            "Tasks"
+        } else {
+            active_phase
+        }
+    } else if phases.len() > 0u64 {
+        phases[phases.len() - 1u64].name.clone()
+    } else {
+        "Tasks"
+    }
+    let phase_idx = find_todo_phase(phases.view_of(), name)
+    if phase_idx is .Some(index) {
+        for content in items {
+            phases[index].tasks.push(TodoItem { content: content.clone(), status: .Pending, details: .None, notes: .None })
+        }
+    } else {
+        let tasks: Vec<TodoItem> = []
+        for content in items {
+            tasks.push(TodoItem { content: content.clone(), status: .Pending, details: .None, notes: .None })
+        }
+        phases.push(TodoPhase { name, tasks })
+    }
+}
+
+priv fn apply_todo_entry(
+    mut phases: Vec<TodoPhase>,
+    move entry: TodoEntry,
+    mut errors: Vec<str>,
+) {
+    let TodoEntry { op, list, task, phase, items } = entry
+    match op {
+        .Init => {
+            let built = apply_todo_init(phases, move list, move phase, move items, mut errors)
+            phases = built
+        },
+        .Start => apply_todo_start(mut phases, move task, mut errors),
+        .Done => apply_todo_status(mut phases, move task, move phase, move items, .Completed, "done", mut errors),
+        .Drop => apply_todo_status(mut phases, move task, move phase, move items, .Abandoned, "drop", mut errors),
+        .Rm => apply_todo_rm(mut phases, move task, move phase, move items, mut errors),
+        .Append => apply_todo_append(mut phases, move phase, items, mut errors),
+        .View => {},
+    }
+}
+
+priv fn todo_details_value(
+    op: Option<TodoOperation>,
+    phases: Vec<TodoPhase>,
+    completed: Vec<TodoCompletionTransition>,
+) -> std.json.Value {
+    let details = TodoToolDetails {
+        op,
+        phases: phases.clone(),
+        storage: TodoStorage.Session,
+        completed_tasks: if completed.is_empty() { .None } else { .Some(completed.clone()) },
+        uncommitted: .None,
+    }
+    std.json.Value.parse(std.json.encode(details)) ?? std.json.Value.Null
+}
+
+/// Execute a todo operation against the persisted phase list.
+pub fn todo_run(move call_id: str, args: view std.json.Value, artifact_dir: view str) -> ToolResult needs { std.sys.Fs } {
+    let path = todo_state_path(artifact_dir)
+    let previous = load_todo_phases(path)
+    let entry = match parse_todo_entry(args, previous.len() > 0u64) {
+        .Ok(entry) => entry,
+        .Err(message) => {
+            let details = todo_details_value(.None, clone_todo_phases(previous.view_of()), [])
+            return ToolResult {
+                call_id,
+                ok: false,
+                output: message.clone(),
+                error: message,
+                details: .Some(details),
+                useless: .None,
+            }
+        },
+    }
+    let op = entry.op
+    if op is .View {
+        let summary = format_todo_summary(previous.view_of(), [], true)
+        let details = todo_details_value(.Some(op), previous, [])
+        return ToolResult {
+            call_id,
+            ok: true,
+            output: summary,
+            error: "",
+            details: .Some(details),
+            useless: .None,
+        }
+    }
+    let updated = clone_todo_phases(previous.view_of())
+    let errors: Vec<str> = []
+    apply_todo_entry(mut updated, move entry, mut errors)
+    normalize_in_progress_task(mut updated)
+    if errors.len() > 0u64 {
+        let summary = format_todo_summary(previous.view_of(), errors.view_of(), false)
+        let details = todo_details_value(.Some(op), clone_todo_phases(previous.view_of()), [])
+        return ToolResult {
+            call_id,
+            ok: false,
+            output: summary.clone(),
+            error: summary,
+            details: .Some(details),
+            useless: .None,
+        }
+    }
+    let summary = format_todo_summary(updated.view_of(), [], false)
+    let completed = todo_completion_transitions(previous.view_of(), updated.view_of())
+    if !save_todo_phases(path, artifact_dir, updated) {
+        let details = todo_details_value(.Some(op), clone_todo_phases(previous.view_of()), [])
+        return ToolResult {
+            call_id,
+            ok: false,
+            output: summary.clone(),
+            error: "tool I/O error",
+            details: .Some(details),
+            useless: .None,
+        }
+    }
+    let details = todo_details_value(.Some(op), updated, completed)
+    ToolResult {
+        call_id,
+        ok: true,
+        output: summary,
+        error: "",
+        details: .Some(details),
+        useless: .None,
+    }
+}
+
+test "todo tool initializes, appends, starts, completes, and persists" {
+    provide { std.sys.MemFs } {
+        let init_args = std.json.Value.parse(r#"{"op":"init","list":[{"phase":"One","items":["a","b"]},{"phase":"Two","items":["c"]}]}"#)?
+        let init_result = todo_run("c1", init_args, "/session.json.artifacts")
+        assert init_result.ok
+        assert init_result.output.contains("Active phase 1/2 \"One\" (0/2).")
+        assert init_result.output.contains("  - [ ] b")
+        let start_args = std.json.Value.parse(r#"{"op":"start","task":"b"}"#)?
+        let start_result = todo_run("c2", start_args, "/session.json.artifacts")
+        assert start_result.ok
+        assert start_result.output.contains("  - [ ] b (in progress)")
+        let done_args = std.json.Value.parse(r#"{"op":"done","task":"b"}"#)?
+        let done_result = todo_run("c3", done_args, "/session.json.artifacts")
+        assert done_result.ok
+        assert done_result.output.contains("Remaining items (2):")
+        let append_args = std.json.Value.parse(r#"{"op":"append","phase":"Two","items":["d"]}"#)?
+        let append_result = todo_run("c4", append_args, "/session.json.artifacts")
+        assert append_result.ok
+        let view_args = std.json.Value.parse(r#"{"op":"view"}"#)?
+        let view_result = todo_run("c5", view_args, "/session.json.artifacts")
+        assert view_result.ok
+        assert view_result.output.contains("  - [ ] d")
+        assert view_result.output.contains("  - [X] b")
+    }
+}
+
+test "todo tool discards failed batches and reports missing task hints" {
+    provide { std.sys.MemFs } {
+        let init_args = std.json.Value.parse(r#"{"op":"init","items":["a","b"]}"#)?
+        let init_result = todo_run("c1", init_args, "/session.json.artifacts")
+        assert init_result.ok
+        let missing_args = std.json.Value.parse(r#"{"op":"done","task":"missing"}"#)?
+        let missing_result = todo_run("c2", missing_args, "/session.json.artifacts")
+        assert !missing_result.ok
+        assert missing_result.output.contains("Task \"missing\" not found")
+        assert missing_result.output.contains("`task` must be a task's exact text.")
+        let view_args = std.json.Value.parse(r#"{"op":"view"}"#)?
+        let view_result = todo_run("c3", view_args, "/session.json.artifacts")
+        assert view_result.output.contains("Remaining items (2):")
+        let start_args = std.json.Value.parse(r#"{"op":"start","task":["a","b"]}"#)?
+        let start_result = todo_run("c4", start_args, "/session.json.artifacts")
+        assert !start_result.ok
+        assert start_result.output.contains("start takes a single task: only one task can be in progress")
+        let append_args = std.json.Value.parse(r#"{"op":"append","items":["a"]}"#)?
+        let append_result = todo_run("c5", append_args, "/session.json.artifacts")
+        assert !append_result.ok
+        assert append_result.output.contains("Task \"a\" already exists")
+    }
+}
+
+test "todo tool drops and removes tasks with phase targeting" {
+    provide { std.sys.MemFs } {
+        let init_args = std.json.Value.parse(r#"{"op":"init","items":["a","b"]}"#)?
+        let init_result = todo_run("c1", init_args, "/session.json.artifacts")
+        assert init_result.output.contains("Active phase 1/1 \"Tasks\" (0/2).")
+        let start_args = std.json.Value.parse(r#"{"op":"start","task":"a"}"#)?
+        let start_result = todo_run("c2", start_args, "/session.json.artifacts")
+        assert start_result.ok
+        let drop_args = std.json.Value.parse(r#"{"op":"drop","task":"a"}"#)?
+        let drop_result = todo_run("c3", drop_args, "/session.json.artifacts")
+        assert drop_result.ok
+        assert drop_result.output.contains("  - [ ] a (dropped)")
+        let rm_args = std.json.Value.parse(r#"{"op":"rm","phase":"Tasks"}"#)?
+        let rm_result = todo_run("c4", rm_args, "/session.json.artifacts")
+        assert rm_result.ok
+        assert rm_result.output == "Todo list cleared."
+        let view_args = std.json.Value.parse(r#"{"op":"view"}"#)?
+        let view_result = todo_run("c5", view_args, "/session.json.artifacts")
+        assert view_result.ok && view_result.output == "Todo list is empty."
+    }
+}
+
+test "todo tool reports missing list and items as batch errors" {
+    provide { std.sys.MemFs } {
+        let init_args = std.json.Value.parse(r#"{"op":"init"}"#)?
+        let init_result = todo_run("c1", init_args, "/session.json.artifacts")
+        assert !init_result.ok
+        assert init_result.output.contains("Missing list for init operation")
+        let append_args = std.json.Value.parse(r#"{"op":"append"}"#)?
+        let append_result = todo_run("c2", append_args, "/session.json.artifacts")
+        assert !append_result.ok
+        assert append_result.output.contains("Missing items for append operation")
+    }
+}
+
+test "todo argument validation repairs missing op and rejects malformed shapes" {
+    let missing_op: std.json.Value = std.json.Value.parse(r#"{"items":["a"]}"#)?
+    assert todo_validate_arguments(missing_op) is .None
+    let bad_op: std.json.Value = std.json.Value.parse(r#"{"op":"wat"}"#)?
+    assert todo_validate_arguments(bad_op) is .Some("Invalid todo arguments: unknown op 'wat'")
+    let empty_init: std.json.Value = std.json.Value.parse(r#"{"op":"init"}"#)?
+    assert todo_validate_arguments(empty_init) is .None
+    let bad_list: std.json.Value = std.json.Value.parse(r#"{"op":"init","list":[{"phase":"P","items":[]}]}"#)?
+    assert todo_validate_arguments(bad_list) is .Some("argument 'list[].items' must contain at least one task")
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert todo_validate_arguments(not_object) is .Some("tool arguments must be a JSON object")
+}
+
+test "todo tool rejects unknown fields on init and append" {
+    let bad_init: std.json.Value = std.json.Value.parse(r#"{"op":"init","tasks":["a","b"]}"#)?
+    let init_error: Option<str> = todo_validate_arguments(bad_init)
+    assert init_error is .Some(message) && message.contains("unknown field \"tasks\"") && message.contains("list: [{\"phase\"")
+    let bad_append: std.json.Value = std.json.Value.parse(r#"{"op":"append","items":["a"],"bogus":1}"#)?
+    let append_error: Option<str> = todo_validate_arguments(bad_append)
+    assert append_error is .Some(message) && message.contains("unknown field \"bogus\"") && message.contains("append wants items")
+    let multi: std.json.Value = std.json.Value.parse(r#"{"op":"init","tasks":["a"],"junk":2}"#)?
+    let multi_error: Option<str> = todo_validate_arguments(multi)
+    assert multi_error is .Some(message) && message.contains("unknown field \"tasks\", \"junk\"")
+    let ok_init: std.json.Value = std.json.Value.parse(r#"{"op":"init","items":["a"]}"#)?
+    assert todo_validate_arguments(ok_init) is .None
+    let ok_append: std.json.Value = std.json.Value.parse(r#"{"op":"append","phase":"X","items":["y"]}"#)?
+    assert todo_validate_arguments(ok_append) is .None
+    let view_stray: std.json.Value = std.json.Value.parse(r#"{"op":"view","tasks":[]}"#)?
+    assert todo_validate_arguments(view_stray) is .None
+}
+
+test "todo tool unwraps JSON-encoded op payloads" {
+    provide { std.sys.MemFs } {
+        let init_args = std.json.Value.parse(r#"{"op":"{\"op\":\"init\",\"items\":[\"a\",\"b\"]}"}"#)?
+        let init_result = todo_run("c1", init_args, "/session.json.artifacts")
+        assert init_result.ok
+        assert init_result.output.contains("Active phase 1/1 \"Tasks\" (0/2).")
+        let append_args = std.json.Value.parse(r#"{"op":"{\"op\":\"append\",\"phase\":\"Tasks\",\"items\":[\"c\"]}","phase":"Stray"}"#)?
+        let append_result = todo_run("c2", append_args, "/session.json.artifacts")
+        assert append_result.ok
+        let view_args = std.json.Value.parse(r#"{"op":"view"}"#)?
+        let view_result = todo_run("c3", view_args, "/session.json.artifacts")
+        assert view_result.output.contains("  - [ ] c")
+    }
+}
+
+test "todo tool rejects unknown fields inside encoded ops" {
+    let encoded: std.json.Value = std.json.Value.parse(r#"{"op":"{\"op\":\"init\",\"tasks\":[\"a\"]}"}"#)?
+    let error: Option<str> = todo_validate_arguments(encoded)
+    assert error is .Some(message) && message.contains("unknown field \"tasks\"")
+    let bad_json: std.json.Value = std.json.Value.parse(r#"{"op":"{notjson"}"#)?
+    let bad_error: Option<str> = todo_validate_arguments(bad_json)
+    assert bad_error is .Some(message) && message.contains("unknown op")
+}
+
+test "todo tool bounds encoded op unwrap depth" {
+    provide { std.sys.MemFs } {
+        let triple = std.json.Value.parse(r#"{"op":"{\"op\":\"{\\\"op\\\":\\\"view\\\"}\"}"}"#)?
+        let triple_result = todo_run("c1", triple, "/session.json.artifacts")
+        assert triple_result.ok
+        assert triple_result.output == "Todo list is empty."
+        let quad = std.json.Value.parse(r#"{"op":"{\"op\":\"{\\\"op\\\":\\\"{\\\\\\\"op\\\\\\\":\\\\\\\"{\\\\\\\\\\\\\\\"op\\\\\\\\\\\\\\\":\\\\\\\\\\\\\\\"view\\\\\\\\\\\\\\\"}\\\\\\\"}\\\"}\"}"}"#)?
+        let quad_result = todo_run("c2", quad, "/session.json.artifacts")
+        assert !quad_result.ok
+        assert quad_result.output.contains("unknown op")
+    }
+}

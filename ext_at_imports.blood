@@ -1,0 +1,620 @@
+namespace bloodpi
+
+// `@`-import expansion for context files, ported from oh-my-pi's
+// `discovery/at-imports.ts`. A context file may reference another file with
+// `@path/to/file`; the reference is replaced by the referenced file's content,
+// recursively, so a project can split its instructions across files.
+//
+// The reference algorithm is reproduced faithfully:
+//
+// * a token is `@` preceded by start-of-line or a single space/tab, followed by
+//   a first character in `[./~A-Za-z0-9_-]` and then `(\\ | non-whitespace)*`
+//   (a backslash-space pair stays inside the token; any other whitespace ends
+//   it);
+// * trailing sentence punctuation `[.,;:!?)\]}"']+` is stripped from the token
+//   (so `See @AGENTS.md.` imports `AGENTS.md`), and `\ ` becomes a literal
+//   space in the resolved path;
+// * `@` inside an inline-code span (backtick parity on the line) or inside a
+//   fenced code block is left alone;
+// * `~` / `~/x` resolve against the home directory, an absolute path is used
+//   as-is, and a relative path resolves against the importing file's directory;
+// * a path already in the current import chain is a cycle and is skipped (the
+//   original `@token` text is kept); the same file reached from unrelated
+//   places is expanded again;
+// * recursion is bounded by AT_IMPORT_MAX_DEPTH hops and a global budget of
+//   AT_IMPORT_MAX_EXPANSIONS successful reads; a missing, unreadable, oversized,
+//   or non-UTF-8 target leaves the original `@token` text in place.
+//
+// Deliberate harness deviations from the reference:
+//
+// * the imported file is read through a bounded, UTF-8-validated read
+//   (`max_bytes`) rather than an unbounded `readFile`;
+// * `~` resolution needs a home directory. The reference always has one
+//   (`os.homedir()`); the harness passes `home` explicitly and leaves `~`
+//   tokens unexpanded when it is empty;
+// * the reference's `[^\s]` matches any Unicode non-whitespace. Here only the
+//   ASCII whitespace set (space, tab, CR, LF, VT, FF) terminates a token; any
+//   other code point, including non-ASCII, is consumed as part of the path.
+
+/// Maximum number of recursive `@`-import hops (matches the reference cap).
+pub const AT_IMPORT_MAX_DEPTH: u64 = 5
+/// Maximum number of successfully expanded imports in one top-level document.
+pub const AT_IMPORT_MAX_EXPANSIONS: u64 = 256
+
+/// One fenced-code-block boundary recognised on a line.
+priv struct FenceMark {
+    char: u8
+    len: u64
+}
+
+/// One markdown segment: fenced code is passed through verbatim, text is
+/// scanned for `@`-imports.
+priv struct Segment {
+    is_code: bool
+    text: str
+}
+
+/// One `@`-import occurrence found on a line, with its source span and the
+/// resolved-for-import path (escaped spaces already turned into spaces).
+priv struct ImportMatch {
+    start: u64
+    end: u64
+    import_path: str
+}
+
+/// Read one imported file bounded and UTF-8-safe: `.None` when the file is
+/// missing, unreadable, not a regular file, larger than `max_bytes`, or not
+/// valid UTF-8 (an unresolvable import keeps its original `@token` text).
+priv fn read_import_file(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes_attempt: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+    } catch {
+        err => Result<std.bytes.Bytes, std.sys.IoError>.Err(err)
+    }
+    let bytes = match bytes_attempt {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    let text_attempt: Result<str, std.Malformed> = try {
+        Result<str, std.Malformed>.Ok(bytes.to_str()?)
+    } catch {
+        err => Result<str, std.Malformed>.Err(err)
+    }
+    match text_attempt {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+/// The directory containing `path`: the parent, or "." when the parent is
+/// empty or absent (a bare file name).
+priv fn parent_dir(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(view) => {
+            let dir: str = view.to_owned()
+            if dir.is_empty() { "." } else { dir }
+        },
+        .None => ".",
+    }
+}
+
+/// Whether `c` may start an `@`-import path token: `[./~A-Za-z0-9_-]`.
+priv fn is_path_start(c: u32) -> bool {
+    c == 46u32 || c == 47u32 || c == 126u32 ||
+        (c >= 65u32 && c <= 90u32) ||
+        (c >= 97u32 && c <= 122u32) ||
+        (c >= 48u32 && c <= 57u32) ||
+        c == 95u32 || c == 45u32
+}
+
+/// Whether `c` is ASCII whitespace that terminates an `@`-import token.
+priv fn is_token_ws(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32
+}
+
+/// Whether `b` is one of the trailing characters stripped from a path token:
+/// `[.,;:!?)\]}"']` (the reference's TRAILING_PUNCT character class).
+priv fn is_trailing_punct(b: u8) -> bool {
+    b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 ||
+        b == 41u8 || b == 93u8 || b == 125u8 || b == 34u8 || b == 39u8
+}
+
+/// Strip the trailing punctuation run from `token` (the reference's
+/// `rawToken.replace(TRAILING_PUNCT, "")`).
+priv fn trim_trailing_punct(token: str) -> str {
+    let n = token.len()
+    let cut = n
+    while cut > 0u64 && is_trailing_punct(token.byte(cut - 1u64)) {
+        cut -= 1u64
+    }
+    token[0..cut].clone()
+}
+
+/// Turn every `\ ` (backslash-space) pair in `token` into a literal space,
+/// leaving all other bytes intact (the reference's `replace(/\\ /g, " ")`).
+priv fn unescape_token_spaces(token: str) -> str {
+    let out: str = ""
+    let n = token.len()
+    let i = 0u64
+    while i < n {
+        if token.byte(i) == 92u8 && i + 1u64 < n && token.byte(i + 1u64) == 32u8 {
+            out.push(" ")
+            i += 2u64
+        } else {
+            let d = token.decode_char(i)
+            out.push_char(d.c)
+            i += d.len
+        }
+    }
+    out
+}
+
+/// The reference's `matchFence`: skip leading spaces/tabs, then a run of three
+/// or more backticks or tildes. `.None` when the line does not open/close a
+/// fenced block.
+priv fn match_fence(line: str) -> Option<FenceMark> {
+    let n = line.len()
+    let i = 0u64
+    while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let c = line.byte(i)
+    if c != 96u8 && c != 126u8 {
+        return .None
+    }
+    let len = 0u64
+    while i + len < n && line.byte(i + len) == c {
+        len += 1u64
+    }
+    if len < 3u64 {
+        return .None
+    }
+    .Some(FenceMark { char: c, len: len })
+}
+
+/// The reference's `isInsideInlineCode`: a backtick-parity scan of `line`
+/// before `position`. Each run of backticks toggles the in-span state, so an
+/// `@` between an opening and closing backtick run is inside inline code.
+priv fn is_inside_inline_code(line: str, position: u64) -> bool {
+    let n = line.len()
+    let in_span = false
+    let i = 0u64
+    while i < position && i < n {
+        if line.byte(i) == 96u8 {
+            while i < n && line.byte(i) == 96u8 {
+                i += 1u64
+            }
+            in_span = !in_span
+        } else {
+            i += 1u64
+        }
+    }
+    in_span
+}
+
+/// The reference's `splitMarkdownSegments`: split `content` into alternating
+/// text and fenced-code segments. A fence opens on a line whose first
+/// non-whitespace run is three or more backticks/tildes; it closes on a line
+/// with the same character and at least as many marks. Newlines are preserved
+/// so the segments concatenate back to the original content.
+priv fn split_markdown_segments(content: str) -> Vec<Segment> {
+    let segments: Vec<Segment> = []
+    let lines: Vec<str> = content.split("\n")
+    let buf_text: str = ""
+    let has_lines = false
+    let buffer_kind = false
+    let fence_char = 0u8
+    let fence_len = 0u64
+    let count = lines.len()
+    let i = 0u64
+    while i < count {
+        let line = lines[i].clone()
+        let is_last = i + 1u64 == count
+        let line_text: str = if is_last { line.clone() } else { "${line}\n" }
+        let fence = match_fence(line)
+        if fence is .Some(f) && !buffer_kind {
+            if has_lines {
+                segments.push(Segment { is_code: false, text: buf_text.clone() })
+                buf_text = ""
+                has_lines = false
+            }
+            buffer_kind = true
+            buf_text.push(line_text)
+            has_lines = true
+            fence_char = f.char
+            fence_len = f.len
+        } else if fence is .Some(f) && buffer_kind && f.char == fence_char && f.len >= fence_len {
+            buf_text.push(line_text)
+            has_lines = true
+            segments.push(Segment { is_code: true, text: buf_text.clone() })
+            buf_text = ""
+            has_lines = false
+            buffer_kind = false
+            fence_char = 0u8
+            fence_len = 0u64
+        } else {
+            buf_text.push(line_text)
+            has_lines = true
+        }
+        if is_last && has_lines {
+            segments.push(Segment { is_code: buffer_kind, text: buf_text.clone() })
+            buf_text = ""
+            has_lines = false
+        }
+        i += 1u64
+    }
+    segments
+}
+
+/// The reference's `resolveImportPath`: `~` and `~/x` resolve against `home`,
+/// an absolute path is normalised as-is, and a relative path resolves against
+/// `base_dir`. `.None` when a `~` reference has no home directory to resolve
+/// against (the harness leaves such tokens unexpanded).
+priv fn resolve_import_path(import_path: str, base_dir: str, home: str) -> Option<str> {
+    if import_path == "~" {
+        if home.is_empty() {
+            return .None
+        }
+        return .Some(std.path.normalize(home))
+    }
+    if import_path.starts_with("~/") {
+        if home.is_empty() {
+            return .None
+        }
+        let rest = import_path[2..import_path.len()].clone()
+        let joined = std.path.join(home, rest)
+        return .Some(std.path.normalize(joined))
+    }
+    if import_path.starts_with("/") {
+        return .Some(std.path.normalize(import_path))
+    }
+    let joined = std.path.join(base_dir, import_path)
+    .Some(std.path.normalize(joined))
+}
+
+/// The reference's `resolveAndExpand`: resolve one import path, skip it on a
+/// cycle or exhausted budget, read it bounded, then recursively expand the
+/// target with the resolved path appended to the chain. Returns `.None` (and
+/// the caller keeps the original `@token` text) when the import cannot be
+/// expanded. The remaining budget is threaded through and returned.
+priv fn resolve_and_expand(
+    import_path: str,
+    base_dir: str,
+    chain: Vec<str>,
+    remaining: u64,
+    home: str,
+    max_bytes: u64,
+) -> (Option<str>, u64) needs { std.sys.Fs } {
+    if remaining <= 0u64 {
+        return (.None, remaining)
+    }
+    let resolved: Option<str> = resolve_import_path(import_path, base_dir, home)
+    let target: str = match resolved {
+        .Some(value) => value,
+        .None => return (.None, remaining),
+    }
+    if chain.contains(target.clone()) {
+        return (.None, remaining)
+    }
+    let content: Option<str> = read_import_file(target, max_bytes)
+    let imported: str = match content {
+        .Some(value) => value,
+        .None => return (.None, remaining),
+    }
+    let next_remaining = remaining - 1u64
+    let child_base = parent_dir(target.clone())
+    let child_chain: Vec<str> = chain.clone()
+    child_chain.push(target.clone())
+    let (expanded, final_remaining) = expand(imported, child_base, child_chain, next_remaining, home, max_bytes)
+    (.Some(expanded), final_remaining)
+}
+
+/// The reference's `expandLine`: collect every `@`-import match on one line
+/// (skipping inline-code spans), then splice the expansions in, keeping the
+/// original `@token` text where an import could not be expanded. The remaining
+/// budget is threaded through and returned.
+priv fn expand_line(
+    line: str,
+    base_dir: str,
+    chain: Vec<str>,
+    remaining: u64,
+    home: str,
+    max_bytes: u64,
+) -> (str, u64) needs { std.sys.Fs } {
+    if !line.contains("@") {
+        return (line.clone(), remaining)
+    }
+    let n = line.len()
+    let matches: Vec<ImportMatch> = []
+    let pos = 0u64
+    while pos < n {
+        let at_pos: Option<u64> = .None
+        let token_start = 0u64
+        if pos == 0u64 && n > 0u64 && line.byte(0) == 64u8 {
+            at_pos = .Some(0u64)
+            token_start = 1u64
+        } else if (line.byte(pos) == 32u8 || line.byte(pos) == 9u8) && pos + 1u64 < n && line.byte(pos + 1u64) == 64u8 {
+            at_pos = .Some(pos + 1u64)
+            token_start = pos + 2u64
+        }
+        if at_pos is .Some(at) && token_start < n {
+            let first = line.decode_char(token_start)
+            if is_path_start(first.c) {
+                let j = token_start + first.len
+                let more = true
+                while more && j < n {
+                    let cb = line.byte(j)
+                    if cb == 92u8 {
+                        if j + 1u64 < n && line.byte(j + 1u64) == 32u8 {
+                            j += 2u64
+                        } else {
+                            j += 1u64
+                        }
+                    } else {
+                        let d = line.decode_char(j)
+                        if is_token_ws(d.c) {
+                            more = false
+                        } else {
+                            j += d.len
+                        }
+                    }
+                }
+                let raw_token = line[token_start..j].clone()
+                let trimmed = trim_trailing_punct(raw_token)
+                pos = j
+                if !trimmed.is_empty() && !is_inside_inline_code(line, at) {
+                    let import_path = unescape_token_spaces(trimmed)
+                    matches.push(ImportMatch { start: at, end: at + 1u64 + trimmed.len(), import_path: import_path })
+                }
+            } else {
+                pos += 1u64
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    if matches.len() == 0u64 {
+        return (line.clone(), remaining)
+    }
+    let out: str = ""
+    let cursor = 0u64
+    let rem = remaining
+    for m in matches.view_of() {
+        out.push(line[cursor..m.start].clone())
+        let (expanded, next_remaining) = resolve_and_expand(m.import_path.clone(), base_dir, chain, rem, home, max_bytes)
+        if expanded is .Some(text) {
+            out.push(text)
+        } else {
+            out.push(line[m.start..m.end].clone())
+        }
+        rem = next_remaining
+        cursor = m.end
+    }
+    out.push(line[cursor..n].clone())
+    (out, rem)
+}
+
+/// The reference's `expandTextSegment`: expand every line of a text segment
+/// and rejoin with newlines, threading the remaining budget through.
+priv fn expand_text_segment(
+    text: str,
+    base_dir: str,
+    chain: Vec<str>,
+    remaining: u64,
+    home: str,
+    max_bytes: u64,
+) -> (str, u64) needs { std.sys.Fs } {
+    let lines: Vec<str> = text.split("\n")
+    let out: str = ""
+    let count = lines.len()
+    let i = 0u64
+    let rem = remaining
+    while i < count {
+        let line = lines[i].clone()
+        let (expanded_line, next_remaining) = expand_line(line, base_dir, chain, rem, home, max_bytes)
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(expanded_line)
+        rem = next_remaining
+        i += 1u64
+    }
+    (out, rem)
+}
+
+/// The reference's `expand`: when the current chain is already at the maximum
+/// depth the content is returned unchanged; otherwise fenced code passes
+/// through and text segments are expanded line by line. The remaining budget
+/// is threaded through and returned.
+priv fn expand(
+    content: str,
+    base_dir: str,
+    chain: Vec<str>,
+    remaining: u64,
+    home: str,
+    max_bytes: u64,
+) -> (str, u64) needs { std.sys.Fs } {
+    let depth = if chain.len() > 0u64 { chain.len() - 1u64 } else { 0u64 }
+    if depth >= AT_IMPORT_MAX_DEPTH {
+        return (content.clone(), remaining)
+    }
+    let segments = split_markdown_segments(content)
+    let out: str = ""
+    let rem = remaining
+    for seg in segments.view_of() {
+        if seg.is_code {
+            out.push(seg.text)
+        } else {
+            let (text, next_remaining) = expand_text_segment(seg.text, base_dir, chain, rem, home, max_bytes)
+            out.push(text)
+            rem = next_remaining
+        }
+    }
+    (out, rem)
+}
+
+/// Expand every `@path` reference in `content` against `file_path`'s directory.
+/// `home` resolves `~` references (empty leaves them unexpanded); imported
+/// files are read through a bounded, UTF-8-validated read of at most `max_bytes`
+/// bytes. Content with no `@` is returned unchanged. The result keeps the
+/// original `@token` text wherever an import could not be expanded.
+pub fn expand_at_imports(content: str, file_path: str, home: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    if !content.contains("@") {
+        return content.clone()
+    }
+    let source = std.path.normalize(file_path)
+    let base_dir = parent_dir(source)
+    let chain: Vec<str> = []
+    chain.push(source.clone())
+    let (expanded, _remaining) = expand(content, base_dir, chain, AT_IMPORT_MAX_EXPANSIONS, home, max_bytes)
+    expanded
+}
+
+test "relative import is resolved and inlined" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/sub")?
+        std.sys.Fs.write_atomic("/proj/AGENTS.md", "see @./sub/extra.md for more")?
+        std.sys.Fs.write_atomic("/proj/sub/extra.md", "EXTRA CONTENT")?
+        let out = expand_at_imports("see @./sub/extra.md for more".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == "see EXTRA CONTENT for more"
+    }
+}
+
+test "parent-relative and dot-segments collapse" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/a")?
+        std.sys.Fs.write_atomic("/proj/a/AGENTS.md", "@../shared.md")?
+        std.sys.Fs.write_atomic("/proj/shared.md", "SHARED")?
+        let out = expand_at_imports("@../shared.md".clone(), "/proj/a/AGENTS.md", "", 128 * 1024u64)
+        assert out == "SHARED"
+    }
+}
+
+test "mid-word at-sign is not an import" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/shared.md", "SHARED")?
+        let content = "contact git@example.com and x@y\n".clone()
+        let out = expand_at_imports(content.clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == content
+    }
+}
+
+test "fenced code block is left untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/secret.md", "SECRET")?
+        let content = "before\n```\n@./secret.md\n```\nafter".clone()
+        let out = expand_at_imports(content.clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == content
+    }
+}
+
+test "inline code span is left untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/secret.md", "SECRET")?
+        let out = expand_at_imports("use `@./secret.md` here".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == "use `@./secret.md` here"
+    }
+}
+
+test "trailing sentence punctuation is trimmed from the token" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/target.md", "imported")?
+        let out = expand_at_imports("See @./target.md.".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        // The trailing period stays as literal text; the token itself is target.md.
+        assert out == "See imported."
+    }
+}
+
+test "backslash-space is a literal space inside the path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/my notes.md", "NOTES")?
+        let out = expand_at_imports("read @./my\\ notes.md now".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == "read NOTES now"
+    }
+}
+
+test "a cycle in the import chain is skipped, keeping the token" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/a.md", "A @./b.md")?
+        std.sys.Fs.write_atomic("/proj/b.md", "B @./a.md")?
+        let out = expand_at_imports("A @./b.md".clone(), "/proj/a.md", "", 128 * 1024u64)
+        // b is expanded once; its reference back to a is cyclic and stays literal.
+        assert out == "A B @./a.md"
+    }
+}
+
+test "the same file from unrelated places is expanded twice" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic("/proj/b.md", "B")?
+        let out = expand_at_imports("@./b.md\n@./b.md".clone(), "/proj/a.md", "", 128 * 1024u64)
+        assert out == "B\nB"
+    }
+}
+
+test "a missing target keeps the original token text" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let out = expand_at_imports("go @./nope.md now".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == "go @./nope.md now"
+    }
+}
+
+test "absolute and home references resolve" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.write_atomic("/etc/global.md", "GLOBAL")?
+        std.sys.Fs.write_atomic("/home/u/notes.md", "HOME NOTES")?
+        let abs = expand_at_imports("@/etc/global.md".clone(), "/proj/AGENTS.md", "/home/u", 128 * 1024u64)
+        assert abs == "GLOBAL"
+        let tilde = expand_at_imports("@~/notes.md".clone(), "/proj/AGENTS.md", "/home/u", 128 * 1024u64)
+        assert tilde == "HOME NOTES"
+    }
+}
+
+test "home reference with no home stays literal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let out = expand_at_imports("@~/notes.md".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == "@~/notes.md"
+    }
+}
+
+test "recursion stops at the maximum depth" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        // f0 imports f1 ... f5 imports f6; f6 is "LEAF6". The chain reaches
+        // depth 5 at f5, whose content (including its @./f6.md token) is
+        // returned unchanged, so LEAF6 is never read.
+        let i = 0u64
+        while i < 6u64 {
+            std.sys.Fs.write_atomic("/proj/f${i}.md", "M${i} @./f${i + 1}.md")?
+            i += 1u64
+        }
+        std.sys.Fs.write_atomic("/proj/f6.md", "LEAF6")?
+        let out = expand_at_imports("M0 @./f1.md".clone(), "/proj/f0.md", "", 128 * 1024u64)
+        assert out.contains("M0")
+        assert out.contains("M5")
+        assert out.contains("@./f6.md")
+        assert !out.contains("LEAF6")
+    }
+}
+
+test "content without an at-sign is returned unchanged" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let content = "plain instructions, no imports here".clone()
+        let out = expand_at_imports(content.clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        assert out == content
+    }
+}

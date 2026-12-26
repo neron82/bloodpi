@@ -1,0 +1,713 @@
+namespace bloodpi
+
+// Windowed transcript render model ported from:
+// - oh-my-pi/packages/tui/src/term/transcript-document.ts (chunked entries
+//   with cumulative `top` offsets; incremental rebuild only from the dirty
+//   tail)
+// - pkg/tui/vlist.blood (visible-range clamping with overscan, effective
+//   follow-tail offset, `at_bottom` state)
+// - bloodpi/output_cap.blood (explicit elision-marker idiom)
+//
+// Pure layer: no terminal, no scheduling, no wheel/pointer gesture math.
+// The caller owns raw text and the scroll position; this module owns the
+// retained row store, per-entry cached wrap metadata, retention trimming,
+// and the bounded visible-window math. The reference's Fenwick tree is
+// deliberately NOT ported: a cumulative-height prefix Vec with binary
+// search gives the same O(log n) selection without the front-slack machinery.
+//
+// Long-chat invariants:
+// - Visible-window selection is a binary search over the prefix plus
+//   O(visible rows) output; it never scans or clones the whole transcript.
+// - Appending computes wrap heights only for the new chunk; older entries'
+//   cached metadata is never recomputed (only the appended/replaced tail).
+// - Retention trimming shifts the front down in place (`Vec.drop_front`,
+//   no allocation) and batches to `cap - cap/4`, so the amortized cost per
+//   append is O(1).
+// - Row ids are stable and monotonic: retained rows keep their ids after a
+//   trim, so cached renderers key on ids, not shifting indices.
+
+/// Per-entry cached wrap metadata. Computed once when the entry is appended
+/// (or when the tail entry is replaced) and never recomputed for older
+/// entries.
+@derive(Copy, std.Eq, std.Show)
+pub struct TranscriptEntryMeta {
+    pub entry_id: u64
+    pub row_count: u64
+    pub wrapped_lines: u64
+}
+
+/// One retained logical row: a raw text line or a sanitized display row.
+/// `height` is the cached wrapped terminal-line count (>= 1); `row_id` is
+/// stable and monotonic, so it survives retention trimming.
+@derive(std.Eq, std.Show)
+pub struct TranscriptRow {
+    pub row_id: u64
+    pub text: str
+    pub height: u64
+}
+
+/// Half-open visible row window `[first_row, end_row)` plus the effective
+/// scroll offset (in wrapped lines) and tail state. Mirrors vlist's
+/// `VisibleRange`, in u64 wrapped-line units.
+@derive(Copy, std.Eq, std.Show)
+pub struct TranscriptWindowRange {
+    pub first_row: u64
+    pub end_row: u64
+    pub offset: u64
+    pub total_height: u64
+    pub at_tail: bool
+}
+
+/// A visible row as returned by the snapshot: stable id plus display text.
+@derive(std.Eq, std.Show)
+pub struct TranscriptViewRow {
+    pub row_id: u64
+    pub text: str
+}
+
+/// Headless-draw snapshot: the bounded visible rows plus window and
+/// retention state. The returned row count is bounded by
+/// `viewport_h + 2 * overscan + 1`.
+@derive(std.Eq, std.Show)
+pub struct TranscriptSnapshot {
+    pub rows: Vec<TranscriptViewRow>
+    pub range: TranscriptWindowRange
+    pub total_rows: u64
+    pub trimmed_rows: u64
+    pub head_marker: str
+}
+
+/// Retained transcript window. `retention_cap == 0` means unlimited (same
+/// convention as output_cap). `column_width` drives the cached wrap-height
+/// estimate: a row's height is its character count over the column width,
+/// at least one line. `prefix[i]` is the cumulative wrapped height of rows
+/// `0..i`, aligned with `rows` and one longer.
+pub struct TranscriptWindow {
+    priv rows: Vec<TranscriptRow>
+    priv prefix: Vec<u64>
+    priv entries: Vec<TranscriptEntryMeta>
+    priv retention_cap: u64
+    priv column_width: u64
+    priv trimmed_rows: u64
+    priv next_row_id: u64
+    priv next_entry_id: u64
+    priv total_height: u64
+    priv stream_open: bool
+}
+
+/// Wrapped height of one line at `column_width`: character count over the
+/// width (rounded up), at least one line. An empty line takes exactly one.
+priv fn transcript_wrap_height(line: str, column_width: u64) -> u64 {
+    if line.is_empty() {
+        return 1u64
+    }
+    let width = if column_width == 0u64 { 1u64 } else { column_width }
+    let chars: u64 = 0u64
+    for _ in line.chars() {
+        chars = chars + 1u64
+    }
+    (chars + width - 1u64) / width
+}
+
+priv fn transcript_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// `prefix[i]`, the cumulative wrapped height of rows `0..i`; `0` out of range.
+priv fn transcript_prefix_at(prefix: Vec<u64>, i: u64) -> u64 {
+    let value = prefix.get_cloned(i)
+    match value {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+/// Cached metadata of entry `i`; a zero meta out of range.
+priv fn transcript_entry_meta_at(entries: Vec<TranscriptEntryMeta>, i: u64) -> TranscriptEntryMeta {
+    let meta = entries.get_cloned(i)
+    match meta {
+        .Some(m) => m,
+        .None => TranscriptEntryMeta { entry_id: 0u64, row_count: 0u64, wrapped_lines: 0u64 },
+    }
+}
+
+/// Largest row index `i` with `prefix[i] <= y`: the row containing wrapped
+/// line `y`. Binary search over the cumulative-height prefix: O(log n),
+/// never a full scan. Heights are >= 1, so prefix values are strictly
+/// increasing and the row is unique.
+priv fn transcript_row_for_y(prefix: Vec<u64>, y: u64) -> u64 {
+    if prefix.len() <= 1u64 {
+        return 0u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = prefix.len() - 1u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo + 1u64) / 2u64
+        if transcript_prefix_at(prefix, mid) <= y {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    lo
+}
+
+/// Appends one row with its cached height and prefix entry, returning the
+/// height assigned. Touches only the tail of `rows`/`prefix`.
+priv fn transcript_push_line(mut w: TranscriptWindow, line: str) -> u64 {
+    let height = transcript_wrap_height(line, w.column_width)
+    let row = TranscriptRow { row_id: w.next_row_id, text: line.clone(), height: height }
+    w.next_row_id += 1u64
+    w.rows.push(row)
+    w.total_height += height
+    w.prefix.push(w.total_height)
+    height
+}
+
+/// Drops the oldest `dropped` rows in place, adjusting the prefix and total
+/// height, and shrinks the partially trimmed head entry's cache by exactly
+/// the dropped rows' heights. Metadata of untouched entries is never
+/// rewritten.
+priv fn transcript_trim_front(mut w: TranscriptWindow, dropped: u64) {
+    if dropped == 0u64 {
+        return
+    }
+    // Entries fully consumed by the trim, and the rows they account for.
+    let full: u64 = 0u64
+    let acc: u64 = 0u64
+    while full < w.entries.len() {
+        let meta = transcript_entry_meta_at(w.entries, full)
+        if acc + meta.row_count > dropped {
+            break
+        }
+        acc = acc + meta.row_count
+        full = full + 1u64
+    }
+    // The partially trimmed entry, if any: same entry id, fewer rows, and a
+    // cached height reduced only by the dropped rows.
+    let partial: Option<TranscriptEntryMeta> = .None
+    if full < w.entries.len() && acc < dropped {
+        let meta = transcript_entry_meta_at(w.entries, full)
+        let take = dropped - acc
+        let delta = transcript_prefix_at(w.prefix, acc + take) - transcript_prefix_at(w.prefix, acc)
+        partial = .Some(TranscriptEntryMeta {
+            entry_id: meta.entry_id,
+            row_count: meta.row_count - take,
+            wrapped_lines: meta.wrapped_lines - delta,
+        })
+    }
+    let dropped_height = transcript_prefix_at(w.prefix, dropped)
+    w.rows.drop_front(dropped)
+    w.prefix.drop_front(dropped)
+    let p = 0u64
+    while p < w.prefix.len() {
+        w.prefix[p] -= dropped_height
+        p = p + 1u64
+    }
+    if w.total_height >= dropped_height {
+        w.total_height -= dropped_height
+    } else {
+        w.total_height = 0u64
+    }
+    w.trimmed_rows += dropped
+    if full > 0u64 {
+        w.entries.drop_front(full)
+    }
+    match partial {
+        .Some(meta) => {
+            if w.entries.len() > 0u64 {
+                w.entries[0] = meta
+            } else {
+                w.entries.push(meta)
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Enforces the retention cap. Zero cap means unlimited. Trims are batched:
+/// once over the cap, the window drops to `cap - cap/4` so the front shift
+/// amortizes to O(1) per append.
+priv fn transcript_apply_retention(mut w: TranscriptWindow) {
+    let cap = w.retention_cap
+    if cap == 0u64 || w.rows.len() <= cap {
+        return
+    }
+    let batch = cap / 4u64
+    let target = if cap > batch { cap - batch } else { cap }
+    let dropped = w.rows.len() - target
+    transcript_trim_front(mut w, dropped)
+}
+
+/// New empty window. `retention_cap == 0` retains everything; otherwise the
+/// oldest rows beyond the cap are trimmed on append. `column_width` sets the
+/// wrap width used for cached row heights (clamped to >= 1 internally).
+pub fn transcript_window_new(retention_cap: u64, column_width: u64) -> TranscriptWindow {
+    TranscriptWindow {
+        rows: Vec.new<TranscriptRow>(),
+        prefix: Vec.filled<u64>(1u64, 0u64),
+        entries: Vec.new<TranscriptEntryMeta>(),
+        retention_cap: retention_cap,
+        column_width: column_width,
+        trimmed_rows: 0u64,
+        next_row_id: 0u64,
+        next_entry_id: 0u64,
+        total_height: 0u64,
+        stream_open: false,
+    }
+}
+
+/// Appends streamed display text, coalescing chunks into the open tail row
+/// until a newline closes it. A trailing newline closes the current row without
+/// creating an empty visual row; explicit blank lines in the middle are kept.
+/// This keeps token-level SSE deltas from becoming one visual row per delta.
+pub fn transcript_append_stream(mut w: TranscriptWindow, chunk: str) -> u64 {
+    if chunk.is_empty() {
+        return w.next_entry_id
+    }
+    let first_entry = w.next_entry_id
+    let parts = std.text.split(chunk, "\n")
+    let part_count = parts.len()
+    let i = 0u64
+    while i < part_count {
+        let part = parts[i].clone()
+        let is_last = i + 1u64 == part_count
+        if i == 0u64 && w.stream_open && w.rows.len() > 0u64 {
+            if !part.is_empty() {
+                transcript_append_to_tail_row(mut w, part.clone())
+            }
+            if !is_last {
+                w.stream_open = false
+            }
+        } else if is_last && part.is_empty() {
+            w.stream_open = false
+        } else {
+            let height = transcript_push_line(mut w, part.clone())
+            w.entries.push(TranscriptEntryMeta {
+                entry_id: w.next_entry_id,
+                row_count: 1u64,
+                wrapped_lines: height,
+            })
+            w.next_entry_id += 1u64
+            w.stream_open = is_last
+        }
+        i = i + 1u64
+    }
+    transcript_apply_retention(mut w)
+    first_entry
+}
+
+/// Appends to the current open tail row without changing its stable row id,
+/// updating the tail prefix height and the tail entry's wrapped-line cache.
+priv fn transcript_append_to_tail_row(mut w: TranscriptWindow, text: str) {
+    if w.rows.len() == 0u64 {
+        return
+    }
+    let idx = w.rows.len() - 1u64
+    let old_text = w.rows[idx].text.clone()
+    let new_text = "${old_text}${text}"
+    let old_height = w.rows[idx].height
+    let new_height = transcript_wrap_height(new_text.clone(), w.column_width)
+    w.rows[idx].text = new_text
+    w.rows[idx].height = new_height
+    if new_height > old_height {
+        let delta = new_height - old_height
+        w.total_height += delta
+        if w.prefix.len() > 0u64 {
+            let last = w.prefix.len() - 1u64
+            w.prefix[last] = w.total_height
+        }
+        if w.entries.len() > 0u64 {
+            let last_entry = w.entries.len() - 1u64
+            w.entries[last_entry].wrapped_lines += delta
+        }
+    }
+}
+
+/// Appends a raw-text chunk as one logical entry: the text is split on "\n"
+/// and each line becomes one row with a cached wrapped height. Wrap heights
+/// are computed only for this chunk; older entries' caches are untouched.
+/// Returns the entry's stable id. An empty chunk appends nothing and returns
+/// the id the next entry would take.
+pub fn transcript_append(mut w: TranscriptWindow, chunk: str) -> u64 {
+    if chunk.is_empty() {
+        return w.next_entry_id
+    }
+    let entry_id = w.next_entry_id
+    w.next_entry_id = entry_id + 1u64
+    let wrapped: u64 = 0u64
+    let row_count: u64 = 0u64
+    for line in chunk.split("\n") {
+        let h = transcript_push_line(mut w, line)
+        wrapped += h
+        row_count += 1u64
+    }
+    w.entries.push(TranscriptEntryMeta { entry_id: entry_id, row_count: row_count, wrapped_lines: wrapped })
+    transcript_apply_retention(mut w)
+    entry_id
+}
+
+/// Appends pre-sanitized display rows as one logical entry: each slice
+/// element becomes one row verbatim (no newline splitting). Returns the
+/// entry's stable id. An empty slice appends nothing and returns the id the
+/// next entry would take.
+pub fn transcript_append_rows(mut w: TranscriptWindow, rows: [str]) -> u64 {
+    if rows.len() == 0u64 {
+        return w.next_entry_id
+    }
+    let entry_id = w.next_entry_id
+    w.next_entry_id = entry_id + 1u64
+    let wrapped: u64 = 0u64
+    let row_count: u64 = 0u64
+    for line in rows {
+        let h = transcript_push_line(mut w, line)
+        wrapped += h
+        row_count += 1u64
+    }
+    w.entries.push(TranscriptEntryMeta { entry_id: entry_id, row_count: row_count, wrapped_lines: wrapped })
+    transcript_apply_retention(mut w)
+    entry_id
+}
+
+/// Replaces the tail entry's content with a raw-text chunk (the streaming
+/// case: a growing message). Only the tail entry's cached metadata is
+/// recomputed; older entries are untouched. Returns the affected entry's
+/// stable id. An empty chunk removes the tail entry entirely. With no
+/// entries, nothing happens and the next-entry id is returned.
+pub fn transcript_replace_tail(mut w: TranscriptWindow, chunk: str) -> u64 {
+    let n_entries = w.entries.len()
+    if n_entries == 0u64 {
+        return w.next_entry_id
+    }
+    let last = transcript_entry_meta_at(w.entries, n_entries - 1u64)
+    let entry_id = last.entry_id
+    let keep = w.rows.len() - last.row_count
+    let removed_height = w.total_height - transcript_prefix_at(w.prefix, keep)
+    w.rows.truncate(keep)
+    w.prefix.truncate(keep + 1u64)
+    w.total_height -= removed_height
+    w.entries.truncate(n_entries - 1u64)
+    if chunk.is_empty() {
+        return entry_id
+    }
+    let wrapped: u64 = 0u64
+    let row_count: u64 = 0u64
+    for line in chunk.split("\n") {
+        let h = transcript_push_line(mut w, line)
+        wrapped += h
+        row_count += 1u64
+    }
+    w.entries.push(TranscriptEntryMeta { entry_id: entry_id, row_count: row_count, wrapped_lines: wrapped })
+    transcript_apply_retention(mut w)
+    entry_id
+}
+
+/// Visible window for a viewport of `viewport_h` wrapped lines with
+/// `overscan` rows of slack on each side. `scroll_offset` (in wrapped lines)
+/// is clamped to `0..=max(0, total_height - viewport_h)`; `follow_tail`
+/// ignores it and pins the window to the bottom. `at_tail` reports whether
+/// the effective offset sits at the bottom, mirroring vlist's `scroll_to`.
+pub fn transcript_visible_range(w: TranscriptWindow, viewport_h: u64, overscan: u64, scroll_offset: Option<u64>, follow_tail: bool) -> TranscriptWindowRange {
+    let total = w.total_height
+    let max_off = if total > viewport_h { total - viewport_h } else { 0u64 }
+    let wanted = match scroll_offset {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let offset = if follow_tail { max_off } else { transcript_clamp_u64(wanted, 0u64, max_off) }
+    if w.rows.len() == 0u64 || viewport_h == 0u64 || total == 0u64 {
+        return TranscriptWindowRange { first_row: 0u64, end_row: 0u64, offset: offset, total_height: total, at_tail: offset >= max_off }
+    }
+    let bottom = offset + viewport_h
+    let bottom_clamped = if bottom > total { total } else { bottom }
+    let first_raw = transcript_row_for_y(w.prefix, offset)
+    let last_raw = transcript_row_for_y(w.prefix, bottom_clamped - 1u64)
+    let first_row = if first_raw > overscan { first_raw - overscan } else { 0u64 }
+    let end_raw = last_raw + 1u64 + overscan
+    let end_row = if end_raw > w.rows.len() { w.rows.len() } else { end_raw }
+    TranscriptWindowRange { first_row: first_row, end_row: end_row, offset: offset, total_height: total, at_tail: offset >= max_off }
+}
+
+/// Explicit retention marker, mirroring output_cap's elision idiom:
+/// `"[…N rows trimmed…]"`, or "" when nothing was trimmed.
+pub fn transcript_head_marker(w: TranscriptWindow) -> str {
+    if w.trimmed_rows == 0u64 {
+        return ""
+    }
+    let n = w.trimmed_rows
+    "[…${n} rows trimmed…]"
+}
+
+/// Headless-draw snapshot of the visible window: bounded row list (stable
+/// ids and text), the window range, retained/trimmed counts, and the
+/// retention head marker.
+pub fn transcript_snapshot(w: TranscriptWindow, viewport_h: u64, overscan: u64, scroll_offset: Option<u64>, follow_tail: bool) -> TranscriptSnapshot {
+    let range = transcript_visible_range(w, viewport_h, overscan, scroll_offset, follow_tail)
+    let rows: Vec<TranscriptViewRow> = Vec.new<TranscriptViewRow>()
+    for i in range.first_row..range.end_row {
+        let row = w.rows.get_cloned(i)
+        match row {
+            .Some(r) => rows.push(TranscriptViewRow { row_id: r.row_id, text: r.text }),
+            .None => {},
+        }
+    }
+    TranscriptSnapshot {
+        rows: rows,
+        range: range,
+        total_rows: w.rows.len(),
+        trimmed_rows: w.trimmed_rows,
+        head_marker: transcript_head_marker(w),
+    }
+}
+
+/// Retained row count (after retention trimming).
+pub fn transcript_row_count(w: TranscriptWindow) -> u64 {
+    w.rows.len()
+}
+
+/// Total wrapped height of all retained rows.
+pub fn transcript_total_height(w: TranscriptWindow) -> u64 {
+    w.total_height
+}
+
+/// Cumulative number of rows dropped by retention trimming.
+pub fn transcript_trimmed_rows(w: TranscriptWindow) -> u64 {
+    w.trimmed_rows
+}
+
+/// Entry count (logical messages/chunks currently represented).
+pub fn transcript_entry_count(w: TranscriptWindow) -> u64 {
+    w.entries.len()
+}
+
+/// Cached metadata of entry `i`, or None out of range.
+pub fn transcript_entry_meta(w: TranscriptWindow, i: u64) -> Option<TranscriptEntryMeta> {
+    w.entries.get_cloned(i)
+}
+
+/// Retained row `i` (the oldest retained row is index 0), or None out of
+/// range. The row's `row_id` is stable across retention trims.
+pub fn transcript_row_at(w: TranscriptWindow, i: u64) -> Option<TranscriptRow> {
+    w.rows.get_cloned(i)
+}
+
+/// Zero-allocation proof for the hot selection path: visible-window
+/// selection is pure integer math over the cumulative-height prefix, never
+/// a transcript scan or clone.
+@budget(max_heap_allocs: 0)
+priv fn budget_transcript_visible_range(w: TranscriptWindow, viewport_h: u64, overscan: u64) -> TranscriptWindowRange {
+    transcript_visible_range(w, viewport_h, overscan, .None, true)
+}
+
+test "streaming appends coalesce chunks and close cleanly on newlines" {
+    let w = transcript_window_new(0u64, 80u64)
+    let _ = transcript_append_stream(mut w, "HEL")
+    let _ = transcript_append_stream(mut w, "LO")
+    assert transcript_row_count(w) == 1u64
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.text == "HELLO" && r.height == 1u64
+    let _ = transcript_append_stream(mut w, "\n\nGlad to hear")
+    let _ = transcript_append_stream(mut w, " from you!\n")
+    assert transcript_row_count(w) == 3u64
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.text == "HELLO"
+    assert transcript_row_at(w, 1u64) is .Some(r) && r.text == ""
+    assert transcript_row_at(w, 2u64) is .Some(r) && r.text == "Glad to hear from you!"
+    assert w.total_height == w.prefix[w.prefix.len() - 1u64]
+    let _ = transcript_append_stream(mut w, "next-line")
+    assert transcript_row_count(w) == 4u64
+    assert transcript_row_at(w, 3u64) is .Some(r) && r.text == "next-line"
+    let wide = transcript_window_new(0u64, 10u64)
+    let _ = transcript_append_stream(mut wide, "1234567890")
+    let _ = transcript_append_stream(mut wide, "abcde")
+    assert transcript_row_count(wide) == 1u64
+    assert transcript_row_at(wide, 0u64) is .Some(r) && r.height == 2u64
+    assert wide.total_height == 2u64
+}
+
+test "transcript window tracks zero, one, and many rows" {
+    let w = transcript_window_new(0u64, 80u64)
+    assert transcript_row_count(w) == 0u64
+    assert transcript_total_height(w) == 0u64
+    let empty = transcript_snapshot(w, 24u64, 4u64, .None, true)
+    assert empty.rows.len() == 0u64
+    assert empty.range.first_row == 0u64 && empty.range.end_row == 0u64
+    assert empty.head_marker == ""
+    let first_entry = transcript_append(mut w, "solo")
+    assert first_entry == 0u64
+    assert transcript_row_count(w) == 1u64
+    assert transcript_total_height(w) == 1u64
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.row_id == 0u64 && r.text == "solo" && r.height == 1u64
+    let second_entry = transcript_append(mut w, "a\nb\nc")
+    assert second_entry == 1u64
+    assert transcript_row_count(w) == 4u64
+    assert transcript_entry_count(w) == 2u64
+    let snap = transcript_snapshot(w, 24u64, 0u64, .None, false)
+    assert snap.rows.len() == 4u64
+    assert snap.rows[0].row_id == 0u64 && snap.rows[0].text == "solo"
+    assert snap.rows[3].row_id == 3u64 && snap.rows[3].text == "c"
+    // An empty chunk appends nothing and returns the next-entry id.
+    let noop = transcript_append(mut w, "")
+    assert noop == 2u64
+    assert transcript_entry_count(w) == 2u64
+    assert transcript_row_count(w) == 4u64
+}
+
+test "transcript window clamps viewport and overscan at both ends" {
+    let w = transcript_window_new(0u64, 80u64)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let entry = transcript_append_rows(mut w, ["line"])
+        assert entry == i
+        i += 1u64
+    }
+    assert transcript_row_count(w) == 100u64
+    // Scrolled middle: overscan expands both ends of the window.
+    let mid = transcript_visible_range(w, 10u64, 3u64, .Some(50u64), false)
+    assert mid.offset == 50u64
+    assert mid.first_row == 47u64
+    assert mid.end_row == 63u64
+    assert mid.at_tail == false
+    // Top clamp: overscan can never reach below row 0.
+    let top = transcript_visible_range(w, 10u64, 3u64, .Some(2u64), false)
+    assert top.first_row == 0u64
+    // Bottom clamp: the offset clamps to the max and overscan stops at the
+    // last row.
+    let bot = transcript_visible_range(w, 10u64, 3u64, .Some(95u64), false)
+    assert bot.offset == 90u64
+    assert bot.end_row == 100u64
+    // A zero viewport yields an empty window.
+    let zero = transcript_visible_range(w, 0u64, 3u64, .None, false)
+    assert zero.first_row == 0u64 && zero.end_row == 0u64
+}
+
+test "transcript window follow tail tracks the bottom while scrolling does not" {
+    let w = transcript_window_new(0u64, 80u64)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let entry = transcript_append_rows(mut w, ["line"])
+        assert entry == i
+        i += 1u64
+    }
+    // Follow tail ignores the scroll offset and pins to the bottom.
+    let tail = transcript_visible_range(w, 10u64, 0u64, .Some(0u64), true)
+    assert tail.offset == 90u64
+    assert tail.first_row == 90u64
+    assert tail.end_row == 100u64
+    assert tail.at_tail == true
+    // No offset given: the window opens at the top.
+    let scrolled = transcript_visible_range(w, 10u64, 0u64, .None, false)
+    assert scrolled.offset == 0u64
+    assert scrolled.first_row == 0u64
+    assert scrolled.at_tail == false
+    // An offset past the end clamps to the bottom and re-engages tail state.
+    let past_end = transcript_visible_range(w, 10u64, 0u64, .Some(1000u64), false)
+    assert past_end.offset == 90u64
+    assert past_end.at_tail == true
+}
+
+test "transcript window retention trims oldest rows and reports the marker" {
+    let w = transcript_window_new(4u64, 80u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let entry = transcript_append_rows(mut w, ["row${i}"])
+        assert entry == i
+        i += 1u64
+    }
+    assert transcript_row_count(w) == 4u64
+    assert transcript_trimmed_rows(w) == 4u64
+    assert transcript_head_marker(w) == "[…4 rows trimmed…]"
+    // Stable row ids: retained rows kept their original ids across trims.
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.row_id == 4u64 && r.text == "row4"
+    assert transcript_row_at(w, 3u64) is .Some(r) && r.row_id == 7u64 && r.text == "row7"
+    assert transcript_entry_count(w) == 4u64
+    assert transcript_entry_meta(w, 0u64) is .Some(m) && m.entry_id == 4u64 && m.row_count == 1u64 && m.wrapped_lines == 1u64
+}
+
+test "transcript window retention trims repeatedly without prefix offset drift" {
+    let w = transcript_window_new(8u64, 80u64)
+    for i in 0u64..12u64 {
+        let _ = transcript_append(mut w, "line-${i}")
+    }
+    assert w.rows.len() == 6u64
+    assert w.trimmed_rows == 6u64
+    assert w.prefix[0] == 0u64
+    assert w.total_height == w.prefix[w.prefix.len() - 1u64]
+    let snap = transcript_snapshot(w, 20u64, 0u64, .None, true)
+    assert snap.rows.len() == 6u64
+    assert snap.rows[0].text == "line-6"
+    assert snap.rows[5].text == "line-11"
+}
+
+test "transcript window retention updates the partially trimmed entry cache" {
+    let w = transcript_window_new(4u64, 80u64)
+    let head = transcript_append(mut w, "a\nb\nc")
+    assert head == 0u64
+    let tail = transcript_append(mut w, "d\ne")
+    assert tail == 1u64
+    // 5 rows exceed the cap of 4: the two oldest rows (one entry fully, the
+    // head entry partially) are dropped.
+    assert transcript_row_count(w) == 3u64
+    assert transcript_trimmed_rows(w) == 2u64
+    assert transcript_head_marker(w) == "[…2 rows trimmed…]"
+    // The partially trimmed entry keeps its id; its cache shrinks by exactly
+    // the dropped rows' heights. The untouched tail entry is unchanged.
+    assert transcript_entry_count(w) == 2u64
+    assert transcript_entry_meta(w, 0u64) is .Some(m) && m.entry_id == 0u64 && m.row_count == 1u64 && m.wrapped_lines == 1u64
+    assert transcript_entry_meta(w, 1u64) is .Some(m) && m.entry_id == 1u64 && m.row_count == 2u64 && m.wrapped_lines == 2u64
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.row_id == 2u64 && r.text == "c"
+    assert transcript_total_height(w) == 3u64
+}
+
+test "transcript window tail replacement updates only the changed entry" {
+    let w = transcript_window_new(0u64, 80u64)
+    let head = transcript_append(mut w, "first\nmsg")
+    assert head == 0u64
+    let tail = transcript_append(mut w, "second\nmsg\nmore")
+    assert tail == 1u64
+    assert transcript_entry_count(w) == 2u64
+    // Replacing the tail keeps the head entry's cached metadata untouched.
+    let replaced = transcript_replace_tail(mut w, "replaced")
+    assert replaced == 1u64
+    assert transcript_row_count(w) == 3u64
+    assert transcript_total_height(w) == 3u64
+    assert transcript_entry_count(w) == 2u64
+    assert transcript_entry_meta(w, 0u64) is .Some(m) && m.entry_id == 0u64 && m.row_count == 2u64 && m.wrapped_lines == 2u64
+    // The tail entry is replaced under the same stable entry id.
+    assert transcript_entry_meta(w, 1u64) is .Some(m) && m.entry_id == 1u64 && m.row_count == 1u64 && m.wrapped_lines == 1u64
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.row_id == 0u64 && r.text == "first"
+    assert transcript_row_at(w, 1u64) is .Some(r) && r.row_id == 1u64 && r.text == "msg"
+    assert transcript_row_at(w, 2u64) is .Some(r) && r.row_id == 5u64 && r.text == "replaced"
+    // Replacing with empty text removes the tail entry entirely.
+    let removed = transcript_replace_tail(mut w, "")
+    assert removed == 1u64
+    assert transcript_entry_count(w) == 1u64
+    assert transcript_row_count(w) == 2u64
+    assert transcript_total_height(w) == 2u64
+}
+
+test "transcript window keeps the visible window bounded over 10k rows" {
+    let w = transcript_window_new(0u64, 80u64)
+    let i: u64 = 0u64
+    while i < 10000u64 {
+        let entry = transcript_append_rows(mut w, ["row${i}"])
+        assert entry == i
+        i += 1u64
+    }
+    assert transcript_row_count(w) == 10000u64
+    assert transcript_total_height(w) == 10000u64
+    let snap = transcript_snapshot(w, 24u64, 8u64, .None, true)
+    // Bounded returned row count: viewport + 2*overscan + 1 slack.
+    assert snap.rows.len() <= 24u64 + 2u64 * 8u64 + 1u64
+    assert snap.rows.len() == 32u64
+    assert snap.rows[0].row_id == 9968u64
+    assert snap.rows[31].row_id == 9999u64
+    assert snap.range.at_tail == true
+    // The pure selection path allocates nothing (budget-trapped helper).
+    let range = budget_transcript_visible_range(w, 24u64, 8u64)
+    assert range.first_row == 9968u64 && range.end_row == 10000u64
+}

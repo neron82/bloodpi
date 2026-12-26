@@ -1,0 +1,994 @@
+namespace bloodpi
+
+// Project-scoped named services and the embedded-shell `o2ctl services`
+// command for the bash tool. OMP routes named services through its session
+// daemon with leases, readiness probes, restart, and live proc:// logs. Blood
+// has no daemon; this module keeps the same user-facing contract in a
+// project-local `.blood/services` registry:
+// - `name` starts the command detached in its own session/process group with
+//   output appended to `<project>/.blood/services/logs/<name>.log`;
+// - a small shell guardian writes the exit code to `<name>.status`, so an
+//   exited service is distinguishable from a live one without waitpid;
+// - `o2ctl services {add,list,ls,status,logs,restart,stop,detach,help}` is
+//   intercepted by the bash tool exactly like OMP's embedded shell function.
+// Intentional deviations: services are project-local state rather than daemon
+// units; restart uses the saved command/cwd/pty (not readiness); stop signals
+// the process group via the shell `kill` builtin; live `notify` streaming is
+// available for finite commands and during a service's readiness wait, not
+// after the start call returns (there is no daemon push channel).
+
+/// One registered service. `status_file` is written by the detached guardian
+/// shell with its exit code; its presence means the service has exited.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ServiceRecord {
+    pub name: str
+    pub pid: u64
+    pub command: str
+    pub cwd: str
+    pub log: str
+    pub status_file: str
+    pub started_ms: u64
+    pub notify: str
+    pub pty: bool,
+    pub adopted: bool,
+}
+
+/// Normalized readiness arguments: `log` empty and `port` zero are absent.
+pub struct ServiceReadyArgs {
+    pub log: str
+    pub port: u64
+    pub host: str
+    pub timeout_s: f64
+}
+
+pub struct ServiceRegistry {
+    pub records: Vec<ServiceRecord>
+    pub error: str
+}
+
+const SERVICE_REGISTRY_MAX_BYTES: u64 = 1_048_576u64
+const SERVICE_LOG_MAX_BYTES: u64 = 4_194_304u64
+
+pub const SERVICE_NAME_RULE: str = "Service name must be 1-48 letters, numbers, dots, underscores, or hyphens"
+
+pub fn service_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 48u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)
+    if !first_ok {
+        return false
+    }
+    let i = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Blank-trimmed optional string, mirroring OMP's blankToUndefined.
+pub fn service_blank_trim(raw: str) -> str {
+    let trimmed = std.text.trim(raw.clone())
+    if trimmed.is_empty() { "" } else { trimmed }
+}
+
+pub fn service_root(env: view std.sys.EnvMap) -> str {
+    let pwd: str = match env.get("PWD") {
+        .Some(value) => if value.is_empty() { ".".clone() } else { value },
+        .None => ".".clone(),
+    }
+    std.path.join(std.path.join(pwd, ".blood"), "services")
+}
+
+pub fn service_registry_path(env: view std.sys.EnvMap) -> str {
+    std.path.join(service_root(env), "registry.json")
+}
+
+pub fn service_log_dir(env: view std.sys.EnvMap) -> str {
+    std.path.join(service_root(env), "logs")
+}
+
+pub fn service_log_path(env: view std.sys.EnvMap, name: str) -> str {
+    std.path.join(service_log_dir(env), "${name}.log")
+}
+
+pub fn service_status_path(env: view std.sys.EnvMap, name: str) -> str {
+    std.path.join(service_log_dir(env), "${name}.status")
+}
+
+pub fn load_services(env: view std.sys.EnvMap) -> ServiceRegistry needs { std.sys.Fs } {
+    let path = service_registry_path(env)
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => false,
+    }
+    if !exists {
+        return ServiceRegistry { records: [], error: "" }
+    }
+    let text_opt: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path.clone(), SERVICE_REGISTRY_MAX_BYTES)?
+        .Some(bytes.to_str()?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = text_opt else {
+        return ServiceRegistry { records: [], error: "failed to read service registry" }
+    }
+    let decoded: Option<Vec<ServiceRecord>> = try {
+        .Some(std.json.decode<Vec<ServiceRecord>>(text)?)
+    } catch {
+        _ => .None,
+    }
+    match decoded {
+        .Some(records) => ServiceRegistry { records, error: "" },
+        .None => ServiceRegistry { records: [], error: "service registry is malformed" },
+    }
+}
+
+pub fn save_services(env: view std.sys.EnvMap, records: Vec<ServiceRecord>) -> str needs { std.sys.Fs } {
+    let root = service_root(env)
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(root.clone())?
+        .None
+    } catch {
+        _ => .Some(()),
+    }
+    if made is .Some(_) {
+        return "failed to create service registry directory"
+    }
+    let encoded = std.json.encode(records)
+    let saved: Option<()> = try {
+        std.sys.Fs.write_atomic(service_registry_path(env), encoded)?
+        .None
+    } catch {
+        _ => .Some(()),
+    }
+    match saved {
+        .Some(_) => "failed to write service registry",
+        .None => "",
+    }
+}
+
+pub fn find_service_index(records: view Vec<ServiceRecord>, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < records.len() {
+        if records[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn upsert_service(records: Vec<ServiceRecord>, move record: ServiceRecord) -> Vec<ServiceRecord> {
+    let out: Vec<ServiceRecord> = []
+    let replaced = false
+    for existing in records {
+        if existing.name == record.name {
+            if !replaced {
+                out.push(record.clone())
+                replaced = true
+            }
+        } else {
+            out.push(existing.clone())
+        }
+    }
+    if !replaced {
+        out.push(record)
+    }
+    out
+}
+
+pub fn remove_service(records: Vec<ServiceRecord>, name: str) -> Vec<ServiceRecord> {
+    let out: Vec<ServiceRecord> = []
+    for existing in records {
+        if existing.name != name {
+            out.push(existing.clone())
+        }
+    }
+    out
+}
+
+/// Reads an exit code written by the detached guardian, `.None` when alive or
+/// when the status file cannot be parsed.
+pub fn service_exit_code(record: view ServiceRecord) -> Option<u64> needs { std.sys.Fs } {
+    if record.status_file.is_empty() {
+        return .None
+    }
+    let exists = try {
+        std.sys.Fs.exists(record.status_file.clone())?
+    } catch {
+        _ => false,
+    }
+    if !exists {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(record.status_file.clone(), 128u64)?
+        .Some(bytes.to_str()?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    let trimmed = std.text.trim(text)
+    try {
+        .Some(std.text.parse_u64(trimmed.clone())?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn service_running(record: view ServiceRecord) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if record.adopted {
+        return try {
+            let _ = std.sys.Process.kill(record.pid, 0)?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    if !record.status_file.is_empty() {
+        let status_exists = try {
+            std.sys.Fs.exists(record.status_file.clone())?
+        } catch {
+            _ => false,
+        }
+        if status_exists {
+            return false
+        }
+    }
+    try {
+        let _ = std.sys.Process.kill(record.pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+}
+
+pub fn service_state(record: view ServiceRecord) -> str needs { std.sys.Fs, std.sys.Process } {
+    if record.adopted {
+        return if service_running(record) { "running".clone() } else { "exited".clone() }
+    }
+    if service_running(record) {
+        return "running".clone()
+    }
+    match service_exit_code(record) {
+        .Some(code) => {
+            if code == 0u64 { "exited".clone() } else { "exited".clone() }
+        },
+        .None => {
+            // A missing/unparseable status file still means not running.
+            "exited".clone()
+        },
+    }
+}
+
+/// OMP's `serviceStatus` shape, using the project-local record.
+pub fn service_status_line(record: view ServiceRecord) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let state = service_state(record)
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let age_ms = if now_ms >= record.started_ms { now_ms - record.started_ms } else { 0u64 }
+    let age = format_duration(age_ms)
+    if record.adopted {
+        return "${record.name} [service] — ${state} — up ${age} — pid ${record.pid} — adopted"
+    }
+    "${record.name} [service] — ${state} — up ${age} — pid ${record.pid}"
+}
+
+pub fn service_log_tail(record: view ServiceRecord, lines: u64) -> str needs { std.sys.Fs } {
+    if record.log.is_empty() {
+        return "no output: adopted service has no captured log"
+    }
+    let exists = try {
+        std.sys.Fs.exists(record.log.clone())?
+    } catch {
+        _ => false,
+    }
+    if !exists {
+        return ""
+    }
+    let text_opt: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(record.log.clone(), SERVICE_LOG_MAX_BYTES)?
+        .Some(bytes.into_str_lossy())
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = text_opt else {
+        return ""
+    }
+    if text.is_empty() {
+        return ""
+    }
+    let all: Vec<str> = text.split("\n")
+    let count = if all.len() > 0u64 && all[all.len() - 1u64].is_empty() { all.len() - 1u64 } else { all.len() }
+    let keep = if lines == 0u64 || lines > 1000u64 { 100u64 } else { lines }
+    let start = if count > keep { count - keep } else { 0u64 }
+    let out: Vec<str> = []
+    let i = start
+    while i < count {
+        out.push(all[i].clone())
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn service_details(name: str, state: str, ready: bool, timed_out: bool, pid: u64) -> std.json.Value {
+    let service = std.json.object()
+    service.push("name", .Str { value: name.clone() })
+    service.push("state", .Str { value: state.clone() })
+    service.push("ready", .Bool { value: ready })
+    service.push("timedOut", .Bool { value: timed_out })
+    service.push("pid", .Number { value: std.json.Number { text: "${pid}" } })
+    let root = std.json.object()
+    root.push("service", std.json.ObjectBuilder.finish(service))
+    std.json.ObjectBuilder.finish(root)
+}
+
+priv fn service_failure(call_id: str, message: str) -> ToolResult {
+    ToolResult { call_id: call_id.clone(), ok: false, output: "", error: message.clone(), details: .None, useless: .None }
+}
+
+/// Appends `note` to a tool result output or error with a separating newline.
+pub fn append_result_notice(move result: ToolResult, note: str) -> ToolResult {
+    if note.is_empty() {
+        return result
+    }
+    if result.ok {
+        let separator: str = if result.output.is_empty() { "" } else { "\n" }
+        result.output = "${result.output}${separator}${note}"
+    } else {
+        let separator: str = if result.error.is_empty() { "" } else { "\n" }
+        result.error = "${result.error}${separator}${note}"
+    }
+    result
+}
+
+/// Probes a TCP listener with bash's `/dev/tcp` redirection. `bash_path` is
+/// resolved from the dispatch env before probing.
+priv fn tcp_probe(bash_path: str, host: str, port: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(bash_path)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec 3<>/dev/tcp/\"$$1\"/\"$$2\"")
+    std.sys.arg(mut cmd, "blood-ready-probe")
+    std.sys.arg(mut cmd, host)
+    std.sys.arg(mut cmd, "${port}")
+    cmd.timeout_ns = 1_000_000_000u64
+    let ran: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        _ => .None,
+    }
+    match ran {
+        .Some(output) => match output.status {
+            .Code { code } => code == 0u8,
+            .Signal { .. } => false,
+            .Unknown => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+/// Scans complete lines appended to a service log and delivers each line
+/// matching the configured notify pattern to `notify_cb`. Returns the new
+/// number of complete lines consumed so repeated polls never duplicate a line.
+priv fn scan_service_log_notify(
+    log_path: str,
+    pattern: str,
+    literal: bool,
+    rg_path: str,
+    notify_cb: (move str) -> std.Result<(), AgentError> from {},
+    seen: u64
+) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let text_opt: Option<str> = try {
+        let exists = std.sys.Fs.exists(log_path.clone())?
+        if exists {
+            let bytes = std.sys.Fs.read_regular_bounded(log_path.clone(), SERVICE_LOG_MAX_BYTES)?
+            .Some(bytes.into_str_lossy())
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = text_opt else {
+        return seen
+    }
+    let all_lines: Vec<str> = text.split("\n")
+    let complete = if all_lines.len() > 0u64 { all_lines.len() - 1u64 } else { 0u64 }
+    let i = seen
+    while i < complete {
+        let line = all_lines[i].clone()
+        if notify_line_matches(pattern.clone(), literal, rg_path.clone(), line.clone()) {
+            let _ = notify_cb(notify_status_text(pattern.clone(), line))
+        }
+        i += 1u64
+    }
+    complete
+}
+
+/// Starts one named service. The caller has already validated the name, the
+/// timeout interaction, and the readiness shape; this function still guards
+/// filesystem/spawn failures and returns an honest ToolResult.
+pub fn bash_service_start(
+    call_id: str,
+    name: str,
+    command: str,
+    cwd_opt: Option<str>,
+    pty: bool,
+    ready: ServiceReadyArgs,
+    timeout_was_set: bool,
+    notify_pattern: str,
+    config: RunConfig,
+    env: view std.sys.EnvMap,
+    notify_cb: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let log_path = service_log_path(env, name.clone())
+    let status_path = service_status_path(env, name.clone())
+    let root = service_root(env)
+    let ready_present = !ready.log.is_empty() || ready.port > 0u64
+    if !ready_present && timeout_was_set {
+        return service_failure(call_id, "`name` starts a long-lived service, which takes no command timeout. Omit `name` for a finite command, or drop timeout to start a service.")
+    }
+    if ready.port > 65535u64 {
+        return service_failure(call_id, "ready.port must be an integer from 1 to 65535")
+    }
+    // Validate readiness and notify regexes before spawning anything.
+    let ready_matcher: Option<NotifyPattern> = if !ready.log.is_empty() {
+        let compiled = compile_notify_pattern(ready.log.clone(), env)
+        if !compiled.error.is_empty() {
+            return service_failure(call_id, "Invalid readiness regex: ${compiled.error}")
+        }
+        compiled.matcher
+    } else {
+        .None
+    }
+    let notify_compiled = compile_notify_pattern(notify_pattern.clone(), env)
+    if !notify_compiled.error.is_empty() {
+        return service_failure(call_id, notify_compiled.error)
+    }
+    let notify_matcher: Option<NotifyPattern> = notify_compiled.matcher
+    let has_notify = false
+    let notify_pat: str = ""
+    let notify_lit = false
+    let notify_rg: str = ""
+    match notify_matcher {
+        .Some(value) => {
+            has_notify = true
+            notify_pat = value.pattern
+            notify_lit = value.literal
+            notify_rg = value.rg_path
+        },
+        .None => {},
+    }
+    let bash_probe: str = if ready_present && ready.port > 0u64 {
+        match find_binary("bash", env) {
+            .Some(path) => path,
+            .None => return service_failure(call_id, "ready.port requires bash on PATH for TCP probing"),
+        }
+    } else {
+        ""
+    }
+    let script_path: str = if pty {
+        match find_binary("script", env) {
+            .Some(path) => path,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    let pty_fallback = pty && script_path.is_empty()
+    let existing = load_services(env)
+    if !existing.error.is_empty() {
+        return service_failure(call_id, existing.error)
+    }
+    match find_service_index(existing.records, name.clone()) {
+        .Some(index) => {
+            if service_running(existing.records[index]) {
+                return service_failure(call_id, "service '${name}' is already running (pid ${existing.records[index].pid}); stop it first or use `o2ctl services restart ${name}`")
+            }
+        },
+        .None => {},
+    }
+    let mkdir_failed: Option<()> = try {
+        std.sys.Fs.make_dir_all(service_log_dir(env))?
+        .None
+    } catch {
+        _ => .Some(()),
+    }
+    if mkdir_failed is .Some(_) {
+        return service_failure(call_id, "failed to create service log directory")
+    }
+    remove_if_exists(status_path.clone())
+    let wrapper: str = if !script_path.is_empty() {
+        "code=0; \"$$3\" -qefc \"$$1\" /dev/null; code=$$?; printf '%s\\n' \"$$code\" > \"$$2\"; exit $$code"
+    } else {
+        "code=0; eval \"$$1\"; code=$$?; printf '%s\\n' \"$$code\" > \"$$2\"; exit $$code"
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, wrapper)
+    std.sys.arg(mut cmd, "blood-service")
+    std.sys.arg(mut cmd, command.clone())
+    std.sys.arg(mut cmd, status_path.clone())
+    if !script_path.is_empty() {
+        std.sys.arg(mut cmd, script_path.clone())
+    }
+    if cwd_opt is .Some(path) {
+        std.sys.in_dir(mut cmd, path)
+    }
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log_path.clone(), append: false },
+        stderr: .File { path: log_path.clone(), append: false },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(spawned) = child else {
+        return service_failure(call_id, "failed to spawn service '${name}'")
+    }
+    let detached = std.sys.IoChild.detach(move spawned)
+    let pid: u64 = match detached {
+        .Ok { value } => value.to_u64(),
+        .Err { error: detach_error } => {
+            let message = "failed to detach service '${name}'"
+            let std.sys.IoDetachError { child: failed_child, error: _ } = detach_error
+            std.sys.IoChild.abort(move failed_child)
+            return service_failure(call_id, message)
+        },
+    }
+    if pid == 0u64 {
+        return service_failure(call_id, "failed to start service '${name}'")
+    }
+    let stored_cwd: str = match cwd_opt {
+        .Some(path) => path.clone(),
+        .None => "",
+    }
+    let record = ServiceRecord {
+        name: name.clone(),
+        pid,
+        command: command.clone(),
+        cwd: stored_cwd,
+        log: log_path.clone(),
+        status_file: status_path.clone(),
+        started_ms: std.sys.Clock.now() / 1_000_000u64,
+        notify: notify_pattern.clone(),
+        pty,
+        adopted: false,
+    }
+    let saved_error = save_services(env, upsert_service(existing.records, record.clone()))
+    if !saved_error.is_empty() {
+        return service_failure(call_id, saved_error)
+    }
+    let notices: Vec<str> = []
+    if pty_fallback {
+        notices.push("[pty unavailable; ran without]".clone())
+    }
+    let timeout_ms: u64 = if ready.timeout_s > 0.0 {
+        let clamped = std.num.clamp(ready.timeout_s, 0.05, 3600.0)
+        std.f64.round(clamped * 1000.0).to_u64()
+    } else {
+        30_000u64
+    }
+    let timeout_text: str = if timeout_ms % 1000u64 == 0u64 {
+        "${timeout_ms / 1000u64}s"
+    } else {
+        "${timeout_ms}ms"
+    }
+    let ready_reached = !ready_present
+    let timed_out = false
+    let notify_seen: u64 = 0u64
+    if ready_present {
+        let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+        while !ready_reached && !timed_out {
+            let exited = try {
+                std.sys.Fs.exists(status_path.clone())?
+            } catch {
+                _ => false,
+            }
+            if exited {
+                break
+            }
+            let is_ready = false
+            if ready.port > 0u64 {
+                let host: str = if ready.host.is_empty() { "localhost".clone() } else { ready.host.clone() }
+                if tcp_probe(bash_probe.clone(), host, ready.port) {
+                    is_ready = true
+                }
+            }
+            if !is_ready {
+                match ready_matcher {
+                    .Some(matcher) => {
+                        let text_opt: Option<str> = try {
+                            let exists = std.sys.Fs.exists(log_path.clone())?
+                            if exists {
+                                let bytes = std.sys.Fs.read_regular_bounded(log_path.clone(), SERVICE_LOG_MAX_BYTES)?
+                                .Some(bytes.into_str_lossy())
+                            } else {
+                                .None
+                            }
+                        } catch {
+                            _ => .None,
+                        }
+                        if text_opt is .Some(text) {
+                            if notify_text_matches(matcher.pattern.clone(), matcher.literal, matcher.rg_path.clone(), text) {
+                                is_ready = true
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if has_notify {
+                notify_seen = scan_service_log_notify(log_path.clone(), notify_pat.clone(), notify_lit, notify_rg.clone(), notify_cb, notify_seen)
+            }
+            if is_ready {
+                ready_reached = true
+            } else {
+                let now = std.sys.Clock.now()
+                if now >= deadline {
+                    timed_out = true
+                } else {
+                    std.tasks.fiber_sleep(50_000_000u64)
+                }
+            }
+        }
+    }
+    if has_notify {
+        notify_seen = scan_service_log_notify(log_path.clone(), notify_pat.clone(), notify_lit, notify_rg.clone(), notify_cb, notify_seen)
+    }
+    let exited_now = try {
+        std.sys.Fs.exists(status_path.clone())?
+    } catch {
+        _ => false,
+    }
+    let log_tail = service_log_tail(record, 50u64)
+    let output: str = if exited_now {
+        let lines: Vec<str> = []
+        lines.push("${name}: exited pid=${pid}")
+        match service_exit_code(record) {
+            .Some(code) => lines.push("Reason: exit ${code}"),
+            .None => {},
+        }
+        if !log_tail.is_empty() {
+            lines.push(log_tail)
+        }
+        for notice in notices { lines.push(notice.clone()) }
+        std.text.join(lines, "\n")
+    } else if ready_reached {
+        let lines: Vec<str> = []
+        lines.push("${name}: running pid=${pid} ready")
+        for notice in notices { lines.push(notice.clone()) }
+        std.text.join(lines, "\n")
+    } else if timed_out {
+        let lines: Vec<str> = []
+        lines.push("${name}: running pid=${pid}")
+        lines.push("[not ready: timed out after ${timeout_text}]")
+        if !log_tail.is_empty() {
+            lines.push(log_tail)
+        }
+        for notice in notices { lines.push(notice.clone()) }
+        std.text.join(lines, "\n")
+    } else {
+        let lines: Vec<str> = []
+        lines.push("${name}: running pid=${pid}")
+        lines.push("log: ${log_path}")
+        if !log_tail.is_empty() {
+            lines.push(log_tail)
+        }
+        for notice in notices { lines.push(notice.clone()) }
+        std.text.join(lines, "\n")
+    }
+    let state: str = if exited_now { "exited".clone() } else { "running".clone() }
+    let ready_flag = ready_reached && !exited_now
+    ToolResult {
+        call_id: call_id.clone(),
+        ok: true,
+        output,
+        error: "",
+        details: .Some(service_details(name, state, ready_flag, timed_out, pid)),
+        useless: .None,
+    }
+}
+
+/// Stops one service by signalling its recorded process tree. Descendants are
+/// collected through `pgrep -P`, signalled children-first, then TERM-waited and
+/// KILLed if still alive. This matters for PTY services because util-linux
+/// `script` can sit between the guardian and the command shell. A synthetic
+/// status marker is always written so a killed zombie never reads as running.
+priv fn stop_record(record: view ServiceRecord, env: view std.sys.EnvMap) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !service_running(record) {
+        return "not running".clone()
+    }
+    let helper = r#"pids=""
+collect() {
+  pids="$pids $1"
+  for c in $(pgrep -P "$1" 2>/dev/null); do collect "$c"; done
+}
+collect "$1"
+for p in $pids; do kill -s TERM "$p" 2>/dev/null || true; done
+n=0
+while [ "$n" -lt 10 ]; do
+  any=0
+  for p in $pids; do
+    if kill -0 "$p" 2>/dev/null; then any=1; fi
+  done
+  if [ "$any" -eq 0 ]; then break; fi
+  sleep 0.05
+  n=$((n + 1))
+done
+for p in $pids; do kill -s KILL "$p" 2>/dev/null || true; done
+exit 0"#
+    let term = std.sys.command("sh")
+    std.sys.arg(mut term, "-c")
+    std.sys.arg(mut term, helper)
+    std.sys.arg(mut term, "blood-service-stop")
+    std.sys.arg(mut term, "${record.pid}")
+    let term_ran: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(term)?)
+    } catch {
+        _ => .None,
+    }
+    let _ = term_ran
+    if !record.status_file.is_empty() {
+        let _ = try {
+            std.sys.Fs.write_atomic(record.status_file.clone(), "143\n")?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    "stopped".clone()
+}
+
+pub fn is_o2ctl_services_command(command: str) -> bool {
+    let trimmed = std.text.trim(command.clone())
+    if !trimmed.starts_with("o2ctl services") {
+        return false
+    }
+    if trimmed.len > 14u64 {
+        let next = trimmed.byte(14u64)
+        if next != 32u8 && next != 9u8 {
+            return false
+        }
+    }
+    // The interception is a simple command, not a shell expression with
+    // redirections, pipes, substitutions, or chaining.
+    let i = 0u64
+    while i < trimmed.len {
+        let b = trimmed.byte(i)
+        if b == 59u8 || b == 124u8 || b == 38u8 || b == 62u8 || b == 60u8 || b == 10u8 || b == 96u8 {
+            return false
+        }
+        if b == 36u8 && i + 1u64 < trimmed.len && trimmed.byte(i + 1u64) == 40u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn o2ctl_services_command_parts(command: str) -> Vec<str> {
+    let trimmed = std.text.trim(command.clone())
+    let raw_parts: Vec<str> = trimmed.split(" ")
+    let parts: Vec<str> = []
+    for part in raw_parts {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    parts
+}
+
+const O2CTL_USAGE: str = "o2ctl services add <name> <pid>     adopt a running process without restarting it
+o2ctl services list (or ls)              list this project's services
+o2ctl services status <name>             show a service's state
+o2ctl services logs <name> [--lines N]   show recent output (default 100, max 1000 lines)
+o2ctl services restart <name>            restart a service with a saved launch command
+o2ctl services stop <name>               stop a service and its process tree
+o2ctl services detach <name>             unregister an adopted service without stopping it"
+
+priv fn usage_failure(call_id: str, message: str) -> ToolResult {
+    service_failure(call_id, "${message}\n${O2CTL_USAGE}")
+}
+
+/// Handles the embedded-shell `o2ctl services ...` command.
+pub fn bash_o2ctl_services(
+    call_id: str,
+    command: str,
+    config: RunConfig,
+    env: view std.sys.EnvMap,
+    notify: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let parts = o2ctl_services_command_parts(command)
+    if parts.len() < 3u64 {
+        return usage_failure(call_id, "services: missing subcommand")
+    }
+    let action = parts[2].clone()
+    if action == "-h" || action == "--help" || action == "help" {
+        return ToolResult { call_id: call_id.clone(), ok: true, output: O2CTL_USAGE.clone(), error: "", details: .None, useless: .None }
+    }
+    let registry = load_services(env)
+    if !registry.error.is_empty() {
+        return service_failure(call_id, registry.error)
+    }
+    if action == "list" || action == "ls" {
+        if parts.len() != 3u64 {
+            return usage_failure(call_id, "services ${action} takes no arguments")
+        }
+        if registry.records.len() == 0u64 {
+            return ToolResult { call_id: call_id.clone(), ok: true, output: "No services", error: "", details: .None, useless: .None }
+        }
+        let lines: Vec<str> = []
+        for record in registry.records.view_of() {
+            lines.push(service_status_line(record))
+        }
+        return ToolResult { call_id: call_id.clone(), ok: true, output: std.text.join(lines, "\n"), error: "", details: .None, useless: .None }
+    }
+    if action == "add" {
+        if parts.len() != 5u64 {
+            return usage_failure(call_id, "services add takes a service name and a pid or %job")
+        }
+        let name = parts[3].clone()
+        if !service_name_valid(name.clone()) {
+            return service_failure(call_id, SERVICE_NAME_RULE)
+        }
+        let pid_text = parts[4].clone()
+        let pid_opt: Option<u64> = try {
+            .Some(std.text.parse_u64(pid_text)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(pid) = pid_opt else {
+            return service_failure(call_id, "${parts[4]}: not a pid or a %job spec")
+        }
+        if pid == 0u64 {
+            return service_failure(call_id, "${parts[4]}: not a pid or a %job spec")
+        }
+        let alive = try {
+            let _ = std.sys.Process.kill(pid, 0)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !alive {
+            return service_failure(call_id, "${pid}: no running process")
+        }
+        let record = ServiceRecord {
+            name: name.clone(),
+            pid,
+            command: "",
+            cwd: "",
+            log: "",
+            status_file: "",
+            started_ms: std.sys.Clock.now() / 1_000_000u64,
+            notify: "",
+            pty: false,
+            adopted: true,
+        }
+        let saved = save_services(env, upsert_service(registry.records, record.clone()))
+        if !saved.is_empty() {
+            return service_failure(call_id, saved)
+        }
+        let text = "${service_status_line(record)}\noutput: no output: its stdout and stderr are not regular files"
+        return ToolResult { call_id: call_id.clone(), ok: true, output: text, error: "", details: .None, useless: .None }
+    }
+    if action == "logs" {
+        if parts.len() != 4u64 && !(parts.len() == 6u64 && parts[4] == "--lines") {
+            return usage_failure(call_id, "services logs takes a service name and optionally --lines N")
+        }
+        let name = parts[3].clone()
+        let lines_count = 100u64
+        if parts.len() == 6u64 {
+            let parsed: Option<u64> = try { .Some(std.text.parse_u64(parts[5].clone())?) } catch { _ => .None }
+            let .Some(count) = parsed else {
+                return usage_failure(call_id, "--lines must be between 1 and 1000")
+            }
+            if count < 1u64 || count > 1000u64 {
+                return usage_failure(call_id, "--lines must be between 1 and 1000")
+            }
+            lines_count = count
+        }
+        let .Some(index) = find_service_index(registry.records, name.clone()) else {
+            return service_failure(call_id, "no service named '${name}'")
+        }
+        let text = service_log_tail(registry.records[index], lines_count)
+        return ToolResult { call_id: call_id.clone(), ok: true, output: text, error: "", details: .None, useless: .None }
+    }
+    if action == "status" || action == "stop" || action == "restart" || action == "detach" {
+        if parts.len() != 4u64 {
+            return usage_failure(call_id, "services ${action} takes a service name")
+        }
+        let name = parts[3].clone()
+        let .Some(index) = find_service_index(registry.records, name.clone()) else {
+            return service_failure(call_id, "no service named '${name}'")
+        }
+        let record = registry.records[index].clone()
+        if action == "status" {
+            return ToolResult { call_id: call_id.clone(), ok: true, output: service_status_line(record), error: "", details: .None, useless: .None }
+        }
+        if action == "detach" {
+            let saved = save_services(env, remove_service(registry.records, name.clone()))
+            if !saved.is_empty() {
+                return service_failure(call_id, saved)
+            }
+            return ToolResult { call_id: call_id.clone(), ok: true, output: "Detached ${name} without stopping its process.", error: "", details: .None, useless: .None }
+        }
+        if action == "stop" {
+            let _ = stop_record(record, env)
+            let records = registry.records.clone()
+            // Keep the record so `status` reports exited and `restart` can
+            // still reuse the saved command; persist the synthetic exit state.
+            let saved = save_services(env, records)
+            if !saved.is_empty() {
+                return service_failure(call_id, saved)
+            }
+            let updated = records[index].clone()
+            return ToolResult { call_id: call_id.clone(), ok: true, output: service_status_line(updated), error: "", details: .None, useless: .None }
+        }
+        // restart
+        if record.command.is_empty() {
+            return service_failure(call_id, "service '${name}' has no saved launch command (adopted or detached)")
+        }
+        let _ = stop_record(record.clone(), env)
+        let cwd_opt: Option<str> = if record.cwd.is_empty() { .None } else { .Some(record.cwd.clone()) }
+        let ready = ServiceReadyArgs { log: "", port: 0u64, host: "", timeout_s: 0.0 }
+        let started = bash_service_start(call_id.clone(), name, record.command, cwd_opt, record.pty, ready, false, record.notify.clone(), config, env, notify)
+        if !started.ok {
+            return started
+        }
+        return ToolResult { call_id: call_id.clone(), ok: true, output: started.output, error: "", details: started.details, useless: .None }
+    }
+    usage_failure(call_id, "services: unknown subcommand `${action}`")
+}
+
+test "service names match the reference grammar" {
+    assert service_name_valid("web")
+    assert service_name_valid("web-1.local_a")
+    assert service_name_valid("A0")
+    assert !service_name_valid("")
+    assert !service_name_valid("-web")
+    assert !service_name_valid("web server")
+    assert !service_name_valid("a/b")
+    assert service_name_valid(std.text.repeat("a", 48u64))
+    assert !service_name_valid(std.text.repeat("a", 49u64))
+}
+
+test "service blank trimming removes only empty placeholders" {
+    assert service_blank_trim("") == ""
+    assert service_blank_trim("   ") == ""
+    assert service_blank_trim("  web  ") == "web"
+}
+
+test "o2ctl services detection is limited to simple commands" {
+    assert is_o2ctl_services_command("o2ctl services list")
+    assert is_o2ctl_services_command("  o2ctl services logs web --lines 5")
+    assert !is_o2ctl_services_command("o2ctl services list; echo x")
+    assert !is_o2ctl_services_command("o2ctl services list | cat")
+    assert !is_o2ctl_services_command("echo o2ctl services list")
+    assert !is_o2ctl_services_command("o2ctl servicesx list")
+}

@@ -1,0 +1,281 @@
+namespace bloodpi
+
+// Terminal-safe text normalization ported from
+// oh-my-pi/packages/utils/src/sanitize-text.ts. Blood strings are valid UTF-8,
+// so the lone-surrogate repair of the JS implementation is unnecessary; the
+// control/ANSI stripping behavior is preserved.
+
+// Returns the number of bytes consumed by a complete escape sequence starting
+// at `at`, or 0 when the sequence is incomplete / invalid.
+priv fn ansi_sequence_length(text: str, at: u64) -> u64 {
+    if at >= text.len() || text.byte(at) != 27u8 {
+        return 0u64
+    }
+    let i = at + 1u64
+    if i >= text.len() {
+        return 0u64
+    }
+    let kind = text.byte(i)
+    if kind == 91u8 {
+        // CSI: ESC [ params/intermediates final in 0x40..=0x7E.
+        i = i + 1u64
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte >= 64u8 && byte <= 126u8 {
+                return i + 1u64 - at
+            }
+            if byte < 32u8 || byte > 63u8 {
+                return 0u64
+            }
+            i = i + 1u64
+        }
+        return 0u64
+    }
+    if kind == 93u8 {
+        // OSC: ESC ] ... BEL or ST (ESC \).
+        i = i + 1u64
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte == 7u8 {
+                return i + 1u64 - at
+            }
+            if byte == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 92u8 {
+                return i + 2u64 - at
+            }
+            i = i + 1u64
+        }
+        return 0u64
+    }
+    if kind == 80u8 || kind == 88u8 || kind == 94u8 || kind == 95u8 {
+        // DCS, SOS, PM, APC: terminated by ST (ESC \).
+        i = i + 1u64
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte == 27u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 92u8 {
+                return i + 2u64 - at
+            }
+            i = i + 1u64
+        }
+        return 0u64
+    }
+    // Default ESC: optional intermediate 0x20..=0x2F, optional one more
+    // intermediate/final, then a final 0x30..=0x7E. This matches the native
+    // stripANSI byte behavior for the common single/intermediate forms.
+    if kind >= 32u8 && kind <= 47u8 {
+        i = i + 1u64
+        if i < text.len() {
+            let next = text.byte(i)
+            if next >= 32u8 && next <= 126u8 {
+                return i + 1u64 - at
+            }
+        }
+        return i - at
+    }
+    if kind >= 48u8 && kind <= 126u8 {
+        return 2u64
+    }
+    1u64
+}
+
+// Returns true when any byte of `text` would be altered by sanitization: a C0
+// control other than tab and newline (ESC included), DEL, or a C1 code point
+// (U+0080..U+009F, encoded in UTF-8 as 0xC2 0x80..0xC2 0x9F). Clean text can
+// skip the scan-and-copy path entirely.
+priv fn has_dirty_bytes(text: str) -> bool {
+    let i = 0u64
+    let len = text.len()
+    while i < len {
+        let byte = text.byte(i)
+        if byte < 32u8 {
+            if byte != 9u8 && byte != 10u8 {
+                return true
+            }
+        } else if byte == 127u8 {
+            return true
+        } else if byte == 194u8 && i + 1u64 < len {
+            let next = text.byte(i + 1u64)
+            if next >= 128u8 && next <= 159u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn scan_sanitized(text: str, eof: bool, mut out: str) -> u64 {
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 27u8 {
+            let length = ansi_sequence_length(text, i)
+            if length > 0u64 {
+                i = i + length
+                continue()
+            }
+            if !eof {
+                return i
+            }
+            // An incomplete escape sequence at end of input is stripped through
+            // the end, matching Bun.stripANSI.
+            return text.len()
+        }
+        let decoded = std.text.decode_char(text, i)
+        let ch = decoded.c
+        if ch == 9u32 || ch == 10u32 {
+            std.text.push_char(mut out, ch)
+        } else if ch <= 8u32 || (ch >= 11u32 && ch <= 31u32) || (ch >= 127u32 && ch <= 159u32) {
+            // stripped control character
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+        i = i + decoded.len
+    }
+    i
+}
+
+/// Strip ANSI escape sequences and C0/C1 control characters while preserving
+/// tabs and newlines. Carriage returns are removed, matching the reference.
+/// Input holding no ESC byte and no stripped control character is returned
+/// as-is, skipping the scan and the output allocation.
+pub fn sanitize_text(move text: str) -> str {
+    if !has_dirty_bytes(text) {
+        return text
+    }
+    let out = std.text.with_capacity(text.len())
+    let _ = scan_sanitized(text, true, mut out)
+    out
+}
+
+/// Incremental sanitizer for streamed text. Incomplete escape sequences at a
+/// chunk boundary are held until the next chunk completes them; at finish an
+/// incomplete trailing sequence is dropped like the reference's stripANSI.
+pub struct TextSanitizer {
+    priv pending: str
+}
+
+pub fn TextSanitizer.new() -> TextSanitizer {
+    TextSanitizer { pending: "" }
+}
+
+/// Consume one streamed chunk. A chunk with no pending escape and nothing to
+/// strip is returned without allocating; a dirty chunk with nothing pending is
+/// scanned in place instead of being copied into a combined buffer first. The
+/// combined allocation only happens when an incomplete escape is actually
+/// waiting on the next chunk.
+pub fn TextSanitizer.push(mut sanitizer: TextSanitizer, move chunk: str) -> str {
+    if sanitizer.pending.is_empty() {
+        if !has_dirty_bytes(chunk) {
+            return chunk
+        }
+        let out = std.text.with_capacity(chunk.len())
+        let consumed = scan_sanitized(chunk, false, mut out)
+        if consumed < chunk.len() {
+            sanitizer.pending = chunk[consumed..].clone()
+        } else {
+            sanitizer.pending = ""
+        }
+        return out
+    }
+    let combined = std.text.with_capacity(sanitizer.pending.len() + chunk.len())
+    combined.push(sanitizer.pending)
+    combined.push(chunk)
+    let out = std.text.with_capacity(combined.len())
+    let consumed = scan_sanitized(combined, false, mut out)
+    if consumed < combined.len() {
+        sanitizer.pending = combined[consumed..].clone()
+    } else {
+        sanitizer.pending = ""
+    }
+    out
+}
+
+pub fn TextSanitizer.finish(mut sanitizer: TextSanitizer) -> str {
+    sanitizer.pending = ""
+    ""
+}
+
+test "sanitize text strips CSI, C0/C1 controls, and CR while preserving tabs and newlines" {
+    let input = "\u{1b}[31mred\u{1b}[0m\ra\u{0}b\tline\ncarriage\r\u{1}\u{85}"
+    assert sanitize_text(input) == "redab\tline\ncarriage"
+}
+
+test "sanitize text strips OSC, DCS, ST, and single-byte ESC finals" {
+    assert sanitize_text("\u{1b}]0;title\u{7}hello") == "hello"
+    assert sanitize_text("\u{1b}]8;;https://x\u{1b}\\link\u{1b}]8;;\u{1b}\\!") == "link!"
+    assert sanitize_text("before\u{1b}Ppayload\u{1b}\\after") == "beforeafter"
+    assert sanitize_text("a\u{1b}cb") == "ab"
+    assert sanitize_text("a\u{7f}b\rc") == "abc"
+}
+
+test "sanitize text handles intermediate escape sequences and incomplete tails" {
+    assert sanitize_text("a\u{1b} b") == "a"
+    assert sanitize_text("a\u{1b} 0b") == "ab"
+    assert sanitize_text("a\u{1b}  0b") == "a0b"
+    assert sanitize_text("a\u{1b}[31") == "a"
+    assert sanitize_text("a\u{1b}]") == "a"
+    assert sanitize_text("a\u{1b}P") == "a"
+}
+
+test "sanitize text preserves valid non-ASCII text and removes C1 controls" {
+    assert sanitize_text("a😀\u{0}b") == "a😀b"
+    assert sanitize_text("café\u{85}ok") == "caféok"
+}
+
+test "incremental sanitizer holds split escape sequences" {
+    let sanitizer = TextSanitizer.new()
+    assert sanitizer.push("hello\u{1b}[3") == "hello"
+    assert sanitizer.push("1mworld\u{1b}") == "world"
+    assert sanitizer.push("]0;title\u{7}done") == "done"
+    assert sanitizer.finish() == ""
+}
+
+test "incremental sanitizer drops incomplete trailing escapes" {
+    let sanitizer = TextSanitizer.new()
+    assert sanitizer.push("a\u{1b}[31") == "a"
+    assert sanitizer.finish() == ""
+}
+
+test "sanitize text passes clean input through without scanning" {
+    assert sanitize_text("plain ascii") == "plain ascii"
+    assert sanitize_text("tab\tsep\nnewline") == "tab\tsep\nnewline"
+    assert sanitize_text("café 😀 ok") == "café 😀 ok"
+    assert sanitize_text("") == ""
+}
+
+test "incremental sanitizer returns clean chunks without buffering" {
+    let sanitizer = TextSanitizer.new()
+    assert sanitizer.push("hello") == "hello"
+    assert sanitizer.push(" world") == " world"
+    assert sanitizer.push("\nline2") == "\nline2"
+    assert sanitizer.finish() == ""
+}
+
+test "incremental sanitizer interleaves clean chunks and escape sequences" {
+    let sanitizer = TextSanitizer.new()
+    assert sanitizer.push("clean1") == "clean1"
+    assert sanitizer.push("\u{1b}[31mred\u{1b}[0m") == "red"
+    assert sanitizer.push("clean2") == "clean2"
+    assert sanitizer.push("split\u{1b}[3") == "split"
+    assert sanitizer.push("1mcolored\u{1b}[0m end") == "colored end"
+    assert sanitizer.push("trailing\u{1b}[31") == "trailing"
+    assert sanitizer.finish() == ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_clean_sanitize(move text: str) -> str {
+    sanitize_text(text)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_clean_push(mut s: TextSanitizer, move chunk: str) -> str {
+    s.push(chunk)
+}
+
+test "budget: clean sanitize_text and push allocate nothing" {
+    let clean = "plain ascii\twith\ttabs\nand a newline café 😀"
+    assert budget_clean_sanitize(clean.clone()) == clean
+    let s = TextSanitizer.new()
+    assert budget_clean_push(mut s, "hello world") == "hello world"
+    assert budget_clean_push(mut s, "\nsecond chunk") == "\nsecond chunk"
+}

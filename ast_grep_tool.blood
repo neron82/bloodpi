@@ -1,0 +1,1300 @@
+namespace bloodpi
+
+// AST pattern search ported from oh-my-pi/packages/coding-agent/src/tools/ast-grep.ts.
+//
+// The reference searches through in-process tree-sitter (pi-natives `astGrep`).
+// This harness has no tree-sitter tables, so the tool is an honest adapter over
+// the external `ast-grep` CLI: when the binary is on the dispatch env's PATH
+// (bin_find.find_binary) it runs `ast-grep run --pattern <pat> --json=compact`
+// with real argv (never through a shell) and parses the CLI's JSON output; when
+// it is absent the call fails with an explicit install message. No regex is
+// ever substituted for AST semantics.
+//
+// Reference semantics kept:
+//   - arguments `pat` (required, non-empty after trim), `path?` (file,
+//     directory, or glob; semicolon-delimited list, JSON-array tolerated;
+//     omitted searches the workspace root "."), `lang?` (language override),
+//     `skip?` (matches to skip, non-negative);
+//   - DEFAULT_AST_LIMIT 50 with the reference top-k retention (capacity
+//     skip + 50 + 1, best-by-comparator kept), deterministic ordering
+//     (path, startLine, startColumn, endLine, endColumn, byteStart, byteEnd),
+//     1-based line/column like the reference AstFindMatch (the CLI reports
+//     0-based and the adapter adds one), and the limit notice
+//     "Result limit reached; narrow path or use skip=<next> for the next page.";
+//   - output grouped by file exactly like the reference grep/ast-grep rendering
+//     (grouped_output.blood): `*<line>|<text>` match rows, `  meta: k=v` rows
+//     for meta-variable captures, flat (headerless) for a single-file scope;
+//   - zero matches answer "No matches found" and are marked useless.
+//
+// Intentional deviations (external CLI, local-first):
+//   - the CLI reports no totals, no parse errors, and no missing-grammar list
+//     in JSON mode; `details.match_count` is the number of matches the CLI
+//     returned (the reference's pre-page total), and parse/grammar diagnostics
+//     are not emulated.
+//   - internal URLs (`local://` and friends) are not search targets: the CLI
+//     reads the filesystem only.
+//   - one CLI invocation per path entry (the reference also searches targets
+//     one by one and merges); glob entries map to the CLI's `--globs` include
+//     filter, plain entries to its PATHS argument.
+//   - multi-capture meta variables join their capture texts with "," (the
+//     reference's native layer flattens them into one string; the exact join
+//     is not observable from the reference).
+//   - pattern strictness is the CLI default (no `--strictness` flag passed).
+//
+// Sandboxing: no shell is used; argv is a plain list. Output is captured to
+// stdout/stderr separately, capped at max_output_bytes, bounded by a shared
+// deadline (max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms) across all
+// target invocations), and aborted on scope cancellation with the same
+// own-process-group discipline as the github tool. The child env is the
+// filtered dispatch env (filter_child_shell_env: provider secrets, the
+// operator-configured secret, and git repo-location pins stripped).
+//
+// Wiring (owned by the parent, following the github precedent):
+//   - wire.blood: "ast_grep" tool_fields entry (registry membership and
+//     suggestions); tool_schema_for returns ast_grep_tool_parameters();
+//     validate_tool_arguments delegates to ast_grep_validate_arguments;
+//     build_default_tool_specs_for advertises the spec only when
+//     `ast_grep_enabled`.
+//   - tools.blood: AST_GREP_DISABLED_MESSAGE gate, suggestion filter, and the
+//     dispatch arm `ast_grep_run(call, parsed, config, env)`.
+//   - config.blood / settings_schema.blood / main.blood / types.blood:
+//     `ast_grep_enabled` gate (default false, OMP `astGrep.enabled` parity)
+//     with the HARNESS_AST_GREP_ENABLED env knob and settings rows.
+
+pub const AST_GREP_BINARY_NAME: str = "ast-grep"
+
+pub const AST_GREP_INSTALL_MESSAGE: str = "ast-grep CLI is not installed. Install it from https://ast-grep.github.io/ and make sure it is on PATH."
+
+/// The reference DEFAULT_AST_LIMIT: at most this many matches are shown per call.
+pub const AST_GREP_DEFAULT_LIMIT: u64 = 50
+
+// ── schema, description ────────────────────────────────────────────────────
+
+/// The ast_grep tool's wire schema (JSON Schema object, matching the reference
+/// astGrepSchema field names).
+pub fn ast_grep_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"pat":{"type":"string","description":"ast-grep pattern, e.g. console.log($$$)"},"path":{"type":"string","description":"file, directory, or glob to search; pass several as a semicolon-delimited list (\"src; tests\"); omitted searches the workspace root"},"lang":{"type":"string","description":"language override, e.g. cpp for ambiguous .h files"},"skip":{"type":"number","description":"matches to skip for pagination"}},"required":["pat"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Model-facing ast_grep tool description, condensed from the reference prompt
+/// (prompts/tools/ast-grep.md) with the external-CLI facts stated honestly.
+/// Raw string: the pattern metacharacter examples (`$NAME`, `$_`, `$$$NAME`)
+/// are verbatim text, never interpolation.
+pub fn ast_grep_tool_description() -> str {
+    r#"Search code with AST patterns (SHOULD be preferred for structural search). Runs the external ast-grep CLI; the binary must be on PATH.
+- `pat`: ONE ast-grep pattern; `$NAME` captures one node, `$_` matches without binding, `$$$NAME`/`$$$` match zero or more. Separate calls for unrelated patterns; narrow each call to one language.
+- `path`: file, directory, or glob; several as a semicolon-delimited list (`src; tests`). Omitted searches the workspace root. Narrow `path` first — avoid repo-root scans.
+- `lang`: language override when extension inference is ambiguous (e.g. `cpp` for `.h`).
+- `skip`: matches to skip for the next page.
+Returns at most 50 matches, sorted deterministically (path, then position); the limit notice names the next `skip`."#
+}
+
+// ── validation ─────────────────────────────────────────────────────────────
+
+/// Validates the parsed ast_grep arguments: `pat` is a required non-empty
+/// string, `path`/`lang` are strings, `skip` is a finite non-negative number.
+/// .Some(message) is the specific failure; .None means valid.
+pub fn ast_grep_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(pat_value) = args.get_view("pat") else {
+        return .Some("missing required argument: pat")
+    }
+    if !pat_value.is_str() {
+        return .Some("argument 'pat' must be a string")
+    }
+    let pat = pat_value.as_str() ?? ""
+    if std.text.trim_matches(pat.clone(), " \t\n\r").len() == 0u64 {
+        return .Some("`pat` must be a non-empty pattern")
+    }
+    let string_fields: [str; 2] = ["path", "lang"]
+    for name in string_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_str() {
+                return .Some("argument '${name}' must be a string")
+            }
+        }
+    }
+    if args.get_view("skip") is .Some(value) {
+        if !value.is_number() {
+            return .Some("argument 'skip' must be a number")
+        }
+        match value.as_f64() {
+            .Some(number) if std.f64.is_finite(number) && number >= 0.0 => {},
+            _ => return .Some("skip must be a non-negative number"),
+        }
+    }
+    .None
+}
+
+// ── argument extraction ────────────────────────────────────────────────────
+
+priv fn ast_grep_arg_text(args: view std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(field) => field.as_str() ?? "",
+        .None => "",
+    }
+}
+
+// The reference floors finite non-negative skip values and clamps the result to
+// u64::MAX so a hostile huge number cannot overflow the integer cast (the same
+// guard the grep tool uses for its skip).
+priv fn ast_grep_skip(args: view std.json.Value) -> u64 {
+    match args.get_view("skip") {
+        .Some(value) => {
+            let number = value.as_f64() ?? 0.0
+            if !std.f64.is_finite(number) || number <= 0.0 {
+                return 0u64
+            }
+            let floored = std.f64.floor(number)
+            if floored >= 18446744073709551615.0 {
+                return 18446744073709551615u64
+            }
+            floored.to_u64()
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn ast_grep_strip_quotes(input: str) -> str {
+    let trimmed = input.trim()
+    if trimmed.len() > 1u64 && trimmed.byte(0u64) == 34u8 && trimmed.byte(trimmed.len() - 1u64) == 34u8 {
+        return trimmed[1u64..trimmed.len() - 1u64].clone()
+    }
+    trimmed
+}
+
+priv fn ast_grep_normalize_parts(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw {
+        let normalized = ast_grep_strip_quotes(part)
+        if !normalized.is_empty() {
+            out.push(normalized)
+        }
+    }
+    if out.is_empty() {
+        out.push(".".clone())
+    }
+    out
+}
+
+/// Splits the `path` argument into search entries: a JSON string-encoded array
+/// decodes to its items; otherwise the text splits at top-level semicolons
+/// (brace nesting and escapes protected), quotes and empties are dropped, and
+/// an empty result means the workspace root "." (the reference default).
+pub fn ast_grep_path_entries(raw: view str) -> Vec<str> {
+    let trimmed = std.text.trim(raw.to_owned())
+    if trimmed.len() >= 2u64 && trimmed.starts_with("[") && trimmed.ends_with("]") {
+        let decoded: Vec<str> = try {
+            std.json.decode<Vec<str>>(trimmed.clone())?
+        } catch {
+            std.json.Bad { .. } => {
+                let fallback: Vec<str> = []
+                fallback.push(trimmed.clone())
+                fallback
+            },
+        };
+        return ast_grep_normalize_parts(decoded)
+    }
+    let parts = glob_split_delimited_raw(trimmed, .Semicolon)
+    ast_grep_normalize_parts(parts)
+}
+
+/// True when the entry contains glob metacharacters (`*`, `?`, `[`, `{`, `}`),
+/// mirroring the grep tool's glob detection.
+pub fn ast_grep_is_glob(path: view str) -> bool {
+    for c: u32 in path.chars() {
+        if c == 42u32 || c == 63u32 || c == 91u32 || c == 123u32 || c == 125u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// One CLI search unit: a plain PATHS entry (`base`, no glob) or a `--globs`
+/// include filter (`glob`, scanned from the workspace root).
+pub struct AstGrepTarget {
+    pub base: str,
+    pub glob: str,
+}
+
+pub fn ast_grep_targets(entries: Vec<str>) -> Vec<AstGrepTarget> {
+    let out: Vec<AstGrepTarget> = []
+    for entry in entries {
+        if ast_grep_is_glob(entry) {
+            out.push(AstGrepTarget { base: "".clone(), glob: entry.clone() })
+        } else {
+            out.push(AstGrepTarget { base: entry.clone(), glob: "".clone() })
+        }
+    }
+    out
+}
+
+/// Rebase a CLI-reported file path onto the scope display: a match under a
+/// plain directory base is shown relative to that base (the reference's
+/// relativeSearchResultPath); absolute, unrelated, and glob-root paths stay
+/// as the CLI reported them.
+pub fn ast_grep_rebase_path(file: str, base: str) -> str {
+    let normalized = std.text.replace(file, "\\", "/")
+    if base.len() == 0u64 {
+        return normalized
+    }
+    let base_norm = std.text.replace(base, "\\", "/")
+    let trimmed = if base_norm.starts_with("./") {
+        base_norm[2u64..base_norm.len()].clone()
+    } else {
+        base_norm
+    }
+    if trimmed.len() == 0u64 || trimmed == "." {
+        return normalized
+    }
+    let prefix = if trimmed.ends_with("/") {
+        trimmed.clone()
+    } else {
+        "${trimmed}/"
+    }
+    if normalized.starts_with(prefix) {
+        return normalized[prefix.len()..normalized.len()].clone()
+    }
+    normalized
+}
+
+// ── command construction ───────────────────────────────────────────────────
+
+/// Builds the ast-grep argv for one target: `run --pattern <pat>` with the
+/// optional `--lang` override, JSON output, and either the `--globs` include
+/// filter or the plain PATHS entry. Plain arguments, never a shell string.
+pub fn ast_grep_build_argv(pat: view str, lang: view Option<str>, target: view AstGrepTarget) -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("run".clone())
+    argv.push("--pattern".clone())
+    argv.push(pat.to_owned())
+    match lang {
+        .Some(value) => {
+            argv.push("--lang".clone())
+            argv.push(value.clone())
+        },
+        .None => {},
+    }
+    argv.push("--json=compact".clone())
+    if target.glob.len() > 0u64 {
+        argv.push("--globs".clone())
+        argv.push(target.glob.clone())
+    } else if target.base.len() > 0u64 {
+        argv.push(target.base.clone())
+    }
+    argv
+}
+
+/// Builds a `std.sys.Command` for one ast-grep invocation: argv as plain
+/// arguments, the resolved deadline, and the pre-filtered child environment.
+pub fn ast_grep_build_command(program: view str, argv: view Vec<str>, timeout_ms: u64, move env: Option<Vec<str>>) -> std.sys.Command {
+    let cmd = std.sys.command(program.to_owned())
+    for arg in argv.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    cmd.timeout_ns = timeout_ms * 1000000u64
+    cmd.env = env
+    cmd
+}
+
+/// The child environment for ast-grep: the filtered dispatch env (provider
+/// secrets, the operator-configured secret, and git repo-location pins
+/// stripped). ast-grep run is non-interactive, so no pager/prompt overrides
+/// are needed.
+pub fn ast_grep_child_env(env: view std.sys.EnvMap) -> Vec<str> {
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    filter_child_shell_env(env, configured_secret)
+}
+
+/// Per-invocation deadline ceiling: the same tool ceiling the github/bash tools
+/// use (`max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms)`).
+pub fn ast_grep_timeout_ceiling_ms(config: RunConfig) -> u64 {
+    std.num.max<u64>(config.timeout_ms, config.tool_timeout_ms)
+}
+
+// ── process execution ──────────────────────────────────────────────────────
+
+/// One ast-grep invocation outcome: `ok` for a clean zero exit, `message` for
+/// spawn/cancellation/timeout/output-limit failures, and the captured streams
+/// for the caller's exit-status handling.
+pub struct AstGrepProcOutcome {
+    pub ok: bool,
+    pub message: str,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Runs one ast-grep command with the same bounded discipline as the github
+/// tool: own process group, separate stdout/stderr capture, a wall-clock
+/// budget, scope cancellation, and an output cap.
+priv fn ast_grep_exec(cmd: std.sys.Command, config: view RunConfig) -> AstGrepProcOutcome needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return AstGrepProcOutcome { ok: false, message: "could not start ast-grep: ${message}", stdout: "", stderr: "" }
+        },
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return AstGrepProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return AstGrepProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 {
+                    stdout_eof = true
+                }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 {
+                    stderr_eof = true
+                }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return AstGrepProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return AstGrepProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return AstGrepProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return AstGrepProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return AstGrepProcOutcome { ok: false, message: "output limit reached", stdout: "", stderr: "" }
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof {
+            break
+        }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return AstGrepProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+    }
+    let exit = child.close_exit()?
+    let exit_ok = match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    AstGrepProcOutcome { ok: exit_ok, message: "", stdout: stdout.into_str_lossy(), stderr: stderr.into_str_lossy() }
+}
+
+// ── JSON parsing ───────────────────────────────────────────────────────────
+
+/// One parsed ast-grep match with 1-based positions (the reference
+/// AstFindMatch shape); the CLI reports 0-based line/column and the parser
+/// adds one. `meta` is the pre-rendered "k=v, ..." capture list, empty when
+/// the match captured nothing.
+pub struct AstGrepMatch {
+    pub path: str,
+    pub text: str,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub start_line: u64,
+    pub start_column: u64,
+    pub end_line: u64,
+    pub end_column: u64,
+    pub meta: str,
+    pub lines: Option<str> = .None,
+}
+
+/// Parses one match object from the CLI's compact JSON array. Fields the CLI
+/// omits fall back to zero/empty rather than failing the whole page: the
+/// adapter reports what the CLI reported.
+priv fn ast_grep_parse_match(elem: std.json.Cursor, base: str) -> AstGrepMatch fails { std.json.Bad } {
+    let file = elem.opt_str("file")? ?? ""
+    let text = elem.opt_str("text")? ?? ""
+    let display_lines = elem.opt_str("lines")?
+    let byte_start = 0u64
+    let byte_end = 0u64
+    let start_line = 0u64
+    let start_column = 0u64
+    let end_line = 0u64
+    let end_column = 0u64
+    let range = elem.opt_field("range")?
+    if range is .Some(value) {
+        let byte_offset = value.opt_field("byteOffset")?
+        if byte_offset is .Some(offsets) {
+            byte_start = offsets.opt_u64("start")? ?? 0u64
+            byte_end = offsets.opt_u64("end")? ?? 0u64
+        }
+        let start = value.opt_field("start")?
+        if start is .Some(point) {
+            start_line = (point.opt_u64("line")? ?? 0u64) + 1u64
+            start_column = (point.opt_u64("column")? ?? 0u64) + 1u64
+        }
+        let end = value.opt_field("end")?
+        if end is .Some(point) {
+            end_line = (point.opt_u64("line")? ?? 0u64) + 1u64
+            end_column = (point.opt_u64("column")? ?? 0u64) + 1u64
+        }
+    }
+    let meta = ast_grep_parse_meta(elem)?
+    AstGrepMatch {
+        path: ast_grep_rebase_path(file, base),
+        text: text,
+        byte_start: byte_start,
+        byte_end: byte_end,
+        start_line: start_line,
+        start_column: start_column,
+        end_line: end_line,
+        end_column: end_column,
+        meta: meta,
+        lines: display_lines,
+    }
+}
+
+/// Flattens the CLI's metaVariables ({single: {NAME: capture}, multi: {NAME:
+/// [captures]}}) into the reference's "k=v, ..." rendering: names sorted,
+/// single captures by text, multi captures joined with ",".
+priv fn ast_grep_parse_meta(elem: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(mv_value) = elem.opt_field("metaVariables")? else {
+        return "".clone()
+    }
+    let pairs: Vec<(str, str)> = []
+    let single = mv_value.opt_field("single")?
+    if single is .Some(scoped_single) {
+        let value = scoped_single
+        if value.kind()? is .Object {
+            loop {
+                let .Some(field) = value.next_field()? else {
+                    break
+                }
+                let name = field.key_str()?
+                let capture_text = field.value.opt_str("text")? ?? ""
+                if !capture_text.is_empty() {
+                    pairs.push((name, capture_text))
+                }
+            }
+        }
+    }
+    let multi = mv_value.opt_field("multi")?
+    if multi is .Some(scoped_multi) {
+        let value = scoped_multi
+        if value.kind()? is .Object {
+            loop {
+                let .Some(field) = value.next_field()? else {
+                    break
+                }
+                let name = field.key_str()?
+                let list = field.value
+                let texts: Vec<str> = []
+                loop {
+                    let .Some(capture) = list.next_elem()? else {
+                        break
+                    }
+                    let capture_text = capture.opt_str("text")? ?? ""
+                    if !capture_text.is_empty() {
+                        texts.push(capture_text)
+                    }
+                }
+                if !texts.is_empty() {
+                    pairs.push((name, std.text.join(texts, ",")))
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return "".clone()
+    }
+    pairs.sort_by(|a: (str, str), b: (str, str)| -> Ordering { a.0.cmp(b.0) })
+    let rendered: Vec<str> = []
+    for pair in pairs {
+        let (name, value) = pair
+        rendered.push("${name}=${value}")
+    }
+    std.text.join(rendered, ", ")
+}
+
+/// Parses the CLI's compact JSON array output into matches rebased onto `base`
+/// (empty base keeps the CLI paths). Any non-array or malformed output is the
+/// explicit invalid-JSON error — never a silent empty page.
+pub fn ast_grep_parse_matches(text: str, base: str) -> Result<Vec<AstGrepMatch>, str> {
+    let invalid = "ast-grep returned invalid JSON output."
+    let root = std.json.Cursor.new(text)
+    let parsed: Result<Vec<AstGrepMatch>, str> = try {
+        let kind = root.kind()?
+        if kind is .Array {
+            let collected: Vec<AstGrepMatch> = []
+            loop {
+                let .Some(elem) = root.next_elem()? else {
+                    break
+                }
+                collected.push(ast_grep_parse_match(elem, base)?)
+            }
+            .Ok(collected)
+        } else {
+            .Err(invalid.clone())
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(invalid.clone()),
+    }
+    parsed
+}
+
+/// Maps one invocation outcome onto parsed matches: process-level failures
+/// (spawn/cancel/timeout/cap) report their message; a non-zero exit still
+/// parses its stdout (JSON mode prints `[]` for no matches and may carry
+/// matches alongside per-file errors); only an empty stdout with diagnostic
+/// stderr is a hard failure.
+priv fn ast_grep_search_matches(outcome: AstGrepProcOutcome, base: str) -> Result<Vec<AstGrepMatch>, str> {
+    if outcome.message.len() > 0u64 {
+        return .Err(outcome.message.clone())
+    }
+    if outcome.ok {
+        return ast_grep_parse_matches(outcome.stdout.clone(), base)
+    }
+    let stdout_text = std.text.trim(outcome.stdout.clone())
+    if stdout_text.len() > 0u64 {
+        return ast_grep_parse_matches(outcome.stdout.clone(), base)
+    }
+    let stderr_text = std.text.trim(outcome.stderr.clone())
+    if stderr_text.len() > 0u64 {
+        return .Err(stderr_text)
+    }
+    .Err("ast-grep search failed")
+}
+
+// ── ordering, retention, paging ────────────────────────────────────────────
+
+/// The reference compareAstFindMatch: path, then 1-based start/end line and
+/// column, then byte offsets.
+pub fn ast_grep_compare(a: view AstGrepMatch, b: view AstGrepMatch) -> std.Ordering {
+    let order = a.path.cmp(b.path)
+    if order is std.Ordering.Equal {
+        let order2 = a.start_line.cmp(b.start_line)
+        if order2 is std.Ordering.Equal {
+            let order3 = a.start_column.cmp(b.start_column)
+            if order3 is std.Ordering.Equal {
+                let order4 = a.end_line.cmp(b.end_line)
+                if order4 is std.Ordering.Equal {
+                    let order5 = a.end_column.cmp(b.end_column)
+                    if order5 is std.Ordering.Equal {
+                        let order6 = a.byte_start.cmp(b.byte_start)
+                        if order6 is std.Ordering.Equal {
+                            return a.byte_end.cmp(b.byte_end)
+                        }
+                        return order6
+                    }
+                    return order5
+                }
+                return order4
+            }
+            return order3
+        }
+        return order2
+    }
+    order
+}
+
+/// The reference retainAstFindMatch top-k: keep the `capacity` best matches by
+/// {@link ast_grep_compare} (worst-replacement), so a huge unsorted CLI page
+/// still yields the deterministic best window without sorting everything.
+pub fn ast_grep_retain_best(matches: Vec<AstGrepMatch>, capacity: u64) -> Vec<AstGrepMatch> {
+    if capacity == 0u64 {
+        return []
+    }
+    let out: Vec<AstGrepMatch> = []
+    for candidate in matches {
+        if out.len() < capacity {
+            out.push(candidate.clone())
+            continue()
+        }
+        let worst_index = 0u64
+        let index = 1u64
+        while index < out.len() {
+            let .Some(current) = out.get_view(index) else {
+                index += 1u64
+                continue()
+            }
+            let .Some(worst) = out.get_view(worst_index) else {
+                index += 1u64
+                continue()
+            }
+            if ast_grep_compare(current, worst) is std.Ordering.Greater {
+                worst_index = index
+            }
+            index += 1u64
+        }
+        let candidate_order = ast_grep_compare(candidate, out[worst_index])
+        if candidate_order is std.Ordering.Less {
+            out[worst_index] = candidate.clone()
+        }
+    }
+    out
+}
+
+/// One deterministic page of matches: at most {@link AST_GREP_DEFAULT_LIMIT}
+/// rows after `skip`, with the reference limit notice data (`limit_reached`,
+/// `next_skip`).
+pub struct AstGrepPage {
+    pub matches: Vec<AstGrepMatch>,
+    pub limit_reached: bool,
+    pub next_skip: u64,
+}
+
+/// Sorts the collected matches deterministically, applies the reference top-k
+/// retention (capacity skip + limit + 1), then pages: skip rows off, at most
+/// {@link AST_GREP_DEFAULT_LIMIT} shown, `limit_reached` when more remain.
+pub fn ast_grep_page(matches: Vec<AstGrepMatch>, skip: u64) -> AstGrepPage {
+    let capacity = skip + AST_GREP_DEFAULT_LIMIT + 1u64
+    let retained = ast_grep_retain_best(matches, capacity)
+    retained.sort_by(|a: AstGrepMatch, b: AstGrepMatch| -> Ordering { ast_grep_compare(a, b) })
+    let visible: Vec<AstGrepMatch> = if skip < retained.len() {
+        retained.slice(skip, retained.len())
+    } else {
+        []
+    }
+    let limit_reached = visible.len() > AST_GREP_DEFAULT_LIMIT
+    let page: Vec<AstGrepMatch> = if limit_reached {
+        visible.slice(0u64, AST_GREP_DEFAULT_LIMIT)
+    } else {
+        visible
+    }
+    AstGrepPage {
+        matches: page,
+        limit_reached: limit_reached,
+        next_skip: skip + page.len(),
+    }
+}
+
+// ── output formatting ──────────────────────────────────────────────────────
+
+/// The reference renderMatchesForFile rows for one match: `*<line>|<text>` for
+/// the first line of the match text, ` <line>|<text>` for continuation lines
+/// of a multi-line match, then the `  meta: k=v` capture row when present.
+priv fn ast_grep_match_lines(m: view AstGrepMatch) -> Vec<str> {
+    let lines: Vec<str> = []
+    let display_text: str = match m.lines {
+        .Some(value) => if value.is_empty() { m.text.clone() } else { value.clone() },
+        .None => m.text.clone(),
+    }
+    let text_lines = display_text.split("\n")
+    let index = 0u64
+    for line in text_lines {
+        let line_number = m.start_line + index
+        if index == 0u64 {
+            lines.push(grouped_match_line(line_number, line))
+        } else {
+            lines.push(" ${line_number}|${line}")
+        }
+        index += 1u64
+    }
+    if !m.meta.is_empty() {
+        lines.push("  meta: ${m.meta}")
+    }
+    lines
+}
+
+/// Groups the page matches by file in first-seen (sorted) order — the
+/// reference's Map.groupBy rendering — and formats them through the shared
+/// grouped-output tree (grouped for directory/glob/multi scopes, flat
+/// headerless for a single-file scope).
+pub fn ast_grep_format_output(matches: Vec<AstGrepMatch>, grouped: bool) -> str {
+    let sections: Vec<GroupedSection> = []
+    for m in matches {
+        let found = u64.MAX
+        let i = 0u64
+        while i < sections.len() {
+            if sections[i].path == m.path {
+                found = i
+                break
+            }
+            i += 1u64
+        }
+        let lines = ast_grep_match_lines(m)
+        if found != u64.MAX {
+            for line in lines {
+                sections[found].lines.push(line.clone())
+            }
+        } else {
+            sections.push(GroupedSection { path: m.path.clone(), lines: lines, tag: .None })
+        }
+    }
+    format_grouped_sections(sections, grouped)
+}
+
+// ── details and result ─────────────────────────────────────────────────────
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct AstGrepFileMatchDetail {
+    path: str,
+    count: u64,
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct AstGrepDetails {
+    match_count: u64,
+    file_count: u64,
+    files: Vec<str>,
+    file_matches: Vec<AstGrepFileMatchDetail>,
+    limit_reached: bool,
+    @std.Json(omit_empty: true)
+    next_skip: Option<u64> = .None,
+    scope_path: str,
+    @std.Json(omit_empty: true)
+    display_content: Option<str> = .None,
+}
+
+priv fn ast_grep_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id: call_id, ok: false, output: "", error: message }
+}
+
+priv fn ast_grep_result(
+    move call_id: str,
+    ok: bool,
+    move output: str,
+    move error: str,
+    move details: AstGrepDetails,
+    useless: Option<bool>
+) -> ToolResult {
+    let encoded = std.json.encode(details)
+    let value: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(encoded)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    ToolResult { call_id: call_id, ok: ok, output: output, error: error, details: value, useless: useless }
+}
+
+// ── execution ──────────────────────────────────────────────────────────────
+
+/// Runs one ast_grep call: validates, resolves `ast-grep` from the env PATH
+/// (explicit install message when absent), searches each path entry with a
+/// bounded CLI invocation under a shared deadline, then pages, groups, and
+/// formats the matches exactly like the reference.
+pub fn ast_grep_run(call: view ToolCall, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let call_id = call.id.clone()
+    if std.tasks.scope_cancelled() {
+        return ast_grep_failure(call_id, "cancelled")
+    }
+    if ast_grep_validate_arguments(args) is .Some(message) {
+        return ast_grep_failure(call_id, message)
+    }
+    let pat = ast_grep_arg_text(args, "pat")
+    let raw_path = ast_grep_arg_text(args, "path")
+    let trimmed_path = std.text.trim(raw_path.clone())
+    // The details scope mirrors the grep tool: the workspace root shows as "."
+    // when no path was given.
+    let scope_path = if trimmed_path.len() == 0u64 { ".".clone() } else { trimmed_path }
+    let entries = ast_grep_path_entries(raw_path)
+    let lang_text = ast_grep_arg_text(args, "lang")
+    let lang: Option<str> = if lang_text.len() > 0u64 { .Some(lang_text) } else { .None }
+    let skip = ast_grep_skip(args)
+    let .Some(binary) = find_binary(AST_GREP_BINARY_NAME, env) else {
+        return ast_grep_failure(call_id, AST_GREP_INSTALL_MESSAGE.clone())
+    }
+    let targets = ast_grep_targets(entries)
+    let is_grouped = targets.len() > 1u64 || ast_grep_target_grouped(targets[0])
+    let ceiling = ast_grep_timeout_ceiling_ms(config)
+    let started = std.sys.Clock.now()
+    let collected: Vec<AstGrepMatch> = []
+    for target in targets {
+        if std.tasks.scope_cancelled() {
+            return ast_grep_failure(call_id, "cancelled")
+        }
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= started { now - started } else { 0u64 }
+        if ceiling > 0u64 && elapsed >= ceiling {
+            return ast_grep_failure(call_id, "timed out")
+        }
+        let budget = if ceiling > 0u64 { ceiling - elapsed } else { 0u64 }
+        let argv = ast_grep_build_argv(pat, lang, target)
+        let cmd = ast_grep_build_command(binary, argv, budget, .Some(ast_grep_child_env(env)))
+        let outcome = ast_grep_exec(cmd, config)?
+        let parsed = ast_grep_search_matches(outcome, target.base)
+        match parsed {
+            .Err(message) => return ast_grep_failure(call_id, message),
+            .Ok(list) => {
+                for m in list {
+                    collected.push(m.clone())
+                }
+            },
+        }
+    }
+    let distinct_files: Vec<str> = []
+    for m in collected {
+        let seen = false
+        let di = 0u64
+        while di < distinct_files.len() {
+            if distinct_files[di] == m.path {
+                seen = true
+                break
+            }
+            di += 1u64
+        }
+        if !seen {
+            distinct_files.push(m.path.clone())
+        }
+    }
+    let page = ast_grep_page(collected, skip)
+    if page.matches.len() == 0u64 {
+        let details = AstGrepDetails {
+            match_count: collected.len(),
+            file_count: distinct_files.len(),
+            files: [],
+            file_matches: [],
+            limit_reached: false,
+            next_skip: .None,
+            scope_path: scope_path,
+            display_content: .None,
+        }
+        return ast_grep_result(call_id, true, "No matches found".clone(), "", details, .Some(true))
+    }
+    let body = ast_grep_format_output(page.matches, is_grouped)
+    let output = body
+    if page.limit_reached {
+        output.push("\n\nResult limit reached; narrow path or use skip=${page.next_skip} for the next page.")
+    }
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let capped = cap_output_text(output, cap)
+    let detail_files: Vec<str> = []
+    let detail_counts: Vec<u64> = []
+    for m in page.matches {
+        let found = u64.MAX
+        let i = 0u64
+        while i < detail_files.len() {
+            if detail_files[i] == m.path {
+                found = i
+                break
+            }
+            i += 1u64
+        }
+        if found != u64.MAX {
+            detail_counts[found] = detail_counts[found] + 1u64
+        } else {
+            detail_files.push(m.path.clone())
+            detail_counts.push(1u64)
+        }
+    }
+    let detail_file_matches: Vec<AstGrepFileMatchDetail> = []
+    let di = 0u64
+    while di < detail_files.len() {
+        detail_file_matches.push(AstGrepFileMatchDetail { path: detail_files[di].clone(), count: detail_counts[di] })
+        di += 1u64
+    }
+    let details = AstGrepDetails {
+        match_count: collected.len(),
+        file_count: distinct_files.len(),
+        files: detail_files,
+        file_matches: detail_file_matches,
+        limit_reached: page.limit_reached,
+        next_skip: if page.limit_reached { .Some(page.next_skip) } else { .None },
+        scope_path: scope_path,
+        display_content: .Some(capped.clone()),
+    }
+    ast_grep_result(call_id, true, capped, "", details, .None)
+}
+
+/// True when a single target warrants the grouped rendering: a glob scope can
+/// span many files; a plain base is grouped when it is a directory (the
+/// reference groups directory searches and multi-target searches).
+priv fn ast_grep_target_grouped(target: view AstGrepTarget) -> bool needs { std.sys.Fs } {
+    if target.glob.len() > 0u64 {
+        return true
+    }
+    let stat_kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat(target.base.clone())?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    stat_kind is .Some(kind) && kind is std.sys.FileKind.Dir
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "ast_grep argv construction is plain and reference-shaped" {
+    // Raw literals: the ast-grep pattern metacharacters are verbatim text.
+    let no_lang: Option<str> = .None
+    let plain = AstGrepTarget { base: "src".clone(), glob: "".clone() }
+    let argv = ast_grep_build_argv(r#"console.log($$$)"#, no_lang, plain)
+    assert std.text.join(argv, " ") == r#"run --pattern console.log($$$) --json=compact src"#
+    let ts_lang: Option<str> = .Some("typescript".clone())
+    let with_lang = ast_grep_build_argv(r#"console.log($$$)"#, ts_lang, plain)
+    assert std.text.join(with_lang, " ") == r#"run --pattern console.log($$$) --lang typescript --json=compact src"#
+    let glob_target = AstGrepTarget { base: "".clone(), glob: "src/*.ts".clone() }
+    let glob_argv = ast_grep_build_argv(r#"console.log($$$)"#, no_lang, glob_target)
+    assert std.text.join(glob_argv, " ") == r#"run --pattern console.log($$$) --json=compact --globs src/*.ts"#
+    let root = AstGrepTarget { base: ".".clone(), glob: "".clone() }
+    let root_argv = ast_grep_build_argv("foo", no_lang, root)
+    assert std.text.join(root_argv, " ") == "run --pattern foo --json=compact ."
+}
+
+test "ast_grep path entries split semicolons, arrays, and default to the root" {
+    let empty = ast_grep_path_entries("")
+    assert empty.len() == 1u64 && empty[0] == "."
+    let blank = ast_grep_path_entries("   ")
+    assert blank.len() == 1u64 && blank[0] == "."
+    let split = ast_grep_path_entries("src; tests")
+    assert split.len() == 2u64 && split[0] == "src" && split[1] == "tests"
+    let quoted = ast_grep_path_entries("\"src/a.ts\"; tests")
+    assert quoted.len() == 2u64 && quoted[0] == "src/a.ts" && quoted[1] == "tests"
+    let array = ast_grep_path_entries("[\"src\", \"tests\"]")
+    assert array.len() == 2u64 && array[0] == "src" && array[1] == "tests"
+    let broken_array = ast_grep_path_entries("[not json")
+    assert broken_array.len() == 1u64 && broken_array[0] == "[not json"
+    let glob_entry = ast_grep_path_entries("src/*.ts")
+    assert glob_entry.len() == 1u64 && glob_entry[0] == "src/*.ts"
+}
+
+test "ast_grep glob detection and target mapping" {
+    assert ast_grep_is_glob("src/*.ts")
+    assert ast_grep_is_glob("a?.ts")
+    assert ast_grep_is_glob("a[0].ts")
+    assert !ast_grep_is_glob("src/a.ts")
+    assert !ast_grep_is_glob("src")
+    let entries: Vec<str> = []
+    entries.push("src".clone())
+    entries.push("src/*.ts".clone())
+    let targets = ast_grep_targets(entries)
+    assert targets.len() == 2u64
+    assert targets[0].base == "src" && targets[0].glob == ""
+    assert targets[1].base == "" && targets[1].glob == "src/*.ts"
+}
+
+test "ast_grep rebase strips the scope base and keeps foreign paths" {
+    assert ast_grep_rebase_path("src/a.ts", "src") == "a.ts"
+    assert ast_grep_rebase_path("src/a.ts", "./src") == "a.ts"
+    assert ast_grep_rebase_path("src/a.ts", "src/") == "a.ts"
+    assert ast_grep_rebase_path("/tmp/x/a.ts", "/tmp/x") == "a.ts"
+    assert ast_grep_rebase_path("src/a.ts", "") == "src/a.ts"
+    assert ast_grep_rebase_path("src/a.ts", ".") == "src/a.ts"
+    assert ast_grep_rebase_path("other/a.ts", "src") == "other/a.ts"
+}
+
+test "ast_grep parses compact JSON matches with 1-based positions and meta" {
+    let fixture = r#"[{"text":"console.log(1)","range":{"byteOffset":{"start":0,"end":14},"start":{"line":0,"column":0},"end":{"line":0,"column":14}},"file":"src/a.ts","lines":"console.log(1);","language":"TypeScript","metaVariables":{"single":{"NUM":{"text":"1"}},"multi":{},"transformed":{}}},{"text":"console.log(2)","range":{"byteOffset":{"start":15,"end":29},"start":{"line":2,"column":2},"end":{"line":2,"column":16}},"file":"src/a.ts","lines":"  console.log(2);","language":"TypeScript","metaVariables":{"single":{},"multi":{"ARGS":[{"text":"2"}]}},"transformed":{}}]"#
+    let parsed = ast_grep_parse_matches(fixture, "")
+    if parsed is .Err(message) {
+        assert false
+        return
+    }
+    let .Ok(matches) = parsed else {
+        return
+    }
+    assert matches.len() == 2u64
+    assert matches[0].path == "src/a.ts"
+    assert matches[0].text == "console.log(1)"
+    assert matches[0].start_line == 1u64 && matches[0].start_column == 1u64
+    assert matches[0].end_line == 1u64 && matches[0].end_column == 15u64
+    assert matches[0].byte_start == 0u64 && matches[0].byte_end == 14u64
+    assert matches[0].meta == "NUM=1"
+    assert matches[1].start_line == 3u64 && matches[1].start_column == 3u64
+    assert matches[1].meta == "ARGS=2"
+    let rebased = ast_grep_parse_matches(fixture, "src")
+    let .Ok(rebased_matches) = rebased else {
+        return
+    }
+    assert rebased_matches[0].path == "a.ts"
+    let invalid = ast_grep_parse_matches("not json", "")
+    assert invalid is .Err
+    if invalid is .Err(message) {
+        assert message == "ast-grep returned invalid JSON output."
+    }
+    let empty = ast_grep_parse_matches("[]", "")
+    let .Ok(empty_matches) = empty else {
+        return
+    }
+    assert empty_matches.len() == 0u64
+}
+
+test "ast_grep meta flattening sorts names and joins multi captures" {
+    let fixture = r#"[{"text":"x","range":{"byteOffset":{"start":0,"end":1},"start":{"line":0,"column":0},"end":{"line":0,"column":1}},"file":"a.ts","metaVariables":{"single":{"ZED":{"text":"z"},"ALPHA":{"text":"a"}},"multi":{"BETA":[{"text":"b1"},{"text":"b2"}]},"transformed":{}}}]"#
+    let parsed = ast_grep_parse_matches(fixture, "")
+    let .Ok(matches) = parsed else {
+        return
+    }
+    assert matches.len() == 1u64
+    assert matches[0].meta == "ALPHA=a, BETA=b1,b2, ZED=z"
+    let bare = ast_grep_parse_matches(r#"[{"text":"x","range":{"byteOffset":{"start":0,"end":1},"start":{"line":0,"column":0},"end":{"line":0,"column":1}},"file":"a.ts"}]"#, "")
+    let .Ok(bare_matches) = bare else {
+        return
+    }
+    assert bare_matches[0].meta == ""
+    assert bare_matches[0].start_line == 1u64
+}
+
+test "ast_grep ordering is deterministic and pages with skip and limit" {
+    let m1 = AstGrepMatch { path: "b.ts", text: "x", byte_start: 0u64, byte_end: 1u64, start_line: 1u64, start_column: 1u64, end_line: 1u64, end_column: 2u64, meta: "" }
+    let m2 = AstGrepMatch { path: "a.ts", text: "y", byte_start: 5u64, byte_end: 6u64, start_line: 9u64, start_column: 1u64, end_line: 9u64, end_column: 2u64, meta: "" }
+    let m3 = AstGrepMatch { path: "a.ts", text: "z", byte_start: 1u64, byte_end: 2u64, start_line: 2u64, start_column: 3u64, end_line: 2u64, end_column: 4u64, meta: "" }
+    let matches: Vec<AstGrepMatch> = []
+    matches.push(m1)
+    matches.push(m2)
+    matches.push(m3)
+    let page = ast_grep_page(matches, 0u64)
+    assert page.matches.len() == 3u64
+    assert page.matches[0].path == "a.ts" && page.matches[0].start_line == 2u64
+    assert page.matches[1].path == "a.ts" && page.matches[1].start_line == 9u64
+    assert page.matches[2].path == "b.ts"
+    assert !page.limit_reached
+    let skipped = ast_grep_page(matches, 1u64)
+    assert skipped.matches.len() == 2u64
+    assert skipped.matches[0].path == "a.ts" && skipped.matches[0].start_line == 9u64
+    assert skipped.matches[1].path == "b.ts"
+    // Top-k retention: 52 matches on one file page to the first 50 by line and
+    // report the limit with the next skip.
+    let many: Vec<AstGrepMatch> = []
+    let i = 0u64
+    while i < 52u64 {
+        many.push(AstGrepMatch { path: "big.ts", text: "m", byte_start: i, byte_end: i + 1u64, start_line: i + 1u64, start_column: 1u64, end_line: i + 1u64, end_column: 2u64, meta: "" })
+        i += 1u64
+    }
+    let full = ast_grep_page(many, 0u64)
+    assert full.matches.len() == 50u64
+    assert full.limit_reached
+    assert full.next_skip == 50u64
+    assert full.matches[0].start_line == 1u64 && full.matches[49].start_line == 50u64
+    let tail = ast_grep_page(many, 50u64)
+    assert tail.matches.len() == 2u64
+    assert !tail.limit_reached
+    assert tail.matches[0].start_line == 51u64
+    let past_end = ast_grep_page(many, 99u64)
+    assert past_end.matches.len() == 0u64
+}
+
+test "ast_grep retention keeps the best capacity window" {
+    let matches: Vec<AstGrepMatch> = []
+    // Deliberately worst-first (lines 6..1) so retention must evict, not
+    // truncate; the best three are lines 1, 2, 3.
+    let i = 0u64
+    while i < 6u64 {
+        matches.push(AstGrepMatch { path: "f.ts", text: "m", byte_start: (6u64 - i) * 10u64, byte_end: (6u64 - i) * 10u64 + 1u64, start_line: 6u64 - i, start_column: 1u64, end_line: 6u64 - i, end_column: 2u64, meta: "" })
+        i += 1u64
+    }
+    let kept = ast_grep_retain_best(matches, 3u64)
+    assert kept.len() == 3u64
+    kept.sort_by(|a: AstGrepMatch, b: AstGrepMatch| -> Ordering { ast_grep_compare(a, b) })
+    assert kept[0].start_line == 1u64
+    assert kept[1].start_line == 2u64
+    assert kept[2].start_line == 3u64
+    let zero = ast_grep_retain_best(matches, 0u64)
+    assert zero.len() == 0u64
+}
+
+test "ast_grep output groups by file and marks multi-line matches" {
+    let m1 = AstGrepMatch { path: "a.ts", text: "console.log(1)", byte_start: 0u64, byte_end: 14u64, start_line: 3u64, start_column: 1u64, end_line: 3u64, end_column: 15u64, meta: "NUM=1" }
+    let m2 = AstGrepMatch { path: "a.ts", text: "function f() {\n  return 1;\n}", byte_start: 20u64, byte_end: 40u64, start_line: 7u64, start_column: 1u64, end_line: 9u64, end_column: 2u64, meta: "" }
+    let m3 = AstGrepMatch { path: "b.ts", text: "other", byte_start: 0u64, byte_end: 5u64, start_line: 1u64, start_column: 1u64, end_line: 1u64, end_column: 6u64, meta: "" }
+    let matches: Vec<AstGrepMatch> = []
+    matches.push(m1)
+    matches.push(m2)
+    matches.push(m3)
+    let grouped = ast_grep_format_output(matches, true)
+    assert grouped == "# a.ts\n*3|console.log(1)\n  meta: NUM=1\n*7|function f() {\n 8|  return 1;\n 9|}\n\n# b.ts\n*1|other"
+    let flat = ast_grep_format_output(matches, false)
+    assert flat.starts_with("*3|console.log(1)\n  meta: NUM=1")
+    assert flat.contains("\n\n# ") == false
+}
+
+test "ast_grep validation rejects missing, empty, and mistyped arguments" {
+    let missing: std.json.Value = std.json.Value.parse("{}")?
+    assert ast_grep_validate_arguments(missing) is .Some
+    let root_str: std.json.Value = std.json.Value.parse(r#""pat""#)?
+    assert ast_grep_validate_arguments(root_str) is .Some("tool arguments must be a JSON object")
+    let typed: std.json.Value = std.json.Value.parse(r#"{"pat":42}"#)?
+    assert ast_grep_validate_arguments(typed) is .Some("argument 'pat' must be a string")
+    let blank: std.json.Value = std.json.Value.parse(r#"{"pat":"   "}"#)?
+    assert ast_grep_validate_arguments(blank) is .Some("`pat` must be a non-empty pattern")
+    let bad_path: std.json.Value = std.json.Value.parse(r#"{"pat":"x","path":7}"#)?
+    assert ast_grep_validate_arguments(bad_path) is .Some("argument 'path' must be a string")
+    let bad_lang: std.json.Value = std.json.Value.parse(r#"{"pat":"x","lang":7}"#)?
+    assert ast_grep_validate_arguments(bad_lang) is .Some("argument 'lang' must be a string")
+    let bad_skip: std.json.Value = std.json.Value.parse(r#"{"pat":"x","skip":"2"}"#)?
+    assert ast_grep_validate_arguments(bad_skip) is .Some("argument 'skip' must be a number")
+    let negative: std.json.Value = std.json.Value.parse(r#"{"pat":"x","skip":-1}"#)?
+    assert ast_grep_validate_arguments(negative) is .Some("skip must be a non-negative number")
+    let ok: std.json.Value = std.json.Value.parse(r#"{"pat":"console.log($$$)","path":"src","lang":"typescript","skip":2}"#)?
+    assert ast_grep_validate_arguments(ok) is .None
+    let ok_min: std.json.Value = std.json.Value.parse(r#"{"pat":"x"}"#)?
+    assert ast_grep_validate_arguments(ok_min) is .None
+}
+
+test "ast_grep child env keeps the secret filter and drops provider keys" {
+    provide { std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([
+            ("API_KEY", "secret-value"),
+            ("HARNESS_API_KEY_ENV", "MY_KEY"),
+            ("MY_KEY", "mine"),
+            ("GIT_DIR", "/repo/.git"),
+            ("HOME", "/home/dev"),
+        ])?
+        let child = ast_grep_child_env(env)
+        let joined = std.text.join(child, "\n")
+        assert !joined.contains("API_KEY=")
+        assert !joined.contains("MY_KEY=")
+        assert !joined.contains("GIT_DIR=")
+        assert joined.contains("HOME=/home/dev")
+    }
+}
+
+test "ast_grep timeout ceiling follows the tool budget" {
+    assert ast_grep_timeout_ceiling_ms(RunConfig { timeout_ms: 5000u64, tool_timeout_ms: 9000u64 }) == 9000u64
+    assert ast_grep_timeout_ceiling_ms(RunConfig { timeout_ms: 9000u64, tool_timeout_ms: 5000u64 }) == 9000u64
+}
+
+test "ast_grep outcome mapping is honest about exits, streams, and failures" {
+    let fixture = r#"[{"text":"x","range":{"byteOffset":{"start":0,"end":1},"start":{"line":0,"column":0},"end":{"line":0,"column":1}},"file":"a.ts"}]"#
+    // JSON mode prints `[]` and exits 1 for a no-match search: that is an
+    // empty page, not a failure.
+    match ast_grep_search_matches(AstGrepProcOutcome { ok: false, message: "".clone(), stdout: "[]".clone(), stderr: "".clone() }, "") {
+        .Ok(empty_matches) => assert empty_matches.len() == 0u64,
+        .Err(_) => assert false,
+    }
+    // A zero exit parses stdout.
+    match ast_grep_search_matches(AstGrepProcOutcome { ok: true, message: "".clone(), stdout: fixture.clone(), stderr: "".clone() }, "") {
+        .Ok(good_matches) => assert good_matches.len() == 1u64,
+        .Err(_) => assert false,
+    }
+    // A non-zero exit with a diagnostic stderr is that stderr.
+    match ast_grep_search_matches(AstGrepProcOutcome { ok: false, message: "".clone(), stdout: "".clone(), stderr: "ERROR: Path not found: nope".clone() }, "") {
+        .Err(message) => assert message == "ERROR: Path not found: nope",
+        .Ok(_) => assert false,
+    }
+    // A non-zero exit with neither stream is the generic failure.
+    match ast_grep_search_matches(AstGrepProcOutcome { ok: false, message: "".clone(), stdout: "".clone(), stderr: "".clone() }, "") {
+        .Err(message) => assert message == "ast-grep search failed",
+        .Ok(_) => assert false,
+    }
+    // A process-level failure (cancel/timeout/cap) reports its message verbatim.
+    match ast_grep_search_matches(AstGrepProcOutcome { ok: false, message: "cancelled".clone(), stdout: "".clone(), stderr: "".clone() }, "") {
+        .Err(message) => assert message == "cancelled",
+        .Ok(_) => assert false,
+    }
+    // Malformed stdout on a clean exit is the explicit invalid-JSON error.
+    match ast_grep_search_matches(AstGrepProcOutcome { ok: true, message: "".clone(), stdout: "not json".clone(), stderr: "".clone() }, "") {
+        .Err(message) => assert message == "ast-grep returned invalid JSON output.",
+        .Ok(_) => assert false,
+    }
+}
+
+test "ast_grep reports the missing binary honestly and validates before running" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.MemFs } {
+        // Env without PATH: the binary lookup fails once the arguments validate.
+        let env = std.sys.EnvMap.empty()
+        let .Some(ok_args) = parse_tool_arguments(r#"{"pat":"console.log($$$)"}"#) else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing = ast_grep_run(ToolCall { id: "ag1", name: "ast_grep", arguments: "" }, ok_args, RunConfig {}, env)?
+        assert !missing.ok
+        assert missing.error == AST_GREP_INSTALL_MESSAGE
+        let .Some(blank_args) = parse_tool_arguments(r#"{"pat":"  "}"#) else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let blank = ast_grep_run(ToolCall { id: "ag2", name: "ast_grep", arguments: "" }, blank_args, RunConfig {}, env)?
+        assert !blank.ok
+        assert blank.error == "`pat` must be a non-empty pattern"
+        let .Some(no_pat) = parse_tool_arguments("{}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing_pat = ast_grep_run(ToolCall { id: "ag3", name: "ast_grep", arguments: "" }, no_pat, RunConfig {}, env)?
+        assert !missing_pat.ok
+        assert missing_pat.error == "missing required argument: pat"
+    }
+}
+
+test "ast_grep probes the installed CLI when available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        let .Some(binary) = find_binary(AST_GREP_BINARY_NAME, env) else {
+            return
+        }
+        let argv: Vec<str> = ["--version"]
+        let cmd = ast_grep_build_command(binary, argv, 10_000u64, .None)
+        let outcome = ast_grep_exec(cmd, RunConfig {})?
+        assert outcome.ok
+        assert outcome.message == ""
+        assert outcome.stdout.contains("ast-grep")
+    }
+}
+
+test "ast_grep searches a real file end to end when the CLI is available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary(AST_GREP_BINARY_NAME, env) is .None {
+            return
+        }
+        let root = std.r#test.TempDir.keep(std.r#test.TempDir.new_in("/tmp", "ast-grep-live")?)
+        std.sys.write_text("${root}/sample.ts", "console.log(1);\nconst two = 2;\nconsole.log(two);\n")?
+        let args_json = std.text.concat(std.text.concat(r#"{"pat":"console.log($$$ARGS)","path":""#, root), r#""}"#)
+        let parsed: std.json.Value = std.json.Value.parse(args_json)?
+        let result = ast_grep_run(ToolCall { id: "ag-live", name: "ast_grep", arguments: "" }, parsed, RunConfig {}, env)?
+        assert result.ok
+        assert result.output.contains("# sample.ts")
+        assert result.output.contains("*1|console.log(1);")
+        assert result.output.contains("  meta: ARGS=1")
+        assert result.output.contains("*3|console.log(two);")
+        assert result.output.contains("  meta: ARGS=two")
+        std.sys.Fs.remove_tree(root)?
+    }
+}

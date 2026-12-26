@@ -1,0 +1,298 @@
+namespace bloodpi
+
+// Pure batch model-replacement planner over a JSON config document.
+// Only exact model-string matches at documented live config reference paths
+// are touched; session/journal/history documents are never accepted as input
+// and unknown config fields are preserved by clone.
+
+@derive(std.Show)
+pub struct ReplaceError {
+    pub message: str,
+}
+
+@derive(std.Show)
+pub struct ModelReplacement {
+    pub old: str,
+    pub new: str,
+}
+
+@derive(std.Show)
+pub struct ReplaceOccurrence {
+    pub path: str,
+    pub old: str,
+    pub new: str,
+}
+
+@derive(std.Show)
+pub struct ReplacePlan {
+    pub occurrences: Vec<ReplaceOccurrence>,
+}
+
+pub fn known_model_reference_fields() -> Vec<str> {
+    let fields: Vec<str> = ["model", "advisor_model", "compaction_model", "subagent_model"]
+    fields
+}
+
+priv fn replace_error(message: str) -> ReplaceError {
+    ReplaceError { message: message.clone() }
+}
+
+priv fn is_known_field(key: str) -> bool {
+    key == "model" || key == "advisor_model" || key == "compaction_model" || key == "subagent_model"
+}
+
+priv fn replacement_for(text: str, replacements: Vec<ModelReplacement>) -> Option<str> {
+    for replacement in replacements {
+        if text == replacement.old {
+            return .Some(replacement.new.clone())
+        }
+    }
+    .None
+}
+
+pub fn validate_replacements(replacements: Vec<ModelReplacement>) -> Result<(), ReplaceError> {
+    let n = replacements.len()
+    let i = 0u64
+    while i < n {
+        let r = replacements.get_cloned(i).unwrap_or(ModelReplacement { old: "", new: "" })
+        if r.old.is_empty() {
+            return .Err(replace_error("replacement old model must not be empty"))
+        }
+        if r.new.is_empty() {
+            return .Err(replace_error("replacement new model must not be empty"))
+        }
+        let j = i + 1u64
+        while j < n {
+            let other = replacements.get_cloned(j).unwrap_or(ModelReplacement { old: "", new: "" })
+            if other.old == r.old {
+                return .Err(replace_error("duplicate replacement old model: ${r.old}"))
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
+priv fn preview_occurrences(config: view std.json.Value, replacements: Vec<ModelReplacement>) -> Vec<ReplaceOccurrence> {
+    let out: Vec<ReplaceOccurrence> = []
+    if !config.is_object() {
+        return out
+    }
+    for key in known_model_reference_fields() {
+        if config.get_view(key) is .Some(field) && field.as_str() is .Some(text) {
+            if replacement_for(text.clone(), replacements.clone()) is .Some(new) {
+                out.push(ReplaceOccurrence { path: key.clone(), old: text.clone(), new })
+            }
+        }
+    }
+    if config.get_view("task_profiles") is .Some(profiles) && profiles.is_array() {
+        let n = profiles.len()
+        let i = 0u64
+        while i < n {
+            if profiles.at_view(i) is .Some(row) && row.is_object() {
+                if row.get_view("model") is .Some(field) && field.as_str() is .Some(text) {
+                    if replacement_for(text.clone(), replacements.clone()) is .Some(new) {
+                        out.push(ReplaceOccurrence { path: "task_profiles[${i}].model".clone(), old: text.clone(), new })
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn preview_model_replacement(config: view std.json.Value, replacements: Vec<ModelReplacement>) -> Result<ReplacePlan, ReplaceError> {
+    match validate_replacements(replacements.clone()) {
+        .Err(error) => return .Err(error),
+        .Ok(()) => {},
+    }
+    if !config.is_object() {
+        return .Err(replace_error("config document must be a JSON object"))
+    }
+    let occurrences = preview_occurrences(config, replacements)
+    .Ok(ReplacePlan { occurrences })
+}
+
+pub fn find_stale_references(config: view std.json.Value, retired: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in known_model_reference_fields() {
+        if config.get_view(key) is .Some(field) && field.as_str() is .Some(text) {
+            if retired.contains(text.clone()) {
+                out.push(key.clone())
+            }
+        }
+    }
+    if config.get_view("task_profiles") is .Some(profiles) && profiles.is_array() {
+        let n = profiles.len()
+        let i = 0u64
+        while i < n {
+            if profiles.at_view(i) is .Some(row) && row.is_object() {
+                if row.get_view("model") is .Some(field) && field.as_str() is .Some(text) {
+                    if retired.contains(text.clone()) {
+                        out.push("task_profiles[${i}].model".clone())
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn replace_leaf(move value: std.json.Value, replacements: Vec<ModelReplacement>) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            match replacement_for(text.clone(), replacements) {
+                .Some(new) => .Str { value: new },
+                .None => .Str { value: text },
+            }
+        },
+        other => other,
+    }
+}
+
+priv fn rebuild_profile(move element: std.json.Value, replacements: Vec<ModelReplacement>) -> std.json.Value {
+    match element {
+        .Object { keys, values } => {
+            let builder: std.json.ObjectBuilder = std.json.object()
+            let n = keys.len()
+            let i = 0u64
+            while i < n {
+                let key = keys.get(i).clone()
+                let value = values.get(i).clone()
+                let new_value = if key == "model" {
+                    replace_leaf(value, replacements.clone())
+                } else {
+                    value
+                }
+                builder.push(key, new_value)
+                i = i + 1u64
+            }
+            std.json.ObjectBuilder.finish(builder)
+        },
+        other => other,
+    }
+}
+
+priv fn rebuild_profiles(move value: std.json.Value, replacements: Vec<ModelReplacement>) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n = items.len()
+            let i = 0u64
+            while i < n {
+                let element = items.get(i).clone()
+                out.push(rebuild_profile(move element, replacements.clone()))
+                i = i + 1u64
+            }
+            .List { items: out }
+        },
+        other => other,
+    }
+}
+
+pub fn apply_model_replacement(move config: std.json.Value, replacements: Vec<ModelReplacement>) -> Result<std.json.Value, ReplaceError> {
+    match validate_replacements(replacements.clone()) {
+        .Err(error) => return .Err(error),
+        .Ok(()) => {},
+    }
+    if !config.is_object() {
+        return .Err(replace_error("config document must be a JSON object"))
+    }
+    match config {
+        .Object { keys, values } => {
+            let builder: std.json.ObjectBuilder = std.json.object()
+            let n = keys.len()
+            let i = 0u64
+            while i < n {
+                let key = keys.get(i).clone()
+                let value = values.get(i).clone()
+                let new_value = if key == "task_profiles" {
+                    rebuild_profiles(value, replacements.clone())
+                } else if is_known_field(key) {
+                    replace_leaf(value, replacements.clone())
+                } else {
+                    value
+                }
+                builder.push(key, new_value)
+                i = i + 1u64
+            }
+            .Ok(std.json.ObjectBuilder.finish(builder))
+        },
+        other => .Ok(other),
+    }
+}
+
+pub fn preview_model_replacement_text(text: str, replacements: Vec<ModelReplacement>) -> Result<ReplacePlan, ReplaceError> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(replace_error("config document is not valid JSON")),
+    }
+    preview_model_replacement(parsed, replacements)
+}
+
+pub fn apply_model_replacement_text(text: str, replacements: Vec<ModelReplacement>) -> Result<(str, ReplacePlan), ReplaceError> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(replace_error("config document is not valid JSON")),
+    }
+    let plan = match preview_model_replacement(parsed, replacements.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    let updated = match apply_model_replacement(parsed, replacements) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    .Ok((std.json.Value.encode(updated), plan))
+}
+
+test "known reference fields and validation" {
+    assert known_model_reference_fields().len() == 4u64
+    assert validate_replacements([]) is .Ok
+    assert validate_replacements([ModelReplacement { old: "", new: "x" }]) is .Err
+    assert validate_replacements([ModelReplacement { old: "x", new: "" }]) is .Err
+    assert validate_replacements([ModelReplacement { old: "x", new: "y" }, ModelReplacement { old: "x", new: "z" }]) is .Err
+}
+
+test "preview and apply exact model replacement over known fields" {
+    let config: std.json.Value = std.json.Value.parse(r#"{"model":"old-model","advisor_model":"old-model","compaction_model":"keep","subagent_model":"old-model","task_profiles":[{"name":"a","model":"old-model"},{"name":"b","model":"old-model-x"}]}"#)?
+    let replacements: Vec<ModelReplacement> = [ModelReplacement { old: "old-model", new: "new-model" }]
+    let plan = match preview_model_replacement(config, replacements.clone()) {
+        .Ok(value) => value,
+        .Err(_) => ReplacePlan { occurrences: [] },
+    }
+    assert plan.occurrences.len() == 4u64
+    assert plan.occurrences[0].path == "model"
+    assert plan.occurrences[1].path == "advisor_model"
+    assert plan.occurrences[2].path == "subagent_model"
+    assert plan.occurrences[3].path == "task_profiles[0].model"
+    let updated = match apply_model_replacement(config, replacements) {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    }
+    let encoded = std.json.Value.encode(updated)
+    assert encoded.contains(r#""model":"new-model""#)
+    assert encoded.contains(r#""subagent_model":"new-model""#)
+    assert encoded.contains(r#""task_profiles":[{"name":"a","model":"new-model"},{"name":"b","model":"old-model-x"}]"#)
+    assert encoded.contains(r#""compaction_model":"keep""#)
+}
+
+test "no-match is a no-op and stale references are reported" {
+    let config: std.json.Value = std.json.Value.parse(r#"{"model":"current","task_profiles":[{"model":"old-x"}]}"#)?
+    let plan = preview_model_replacement(config, [ModelReplacement { old: "absent", new: "new" }])
+    assert plan is .Ok(value) && value.occurrences.len() == 0u64
+    let stale = find_stale_references(config, ["old-x".clone(), "current".clone()])
+    assert stale == ["model".clone(), "task_profiles[0].model".clone()]
+}
+
+test "text API rejects invalid JSON and non-object config" {
+    assert preview_model_replacement_text("{", []) is .Err
+    assert preview_model_replacement_text("[]", []) is .Err
+    let plan = preview_model_replacement_text(r#"{"model":"old"}"#, [ModelReplacement { old: "old", new: "new" }])
+    assert plan is .Ok(value) && value.occurrences.len() == 1u64
+}

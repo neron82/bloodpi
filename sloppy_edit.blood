@@ -1,0 +1,537 @@
+namespace bloodpi
+
+// Core port of the reference sloppy edit dialect:
+//   @@:open path
+//   @@:find
+//   <anchor rows>
+//   @@:rep | @@:repn | @@:before | @@:after
+//   <replacement rows>
+// Rows are LF-normalized; escaped control rows (leading `\`) and defused
+// headers (`@@\u{200b}:`) decode to literal file text. Replacements use the
+// shared fuzzy block matcher, so indentation and whitespace tolerance match
+// the replace tool.
+
+@derive(Copy)
+pub enum SloppyPlacement {
+    Before,
+    After,
+}
+
+pub struct SloppyOperation {
+    pub anchor: str,
+    pub replacement: str,
+    pub all: bool,
+    pub placement: Option<SloppyPlacement>,
+}
+
+pub struct SloppySection {
+    pub path: str,
+    pub operations: Vec<SloppyOperation>,
+}
+
+pub struct SloppyParse {
+    pub sections: Vec<SloppySection>,
+    pub error: str,
+}
+
+priv struct SloppyApply {
+    pub content: str,
+    pub error: str,
+}
+
+priv enum SloppyHeader {
+    File(str),
+    Find,
+    Replace(bool),
+    Insert(SloppyPlacement),
+}
+
+priv fn sloppy_defused_marker() -> str {
+    std.text.from_utf8_lossy(b"@@\xE2\x80\x8B:")
+}
+
+priv fn sloppy_restore_defused(row: str) -> str {
+    std.text.replace(row, sloppy_defused_marker(), "@@:")
+}
+
+priv fn sloppy_header(line: str) -> Option<SloppyHeader> {
+    if !line.starts_with("@@:") {
+        return .None
+    }
+    let rest = line[3u64..line.len()].clone()
+    if rest == "find" {
+        return .Some(.Find)
+    }
+    if rest == "rep" {
+        return .Some(.Replace(false))
+    }
+    if rest == "repn" {
+        return .Some(.Replace(true))
+    }
+    if rest == "before" {
+        return .Some(.Insert(.Before))
+    }
+    if rest == "after" {
+        return .Some(.Insert(.After))
+    }
+    if rest == "open" {
+        return .Some(.File(""))
+    }
+    if rest.starts_with("open ") {
+        let path = std.text.trim(rest[5u64..rest.len()].clone())
+        return .Some(.File(path))
+    }
+    .None
+}
+
+priv fn sloppy_is_header_line(line: str) -> bool {
+    line.starts_with("@@:")
+}
+
+priv fn sloppy_decode_row(row: str) -> str {
+    let decoded: str = if row.starts_with("\\") {
+        let rest = row[1u64..row.len()].clone()
+        if rest.starts_with("@@:") || rest.starts_with("*** End Patch") {
+            rest
+        } else {
+            row.clone()
+        }
+    } else {
+        row.clone()
+    };
+    sloppy_restore_defused(decoded)
+}
+
+priv fn sloppy_copy_rows(lines: [str], start: u64, end: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let i = start
+    while i < end {
+        rows.push(lines[i].clone())
+        i = i + 1u64
+    }
+    rows
+}
+
+priv fn sloppy_decoded_rows(move rows: Vec<str>) -> Vec<str> {
+    let decoded: Vec<str> = []
+    rows.drain_with { move row =>
+        decoded.push(sloppy_decode_row(row))
+    }
+    decoded
+}
+
+priv fn sloppy_rows_text(move rows: Vec<str>) -> str {
+    std.text.join(rows, "\n")
+}
+
+priv fn sloppy_trailing_blank_count(text: str) -> u64 {
+    let lines = text.split("\n")
+    let count = 0u64
+    let seen_nonblank = false
+    for line in lines {
+        if std.text.trim(line).is_empty() {
+            if !seen_nonblank {
+                count = count + 1u64
+            }
+        } else {
+            seen_nonblank = true
+        }
+    }
+    count
+}
+
+priv fn sloppy_unspaced(anchor: str, added_rows: Vec<str>) -> str {
+    if added_rows.is_empty() {
+        return ""
+    }
+    let added_text = sloppy_rows_text(added_rows.clone())
+    let added_blank = sloppy_trailing_blank_count(added_text.clone())
+    let anchor_blank = sloppy_trailing_blank_count(anchor.clone())
+    let excess = if added_blank > anchor_blank { added_blank - anchor_blank } else { 0u64 }
+    let max_trim = if added_rows.len() > 1u64 { added_rows.len() - 1u64 } else { 0u64 }
+    let trim = if excess > max_trim { max_trim } else { excess }
+    if trim == 0u64 {
+        return added_text
+    }
+    let kept_count = added_rows.len() - trim
+    let kept: Vec<str> = []
+    let i = 0u64
+    while i < kept_count {
+        kept.push(added_rows[i].clone())
+        i = i + 1u64
+    }
+    let kept_text = sloppy_rows_text(kept)
+    if kept_text == anchor {
+        added_text
+    } else {
+        kept_text
+    }
+}
+
+priv fn sloppy_insert_text(move rows: Vec<str>) -> str {
+    let decoded = sloppy_decoded_rows(rows)
+    if decoded.is_empty() {
+        return ""
+    }
+    let out = std.text.with_capacity(0u64)
+    for row in decoded {
+        out.push(row)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn sloppy_parse(input: str) -> SloppyParse {
+    let normalized = std.text.replace(input, "\r\n", "\n")
+    let lines: Vec<str> = []
+    let split = normalized.split("\n")
+    for line in split {
+        lines.push(line.clone())
+    }
+    if normalized.ends_with("\n") && lines.len() > 0u64 {
+        let last = lines.len() - 1u64
+        lines.truncate(last)
+    }
+    let sections: Vec<SloppySection> = []
+    let current_path: Option<str> = .None
+    let current_ops: Vec<SloppyOperation> = []
+    let i = 0u64
+    // Skip a blank preamble before the first file header.
+    while i < lines.len() && std.text.trim(lines[i].clone()).is_empty() {
+        i = i + 1u64
+    }
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let header = sloppy_header(line)
+        if header is .None {
+            if current_path is .None {
+                return SloppyParse { sections: [], error: "Missing file target: start the payload with @@:open relative/path.ts." }
+            }
+            return SloppyParse { sections: [], error: "Unexpected row ${line}: headers are @@:open, @@:find, @@:rep, @@:repn, @@:before and @@:after" }
+        }
+        let Some(head) = header else {
+            return SloppyParse { sections: [], error: "Unexpected row" }
+        }
+        match head {
+            .File(path) => {
+                if path.is_empty() {
+                    return SloppyParse { sections: [], error: "Missing file target: use @@:open relative/path.ts." }
+                }
+                if current_path is .Some(previous) {
+                    sections.push(SloppySection { path: previous, operations: current_ops.clone() })
+                    current_ops.clear()
+                }
+                current_path = .Some(path)
+                i = i + 1u64
+            }
+            .Find => {
+                if current_path is .None {
+                    return SloppyParse { sections: [], error: "Missing file target: use @@:open relative/path.ts." }
+                }
+                i = i + 1u64
+                let anchor_start = i
+                while i < lines.len() && !sloppy_is_header_line(lines[i].clone()) {
+                    i = i + 1u64
+                }
+                let anchor_rows = sloppy_copy_rows(lines.view_of(), anchor_start, i)
+                if anchor_rows.is_empty() {
+                    return SloppyParse { sections: [], error: "Missing operation body" }
+                }
+                if i >= lines.len() {
+                    return SloppyParse { sections: [], error: "Missing action after @@:find" }
+                }
+                let action_header = sloppy_header(lines[i].clone())
+                let action: Option<SloppyHeader> = match action_header {
+                    .Some(.Replace(all)) => .Some(.Replace(all)),
+                    .Some(.Insert(at)) => .Some(.Insert(at)),
+                    _ => .None,
+                }
+                let .Some(action_kind) = action else {
+                    return SloppyParse { sections: [], error: "Expected @@:rep, @@:repn, @@:before or @@:after after @@:find" }
+                }
+                i = i + 1u64
+                let added_start = i
+                while i < lines.len() && !sloppy_is_header_line(lines[i].clone()) {
+                    i = i + 1u64
+                }
+                let added_rows = sloppy_copy_rows(lines.view_of(), added_start, i)
+                let anchor_text = sloppy_rows_text(sloppy_decoded_rows(anchor_rows))
+                match action_kind {
+                    .Replace(all) => {
+                        let replacement = sloppy_unspaced(anchor_text.clone(), sloppy_decoded_rows(added_rows))
+                        current_ops.push(SloppyOperation {
+                            anchor: anchor_text,
+                            replacement,
+                            all,
+                            placement: .None,
+                        })
+                    }
+                    .Insert(at) => {
+                        if added_rows.is_empty() {
+                            return SloppyParse { sections: [], error: "An insertion needs at least one raw row of new text." }
+                        }
+                        current_ops.push(SloppyOperation {
+                            anchor: anchor_text,
+                            replacement: sloppy_insert_text(added_rows),
+                            all: false,
+                            placement: .Some(at),
+                        })
+                    }
+                    .File(_) | .Find => {}
+                }
+            }
+            .Replace(_) | .Insert(_) => {
+                return SloppyParse { sections: [], error: "Unexpected row ${line}: expected @@:find" }
+            }
+        }
+    }
+    if current_path is .Some(previous) {
+        sections.push(SloppySection { path: previous, operations: current_ops })
+    }
+    SloppyParse { sections, error: "" }
+}
+
+priv fn sloppy_line_start(content: str, at: u64) -> u64 {
+    let i = at
+    while i > 0u64 && content.byte(i - 1u64) != 10u8 {
+        i = i - 1u64
+    }
+    i
+}
+
+priv fn sloppy_line_end(content: str, at: u64) -> u64 {
+    let i = at
+    while i < content.len() && content.byte(i) != 10u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn sloppy_strip_trailing_newline(text: str) -> str {
+    if text.ends_with("\n") {
+        text[0u64..text.len() - 1u64].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn sloppy_insert(content: str, op: SloppyOperation) -> SloppyApply {
+    let outcome = fuzzy_find_match(content, op.anchor.clone(), true, FUZZY_DEFAULT_THRESHOLD)
+    if outcome.occurrences is .Some(count) && count > 1u64 {
+        return SloppyApply { content: content.clone(), error: "anchor matches ${count} times" }
+    }
+    let .Some(matched) = outcome.matched else {
+        return SloppyApply { content: content.clone(), error: "anchor not found" }
+    }
+    let body = sloppy_strip_trailing_newline(op.replacement.clone())
+    let out = std.text.with_capacity(content.len() + body.len() + 2u64)
+    match op.placement ?? .Before {
+        .Before => {
+            let offset = sloppy_line_start(content.clone(), matched.start_index)
+            out.push(content[0u64..offset].clone())
+            out.push(body)
+            out.push("\n")
+            out.push(content[offset..content.len()].clone())
+        }
+        .After => {
+            let end = matched.start_index + matched.actual_text.len()
+            let offset = if end > 0u64 && content.byte(end - 1u64) == 10u8 {
+                end - 1u64
+            } else {
+                sloppy_line_end(content.clone(), end)
+            }
+            out.push(content[0u64..offset].clone())
+            out.push("\n")
+            out.push(body)
+            out.push(content[offset..content.len()].clone())
+        }
+    }
+    SloppyApply { content: out, error: "" }
+}
+
+priv fn sloppy_replace(content: str, op: SloppyOperation) -> SloppyApply {
+    if op.replacement.is_empty() {
+        let outcome = fuzzy_find_match(content, op.anchor.clone(), true, FUZZY_DEFAULT_THRESHOLD)
+        if outcome.occurrences is .Some(count) && count > 1u64 {
+            if !op.all {
+                return SloppyApply { content: content.clone(), error: "anchor matches ${count} times; use @@:repn to replace every match" }
+            }
+            let replaced = std.text.replace(content, op.anchor.clone(), "")
+            return SloppyApply { content: replaced, error: "" }
+        }
+        let .Some(matched) = outcome.matched else {
+            return SloppyApply { content: content.clone(), error: "anchor not found" }
+        }
+        let start = matched.start_index
+        let end = start + matched.actual_text.len()
+        let line_start = sloppy_line_start(content.clone(), start)
+        let line_end = sloppy_line_end(content.clone(), end)
+        let whole_line = start == line_start && (end == line_end || content.byte(end) == 10u8)
+        let out = std.text.with_capacity(content.len())
+        if whole_line {
+            let remove_end = if line_end < content.len() { line_end + 1u64 } else { line_end }
+            out.push(content[0u64..line_start].clone())
+            out.push(content[remove_end..content.len()].clone())
+        } else {
+            out.push(content[0u64..start].clone())
+            out.push(content[end..content.len()].clone())
+        }
+        return SloppyApply { content: out, error: "" }
+    }
+    match fuzzy_replace_text(content.clone(), op.anchor.clone(), op.replacement.clone(), true, op.all, FUZZY_DEFAULT_THRESHOLD) {
+        .Replaced { content, count: _ } => SloppyApply { content, error: "" },
+        .Missed { outcome } => {
+            if outcome.occurrences is .Some(count) && count > 1u64 {
+                SloppyApply { content: content.clone(), error: "anchor matches ${count} times; use @@:repn to replace every match" }
+            } else {
+                SloppyApply { content: content.clone(), error: "anchor not found" }
+            }
+        }
+    }
+}
+
+priv fn sloppy_apply_operations(content: str, move operations: Vec<SloppyOperation>) -> SloppyApply {
+    let current = content.clone()
+    for op in move operations {
+        let placement = op.placement
+        let next = if placement is .Some(_) {
+            sloppy_insert(current.clone(), op)
+        } else {
+            sloppy_replace(current.clone(), op)
+        }
+        if !next.error.is_empty() {
+            return next
+        }
+        current = next.content
+    }
+    SloppyApply { content: current, error: "" }
+}
+
+priv struct StagedSloppyFile {
+    path: str,
+    content: str,
+}
+
+priv fn sloppy_run(call_id: str, input: str) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let parsed = sloppy_parse(input)
+    if !parsed.error.is_empty() {
+        return failure(call_id.clone(), parsed.error)
+    }
+    if parsed.sections.is_empty() {
+        return failure(call_id.clone(), "Missing file target: start the payload with @@:open relative/path.ts.")
+    }
+    let staged: Vec<StagedSloppyFile> = []
+    for section in move parsed.sections {
+        // Whole-file edit reads use the documented safe bound (FILE_READ_MAX_BYTES in
+        // tools.blood), not the output cap: a file may be far larger than `max_output_bytes`
+        // and still be editable. Output capping does not apply to edit summaries.
+        let bytes = std.sys.Fs.read_regular_bounded(section.path.clone(), FILE_READ_MAX_BYTES)?
+        let raw = bytes.to_str()?
+        let bom = raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8
+        let crlf = edit_detect_crlf(raw.clone())
+        let body: str = if bom { raw[3u64..raw.len()].clone() } else { raw }
+        let normalized = std.text.replace(body, "\r\n", "\n")
+        let applied = sloppy_apply_operations(normalized, section.operations)
+        if !applied.error.is_empty() {
+            return failure(call_id.clone(), "${section.path}: ${applied.error}")
+        }
+        if applied.content.len() > FILE_READ_MAX_BYTES {
+            return failure(call_id.clone(), "${section.path}: edited content exceeds limit")
+        }
+        let restored: str = if crlf { std.text.replace(applied.content, "\n", "\r\n") } else { applied.content }
+        let persisted: str = if bom {
+            let prefix = std.text.from_utf8_lossy(b"\xEF\xBB\xBF")
+            let combined = std.text.with_capacity(prefix.len() + restored.len())
+            combined.push(prefix)
+            combined.push(restored)
+            combined
+        } else {
+            restored
+        }
+        staged.push(StagedSloppyFile { path: section.path, content: persisted })
+    }
+    for file in staged {
+        std.sys.Fs.write_atomic(file.path, file.content)?
+    }
+    make_result(call_id.clone(), true, "edited ${staged.len()} file(s)", "")
+}
+
+pub fn execute_sloppy(call_id: str, input: str, config: RunConfig) -> ToolResult needs { std.sys.Fs } {
+    let result = try {
+        sloppy_run(call_id.clone(), input)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_kind_failure(call_id.clone(), kind),
+        std.Malformed { .. } => failure(call_id.clone(), "file content is not valid UTF-8"),
+    }
+    result
+}
+
+test "sloppy parser and replacement apply find/rep and repn" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/sloppy.txt", "alpha\nbeta\nalpha\n")?
+        let input = "@@:open /sloppy.txt\n@@:find\nbeta\n@@:rep\nBETA\n"
+        let result = execute_sloppy("s1", input, RunConfig {})
+        assert result.ok && result.error == ""
+        assert std.sys.Fs.read_text("/sloppy.txt")? == "alpha\nBETA\nalpha\n"
+        let all = "@@:open /sloppy.txt\n@@:find\nalpha\n@@:repn\nA\n"
+        let result_all = execute_sloppy("s2", all, RunConfig {})
+        assert result_all.ok
+        assert std.sys.Fs.read_text("/sloppy.txt")? == "A\nBETA\nA\n"
+    }
+}
+
+test "sloppy parser supports before and after insertion" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/insert.txt", "one\ntwo\n")?
+        let input = "@@:open /insert.txt\n@@:find\ntwo\n@@:before\nbefore\n@@:find\ntwo\n@@:after\nafter\n"
+        let result = execute_sloppy("i1", input, RunConfig {})
+        assert result.ok
+        assert std.sys.Fs.read_text("/insert.txt")? == "one\nbefore\ntwo\nafter\n"
+    }
+}
+
+test "sloppy parser decodes escaped and defused headers as text" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/defuse.txt", "old\n")?
+        let input = "@@:open /defuse.txt\n@@:find\nold\n@@:rep\n\\@@:open other.txt\n@@\u{200b}:find\n"
+        let result = execute_sloppy("d1", input, RunConfig {})
+        assert result.ok
+        assert std.sys.Fs.read_text("/defuse.txt")? == "@@:open other.txt\n@@:find\n"
+    }
+}
+
+test "sloppy parser rejects missing target and empty insertion" {
+    provide { std.sys.MemFs } {
+    let missing = execute_sloppy("m1", "hello", RunConfig {})
+    assert !missing.ok && missing.error.contains("Missing file target")
+    let empty = execute_sloppy("m2", "@@:open /x.txt\n@@:find\na\n@@:before\n", RunConfig {})
+    assert !empty.ok && empty.error.contains("insertion needs")
+    }
+}
+
+test "sloppy edit handles files above the output cap" {
+    provide { std.sys.MemFs } {
+        let source = std.text.with_capacity(8192u64)
+        let i = 1u64
+        while i <= 400u64 {
+            if i > 1u64 {
+                source.push("\n")
+            }
+            if i == 200u64 {
+                source.push("needle line")
+            } else {
+                source.push("filler line ${i}")
+            }
+            i = i + 1u64
+        }
+        std.sys.Fs.write_atomic("/large_sloppy.txt", source.clone())?
+        // The file is well above the small output cap; editing must still work
+        // because whole-file reads use FILE_READ_MAX_BYTES, not the cap.
+        let input = "@@:open /large_sloppy.txt\n@@:find\nneedle line\n@@:rep\nNEEDLE line\n"
+        let result = execute_sloppy("s3", input, RunConfig { max_output_bytes: 1024u64 })
+        assert result.ok && result.error == ""
+        let updated = std.sys.Fs.read_text("/large_sloppy.txt")?
+        assert updated.contains("NEEDLE line") && !updated.contains("needle line")
+        assert updated.len() > 1024u64
+    }
+}

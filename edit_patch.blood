@@ -1,0 +1,4187 @@
+namespace bloodpi
+
+// Port of OMP's JSON `patch` edit mode (`oh-my-pi/crates/edit/src/modes/patch.rs`,
+// `diff_string.rs`, `fuzzy.rs`, `text.rs`): a single `path` plus an ordered
+// `edits[]` list of `{op?, rename?, diff?}` entries applied in memory.
+//
+// Wire shape (parsed by `parse_edit_patch_args`):
+//   {"path": str, "edits": [{"op"?: "create"|"delete"|"update", "rename"?: str, "diff"?: str}]}
+// `op` defaults to "update"; `rename` moves an Update entry's file; create and
+// update entries require `diff` (full content for create, `@@` hunks for update).
+//
+// The module is pure: no filesystem access. `apply_edit_patch` takes the current
+// file content plus caller-supplied existence facts and folds every entry over
+// the content in order, so any error leaves the caller's state untouched
+// (multi-edit atomicity by construction).
+//
+// Simplifications versus the reference (documented per assignment):
+// - `first_match` / Codex `apply_patch` envelope mode is not ported; only the
+//   JSON `patch` mode.
+// - `normalize_unicode` skips NFC composition (no NFC in Blood); punctuation
+//   folding is ported.
+// - Multi-entry rename validation uses one caller-supplied `destination_exists`
+//   fact for every rename destination; callers with several distinct
+//   destinations must validate them separately.
+// - Paths are compared as strings (the reference compares resolved locations);
+//   callers should pass canonical paths.
+// - Multi-entry Create always overwrites (mirrors the reference stage loop);
+//   `allow_create_overwrite` only guards the single-entry Create path.
+
+// ----- constants (diff_string.rs / patch.rs / fuzzy.rs) -----
+
+priv const EP_EOF_MARKER: str = "*** End of File"
+priv const EP_CHANGE_CONTEXT_MARKER: str = "@@ "
+priv const EP_SEQUENCE_FUZZY_THRESHOLD: f64 = 0.92
+priv const EP_CONTEXT_FUZZY_THRESHOLD: f64 = 0.8
+priv const EP_PARTIAL_MATCH_MIN_LENGTH: u64 = 6
+priv const EP_PARTIAL_MATCH_MIN_RATIO: f64 = 0.3
+priv const EP_MAX_RECORDED_MATCHES: u64 = 5
+priv const EP_DOMINANT_FUZZY_MIN_CONFIDENCE: f64 = 0.97
+priv const EP_DOMINANT_FUZZY_DELTA: f64 = 0.08
+priv const EP_CHARACTER_MATCH_THRESHOLD: f64 = 0.92
+priv const EP_OCCURRENCE_PREVIEW_CONTEXT: u64 = 5
+priv const EP_OCCURRENCE_PREVIEW_MAX_LEN: u64 = 80
+priv const EP_AMBIGUITY_HINT_WINDOW: u64 = 200
+priv const EP_MATCH_PREVIEW_CONTEXT: u64 = 2
+priv const EP_MATCH_PREVIEW_MAX_LEN: u64 = 80
+
+// ----- public types -----
+
+@derive(std.Eq, std.Show)
+pub enum EditPatchOp {
+    Create,
+    Delete,
+    Update,
+}
+
+pub struct EditPatchEntry {
+    pub op: EditPatchOp,
+    pub rename: Option<str>,
+    pub diff: Option<str>,
+}
+
+pub struct EditPatchPlan {
+    pub path: str,
+    pub entries: Vec<EditPatchEntry>,
+}
+
+pub struct EditPatchApplyOptions {
+    pub allow_fuzzy: bool,
+    pub fuzzy_threshold: f64,
+    pub allow_create_overwrite: bool,
+}
+
+/// Outcome of one successful apply: `content` is `None` when the final entry
+/// deleted the file; `existed` reports whether the file existed before the
+/// plan ran (single Create always reports false, mirroring the reference).
+pub struct EditPatchApplied {
+    pub op: EditPatchOp,
+    pub content: Option<str>,
+    pub move_to: Option<str>,
+    pub existed: bool,
+    pub warnings: Vec<str>,
+}
+
+/// One hunk of a `patch`-mode diff body (diff_string.rs `DiffHunk`).
+pub struct EditPatchHunk {
+    pub change_context: Option<str>,
+    pub old_start_line: Option<u64>,
+    pub new_start_line: Option<u64>,
+    pub has_context_lines: bool,
+    pub old_lines: Vec<str>,
+    pub new_lines: Vec<str>,
+    pub is_end_of_file: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum EditPatchSequenceStrategy {
+    Exact,
+    TrimTrailing,
+    Trim,
+    CommentPrefix,
+    Unicode,
+    Prefix,
+    Substring,
+    Fuzzy,
+    FuzzyDominant,
+    Character,
+}
+
+@derive(std.Eq, std.Show)
+pub enum EditPatchContextStrategy {
+    Exact,
+    Trim,
+    Unicode,
+    Prefix,
+    Substring,
+    Fuzzy,
+}
+
+pub struct EditPatchSequenceResult {
+    pub index: Option<u64>,
+    pub confidence: f64,
+    pub match_count: Option<u64>,
+    pub match_indices: Option<Vec<u64>>,
+    pub strategy: Option<EditPatchSequenceStrategy>,
+}
+
+pub struct EditPatchContextResult {
+    pub index: Option<u64>,
+    pub confidence: f64,
+    pub match_count: Option<u64>,
+    pub match_indices: Option<Vec<u64>>,
+    pub strategy: Option<EditPatchContextStrategy>,
+}
+
+// ----- text helpers (text.rs) -----
+
+priv fn ep_js_trim_start(value: str) -> str {
+    let i = 0u64
+    while i < value.len() {
+        let decoded = value.decode_char(i)
+        if !js_whitespace(decoded.c) {
+            break
+        }
+        i += decoded.len
+    }
+    value[i..].clone()
+}
+
+priv fn ep_js_trim_end(value: str) -> str {
+    let end = value.len()
+    let i = 0u64
+    while i < value.len() {
+        let decoded = value.decode_char(i)
+        if !js_whitespace(decoded.c) {
+            end = i + decoded.len
+        }
+        i += decoded.len
+    }
+    value[0..end].clone()
+}
+
+priv fn ep_normalize_to_lf(text: str) -> str {
+    std.text.replace(text, "\r\n", "\n")
+}
+
+priv fn ep_count_leading_whitespace(line: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 {
+            count += 1u64
+        } else {
+            break
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn ep_get_leading_whitespace(line: str) -> str {
+    let count = ep_count_leading_whitespace(line)
+    if count == 0u64 {
+        return ""
+    }
+    line[0..count].clone()
+}
+
+priv fn ep_is_blank_line(line: str) -> bool {
+    js_trim(line).is_empty()
+}
+
+priv fn ep_is_ascii(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) > 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ep_char_count(s: str) -> u64 {
+    let count = 0u64
+    for _: u32 in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn ep_utf16_len(text: str) -> u64 {
+    let units = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let decoded = text.decode_char(i)
+        if decoded.c > 65535u32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+        i += decoded.len
+    }
+    units
+}
+
+priv fn ep_last_char_index(s: str) -> u64 {
+    let last = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let decoded = s.decode_char(i)
+        last = i
+        i += decoded.len
+    }
+    last
+}
+
+priv fn ep_take_chars(s: str, count: u64) -> str {
+    let out = std.text.with_capacity(s.len())
+    let taken = 0u64
+    let i = 0u64
+    while i < s.len() && taken < count {
+        let decoded = s.decode_char(i)
+        out.push(s[i..i + decoded.len].clone())
+        taken += 1u64
+        i += decoded.len
+    }
+    out
+}
+
+priv fn ep_strip_comment_prefix(line: str) -> str {
+    let trimmed = ep_js_trim_start(line)
+    let prefixes: [str] = ["/*", "*/", "//", "*", "#", ";", "/ "]
+    let result: str = trimmed.clone()
+    let found = false
+    let i = 0u64
+    while i < prefixes.len() && !found {
+        let prefix = prefixes[i]
+        if trimmed.starts_with(prefix) {
+            result = trimmed[prefix.len()..].clone()
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return trimmed
+    }
+    ep_js_trim_start(result)
+}
+
+priv fn ep_replace_unicode_char(c: u32) -> Option<str> {
+    if (0x2010 <= c && c <= 0x2015) || c == 0x2212 {
+        return .Some("-")
+    }
+    if 0x2018 <= c && c <= 0x201b {
+        return .Some("'")
+    }
+    if 0x201c <= c && c <= 0x201f {
+        return .Some("\"")
+    }
+    if c == 0x00a0 || (0x2002 <= c && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 {
+        return .Some(" ")
+    }
+    if c == 0x2260 {
+        return .Some("!=")
+    }
+    if c == 0x00bd {
+        return .Some("1/2")
+    }
+    if (0x200b <= c && c <= 0x200d) || c == 0x2016 || c == 0x2017 || c == 0xfeff {
+        return .Some("")
+    }
+    .None
+}
+
+/// Trim, fold typographic punctuation to ASCII. NFC composition is skipped
+/// (no NFC in Blood); folding still covers the reference's punctuation class.
+priv fn ep_normalize_unicode(text: str) -> str {
+    let trimmed = js_trim(text)
+    if ep_is_ascii(trimmed) {
+        return trimmed
+    }
+    let out = std.text.with_capacity(trimmed.len())
+    for c: u32 in trimmed.chars() {
+        match ep_replace_unicode_char(c) {
+            .Some(replacement) => out.push(replacement),
+            .None => out.push_scalar(c),
+        }
+    }
+    out
+}
+
+priv fn ep_norm_starts_with(line: str, pattern: str) -> bool {
+    if pattern.is_empty() {
+        return line.is_empty()
+    }
+    line.starts_with(pattern)
+}
+
+priv fn ep_norm_includes(line: str, pattern: str) -> bool {
+    let pattern_len = ep_char_count(pattern)
+    let line_len = ep_char_count(line)
+    if pattern.is_empty() {
+        return line.is_empty()
+    }
+    pattern_len >= EP_PARTIAL_MATCH_MIN_LENGTH
+        && line.contains(pattern)
+        && pattern_len.to_f64() / std.num.max<u64>(line_len, 1u64).to_f64() >= EP_PARTIAL_MATCH_MIN_RATIO
+}
+// ----- diff scanners (scan.rs) -----
+
+priv fn ep_digits(s: str) -> Option<(str, str)> {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == 0u64 {
+        return .None
+    }
+    .Some((s[0..i].clone(), s[i..].clone()))
+}
+
+priv fn ep_space(s: str) -> Option<str> {
+    let i = 0u64
+    while i < s.len() {
+        let decoded = s.decode_char(i)
+        if !js_whitespace(decoded.c) {
+            break
+        }
+        i += decoded.len
+    }
+    if i == 0u64 {
+        return .None
+    }
+    .Some(s[i..].clone())
+}
+
+priv fn ep_keyword(s: str, word: str) -> Option<str> {
+    if s.len() >= word.len() && std.text.eq_ignore_ascii_case(s[0..word.len()].clone(), word) {
+        return .Some(s[word.len()..].clone())
+    }
+    .None
+}
+
+priv fn ep_parse_u64_or(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch {
+        std.Overflow { .. } => fallback,
+        std.Malformed { .. } => fallback,
+    }
+}
+
+// ----- diff body constants (diff_string.rs) -----
+
+priv fn ep_multi_file_markers() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("*** Update File:")
+    v.push("*** Add File:")
+    v.push("*** Delete File:")
+    v.push("diff --git ")
+    v
+}
+
+priv fn ep_diff_metadata_prefixes() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("*** Update File:")
+    v.push("*** Add File:")
+    v.push("*** Delete File:")
+    v.push("diff --git ")
+    v.push("index ")
+    v.push("--- ")
+    v.push("+++ ")
+    v.push("new file mode ")
+    v.push("deleted file mode ")
+    v.push("rename from ")
+    v.push("rename to ")
+    v.push("similarity index ")
+    v.push("dissimilarity index ")
+    v.push("old mode ")
+    v.push("new mode ")
+    v
+}
+
+priv fn ep_patch_wrapper_prefixes() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("*** Begin Patch")
+    v.push("*** End Patch")
+    v
+}
+
+priv fn ep_matches_trimmed_prefix(line: str, prefixes: [str]) -> bool {
+    let i = 0u64
+    while i < prefixes.len() {
+        if line.starts_with(prefixes[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ep_is_patch_wrapper_line(line: str) -> bool {
+    line == "***" || ep_matches_trimmed_prefix(line, ep_patch_wrapper_prefixes().view_of())
+}
+
+priv fn ep_is_diff_content_line(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    let b = line.byte(0)
+    if b == 32u8 {
+        return true
+    }
+    if b == 43u8 {
+        return !line.starts_with("+++ ")
+    }
+    if b == 45u8 {
+        return !line.starts_with("--- ")
+    }
+    false
+}
+
+priv fn ep_is_signed_row(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    let b = line.byte(0)
+    b == 43u8 || b == 45u8
+}
+
+/// Strip wrapper/metadata lines and trailing blank rows from a diff body
+/// (Json dialect: `normalize_diff_body`).
+priv fn ep_normalize_diff_body(diff: str) -> str {
+    let lines = diff.split("\n")
+    let total = lines.len()
+    let end = total
+    while end > 0u64 {
+        let line = lines[end - 1u64]
+        if line.is_empty() || (js_trim(line).is_empty() && !ep_is_diff_content_line(line)) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let start = 0u64
+    if end > start {
+        let first = lines[start]
+        if ep_is_patch_wrapper_line(js_trim(first)) {
+            start += 1u64
+        }
+    }
+    if end > start {
+        let last = lines[end - 1u64]
+        if ep_is_patch_wrapper_line(js_trim(last)) {
+            end -= 1u64
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    let i = start
+    while i < end {
+        let line = lines[i]
+        if ep_is_diff_content_line(line) || !ep_matches_trimmed_prefix(js_trim(line), ep_diff_metadata_prefixes().view_of()) {
+            out.push(line.clone())
+        }
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn ep_extract_marker_path(line: str) -> Option<str> {
+    if line.starts_with("diff --git ") {
+        let rest = line[11..].clone()
+        let parts: Vec<str> = Vec.new()
+        for part in rest.split(" ") {
+            if !js_trim(part).is_empty() {
+                parts.push(part.clone())
+            }
+        }
+        let candidate: str = if parts.len() > 1u64 {
+            parts[1].clone()
+        } else if parts.is_empty() {
+            return .None
+        } else {
+            parts[0].clone()
+        }
+        if candidate.starts_with("a/") {
+            return .Some(candidate[2..].clone())
+        }
+        if candidate.starts_with("b/") {
+            return .Some(candidate[2..].clone())
+        }
+        return .Some(candidate)
+    }
+    let markers = ep_multi_file_markers()
+    let i = 0u64
+    while i < 3u64 {
+        let marker = markers[i]
+        if line.starts_with(marker) {
+            return .Some(js_trim(line[marker.len()..].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ep_count_multi_file_markers(diff: str) -> u64 {
+    let counts: Map<str, u64> = Map.new()
+    let paths: Map<str, bool> = Map.new()
+    for line in diff.split("\n") {
+        if ep_is_diff_content_line(line) {
+            continue
+        }
+        let trimmed = js_trim(line)
+        let markers = ep_multi_file_markers()
+        let m = 0u64
+        while m < markers.len() {
+            let marker = markers[m]
+            if trimmed.starts_with(marker) {
+                if ep_extract_marker_path(trimmed) is .Some(path) {
+                    if !path.is_empty() {
+                        paths.insert(path, true)
+                    }
+                }
+                let prior = counts.lookup(marker) ?? 0u64
+                counts.insert(marker.clone(), prior + 1u64)
+                break
+            }
+            m += 1u64
+        }
+    }
+    if paths.len() == 0u64 {
+        let best = 0u64
+        for marker in ep_multi_file_markers() {
+            let value = counts.lookup(marker) ?? 0u64
+            if value > best {
+                best = value
+            }
+        }
+        return best
+    }
+    paths.len()
+}
+
+priv fn ep_is_unified_diff_metadata_line(line: str) -> bool {
+    let prefixes = ep_diff_metadata_prefixes()
+    let i = 0u64
+    while i < prefixes.len() {
+        let prefix = prefixes[i]
+        if !prefix.starts_with("*** ") && line.starts_with(prefix) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ----- hunk header parsing (diff_string.rs) -----
+
+priv struct EpUnifiedHeader {
+    pub old_start: u64,
+    pub new_start: u64,
+    pub context: Option<str>,
+}
+
+/// Splits `12` or `12,3` off the front of `s`: the start line and the rest.
+priv fn ep_range(s: str) -> Option<(str, str)> {
+    let .Some((start, rest)) = ep_digits(s) else {
+        return .None
+    }
+    if rest.starts_with(",") {
+        let .Some((_, after)) = ep_digits(rest[1..].clone()) else {
+            return .None
+        }
+        return .Some((start, after))
+    }
+    .Some((start, rest))
+}
+
+/// Parses `@@ -old[,count] +new[,count] @@ [context]`.
+priv fn ep_parse_unified_header(line: str) -> Option<EpUnifiedHeader> {
+    if !line.starts_with("@@") {
+        return .None
+    }
+    let after_at = ep_js_trim_start(line[2..].clone())
+    if !after_at.starts_with("-") {
+        return .None
+    }
+    let .Some((old_start_str, rest)) = ep_range(after_at[1..].clone()) else {
+        return .None
+    }
+    let .Some(after_space) = ep_space(rest) else {
+        return .None
+    }
+    if !after_space.starts_with("+") {
+        return .None
+    }
+    let .Some((new_start_str, rest2)) = ep_range(after_space[1..].clone()) else {
+        return .None
+    }
+    let trimmed_rest = ep_js_trim_start(rest2)
+    if !trimmed_rest.starts_with("@@") {
+        return .None
+    }
+    let context = js_trim(trimmed_rest[2..].clone())
+    let old_start = ep_parse_u64_or(old_start_str, 0u64)
+    let new_start = ep_parse_u64_or(new_start_str, 0u64)
+    .Some(EpUnifiedHeader {
+        old_start,
+        new_start,
+        context: if context.is_empty() { .None } else { .Some(context) },
+    })
+}
+
+/// Parses a starting line from `line 12`, `lines 12-15`, or either with a
+/// closing `@@`.
+priv fn ep_parse_line_hint(line: str) -> Option<u64> {
+    let .Some(rest0) = ep_keyword(line, "line") else {
+        return .None
+    }
+    let rest1: str = match ep_keyword(rest0, "s") {
+        .Some(r) => r,
+        .None => rest0,
+    }
+    let .Some(after_space) = ep_space(rest1) else {
+        return .None
+    }
+    let .Some((start_str, tail0)) = ep_digits(after_space) else {
+        return .None
+    }
+    let tail = ep_js_trim_start(tail0)
+    let rest_final: str = if tail.starts_with("-") {
+        let .Some((_, after_end)) = ep_digits(ep_js_trim_start(tail[1..].clone())) else {
+            return .None
+        }
+        after_end
+    } else {
+        tail0
+    }
+    if rest_final.is_empty() || ep_js_trim_start(rest_final) == "@@" {
+        return .Some(ep_parse_u64_or(start_str, 0u64))
+    }
+    .None
+}
+
+priv fn ep_top_hint_word(line: str, word: str) -> bool {
+    let .Some(r1) = ep_keyword(line, word) else {
+        return false
+    }
+    let .Some(r2) = ep_space(r1) else {
+        return false
+    }
+    let .Some(r3) = ep_keyword(r2, "of") else {
+        return false
+    }
+    let .Some(r4) = ep_space(r3) else {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(r4, "file")
+}
+
+/// Recognizes an explicit top-of-file context hint.
+priv fn ep_is_top_of_file_hint(line: str) -> bool {
+    ep_top_hint_word(line, "top") || ep_top_hint_word(line, "start") || ep_top_hint_word(line, "beginning")
+}
+
+/// Recognizes `@@ ... @@`-style empty context markers (`@@`, `@@ @@`).
+priv fn ep_is_empty_context_marker(trimmed: str) -> bool {
+    if trimmed.len() < 4u64 {
+        return false
+    }
+    if !trimmed.starts_with("@@") || !trimmed.ends_with("@@") {
+        return false
+    }
+    js_trim(trimmed[2..trimmed.len() - 2u64].clone()).is_empty()
+}
+
+/// Splits a line number and separator from a numbered diff line.
+priv fn ep_numbered_line(line: str) -> Option<(u64, u64)> {
+    let trimmed = ep_js_trim_start(line)
+    let .Some((number, rest)) = ep_digits(trimmed) else {
+        return .None
+    }
+    if number.len() > 6u64 {
+        return .None
+    }
+    let .Some(body) = ep_space(rest) else {
+        return .None
+    }
+    let offset: u64 = if body.is_empty() {
+        // A suffix made entirely of whitespace still needs one body character.
+        let last = ep_last_char_index(rest)
+        if last == 0u64 {
+            return .None
+        }
+        line.len() - rest.len() + last
+    } else {
+        line.len() - body.len()
+    };
+    .Some((ep_parse_u64_or(number, 0u64), offset))
+}
+
+priv fn ep_parse_error(message: str, line_number: u64) -> str {
+    "Line ${line_number}: ${message}"
+}
+
+// ----- one-hunk parsing (diff_string.rs parse_one_hunk) -----
+
+priv struct EpParseHunkResult {
+    pub hunk: EditPatchHunk,
+    pub lines_consumed: u64,
+}
+
+priv fn ep_empty_hunk() -> EditPatchHunk {
+    EditPatchHunk {
+        change_context: .None,
+        old_start_line: .None,
+        new_start_line: .None,
+        has_context_lines: false,
+        old_lines: Vec.new<str>(),
+        new_lines: Vec.new<str>(),
+        is_end_of_file: false,
+    }
+}
+
+/// Removes line numbers when most nonempty lines have sequential prefixes
+/// (numbered `read` output recovery, Json dialect only).
+priv fn ep_strip_line_number_prefixes(hunk: EditPatchHunk) -> EditPatchHunk {
+    let nonempty = 0u64
+    let sequential = 0u64
+    let previous: Option<u64> = .None
+    let prefixes: Vec<(u64, u64)> = Vec.new()
+    let old_len = hunk.old_lines.len()
+    let total = old_len + hunk.new_lines.len()
+    let index = 0u64
+    while index < total {
+        let line: str = if index < old_len {
+            hunk.old_lines[index].clone()
+        } else {
+            hunk.new_lines[index - old_len].clone()
+        }
+        if !js_trim(line).is_empty() {
+            nonempty += 1u64
+            if ep_numbered_line(line) is .Some((number, offset)) {
+                if previous is .Some(prior) {
+                    if number == prior + 1u64 {
+                        sequential += 1u64
+                    }
+                }
+                previous = .Some(number)
+                prefixes.push((index, offset))
+            }
+        }
+        index += 1u64
+    }
+    let matched = prefixes.len()
+    let threshold = std.num.max<u64>(2u64, (nonempty * 6u64 + 9u64) / 10u64)
+    if matched < threshold || sequential + 2u64 < matched {
+        return hunk.clone()
+    }
+    // Rebuild both line lists with the prefixes removed.
+    let prefix_map: Map<u64, u64> = Map.new()
+    for entry in prefixes {
+        prefix_map.insert(entry.0, entry.1)
+    }
+    let new_old: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < old_len {
+        let line = hunk.old_lines[i]
+        if prefix_map.lookup(i) is .Some(offset) {
+            new_old.push(line[offset..].clone())
+        } else {
+            new_old.push(line.clone())
+        }
+        i += 1u64
+    }
+    let new_new: Vec<str> = Vec.new()
+    let j = 0u64
+    while j < hunk.new_lines.len() {
+        let line = hunk.new_lines[j]
+        let combined = old_len + j
+        if prefix_map.lookup(combined) is .Some(offset) {
+            new_new.push(line[offset..].clone())
+        } else {
+            new_new.push(line.clone())
+        }
+        j += 1u64
+    }
+    EditPatchHunk {
+        change_context: hunk.change_context.clone(),
+        old_start_line: hunk.old_start_line,
+        new_start_line: hunk.new_start_line,
+        has_context_lines: hunk.has_context_lines,
+        old_lines: new_old,
+        new_lines: new_new,
+        is_end_of_file: hunk.is_end_of_file,
+    }
+}
+
+/// Parses one hunk starting at `lines[offset..]`; `line_number` is the 1-based
+/// position of the first line. Returns the hunk plus how many lines it consumed.
+priv fn ep_parse_one_hunk(lines: [str], offset: u64, line_number: u64) -> Result<EpParseHunkResult, str> {
+    if offset >= lines.len() {
+        return .Err(ep_parse_error("Diff does not contain any lines", line_number))
+    }
+    let change_contexts: Vec<str> = Vec.new()
+    let old_start_line: Option<u64> = .None
+    let new_start_line: Option<u64> = .None
+    let header_line = lines[offset]
+    let header_trimmed = ep_js_trim_end(header_line)
+    let is_header_line = header_line.starts_with("@@")
+    let unified_header: Option<EpUnifiedHeader> = if is_header_line {
+        ep_parse_unified_header(header_trimmed)
+    } else {
+        .None
+    }
+    let is_empty_context_marker = ep_is_empty_context_marker(header_trimmed)
+    let start_index = 0u64
+    if is_header_line && (header_trimmed == "@@" || is_empty_context_marker) {
+        start_index = 1u64
+    } else if unified_header is .Some(header) {
+        if header.old_start < 1u64 || header.new_start < 1u64 {
+            return .Err(ep_parse_error("Line numbers in @@ header must be >= 1", line_number))
+        }
+        if header.context is .Some(context) {
+            change_contexts.push(context)
+        }
+        old_start_line = .Some(header.old_start)
+        new_start_line = .Some(header.new_start)
+        start_index = 1u64
+    } else if is_header_line && header_trimmed.starts_with(EP_CHANGE_CONTEXT_MARKER) {
+        let context_value = header_trimmed[3..].clone()
+        let trimmed_context_value = js_trim(context_value)
+        let normalized_context_value: str = if trimmed_context_value.starts_with("@@") {
+            ep_js_trim_start(trimmed_context_value[2..].clone())
+        } else {
+            trimmed_context_value
+        }
+        if ep_parse_line_hint(normalized_context_value) is .Some(value) {
+            old_start_line = .Some(value)
+            new_start_line = .Some(value)
+            if value < 1u64 {
+                return .Err(ep_parse_error("Line hint must be >= 1", line_number))
+            }
+        } else if ep_is_top_of_file_hint(normalized_context_value) {
+            old_start_line = .Some(1u64)
+            new_start_line = .Some(1u64)
+        } else if !trimmed_context_value.is_empty() {
+            change_contexts.push(context_value)
+        }
+        start_index = 1u64
+    } else if is_header_line {
+        let context_value = js_trim(header_trimmed[2..].clone())
+        if !context_value.is_empty() {
+            change_contexts.push(context_value)
+        }
+        start_index = 1u64
+    } else {
+        start_index = 0u64
+    }
+
+    if old_start_line is .Some(value) {
+        if value < 1u64 {
+            return .Err(ep_parse_error("Line numbers must be >= 1 (got ${value})", line_number))
+        }
+    }
+    if new_start_line is .Some(value) {
+        if value < 1u64 {
+            return .Err(ep_parse_error("Line numbers must be >= 1 (got ${value})", line_number))
+        }
+    }
+
+    while start_index + offset < lines.len() {
+        let next_line = lines[start_index + offset]
+        if !next_line.starts_with("@@") {
+            break
+        }
+        let trimmed = ep_js_trim_end(next_line)
+        if trimmed.starts_with(EP_CHANGE_CONTEXT_MARKER) {
+            let nested_context = trimmed[3..].clone()
+            if !js_trim(nested_context).is_empty() {
+                change_contexts.push(nested_context)
+            }
+            start_index += 1u64
+        } else if trimmed == "@@" {
+            start_index += 1u64
+        } else {
+            break
+        }
+    }
+    if start_index + offset >= lines.len() {
+        return .Err(ep_parse_error("Hunk does not contain any lines", line_number + 1u64))
+    }
+
+    let hunk = ep_empty_hunk()
+    hunk.change_context = if change_contexts.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(change_contexts, "\n"))
+    }
+    hunk.old_start_line = old_start_line
+    hunk.new_start_line = new_start_line
+    let parsed_lines = 0u64
+    let index = start_index
+    while index + offset < lines.len() {
+        let line = lines[index + offset]
+        let trimmed = js_trim(line)
+        let next_line: Option<str> = if index + 1u64 + offset < lines.len() {
+            .Some(lines[index + 1u64 + offset].clone())
+        } else {
+            .None
+        }
+        if line.is_empty() && parsed_lines > 0u64 {
+            if next_line is .Some(next) {
+                if ep_js_trim_start(next).starts_with("@@") {
+                    break
+                }
+            }
+        }
+        if !ep_is_diff_content_line(line) && ep_js_trim_end(line) == EP_EOF_MARKER && line.starts_with(EP_EOF_MARKER) {
+            if parsed_lines == 0u64 {
+                return .Err(ep_parse_error("Hunk does not contain any lines", line_number + 1u64))
+            }
+            hunk.is_end_of_file = true
+            parsed_lines += 1u64
+            break
+        }
+        if trimmed == "..." || trimmed == "…" {
+            hunk.has_context_lines = true
+            parsed_lines += 1u64
+            index += 1u64
+            continue
+        }
+        if line.is_empty() {
+            hunk.has_context_lines = true
+            hunk.old_lines.push("")
+            hunk.new_lines.push("")
+        } else if line.byte(0) == 32u8 {
+            hunk.has_context_lines = true
+            hunk.old_lines.push(line[1..].clone())
+            hunk.new_lines.push(line[1..].clone())
+        } else if line.byte(0) == 43u8 {
+            hunk.new_lines.push(line[1..].clone())
+        } else if line.byte(0) == 45u8 {
+            hunk.old_lines.push(line[1..].clone())
+        } else if line.starts_with("@@") {
+            if parsed_lines == 0u64 {
+                return .Err(
+                    ep_parse_error(
+                        "Unexpected line in hunk: '${line}'. Lines must start with ' ' (context), '+' (add), or '-' (remove)",
+                        line_number + 1u64,
+                    )
+                )
+            } else {
+                break
+            }
+        } else {
+            return .Err(
+                ep_parse_error(
+                    "Unexpected line in hunk: '${line}'. Lines must start with ' ' (context), '+' (add), or '-' (remove)",
+                    line_number + 1u64,
+                )
+            )
+        }
+        parsed_lines += 1u64
+        index += 1u64
+    }
+    if parsed_lines == 0u64 {
+        return .Err(ep_parse_error("Hunk does not contain any lines", line_number + start_index))
+    }
+    let stripped = ep_strip_line_number_prefixes(hunk)
+    .Ok(EpParseHunkResult {
+        hunk: stripped,
+        lines_consumed: parsed_lines + start_index,
+    })
+}
+
+/// Parse JSON patch hunks, recovering numbered read output when present.
+pub fn parse_edit_patch_diff(diff: str) -> Result<Vec<EditPatchHunk>, str> {
+    let normalized = ep_normalize_to_lf(diff)
+    let multi_file_count = ep_count_multi_file_markers(normalized)
+    if multi_file_count > 1u64 {
+        return .Err("Diff contains ${multi_file_count} file markers. Single-file patches cannot contain multi-file markers.")
+    }
+    let normalized_diff = ep_normalize_diff_body(normalized)
+    let lines = normalized_diff.split("\n")
+    let hunks: Vec<EditPatchHunk> = Vec.new()
+    let index = 0u64
+    while index < lines.len() {
+        let line = lines[index]
+        let trimmed = js_trim(line)
+        if trimmed.is_empty() {
+            index += 1u64
+            continue
+        }
+        let is_diff_content = !line.is_empty()
+            && (line.byte(0) == 32u8 || line.byte(0) == 43u8 || line.byte(0) == 45u8)
+        if !is_diff_content && ep_is_unified_diff_metadata_line(trimmed) {
+            index += 1u64
+            continue
+        }
+        if trimmed.starts_with("@@") {
+            let all_blank = true
+            let probe = index + 1u64
+            while probe < lines.len() {
+                if !js_trim(lines[probe]).is_empty() {
+                    all_blank = false
+                    break
+                }
+                probe += 1u64
+            }
+            if all_blank {
+                break
+            }
+        }
+        let parsed = ep_parse_one_hunk(lines.view_of(), index, index + 1u64)?
+        hunks.push(parsed.hunk)
+        index += parsed.lines_consumed
+    }
+    .Ok(hunks)
+}
+
+/// Strip a uniform `+` prefix from create-file content (diff_string.rs
+/// `normalize_create_content`): LF-normalize, then drop `"+ "`/`"+"` from every
+/// line when all non-empty lines start with `+`.
+pub fn normalize_edit_patch_create_content(content: str) -> str {
+    let normalized = ep_normalize_to_lf(content)
+    let lines = normalized.split("\n")
+    let non_empty_lines: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        if !lines[i].is_empty() {
+            non_empty_lines.push(lines[i].clone())
+        }
+        i += 1u64
+    }
+    if non_empty_lines.is_empty() {
+        return normalized
+    }
+    let all_plus = true
+    let k = 0u64
+    while k < non_empty_lines.len() {
+        if !non_empty_lines[k].starts_with("+") {
+            all_plus = false
+            break
+        }
+        k += 1u64
+    }
+    if !all_plus {
+        return normalized
+    }
+    let out: Vec<str> = Vec.new()
+    let m = 0u64
+    while m < lines.len() {
+        let line = lines[m]
+        if line.starts_with("+ ") {
+            out.push(line[2..].clone())
+        } else if line.starts_with("+") {
+            out.push(line[1..].clone())
+        } else {
+            out.push(line.clone())
+        }
+        m += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+// ----- sequence matching ladder (fuzzy.rs) -----
+
+priv struct EpIndexedMatches {
+    pub first_match: Option<u64>,
+    pub match_count: u64,
+    pub match_indices: Vec<u64>,
+}
+
+@derive(std.Eq, std.Show)
+priv enum EpLineCompare {
+    Exact,
+    TrimEnd,
+    Trim,
+    CommentPrefix,
+    Unicode,
+    NormPrefix,
+    NormIncludes,
+}
+
+priv fn ep_line_matches(compare: EpLineCompare, a: str, b: str) -> bool {
+    match compare {
+        .Exact => a == b,
+        .TrimEnd => ep_js_trim_end(a) == ep_js_trim_end(b),
+        .Trim => js_trim(a) == js_trim(b),
+        .CommentPrefix => ep_strip_comment_prefix(a) == ep_strip_comment_prefix(b),
+        .Unicode => ep_normalize_unicode(a) == ep_normalize_unicode(b),
+        .NormPrefix => ep_norm_starts_with(a, b),
+        .NormIncludes => ep_norm_includes(a, b),
+    }
+}
+
+priv fn ep_matches_at(lines: [str], pattern: [str], index: u64, compare: EpLineCompare) -> bool {
+    let i = 0u64
+    while i < pattern.len() {
+        if !ep_line_matches(compare, lines[index + i], pattern[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ep_collect_indexed_matches(lines: [str], pattern: [str], start: u64, end_inclusive: u64, compare: EpLineCompare) -> EpIndexedMatches {
+    let matches = EpIndexedMatches {
+        first_match: .None,
+        match_count: 0u64,
+        match_indices: Vec.new<u64>(),
+    }
+    if start > end_inclusive {
+        return matches
+    }
+    let index = start
+    while index <= end_inclusive {
+        if ep_matches_at(lines, pattern, index, compare) {
+            if matches.first_match is .None {
+                matches.first_match = .Some(index)
+            }
+            matches.match_count += 1u64
+            if matches.match_indices.len() < EP_MAX_RECORDED_MATCHES {
+                matches.match_indices.push(index)
+            }
+        }
+        index += 1u64
+    }
+    matches
+}
+
+priv fn ep_no_sequence_match(confidence: f64, match_count: Option<u64>) -> EditPatchSequenceResult {
+    EditPatchSequenceResult {
+        index: .None,
+        confidence,
+        match_count,
+        match_indices: .None,
+        strategy: .None,
+    }
+}
+
+priv fn ep_sequence_result(move matches: EpIndexedMatches, confidence: f64, move strategy: EditPatchSequenceStrategy, ambiguous: bool) -> Option<EditPatchSequenceResult> {
+    let .Some(first) = matches.first_match else {
+        return .None
+    }
+    .Some(EditPatchSequenceResult {
+        index: .Some(first),
+        confidence,
+        match_count: if ambiguous { .Some(matches.match_count) } else { .None },
+        match_indices: if ambiguous { .Some(matches.match_indices) } else { .None },
+        strategy: .Some(strategy),
+    })
+}
+
+priv fn ep_run_sequence_passes(
+    lines: [str],
+    pattern: [str],
+    from: u64,
+    to: u64,
+    allow_fuzzy: bool,
+    lines_normalized: [str],
+    pattern_normalized: [str],
+) -> Option<EditPatchSequenceResult> {
+    let exact = ep_collect_indexed_matches(lines, pattern, from, to, .Exact)
+    if ep_sequence_result(exact, 1.0, .Exact, false) is .Some(result) {
+        return .Some(result)
+    }
+    let trailing = ep_collect_indexed_matches(lines, pattern, from, to, .TrimEnd)
+    if ep_sequence_result(trailing, 0.99, .TrimTrailing, false) is .Some(result) {
+        return .Some(result)
+    }
+    let trimmed = ep_collect_indexed_matches(lines, pattern, from, to, .Trim)
+    if ep_sequence_result(trimmed, 0.98, .Trim, false) is .Some(result) {
+        return .Some(result)
+    }
+    let comments = ep_collect_indexed_matches(lines, pattern, from, to, .CommentPrefix)
+    if ep_sequence_result(comments, 0.975, .CommentPrefix, false) is .Some(result) {
+        return .Some(result)
+    }
+    let unicode = ep_collect_indexed_matches(lines, pattern, from, to, .Unicode)
+    if ep_sequence_result(unicode, 0.97, .Unicode, false) is .Some(result) {
+        return .Some(result)
+    }
+    if !allow_fuzzy {
+        return .None
+    }
+    let prefix = ep_collect_indexed_matches(lines_normalized, pattern_normalized, from, to, .NormPrefix)
+    if ep_sequence_result(prefix, 0.965, .Prefix, true) is .Some(result) {
+        return .Some(result)
+    }
+    let substring = ep_collect_indexed_matches(lines_normalized, pattern_normalized, from, to, .NormIncludes)
+    ep_sequence_result(substring, 0.94, .Substring, true)
+}
+
+priv fn ep_fuzzy_score_at(lines: [str], pattern: [str], index: u64, min_score: f64) -> f64 {
+    let count = pattern.len()
+    let total = 0.0f64
+    let offset = 0u64
+    while offset < count {
+        let pat = pattern[offset]
+        let line = lines[index + offset]
+        if line == pat {
+            total += 1.0
+            offset += 1u64
+            continue
+        }
+        let remaining = count - offset - 1u64
+        let line_len = ep_char_count(line)
+        let pat_len = ep_char_count(pat)
+        let max_len = std.num.max<u64>(line_len, pat_len)
+        let diff_len = if line_len > pat_len { line_len - pat_len } else { pat_len - line_len }
+        let upper_bound = if max_len == 0u64 {
+            1.0
+        } else {
+            1.0 - diff_len.to_f64() / max_len.to_f64()
+        };
+        if (total + upper_bound + remaining.to_f64()) / count.to_f64() < min_score {
+            return total / count.to_f64()
+        }
+        if upper_bound > 0.0f64 {
+            total += fuzzy_similarity(line, pat)
+        }
+        if (total + remaining.to_f64()) / count.to_f64() < min_score {
+            return total / count.to_f64()
+        }
+        offset += 1u64
+    }
+    total / count.to_f64()
+}
+
+priv struct EpFuzzyScan {
+    pub best_score: f64,
+    pub second_best_score: f64,
+    pub best_index: Option<u64>,
+    pub fuzzy_first: Option<u64>,
+    pub fuzzy_count: u64,
+    pub fuzzy_indices: Vec<u64>,
+}
+
+priv fn ep_score_range(lines_normalized: [str], pattern_normalized: [str], from: u64, to: u64, move initial: EpFuzzyScan) -> EpFuzzyScan {
+    let scan = initial
+    if from > to {
+        return scan
+    }
+    let bail = EP_SEQUENCE_FUZZY_THRESHOLD - EP_DOMINANT_FUZZY_DELTA
+    let index = from
+    while index <= to {
+        let score = ep_fuzzy_score_at(lines_normalized, pattern_normalized, index, bail)
+        if score >= EP_SEQUENCE_FUZZY_THRESHOLD {
+            if scan.fuzzy_first is .None {
+                scan.fuzzy_first = .Some(index)
+            }
+            scan.fuzzy_count += 1u64
+            if scan.fuzzy_indices.len() < EP_MAX_RECORDED_MATCHES {
+                scan.fuzzy_indices.push(index)
+            }
+        }
+        if score > scan.best_score {
+            scan.second_best_score = scan.best_score
+            scan.best_score = score
+            scan.best_index = .Some(index)
+        } else if score > scan.second_best_score {
+            scan.second_best_score = score
+        }
+        index += 1u64
+    }
+    scan
+}
+
+/// Locate `pattern` lines through the exact-to-character fallback ladder.
+priv fn ep_seek_sequence(lines: [str], pattern: [str], start: u64, eof: bool, allow_fuzzy: bool) -> EditPatchSequenceResult {
+    if pattern.is_empty() {
+        return EditPatchSequenceResult {
+            index: .Some(start),
+            confidence: 1.0,
+            match_count: .None,
+            match_indices: .None,
+            strategy: .Some(.Exact),
+        }
+    }
+    if pattern.len() > lines.len() {
+        return ep_no_sequence_match(0.0, .None)
+    }
+    let max_start = lines.len() - pattern.len()
+    let search_start = if eof { max_start } else { start }
+    let lines_normalized: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        lines_normalized.push(fuzzy_normalize_for_fuzzy(lines[i]))
+        i += 1u64
+    }
+    let pattern_normalized: Vec<str> = Vec.new()
+    let j = 0u64
+    while j < pattern.len() {
+        pattern_normalized.push(fuzzy_normalize_for_fuzzy(pattern[j]))
+        j += 1u64
+    }
+    if ep_run_sequence_passes(lines, pattern, search_start, max_start, allow_fuzzy, lines_normalized.view_of(), pattern_normalized.view_of()) is .Some(result) {
+        return result
+    }
+    if eof {
+        if search_start > start {
+            if ep_run_sequence_passes(lines, pattern, start, max_start, allow_fuzzy, lines_normalized.view_of(), pattern_normalized.view_of()) is .Some(result) {
+                return result
+            }
+        }
+    }
+    if !allow_fuzzy {
+        return ep_no_sequence_match(0.0, .None)
+    }
+
+    let initial = EpFuzzyScan {
+        best_score: 0.0f64,
+        second_best_score: 0.0f64,
+        best_index: .None,
+        fuzzy_first: .None,
+        fuzzy_count: 0u64,
+        fuzzy_indices: Vec.new<u64>(),
+    }
+    let scanned = ep_score_range(lines_normalized.view_of(), pattern_normalized.view_of(), search_start, max_start, initial)
+    let scan = if eof {
+        if search_start > start {
+            ep_score_range(lines_normalized.view_of(), pattern_normalized.view_of(), start, search_start - 1u64, scanned)
+        } else {
+            scanned
+        }
+    } else {
+        scanned
+    }
+    if scan.best_index is .Some(index) {
+        if scan.best_score >= EP_SEQUENCE_FUZZY_THRESHOLD {
+            let dominant = scan.fuzzy_count > 1u64
+                && scan.best_score >= EP_DOMINANT_FUZZY_MIN_CONFIDENCE
+                && scan.best_score - scan.second_best_score >= EP_DOMINANT_FUZZY_DELTA
+            let count = if dominant { 1u64 } else { scan.fuzzy_count }
+            let strategy: EditPatchSequenceStrategy = if dominant { .FuzzyDominant } else { .Fuzzy }
+            return EditPatchSequenceResult {
+                index: .Some(index),
+                confidence: scan.best_score,
+                match_count: .Some(count),
+                match_indices: .Some(scan.fuzzy_indices),
+                strategy: .Some(strategy),
+            }
+        }
+    }
+
+    // Character-level fallback over the joined pattern text.
+    let pattern_vec: Vec<str> = Vec.new()
+    let k = 0u64
+    while k < pattern.len() {
+        pattern_vec.push(pattern[k].clone())
+        k += 1u64
+    }
+    let pattern_text = std.text.join(pattern_vec, "\n")
+    let content_vec: Vec<str> = Vec.new()
+    let m = start
+    while m < lines.len() {
+        content_vec.push(lines[m].clone())
+        m += 1u64
+    }
+    let content_text = std.text.join(content_vec, "\n")
+    let outcome = fuzzy_find_match(content_text, pattern_text, true, EP_CHARACTER_MATCH_THRESHOLD)
+    if outcome.matched is .Some(matched) {
+        let line_index = start + ep_newlines_before(content_text, matched.start_index)
+        let recorded = outcome.occurrences ?? outcome.fuzzy_matches ?? 1u64
+        return EditPatchSequenceResult {
+            index: .Some(line_index),
+            confidence: matched.confidence,
+            match_count: .Some(recorded),
+            match_indices: .None,
+            strategy: .Some(.Character),
+        }
+    }
+    let recorded: Option<u64> = if outcome.occurrences is .Some(_) { outcome.occurrences } else { outcome.fuzzy_matches }
+    ep_no_sequence_match(scan.best_score, recorded)
+}
+
+priv fn ep_newlines_before(content: str, at: u64) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < at && i < content.len() {
+        if content.byte(i) == 10u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Best-scoring placement of `pattern` regardless of threshold.
+priv fn ep_find_closest_sequence_match(lines: [str], pattern: [str], start: Option<u64>, eof: bool) -> (Option<u64>, f64) {
+    let base = start ?? 0u64
+    if pattern.is_empty() {
+        return (.Some(base), 1.0)
+    }
+    if pattern.len() > lines.len() {
+        return (.None, 0.0)
+    }
+    let max_start = lines.len() - pattern.len()
+    let search_start = if eof { max_start } else { base }
+    let lines_normalized: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        lines_normalized.push(fuzzy_normalize_for_fuzzy(lines[i]))
+        i += 1u64
+    }
+    let pattern_normalized: Vec<str> = Vec.new()
+    let j = 0u64
+    while j < pattern.len() {
+        pattern_normalized.push(fuzzy_normalize_for_fuzzy(pattern[j]))
+        j += 1u64
+    }
+    let best_index: Option<u64> = .None
+    let best_score = 0.0f64
+    if search_start <= max_start {
+        let index = search_start
+        while index <= max_start {
+            let score = ep_fuzzy_score_at(lines_normalized.view_of(), pattern_normalized.view_of(), index, best_score)
+            if score > best_score {
+                best_score = score
+                best_index = .Some(index)
+            }
+            index += 1u64
+        }
+    }
+    if eof {
+        if search_start > base {
+            let index = base
+            while index < search_start {
+                let score = ep_fuzzy_score_at(lines_normalized.view_of(), pattern_normalized.view_of(), index, best_score)
+                if score > best_score {
+                    best_score = score
+                    best_index = .Some(index)
+                }
+                index += 1u64
+            }
+        }
+    }
+    (best_index, best_score)
+}
+
+// ----- context-line matching (fuzzy.rs find_context_line + patch.rs hierarchy) -----
+
+priv fn ep_no_context_match(confidence: f64) -> EditPatchContextResult {
+    EditPatchContextResult {
+        index: .None,
+        confidence,
+        match_count: .None,
+        match_indices: .None,
+        strategy: .None,
+    }
+}
+
+priv fn ep_context_result(move matches: EpIndexedMatches, confidence: f64, move strategy: EditPatchContextStrategy) -> Option<EditPatchContextResult> {
+    let .Some(first) = matches.first_match else {
+        return .None
+    }
+    .Some(EditPatchContextResult {
+        index: .Some(first),
+        confidence,
+        match_count: .Some(matches.match_count),
+        match_indices: .Some(matches.match_indices),
+        strategy: .Some(strategy),
+    })
+}
+
+priv fn ep_split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in s.split(" ") {
+        let trimmed = js_trim(part)
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Locate a single `@@ context` line at or after `start_from`.
+priv fn ep_find_context_line(lines: [str], context: str, start_from: u64, allow_fuzzy: bool, skip_function_fallback: bool) -> EditPatchContextResult {
+    if lines.is_empty() || start_from >= lines.len() {
+        return ep_no_context_match(0.0)
+    }
+    let end = lines.len() - 1u64
+    let trimmed_context = js_trim(context)
+    let target: Vec<str> = Vec.new()
+    target.push(trimmed_context.clone())
+    let exact = ep_collect_indexed_matches(lines, target.view_of(), start_from, end, .Exact)
+    if ep_context_result(exact, 1.0, .Exact) is .Some(result) {
+        return result
+    }
+    let trimmed = ep_collect_indexed_matches(lines, target.view_of(), start_from, end, .Trim)
+    if ep_context_result(trimmed, 0.99, .Trim) is .Some(result) {
+        return result
+    }
+    let normalized_context = ep_normalize_unicode(context)
+    let unicode_lines: Vec<str> = Vec.new()
+    let u = 0u64
+    while u < lines.len() {
+        unicode_lines.push(ep_normalize_unicode(lines[u]))
+        u += 1u64
+    }
+    let normalized_target: Vec<str> = Vec.new()
+    normalized_target.push(normalized_context)
+    let unicode = ep_collect_indexed_matches(unicode_lines.view_of(), normalized_target.view_of(), start_from, end, .Exact)
+    if ep_context_result(unicode, 0.98, .Unicode) is .Some(result) {
+        return result
+    }
+    if !allow_fuzzy {
+        return ep_no_context_match(0.0)
+    }
+    let context_normalized = fuzzy_normalize_for_fuzzy(context)
+    if !context_normalized.is_empty() {
+        let fuzzy_lines: Vec<str> = Vec.new()
+        let f = 0u64
+        while f < lines.len() {
+            fuzzy_lines.push(fuzzy_normalize_for_fuzzy(lines[f]))
+            f += 1u64
+        }
+        let starts: Vec<u64> = Vec.new()
+        let idx = start_from
+        while idx <= end {
+            if fuzzy_lines[idx].starts_with(context_normalized) {
+                starts.push(idx)
+            }
+            idx += 1u64
+        }
+        let prefix_matches = EpIndexedMatches {
+            first_match: if starts.is_empty() { .None } else { .Some(starts[0]) },
+            match_count: starts.len(),
+            match_indices: if starts.len() > EP_MAX_RECORDED_MATCHES { starts.slice(0u64, EP_MAX_RECORDED_MATCHES) } else { starts },
+        }
+        if ep_context_result(prefix_matches, 0.96, .Prefix) is .Some(result) {
+            return result
+        }
+        let context_len = ep_char_count(context_normalized)
+        if context_len >= EP_PARTIAL_MATCH_MIN_LENGTH {
+            let all_indices: Vec<u64> = Vec.new()
+            let all_ratios: Vec<f64> = Vec.new()
+            let idx2 = start_from
+            while idx2 < lines.len() {
+                let normalized = fuzzy_normalize_for_fuzzy(lines[idx2])
+                if normalized.contains(context_normalized) {
+                    let line_len = std.num.max<u64>(ep_char_count(normalized), 1u64)
+                    all_indices.push(idx2)
+                    all_ratios.push(context_len.to_f64() / line_len.to_f64())
+                }
+                idx2 += 1u64
+            }
+            let match_indices: Vec<u64> = if all_indices.len() > EP_MAX_RECORDED_MATCHES {
+                all_indices.slice(0u64, EP_MAX_RECORDED_MATCHES)
+            } else {
+                all_indices.clone()
+            }
+            if all_indices.len() == 1u64 {
+                return EditPatchContextResult {
+                    index: .Some(all_indices[0]),
+                    confidence: 0.94,
+                    match_count: .Some(1u64),
+                    match_indices: .Some(match_indices),
+                    strategy: .Some(.Substring),
+                }
+            }
+            let qualifying: Vec<u64> = Vec.new()
+            let q = 0u64
+            while q < all_indices.len() {
+                if all_ratios[q] >= EP_PARTIAL_MATCH_MIN_RATIO {
+                    qualifying.push(all_indices[q])
+                }
+                q += 1u64
+            }
+            if !qualifying.is_empty() {
+                return EditPatchContextResult {
+                    index: .Some(qualifying[0]),
+                    confidence: 0.94,
+                    match_count: .Some(qualifying.len()),
+                    match_indices: .Some(match_indices),
+                    strategy: .Some(.Substring),
+                }
+            }
+            if all_indices.len() > 1u64 {
+                return EditPatchContextResult {
+                    index: .Some(all_indices[0]),
+                    confidence: 0.94,
+                    match_count: .Some(all_indices.len()),
+                    match_indices: .Some(match_indices),
+                    strategy: .Some(.Substring),
+                }
+            }
+        }
+    }
+
+    let best_index: Option<u64> = .None
+    let best_score = 0.0f64
+    let fuzzy_first: Option<u64> = .None
+    let fuzzy_count = 0u64
+    let fuzzy_indices: Vec<u64> = Vec.new()
+    let context_normalized2 = fuzzy_normalize_for_fuzzy(context)
+    let idx = start_from
+    while idx < lines.len() {
+        let score = fuzzy_similarity(fuzzy_normalize_for_fuzzy(lines[idx]), context_normalized2)
+        if score >= EP_CONTEXT_FUZZY_THRESHOLD {
+            if fuzzy_first is .None {
+                fuzzy_first = .Some(idx)
+            }
+            fuzzy_count += 1u64
+            if fuzzy_indices.len() < EP_MAX_RECORDED_MATCHES {
+                fuzzy_indices.push(idx)
+            }
+        }
+        if score > best_score {
+            best_score = score
+            best_index = .Some(idx)
+        }
+        idx += 1u64
+    }
+    if best_index is .Some(index) {
+        if best_score >= EP_CONTEXT_FUZZY_THRESHOLD {
+            return EditPatchContextResult {
+                index: .Some(index),
+                confidence: best_score,
+                match_count: .Some(fuzzy_count),
+                match_indices: .Some(fuzzy_indices),
+                strategy: .Some(.Fuzzy),
+            }
+        }
+    }
+    if !skip_function_fallback {
+        if trimmed_context.ends_with("()") {
+            let base = trimmed_context[0..trimmed_context.len() - 2u64].clone()
+            let with_paren = "${base}("
+            let result = ep_find_context_line(lines, with_paren, start_from, allow_fuzzy, true)
+            if result.index is .Some(_) || (result.match_count ?? 0u64) > 0u64 {
+                return result
+            }
+            return ep_find_context_line(lines, base, start_from, allow_fuzzy, true)
+        }
+    }
+    ep_no_context_match(best_score)
+}
+
+priv fn ep_space_hierarchy(lines: [str], parts: [str], start: u64, allow_fuzzy: bool) -> Option<EditPatchContextResult> {
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let outer_parts: Vec<str> = Vec.new()
+    let i = 0u64
+    while i + 1u64 < parts.len() {
+        outer_parts.push(parts[i].clone())
+        i += 1u64
+    }
+    let outer = std.text.join(outer_parts, " ")
+    let inner = parts[parts.len() - 1u64].clone()
+    let outer_result = ep_find_context_line(lines, outer, start, allow_fuzzy, false)
+    if outer_result.match_count is .Some(count) {
+        if count > 1u64 {
+            return .Some(EditPatchContextResult {
+                index: .None,
+                confidence: outer_result.confidence,
+                match_count: outer_result.match_count,
+                match_indices: outer_result.match_indices,
+                strategy: outer_result.strategy,
+            })
+        }
+    }
+    let .Some(outer_index) = outer_result.index else {
+        return .None
+    }
+    let inner_result = ep_find_context_line(lines, inner, outer_index + 1u64, allow_fuzzy, false)
+    if inner_result.index is .Some(_) {
+        if inner_result.match_count is .Some(count) {
+            if count > 1u64 {
+                let indices: Vec<u64> = if inner_result.index is .Some(index) {
+                    [index].to_vec()
+                } else {
+                    inner_result.match_indices ?? Vec.new<u64>()
+                }
+                return .Some(EditPatchContextResult {
+                    index: inner_result.index,
+                    confidence: inner_result.confidence,
+                    match_count: .Some(1u64),
+                    match_indices: .Some(indices),
+                    strategy: inner_result.strategy,
+                })
+            }
+        }
+        return .Some(inner_result)
+    }
+    if inner_result.match_count is .Some(count) {
+        if count > 1u64 {
+            let fallback_indices: Vec<u64> = inner_result.match_indices ?? Vec.new<u64>()
+            let indices: Vec<u64> = if inner_result.index is .Some(index) {
+                [index].to_vec()
+            } else {
+                fallback_indices
+            }
+            return .Some(EditPatchContextResult {
+                index: inner_result.index,
+                confidence: inner_result.confidence,
+                match_count: .Some(1u64),
+                match_indices: .Some(indices),
+                strategy: inner_result.strategy,
+            })
+        }
+    }
+    .Some(inner_result)
+}
+
+priv fn ep_find_hierarchical_context(lines: [str], context: str, start: u64, hint: Option<u64>, allow_fuzzy: bool) -> EditPatchContextResult {
+    let parts: Vec<str> = Vec.new()
+    for part in context.split("\n") {
+        let trimmed = js_trim(part)
+        if !trimmed.is_empty() {
+            parts.push(trimmed)
+        }
+    }
+    if parts.len() > 1u64 {
+        let current = start
+        let index = 0u64
+        while index < parts.len() {
+            let part = parts[index]
+            let last = index + 1u64 == parts.len()
+            let result = ep_find_context_line(lines, part, current, allow_fuzzy, false)
+            if last {
+                let bad = result.index is .None || (result.match_count is .Some(count) && count > 1u64)
+                if bad {
+                    if hint is .Some(hint_value) {
+                        let hint_start = std.num.max<u64>(hint_value.saturating_sub(1u64), current)
+                        if hint_start >= current {
+                            let hinted = ep_find_context_line(lines, part, hint_start, allow_fuzzy, false)
+                            if hinted.index is .Some(_) {
+                                let indices: Vec<u64> = [hinted.index ?? 0u64].to_vec()
+                                return EditPatchContextResult {
+                                    index: hinted.index,
+                                    confidence: hinted.confidence,
+                                    match_count: .Some(1u64),
+                                    match_indices: .Some(indices),
+                                    strategy: hinted.strategy,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let .Some(found) = result.index else {
+                return result
+            }
+            if result.match_count is .Some(count) {
+                if count > 1u64 {
+                    return EditPatchContextResult {
+                        index: .None,
+                        confidence: result.confidence,
+                        match_count: result.match_count,
+                        match_indices: result.match_indices,
+                        strategy: result.strategy,
+                    }
+                }
+            }
+            if last {
+                return result
+            }
+            current = found + 1u64
+            index += 1u64
+        }
+    }
+
+    let space_parts = ep_split_whitespace(context)
+    let has_signature = false
+    for c: u32 in context.chars() {
+        if c == 40u32 || c == 41u32 || c == 123u32 || c == 125u32 || c == 91u32 || c == 93u32 {
+            has_signature = true
+            break
+        }
+    }
+    if !has_signature {
+        if space_parts.len() > 2u64 {
+            if ep_space_hierarchy(lines, space_parts.view_of(), start, allow_fuzzy) is .Some(result) {
+                if result.index is .Some(_) || (result.match_count is .Some(count) && count > 1u64) {
+                    return result
+                }
+            }
+        }
+    }
+
+    let result = ep_find_context_line(lines, context, start, allow_fuzzy, false)
+    if result.index is .None || (result.match_count is .Some(count) && count > 1u64) {
+        if hint is .Some(hint_value) {
+            let hinted = ep_find_context_line(lines, context, std.num.max<u64>(hint_value.saturating_sub(1u64), 0u64), allow_fuzzy, false)
+            if hinted.index is .Some(_) {
+                let indices: Vec<u64> = [hinted.index ?? 0u64].to_vec()
+                return EditPatchContextResult {
+                    index: hinted.index,
+                    confidence: hinted.confidence,
+                    match_count: .Some(1u64),
+                    match_indices: .Some(indices),
+                    strategy: hinted.strategy,
+                }
+            }
+        }
+    }
+    if result.index is .Some(_) {
+        if (result.match_count ?? 0u64) <= 1u64 {
+            return result
+        }
+    }
+    if result.match_count is .Some(count) {
+        if count > 1u64 {
+            return result
+        }
+    }
+    if result.index is .None {
+        if start != 0u64 {
+            let from_start = ep_find_context_line(lines, context, 0u64, allow_fuzzy, false)
+            if from_start.index is .Some(_) {
+                if (from_start.match_count ?? 0u64) <= 1u64 {
+                    return from_start
+                }
+            }
+            if from_start.match_count is .Some(count) {
+                if count > 1u64 {
+                    return from_start
+                }
+            }
+        }
+    }
+    if !has_signature {
+        if space_parts.len() > 1u64 {
+            if ep_space_hierarchy(lines, space_parts.view_of(), start, allow_fuzzy) is .Some(hierarchical) {
+                result = hierarchical
+            }
+        }
+    }
+    result
+}
+
+priv fn ep_find_context_relative(lines: [str], pattern: str, context: u64, prefer_second: bool) -> Option<u64> {
+    let pattern = js_trim(pattern)
+    let forward: Vec<u64> = Vec.new()
+    let idx = context + 1u64
+    while idx < lines.len() {
+        if js_trim(lines[idx]) == pattern {
+            forward.push(idx)
+        }
+        idx += 1u64
+    }
+    if !forward.is_empty() {
+        if prefer_second {
+            if forward.len() > 1u64 {
+                return .Some(forward[1])
+            }
+        }
+        return .Some(forward[0])
+    }
+    let back = context
+    while back > 0u64 {
+        back -= 1u64
+        if js_trim(lines[back]) == pattern {
+            return .Some(back)
+        }
+    }
+    .None
+}
+
+// ----- hinted sequence search + fallback variants (patch.rs) -----
+
+priv fn ep_find_sequence_with_hint(lines: [str], pattern: [str], current: u64, hint: Option<u64>, eof: bool, allow_fuzzy: bool) -> EditPatchSequenceResult {
+    let primary = ep_seek_sequence(lines, pattern, current, eof, allow_fuzzy)
+    let primary_ambiguous = primary.match_count is .Some(count) && count > 1u64
+    if primary_ambiguous {
+        if hint is .Some(value) {
+            if value != current {
+                let hinted = ep_seek_sequence(lines, pattern, value, eof, allow_fuzzy)
+                if hinted.index is .Some(_) || (hinted.match_count is .Some(count) && count > 1u64) {
+                    return hinted
+                }
+            }
+        }
+    }
+    if primary.index is .Some(_) || primary_ambiguous {
+        return primary
+    }
+    if hint is .Some(value) {
+        if value != current {
+            let hinted = ep_seek_sequence(lines, pattern, value, eof, allow_fuzzy)
+            if hinted.index is .Some(_) || (hinted.match_count is .Some(count) && count > 1u64) {
+                return hinted
+            }
+        }
+    }
+    if current != 0u64 {
+        let from_start = ep_seek_sequence(lines, pattern, 0u64, eof, allow_fuzzy)
+        if from_start.index is .Some(_) || (from_start.match_count is .Some(count) && count > 1u64) {
+            return from_start
+        }
+    }
+    primary
+}
+
+@derive(std.Eq, std.Show)
+priv enum EpHunkVariantKind {
+    TrimCommon,
+    DedupeShared,
+    CollapseRepeated,
+    SingleLine,
+}
+
+priv struct EpHunkVariant {
+    pub old_lines: Vec<str>,
+    pub new_lines: Vec<str>,
+    pub kind: EpHunkVariantKind,
+}
+
+priv fn ep_equal_trimmed(left: [str], right: [str]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i = 0u64
+    while i < left.len() {
+        if js_trim(left[i]) != js_trim(right[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ep_trim_common_context(old_lines: [str], new_lines: [str]) -> Option<EpHunkVariant> {
+    let start = 0u64
+    let old_end = old_lines.len()
+    let new_end = new_lines.len()
+    while start < old_end && start < new_end {
+        if old_lines[start] != new_lines[start] {
+            break
+        }
+        start += 1u64
+    }
+    while old_end > start && new_end > start {
+        if old_lines[old_end - 1u64] != new_lines[new_end - 1u64] {
+            break
+        }
+        old_end -= 1u64
+        new_end -= 1u64
+    }
+    if start == 0u64 && old_end == old_lines.len() && new_end == new_lines.len() {
+        return .None
+    }
+    let old_slice: Vec<str> = Vec.new()
+    let i = start
+    while i < old_end {
+        old_slice.push(old_lines[i].clone())
+        i += 1u64
+    }
+    let new_slice: Vec<str> = Vec.new()
+    let j = start
+    while j < new_end {
+        new_slice.push(new_lines[j].clone())
+        j += 1u64
+    }
+    if old_slice.is_empty() && new_slice.is_empty() {
+        return .None
+    }
+    .Some(EpHunkVariant {
+        old_lines: old_slice,
+        new_lines: new_slice,
+        kind: .TrimCommon,
+    })
+}
+
+priv fn ep_shared_set(old_lines: [str], new_lines: [str]) -> Set<str> {
+    let new_set: Set<str> = Set.new()
+    let i = 0u64
+    while i < new_lines.len() {
+        new_set.insert(new_lines[i].clone())
+        i += 1u64
+    }
+    let shared: Set<str> = Set.new()
+    let j = 0u64
+    while j < old_lines.len() {
+        if new_set.contains(old_lines[j]) {
+            shared.insert(old_lines[j].clone())
+        }
+        j += 1u64
+    }
+    shared
+}
+
+priv fn ep_collapse_shared_runs(lines: [str], shared: Set<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if i + 1u64 < lines.len() {
+            let next = lines[i + 1u64]
+            if next == line && shared.contains(line) {
+                // Run continues; emit only once at the run start.
+                if out.is_empty() || out[out.len() - 1u64] != line {
+                    out.push(line.clone())
+                }
+                i += 1u64
+                continue
+            }
+        }
+        out.push(line.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn ep_collapse_consecutive_shared(old_lines: [str], new_lines: [str]) -> Option<EpHunkVariant> {
+    let shared = ep_shared_set(old_lines, new_lines)
+    let old_collapsed = ep_collapse_shared_runs(old_lines, shared)
+    let new_collapsed = ep_collapse_shared_runs(new_lines, shared)
+    if old_collapsed.len() == old_lines.len() && new_collapsed.len() == new_lines.len() {
+        return .None
+    }
+    .Some(EpHunkVariant {
+        old_lines: old_collapsed,
+        new_lines: new_collapsed,
+        kind: .DedupeShared,
+    })
+}
+
+priv fn ep_vec_remove_range(items: Vec<str>, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < items.len() {
+        if i < from || i >= to {
+            out.push(items[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ep_collapse_repeated_in(lines: [str], shared: Set<str>) -> (bool, Vec<str>) {
+    let output: Vec<str> = Vec.new()
+    let i0 = 0u64
+    while i0 < lines.len() {
+        output.push(lines[i0].clone())
+        i0 += 1u64
+    }
+    let changed = false
+    let index = 0u64
+    while index < output.len() {
+        let collapsed = false
+        if shared.contains(output[index]) {
+            let max_size = (output.len() - index) / 2u64
+            let size = max_size
+            while size >= 2u64 {
+                let all = true
+                let offset = 0u64
+                while offset < size {
+                    if output[index + offset] != output[index + size + offset] || !shared.contains(output[index + offset]) {
+                        all = false
+                        break
+                    }
+                    offset += 1u64
+                }
+                if all {
+                    output = ep_vec_remove_range(output, index + size, index + size * 2u64)
+                    changed = true
+                    collapsed = true
+                    break
+                }
+                size -= 1u64
+            }
+        }
+        if !collapsed {
+            index += 1u64
+        }
+    }
+    (changed, output)
+}
+
+priv fn ep_collapse_repeated_blocks(old_lines: [str], new_lines: [str]) -> Option<EpHunkVariant> {
+    let shared = ep_shared_set(old_lines, new_lines)
+    let (old_changed, old_out) = ep_collapse_repeated_in(old_lines, shared)
+    let (new_changed, new_out) = ep_collapse_repeated_in(new_lines, shared)
+    if !old_changed && !new_changed {
+        return .None
+    }
+    .Some(EpHunkVariant {
+        old_lines: old_out,
+        new_lines: new_out,
+        kind: .CollapseRepeated,
+    })
+}
+
+priv fn ep_reduce_single_line(old_lines: [str], new_lines: [str]) -> Option<EpHunkVariant> {
+    if old_lines.is_empty() || old_lines.len() != new_lines.len() {
+        return .None
+    }
+    let changed: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < old_lines.len() {
+        if old_lines[i] != new_lines[i] {
+            changed.push(i)
+        }
+        i += 1u64
+    }
+    if changed.len() != 1u64 {
+        return .None
+    }
+    .Some(EpHunkVariant {
+        old_lines: [old_lines[changed[0]].clone()].to_vec(),
+        new_lines: [new_lines[changed[0]].clone()].to_vec(),
+        kind: .SingleLine,
+    })
+}
+
+priv fn ep_fallback_variants(hunk: EditPatchHunk, aggressive: bool) -> Vec<EpHunkVariant> {
+    let variants: Vec<EpHunkVariant> = Vec.new()
+    let trimmed = ep_trim_common_context(hunk.old_lines.view_of(), hunk.new_lines.view_of())
+    if trimmed is .Some(value) {
+        variants.push(value.clone())
+    }
+    let base_old: Vec<str> = if trimmed is .Some(value) { value.old_lines.clone() } else { hunk.old_lines.clone() }
+    let base_new: Vec<str> = if trimmed is .Some(value) { value.new_lines.clone() } else { hunk.new_lines.clone() }
+    let deduped = ep_collapse_consecutive_shared(base_old.view_of(), base_new.view_of())
+    if deduped is .Some(value) {
+        variants.push(value.clone())
+    }
+    let collapse_old: Vec<str> = if deduped is .Some(value) { value.old_lines.clone() } else { base_old.clone() }
+    let collapse_new: Vec<str> = if deduped is .Some(value) { value.new_lines.clone() } else { base_new.clone() }
+    if ep_collapse_repeated_blocks(collapse_old.view_of(), collapse_new.view_of()) is .Some(value) {
+        variants.push(value.clone())
+    }
+    if ep_reduce_single_line(base_old.view_of(), base_new.view_of()) is .Some(value) {
+        variants.push(value.clone())
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<EpHunkVariant> = Vec.new()
+    for variant in variants {
+        let kind_ok = aggressive || (variant.kind != .CollapseRepeated && variant.kind != .SingleLine)
+        let key = "${std.text.join(variant.old_lines, "\\n")}||${std.text.join(variant.new_lines, "\\n")}"
+        if kind_ok && !seen.contains(key) {
+            seen.insert(key)
+            out.push(variant.clone())
+        }
+    }
+    out
+}
+
+priv fn ep_attempt_sequence_fallback(lines: [str], hunk: EditPatchHunk, current: u64, hint: Option<u64>, allow_fuzzy: bool, aggressive: bool, variants: [EpHunkVariant]) -> Option<u64> {
+    if hunk.old_lines.is_empty() {
+        return .None
+    }
+    let pattern: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < hunk.old_lines.len() {
+        pattern.push(hunk.old_lines[i].clone())
+        i += 1u64
+    }
+    let result = ep_find_sequence_with_hint(lines, pattern.view_of(), current, hint, false, allow_fuzzy)
+    let unique = (result.match_count ?? 1u64) <= 1u64
+    if result.index is .Some(found) {
+        if unique {
+            let next = found + 1u64
+            let limit = if lines.len() >= pattern.len() { lines.len() - pattern.len() } else { 0u64 }
+            if next <= limit {
+                let again = ep_seek_sequence(lines, pattern.view_of(), next, false, allow_fuzzy)
+                if again.index is .Some(_) {
+                    return .None
+                }
+            }
+            return .Some(found)
+        }
+    }
+    let v = 0u64
+    while v < variants.len() {
+        let variant = variants[v]
+        if !variant.old_lines.is_empty() {
+            let vpattern: Vec<str> = Vec.new()
+            let w = 0u64
+            while w < variant.old_lines.len() {
+                vpattern.push(variant.old_lines[w].clone())
+                w += 1u64
+            }
+            let vresult = ep_find_sequence_with_hint(lines, vpattern.view_of(), current, hint, false, allow_fuzzy)
+            if (vresult.match_count ?? 1u64) <= 1u64 {
+                if vresult.index is .Some(found) {
+                    return .Some(found)
+                }
+            }
+        }
+        v += 1u64
+    }
+    .None
+}
+
+// ----- previews (patch.rs / fuzzy.rs) -----
+
+priv fn ep_truncate_preview_line(line: str) -> str {
+    if ep_utf16_len(line) <= EP_OCCURRENCE_PREVIEW_MAX_LEN {
+        return line.clone()
+    }
+    let out = std.text.with_capacity(line.len())
+    let units = 0u64
+    let i = 0u64
+    while i < line.len() {
+        if units >= EP_OCCURRENCE_PREVIEW_MAX_LEN - 1u64 {
+            break
+        }
+        let decoded = line.decode_char(i)
+        out.push(line[i..i + decoded.len].clone())
+        if decoded.c > 65535u32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+        i += decoded.len
+    }
+    out.push("…")
+    out
+}
+
+/// `format_preview_window`: `  {n} | {line}` over ±5 lines, 80 UTF-16-unit cap.
+priv fn ep_preview_window(lines: [str], center_index: u64) -> str {
+    let start = if center_index > EP_OCCURRENCE_PREVIEW_CONTEXT {
+        center_index - EP_OCCURRENCE_PREVIEW_CONTEXT
+    } else {
+        0u64
+    }
+    let end = std.num.min<u64>(lines.len(), center_index + EP_OCCURRENCE_PREVIEW_CONTEXT + 1u64)
+    let out = std.text.with_capacity(lines.len())
+    let offset = 0u64
+    let i = start
+    while i < end {
+        if offset > 0u64 {
+            out.push("\n")
+        }
+        out.push("  ")
+        out.push_u64(start + offset + 1u64)
+        out.push(" | ")
+        out.push(ep_truncate_preview_line(lines[i]))
+        offset += 1u64
+        i += 1u64
+    }
+    out
+}
+
+/// `sequence_preview`: `  {n} | {line}` over ±2 lines, 80-char cap.
+priv fn ep_sequence_preview(lines: [str], index: u64) -> str {
+    let start = if index > EP_MATCH_PREVIEW_CONTEXT {
+        index - EP_MATCH_PREVIEW_CONTEXT
+    } else {
+        0u64
+    }
+    let end = std.num.min<u64>(lines.len(), index + EP_MATCH_PREVIEW_CONTEXT + 1u64)
+    let out = std.text.with_capacity(lines.len())
+    let offset = 0u64
+    let i = start
+    while i < end {
+        if offset > 0u64 {
+            out.push("\n")
+        }
+        let truncated: str = if ep_char_count(lines[i]) > EP_MATCH_PREVIEW_MAX_LEN {
+            "${ep_take_chars(lines[i], EP_MATCH_PREVIEW_MAX_LEN - 1u64)}…"
+        } else {
+            lines[i]
+        }
+        out.push("  ")
+        out.push_u64(start + offset + 1u64)
+        out.push(" | ")
+        out.push(truncated)
+        offset += 1u64
+        i += 1u64
+    }
+    out
+}
+
+priv fn ep_sequence_previews(lines: [str], indices: Option<Vec<u64>>, count: Option<u64>) -> Option<str> {
+    let .Some(indices) = indices else {
+        return .None
+    }
+    if indices.is_empty() {
+        return .None
+    }
+    let out = std.text.with_capacity(lines.len())
+    let first = true
+    for index in indices {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(ep_sequence_preview(lines, index))
+    }
+    if count is .Some(c) {
+        if c > indices.len() {
+            out.push(" (showing first ")
+            out.push_u64(indices.len())
+            out.push(" of ")
+            out.push_u64(c)
+            out.push(")")
+        }
+    }
+    .Some(out)
+}
+
+// ----- replacement computation (patch.rs compute_replacements) -----
+
+priv struct EpReplacement {
+    pub start_index: u64,
+    pub old_len: u64,
+    pub new_lines: Vec<str>,
+}
+
+priv fn ep_repl_order(a: EpReplacement, b: EpReplacement) -> std.Ordering {
+    if a.start_index < b.start_index {
+        return std.Ordering.Less
+    }
+    if a.start_index > b.start_index {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+priv fn ep_sequence_strategy_label(strategy: EditPatchSequenceStrategy) -> str {
+    match strategy {
+        .Exact => "exact",
+        .TrimTrailing => "trim-trailing",
+        .Trim => "trim",
+        .CommentPrefix => "comment-prefix",
+        .Unicode => "unicode",
+        .Prefix => "prefix",
+        .Substring => "substring",
+        .Fuzzy => "fuzzy",
+        .FuzzyDominant => "fuzzy-dominant",
+        .Character => "character",
+    }
+}
+
+priv fn ep_context_strategy_label(strategy: EditPatchContextStrategy) -> str {
+    match strategy {
+        .Exact => "exact",
+        .Trim => "trim",
+        .Unicode => "unicode",
+        .Prefix => "prefix",
+        .Substring => "substring",
+        .Fuzzy => "fuzzy",
+    }
+}
+
+priv fn ep_vec_str_eq(left: [str], right: [str]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ep_last_line(text: str) -> str {
+    let lines = text.split("\n")
+    lines[lines.len() - 1u64].clone()
+}
+
+priv fn ep_replacement_range(repl: EpReplacement) -> str {
+    if repl.old_len == 0u64 {
+        "${repl.start_index + 1u64} (insertion)"
+    } else {
+        "${repl.start_index + 1u64}-${repl.start_index + repl.old_len}"
+    }
+}
+
+/// Refuses Prefix/Substring matches whose file line carries extra content the
+/// replacement would silently drop (patch.rs `assert_partial_match`).
+priv fn ep_assert_partial_match(path: str, pattern: [str], matched: [str], new_lines: [str], start: u64) -> Result<(), str> {
+    let new_parts: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < new_lines.len() {
+        new_parts.push(fuzzy_normalize_for_fuzzy(new_lines[i]))
+        i += 1u64
+    }
+    let new_normalized = std.text.join(new_parts, "\n")
+    let offset = 0u64
+    while offset < pattern.len() {
+        let actual = fuzzy_normalize_for_fuzzy(matched[offset])
+        let expected = fuzzy_normalize_for_fuzzy(pattern[offset])
+        if actual == expected {
+            offset += 1u64
+            continue
+        }
+        if !actual.contains(expected) {
+            offset += 1u64
+            continue
+        }
+        let at_index = ep_find_sub(actual, 0u64, expected)
+        let .Some(at_pos) = at_index else {
+            offset += 1u64
+            continue
+        }
+        let before = actual[0..at_pos].clone()
+        let after_start = std.num.min(at_pos + expected.len(), actual.len())
+        let after = actual[after_start..].clone()
+        for discarded in [js_trim(before), js_trim(after)] {
+            if !discarded.is_empty() {
+                if !new_normalized.contains(discarded) {
+                    return .Err("Refusing partial-line match in ${path} at line ${start + offset + 1u64}: the file line also contains \"${discarded}\", which the replacement would silently drop. Provide the complete line in the hunk.")
+                }
+            }
+        }
+        offset += 1u64
+    }
+    .Ok(())
+}
+
+priv fn ep_find_sub(haystack: str, from: u64, needle: str) -> Option<u64> {
+    std.text.find_sub_in(haystack, from, haystack.len(), needle)
+}
+
+priv fn ep_compute_replacements(lines: [str], path: str, hunks: [EditPatchHunk], allow_fuzzy: bool) -> Result<(Vec<EpReplacement>, Vec<str>), str> {
+    let replacements: Vec<EpReplacement> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let line_index = 0u64
+    let h = 0u64
+    while h < hunks.len() {
+        let hunk = hunks[h]
+        if hunk.old_start_line is .Some(0) {
+            return .Err("Line hint 0 is out of range for ${path} (line numbers start at 1)")
+        }
+        if hunk.new_start_line is .Some(0) {
+            return .Err("Line hint 0 is out of range for ${path} (line numbers start at 1)")
+        }
+        let line_hint = hunk.old_start_line
+        let aggressive = hunk.change_context is .Some(_) || line_hint is .Some(_) || hunk.is_end_of_file
+        let variants = ep_fallback_variants(hunk, aggressive)
+        if line_hint is .Some(hint) {
+            if hunk.change_context is .None && !hunk.has_context_lines {
+                let last = std.num.max<u64>(lines.len(), 1u64) - 1u64
+                line_index = std.num.min<u64>(hint - 1u64, last)
+            }
+        }
+        let context_index: Option<u64> = .None
+        if hunk.change_context is .Some(context) {
+            let result = ep_find_hierarchical_context(lines, context, line_index, line_hint, allow_fuzzy)
+            context_index = result.index
+            let unique_index: Option<u64> = .None
+            if result.index is .Some(found) {
+                if result.match_count is .None || (result.match_count is .Some(count) && count <= 1u64) {
+                    unique_index = .Some(found)
+                }
+            }
+            if unique_index is .Some(found) {
+                let first: str = if hunk.old_lines.is_empty() { "" } else { js_trim(hunk.old_lines[0]) }
+                let final_context = js_trim(ep_last_line(context))
+                let hierarchical = context.contains("\n") || ep_split_whitespace(context).len() > 2u64
+                line_index = if first == final_context || hierarchical { found } else { found + 1u64 }
+            } else {
+                let fallback_hint: Option<u64> = if line_hint is .Some(value) { .Some(value.saturating_sub(1u64)) } else { .None }
+                let fallback = ep_attempt_sequence_fallback(lines, hunk, line_index, fallback_hint, allow_fuzzy, aggressive, variants.view_of())
+                if fallback is .Some(found) {
+                    line_index = found
+                } else if result.match_count is .Some(count) {
+                    if count > 1u64 {
+                        let display = ep_last_line(context)
+                        let strategy: str = if result.strategy is .Some(s) {
+                            " Matching strategy: ${ep_context_strategy_label(s)}."
+                        } else {
+                            ""
+                        }
+                        let preview: str = if ep_sequence_previews(lines, result.match_indices, result.match_count) is .Some(value) {
+                            "\n\n${value}"
+                        } else {
+                            ""
+                        }
+                        return .Err("Found ${count} matches for context '${display}' in ${path}.${strategy}${preview}\n\nAdd more surrounding context or additional @@ anchors to make it unique.")
+                    }
+                }
+                if result.index is .None {
+                    if result.match_count is .None || (result.match_count is .Some(count) && count <= 1u64) {
+                        return .Err("Failed to find context '${std.text.replace(context, "\\n", " > ")}' in ${path}")
+                    }
+                }
+            }
+        }
+
+        if hunk.old_lines.is_empty() {
+            let insertion: u64 = if hunk.change_context is .Some(_) {
+                line_index
+            } else {
+                let ins_hint: Option<u64> = if hunk.old_start_line is .Some(_) { hunk.old_start_line } else { hunk.new_start_line }
+                if ins_hint is .Some(hint) {
+                    if hint < 1u64 {
+                        return .Err("Line hint ${hint} is out of range for insertion in ${path} (line numbers start at 1)")
+                    }
+                    if hint > lines.len() + 1u64 {
+                        return .Err("Line hint ${hint} is out of range for insertion in ${path} (file has ${lines.len()} lines)")
+                    }
+                    hint - 1u64
+                } else if !lines.is_empty() && lines[lines.len() - 1u64].is_empty() {
+                    lines.len() - 1u64
+                } else {
+                    lines.len()
+                }
+            }
+            replacements.push(EpReplacement {
+                start_index: insertion,
+                old_len: 0u64,
+                new_lines: hunk.new_lines.clone(),
+            })
+            h += 1u64
+            continue
+        }
+
+        let pattern: Vec<str> = hunk.old_lines.clone()
+        let new_lines: Vec<str> = hunk.new_lines.clone()
+        let match_hint: Option<u64> = if line_hint is .Some(value) {
+            let shifted = value.saturating_sub(1u64)
+            if shifted >= line_index { .Some(shifted) } else { .None }
+        } else {
+            .None
+        }
+        let result = ep_find_sequence_with_hint(lines, pattern.view_of(), line_index, match_hint, hunk.is_end_of_file, allow_fuzzy)
+        if result.index is .None {
+            if !pattern.is_empty() && pattern[pattern.len() - 1u64].is_empty() {
+                pattern = pattern.slice(0u64, pattern.len() - 1u64)
+                if !new_lines.is_empty() && new_lines[new_lines.len() - 1u64].is_empty() {
+                    new_lines = new_lines.slice(0u64, new_lines.len() - 1u64)
+                }
+                result = ep_find_sequence_with_hint(lines, pattern.view_of(), line_index, match_hint, hunk.is_end_of_file, allow_fuzzy)
+            }
+        }
+        if result.index is .None || (result.match_count is .Some(count) && count > 1u64) {
+            let v = 0u64
+            while v < variants.len() {
+                let variant = variants[v]
+                if !variant.old_lines.is_empty() {
+                    let candidate = ep_find_sequence_with_hint(lines, variant.old_lines.view_of(), line_index, match_hint, hunk.is_end_of_file, allow_fuzzy)
+                    if candidate.index is .Some(_) {
+                        if (candidate.match_count ?? 1u64) <= 1u64 {
+                            pattern = variant.old_lines.clone()
+                            new_lines = variant.new_lines.clone()
+                            result = candidate
+                            break
+                        }
+                    }
+                }
+                v += 1u64
+            }
+        }
+        if result.index is .None {
+            if context_index is .Some(context) {
+                let v = 0u64
+                while v < variants.len() {
+                    let variant = variants[v]
+                    if variant.old_lines.len() == 1u64 && variant.new_lines.len() == 1u64 {
+                        let target = js_trim(variant.old_lines[0])
+                        let prefer_second = false
+                        let n = 0u64
+                        while n < hunk.new_lines.len() {
+                            if js_trim(hunk.new_lines[n]) == target {
+                                prefer_second = true
+                                break
+                            }
+                            n += 1u64
+                        }
+                        if ep_find_context_relative(lines, variant.old_lines[0], context, prefer_second) is .Some(found) {
+                            pattern = variant.old_lines.clone()
+                            new_lines = variant.new_lines.clone()
+                            result.index = .Some(found)
+                            result.confidence = 0.95
+                            break
+                        }
+                    }
+                    v += 1u64
+                }
+            }
+        }
+        if result.index is .Some(_) {
+            if context_index is .Some(context) {
+                if pattern.len() == 1u64 {
+                    let target = js_trim(pattern[0])
+                    let duplicate_count = 0u64
+                    let d = 0u64
+                    while d < lines.len() {
+                        if js_trim(lines[d]) == target {
+                            duplicate_count += 1u64
+                        }
+                        d += 1u64
+                    }
+                    if duplicate_count > 1u64 {
+                        let prefer_second = false
+                        let n = 0u64
+                        while n < hunk.new_lines.len() {
+                            if js_trim(hunk.new_lines[n]) == target {
+                                prefer_second = true
+                                break
+                            }
+                            n += 1u64
+                        }
+                        if ep_find_context_relative(lines, pattern[0], context, prefer_second) is .Some(found) {
+                            result.index = .Some(found)
+                        }
+                    }
+                }
+            }
+        }
+        if result.match_count is .Some(count) {
+            if count > 1u64 {
+                let hint: Option<u64> = if match_hint is .Some(_) {
+                    match_hint
+                } else if line_hint is .Some(value) {
+                    .Some(value.saturating_sub(1u64))
+                } else {
+                    .None
+                }
+                if hint is .Some(hint_value) {
+                    let indices = result.match_indices ?? Vec.new<u64>()
+                    let candidates: Vec<u64> = Vec.new()
+                    let c = 0u64
+                    while c < indices.len() {
+                        let value = indices[c]
+                        let diff = if value > hint_value { value - hint_value } else { hint_value - value }
+                        if diff <= EP_AMBIGUITY_HINT_WINDOW {
+                            candidates.push(value)
+                        }
+                        c += 1u64
+                    }
+                    if candidates.len() == 1u64 {
+                        result.index = .Some(candidates[0])
+                        result.match_count = .Some(1u64)
+                    }
+                }
+            }
+        }
+        if result.index is .None {
+            if result.match_count is .Some(count) {
+                if count > 1u64 {
+                    let strategy: str = if result.strategy is .Some(s) {
+                        " Matching strategy: ${ep_sequence_strategy_label(s)}."
+                    } else {
+                        ""
+                    }
+                    let preview: str = if ep_sequence_previews(lines, result.match_indices, result.match_count) is .Some(value) {
+                        "\n\n${value}"
+                    } else {
+                        ""
+                    }
+                    return .Err("Found ${count} matches for the text in ${path}.${strategy}${preview}\n\nAdd more surrounding context or additional @@ anchors to make it unique.")
+                }
+            }
+            let refs: Vec<str> = pattern.clone()
+            let (closest, confidence) = ep_find_closest_sequence_match(lines, refs.view_of(), .Some(line_index), hunk.is_end_of_file)
+            if closest is .Some(closest_index) {
+                if confidence > 0.0f64 {
+                    let pct = std.f64.round(confidence * 100.0).to_u64()
+                    let old_text = std.text.join(hunk.old_lines, "\n")
+                    return .Err("Failed to find expected lines in ${path}:\n${old_text}\n\nClosest match (${pct}% similar) near line ${closest_index + 1u64}:\n${ep_sequence_preview(lines, closest_index)}")
+                }
+            }
+            let old_text = std.text.join(hunk.old_lines, "\n")
+            return .Err("Failed to find expected lines in ${path}:\n${old_text}")
+        }
+        let found = result.index ?? 0u64
+        if result.strategy is .Some(strategy) {
+            if strategy is .FuzzyDominant {
+                let pct = std.f64.round(result.confidence * 100.0).to_u64()
+                warnings.push("Dominant fuzzy match selected in ${path} near line ${found + 1u64} (${pct}% similar).")
+            } else if strategy is .CommentPrefix || strategy is .Prefix || strategy is .Substring || strategy is .Fuzzy || strategy is .Character {
+                let pct = std.f64.round(result.confidence * 100.0).to_u64()
+                let label = ep_sequence_strategy_label(strategy)
+                warnings.push("Inexact match in ${path} near line ${found + 1u64}: matched via ${label} strategy (${pct}% similar). Re-read the file if the result is not what you intended.")
+            }
+        }
+        if hunk.change_context is .None && !hunk.has_context_lines && !hunk.is_end_of_file {
+            if line_hint is .None {
+                if result.match_count is .Some(count) {
+                    if count > 1u64 {
+                        let preview: str = if ep_sequence_previews(lines, result.match_indices, result.match_count) is .Some(value) {
+                            ":\n\n${value}"
+                        } else {
+                            ""
+                        }
+                        return .Err("Found ${count} occurrences in ${path}${preview}\n\nAdd more context lines to disambiguate.")
+                    }
+                }
+                let refs: Vec<str> = pattern.clone()
+                let second = ep_seek_sequence(lines, refs.view_of(), found + 1u64, false, allow_fuzzy)
+                if second.index is .Some(second_index) {
+                    return .Err("Found 2 occurrences in ${path}:\n\n${ep_sequence_preview(lines, found)}\n\n${ep_sequence_preview(lines, second_index)}\n\nAdd more context lines to disambiguate.")
+                }
+            }
+        }
+        if ep_vec_str_eq(pattern.view_of(), new_lines.view_of()) {
+            line_index = found + pattern.len()
+            h += 1u64
+            continue
+        }
+        let matched: Vec<str> = Vec.new()
+        let limit = std.num.min<u64>(found + pattern.len(), lines.len())
+        let m = found
+        while m < limit {
+            matched.push(lines[m].clone())
+            m += 1u64
+        }
+        if result.strategy is .Some(strategy) {
+            if strategy is .Prefix || strategy is .Substring {
+                ep_assert_partial_match(path, pattern.view_of(), matched.view_of(), new_lines.view_of(), found)?
+            }
+        }
+        replacements.push(EpReplacement {
+            start_index: found,
+            old_len: pattern.len(),
+            new_lines: ep_adjust_lines_indentation(pattern.view_of(), matched.view_of(), new_lines.view_of()),
+        })
+        line_index = found + pattern.len()
+        h += 1u64
+    }
+    replacements.sort_by(ep_repl_order)
+    let p = 0u64
+    while p + 1u64 < replacements.len() {
+        let left = replacements[p]
+        let right = replacements[p + 1u64]
+        if right.start_index < left.start_index + left.old_len {
+            return .Err("Overlapping hunks detected in ${path} at lines ${ep_replacement_range(left)} and ${ep_replacement_range(right)}. Split hunks or add more context to avoid overlap.")
+        }
+        p += 1u64
+    }
+    .Ok((replacements, warnings))
+}
+
+// ----- character-level single-hunk fast path (patch.rs character_match) -----
+
+priv fn ep_occurrence_previews(content: str, old_text: str) -> Vec<str> {
+    let lines = content.split("\n")
+    let recorded: Vec<u64> = Vec.new()
+    let at = 0u64
+    while recorded.len() < EP_MAX_RECORDED_MATCHES {
+        let .Some(index) = std.text.find_sub_in(content, at, content.len(), old_text) else {
+            break
+        }
+        recorded.push(ep_newlines_before(content, index) + 1u64)
+        at = index + old_text.len()
+    }
+    let out: Vec<str> = Vec.new()
+    for line_number in recorded {
+        out.push(ep_preview_window(lines.view_of(), line_number - 1u64))
+    }
+    out
+}
+
+/// Applies a single context-free JSON patch hunk at the character level.
+priv fn ep_character_match(content: str, path: str, hunk: EditPatchHunk, threshold: f64, allow_fuzzy: bool) -> Result<(str, Vec<str>), str> {
+    let old_text = std.text.join(hunk.old_lines, "\n")
+    let new_text = std.text.join(hunk.new_lines, "\n")
+    let outcome = fuzzy_find_match(content, old_text, allow_fuzzy, threshold)
+    if outcome.matched is .None {
+        if allow_fuzzy {
+            let relaxed = if threshold > 0.92 { 0.92 } else { threshold }
+            if relaxed < threshold {
+                let next = fuzzy_find_match(content, old_text, allow_fuzzy, relaxed)
+                if next.matched is .Some(_) {
+                    outcome = next
+                }
+            }
+        }
+    }
+    if outcome.occurrences is .Some(count) {
+        if count > 1u64 {
+            let previews_vec = ep_occurrence_previews(content, old_text)
+            let previews = std.text.join(previews_vec, "\n\n")
+            let more = if count > 5u64 { " (showing first 5 of ${count})" } else { "" }
+            return .Err("Found ${count} occurrences in ${path}${more}:\n\n${previews}\n\nAdd more context lines to disambiguate.")
+        }
+    }
+    if outcome.fuzzy_matches is .Some(count) {
+        if count > 1u64 {
+            return .Err("Found ${count} high-confidence matches in ${path}. The text must be unique. Please provide more context to make it unique.")
+        }
+    }
+    let .Some(found) = outcome.matched else {
+        if outcome.closest is .Some(closest) {
+            let pct = std.f64.round(closest.confidence * 100.0).to_u64()
+            return .Err("Could not find a close enough match in ${path}. Closest match (${pct}% similar) at line ${closest.start_line}.")
+        }
+        return .Err("Failed to find expected lines in ${path}:\n${old_text}")
+    };
+    let adjusted = fuzzy_adjust_indentation(old_text, found.actual_text, new_text)
+    let warnings: Vec<str> = Vec.new()
+    if outcome.dominant_fuzzy is .Some(true) {
+        let pct = std.f64.round(found.confidence * 100.0).to_u64()
+        warnings.push("Dominant fuzzy match selected in ${path} near line ${found.start_line} (${pct}% similar).")
+    }
+    let result = std.text.with_capacity(content.len() + adjusted.len())
+    result.push(content[0..found.start_index].clone())
+    result.push(adjusted)
+    let tail_start = std.num.min<u64>(found.start_index + found.actual_text.len(), content.len())
+    result.push(content[tail_start..].clone())
+    .Ok((result, warnings))
+}
+
+priv fn ep_trim_trailing_newlines(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 10u8 {
+        end -= 1u64
+    }
+    if end == text.len() {
+        return text.clone()
+    }
+    text[0..end].clone()
+}
+
+/// Applies parsed hunks to `content`, preserving the trailing-newline shape.
+priv fn ep_apply_hunks(content: str, path: str, hunks: [EditPatchHunk], threshold: f64, allow_fuzzy: bool) -> Result<(str, Vec<str>), str> {
+    let had_newline = content.ends_with("\n")
+    if hunks.len() == 1u64 {
+        let hunk = hunks[0]
+        if hunk.change_context is .None && !hunk.has_context_lines && !hunk.old_lines.is_empty() && hunk.old_start_line is .None && !hunk.is_end_of_file {
+            let (next, warnings) = ep_character_match(content, path, hunk, threshold, allow_fuzzy)?
+            if had_newline {
+                if !next.ends_with("\n") {
+                    next.push("\n")
+                }
+            } else {
+                next = ep_trim_trailing_newlines(next)
+            }
+            return .Ok((next, warnings))
+        }
+    }
+    let all_lines = content.split("\n")
+    let stripped = had_newline && !all_lines.is_empty() && all_lines[all_lines.len() - 1u64].is_empty()
+    let lines: Vec<str> = if stripped {
+        all_lines.slice(0u64, all_lines.len() - 1u64)
+    } else {
+        all_lines
+    }
+    let (replacements, warnings) = ep_compute_replacements(lines.view_of(), path, hunks, allow_fuzzy)?
+    // Replacements are sorted and disjoint: copy forward over the lines.
+    let result: Vec<str> = Vec.new()
+    let copied = 0u64
+    for replacement in replacements {
+        let i = copied
+        while i < replacement.start_index {
+            result.push(lines[i].clone())
+            i += 1u64
+        }
+        for new_line in replacement.new_lines {
+            result.push(new_line.clone())
+        }
+        copied = replacement.start_index + replacement.old_len
+    }
+    let i = copied
+    while i < lines.len() {
+        result.push(lines[i].clone())
+        i += 1u64
+    }
+    if stripped {
+        result.push("")
+    }
+    let next = std.text.join(result, "\n")
+    if had_newline {
+        if !next.ends_with("\n") {
+            next.push("\n")
+        }
+    } else {
+        next = ep_trim_trailing_newlines(next)
+    }
+    .Ok((next, warnings))
+}
+
+// ----- indentation adjustment (patch.rs adjust_lines_indentation) -----
+
+priv fn ep_indent_char(lines: [str]) -> str {
+    let i = 0u64
+    while i < lines.len() {
+        let ws = ep_get_leading_whitespace(lines[i])
+        if !ws.is_empty() {
+            return std.text.from_scalar(ws.decode_char(0).c)
+        }
+        i += 1u64
+    }
+    " "
+}
+
+priv fn ep_apply_indent_delta_line(line: str, delta: i64, indent: str) -> str {
+    if ep_is_blank_line(line) {
+        return line.clone()
+    }
+    if delta > 0i64 {
+        let count = std.i64.to_u64(delta)
+        let out = std.text.with_capacity(line.len() + count)
+        let j = 0u64
+        while j < count {
+            out.push(indent)
+            j += 1u64
+        }
+        out.push(line)
+        out
+    } else {
+        let remove = std.i64.to_u64(-delta)
+        let leading = ep_count_leading_whitespace(line)
+        let cut = if remove < leading { remove } else { leading }
+        line[cut..].clone()
+    }
+}
+
+priv fn ep_repeat_char(c: str, count: u64) -> str {
+    let out = std.text.with_capacity(c.len() * count)
+    let i = 0u64
+    while i < count {
+        out.push(c)
+        i += 1u64
+    }
+    out
+}
+
+/// Re-indent `new_lines` toward the indentation style observed between the
+/// authored `pattern` and the `actual` lines matched in the file.
+priv fn ep_adjust_lines_indentation(pattern: [str], actual: [str], new_lines: [str]) -> Vec<str> {
+    if pattern.is_empty() || actual.is_empty() || new_lines.is_empty() || ep_vec_str_eq(pattern, actual) {
+        return new_lines.to_vec()
+    }
+    if ep_equal_trimmed(pattern, new_lines) {
+        return new_lines.to_vec()
+    }
+
+    let pattern_tab_only = true
+    let actual_space_only = true
+    let pattern_space_only = true
+    let actual_tab_only = true
+    let pattern_mixed = false
+    let actual_mixed = false
+    let i0 = 0u64
+    while i0 < pattern.len() {
+        let line = pattern[i0]
+        if !ep_is_blank_line(line) {
+            let ws = ep_get_leading_whitespace(line)
+            if ws.contains(" ") {
+                pattern_space_only = false
+            }
+            if ws.contains("\t") {
+                pattern_tab_only = false
+            }
+            if ws.contains(" ") && ws.contains("\t") {
+                pattern_mixed = true
+            }
+        }
+        i0 += 1u64
+    }
+    let i1 = 0u64
+    while i1 < actual.len() {
+        let line = actual[i1]
+        if !ep_is_blank_line(line) {
+            let ws = ep_get_leading_whitespace(line)
+            if ws.contains("\t") {
+                actual_space_only = false
+            }
+            if ws.contains(" ") {
+                actual_tab_only = false
+            }
+            if ws.contains(" ") && ws.contains("\t") {
+                actual_mixed = true
+            }
+        }
+        i1 += 1u64
+    }
+
+    if !pattern_mixed && !actual_mixed && pattern_tab_only && actual_space_only {
+        // Tab-authored pattern matched space-indented file: detect a constant
+        // spaces-per-tab ratio and convert the new lines.
+        let ratio: Option<u64> = .None
+        let consistent = true
+        let z = 0u64
+        let zlimit = std.num.min<u64>(pattern.len(), actual.len())
+        while z < zlimit {
+            let old = pattern[z]
+            let found = actual[z]
+            if !ep_is_blank_line(old) && !ep_is_blank_line(found) {
+                let old_indent = ep_count_leading_whitespace(old)
+                let found_indent = ep_count_leading_whitespace(found)
+                if old_indent != 0u64 {
+                    if found_indent % old_indent != 0u64 {
+                        consistent = false
+                        break
+                    }
+                    let next = found_indent / old_indent
+                    if ratio is .Some(value) {
+                        if value != next {
+                            consistent = false
+                            break
+                        }
+                    }
+                    ratio = .Some(next)
+                }
+            }
+            z += 1u64
+        }
+        if consistent {
+            if ratio is .Some(ratio_value) {
+                if ratio_value > 0u64 {
+                    let valid = true
+                    let v = 0u64
+                    while v < zlimit {
+                        let old = pattern[v]
+                        let found = actual[v]
+                        let bad = !ep_is_blank_line(old)
+                            && !ep_is_blank_line(found)
+                            && !ep_get_leading_whitespace(old).is_empty()
+                            && ep_count_leading_whitespace(found) != ep_count_leading_whitespace(old) * ratio_value
+                        if bad {
+                            valid = false
+                            break
+                        }
+                        v += 1u64
+                    }
+                    if valid {
+                        let new_text = std.text.join(new_lines.to_vec(), "\n")
+                        let converted = fuzzy_convert_leading_tabs_to_spaces(new_text, ratio_value)
+                        return converted.split("\n")
+                    }
+                }
+            }
+        }
+    }
+
+    if !pattern_mixed && !actual_mixed && pattern_space_only && actual_tab_only {
+        // Space-authored pattern matched tab-indented file: fit spaces -> tabs.
+        let samples: Vec<(u64, u64)> = Vec.new()
+        let consistent = true
+        let s = 0u64
+        let slimit = std.num.min<u64>(pattern.len(), actual.len())
+        while s < slimit {
+            let old = pattern[s]
+            let found = actual[s]
+            if !ep_is_blank_line(old) && !ep_is_blank_line(found) {
+                let spaces = ep_count_leading_whitespace(old)
+                let tabs = ep_count_leading_whitespace(found)
+                if tabs != 0u64 {
+                    let duplicate = false
+                    let d = 0u64
+                    while d < samples.len() {
+                        if samples[d].0 == tabs {
+                            if samples[d].1 != spaces {
+                                consistent = false
+                            }
+                            duplicate = true
+                            break
+                        }
+                        d += 1u64
+                    }
+                    if !duplicate {
+                        samples.push((tabs, spaces))
+                    }
+                    if !consistent {
+                        break
+                    }
+                }
+            }
+            s += 1u64
+        }
+        if consistent {
+            if !samples.is_empty() {
+                // Sort samples by tab count (BTreeMap key order in the reference).
+                samples.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+                    if a.0 < b.0 {
+                        return std.Ordering.Less
+                    }
+                    if a.0 > b.0 {
+                        return std.Ordering.Greater
+                    }
+                    std.Ordering.Equal
+                })
+                let width: Option<u64> = .None
+                let offset = 0i64
+                if samples.len() == 1u64 {
+                    let tabs = samples[0].0
+                    let spaces = samples[0].1
+                    if tabs != 0u64 && spaces % tabs == 0u64 {
+                        width = .Some(spaces / tabs)
+                    }
+                    offset = 0i64
+                } else {
+                    let tabs_a = samples[0].0
+                    let spaces_a = samples[0].1
+                    let tabs_b = samples[1].0
+                    let spaces_b = samples[1].1
+                    let tabs_delta = tabs_b.to_i64() - tabs_a.to_i64()
+                    let spaces_delta = spaces_b.to_i64() - spaces_a.to_i64()
+                    if tabs_delta != 0i64 {
+                        if spaces_delta > 0i64 {
+                            if spaces_delta % tabs_delta == 0i64 {
+                                let fit_width = spaces_delta / tabs_delta
+                                if fit_width > 0i64 {
+                                    let w = std.i64.to_u64(fit_width)
+                                    let off = spaces_a.to_i64() - tabs_a.to_i64() * fit_width
+                                    let all_fit = true
+                                    let a = 0u64
+                                    while a < samples.len() {
+                                        let check = samples[a].0.to_i64() * fit_width + off
+                                        if check != samples[a].1.to_i64() {
+                                            all_fit = false
+                                            break
+                                        }
+                                        a += 1u64
+                                    }
+                                    if all_fit {
+                                        width = .Some(w)
+                                        offset = off
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if width is .Some(width_value) {
+                    if width_value > 0u64 {
+                        let out: Vec<str> = Vec.new()
+                        let l = 0u64
+                        while l < new_lines.len() {
+                            let line = new_lines[l]
+                            if ep_is_blank_line(line) {
+                                out.push(line.clone())
+                                l += 1u64
+                                continue
+                            }
+                            let spaces = ep_count_leading_whitespace(line)
+                            if spaces == 0u64 {
+                                out.push(line.clone())
+                                l += 1u64
+                                continue
+                            }
+                            let adjusted = spaces.to_i64() - offset
+                            if adjusted < 0i64 {
+                                out.push(line.clone())
+                                l += 1u64
+                                continue
+                            }
+                            let tabs = std.i64.to_u64(adjusted) / width_value
+                            let remainder = std.i64.to_u64(adjusted) - tabs * width_value
+                            let rebuilt = std.text.with_capacity(line.len())
+                            rebuilt.push(ep_repeat_char("\t", tabs))
+                            rebuilt.push(ep_repeat_char(" ", remainder))
+                            rebuilt.push(line[spaces..].clone())
+                            out.push(rebuilt)
+                            l += 1u64
+                        }
+                        return out
+                    }
+                }
+            }
+        }
+    }
+
+    // Uniform delta / by-content / local-delta paths.
+    let deltas: Vec<i64> = Vec.new()
+    let d = 0u64
+    let dlimit = std.num.min<u64>(pattern.len(), actual.len())
+    while d < dlimit {
+        let a = pattern[d]
+        let b = actual[d]
+        if !ep_is_blank_line(a) && !ep_is_blank_line(b) {
+            let delta = ep_count_leading_whitespace(b).to_i64() - ep_count_leading_whitespace(a).to_i64()
+            deltas.push(delta)
+        }
+        d += 1u64
+    }
+    let uniform_delta: Option<i64> = .None
+    if !deltas.is_empty() {
+        let first = deltas[0]
+        let uniform = true
+        let u = 1u64
+        while u < deltas.len() {
+            if deltas[u] != first {
+                uniform = false
+                break
+            }
+            u += 1u64
+        }
+        if uniform {
+            uniform_delta = .Some(first)
+        }
+    }
+    let pattern_min: Option<u64> = .None
+    let pm = 0u64
+    while pm < pattern.len() {
+        let line = pattern[pm]
+        if !ep_is_blank_line(line) {
+            let count = ep_count_leading_whitespace(line)
+            if pattern_min is .None {
+                pattern_min = .Some(count)
+            } else {
+                pattern_min = .Some(std.num.min<u64>(pattern_min ?? 0u64, count))
+            }
+        }
+        pm += 1u64
+    }
+    let pattern_min_value = pattern_min ?? 0u64
+    let by_content: Map<str, Vec<str>> = Map.new()
+    let bc = 0u64
+    while bc < actual.len() {
+        let line = actual[bc]
+        if !ep_is_blank_line(line) {
+            let key = js_trim(line)
+            let bucket = by_content.lookup(key) ?? Vec.new<str>()
+            bucket.push(line.clone())
+            by_content.insert(key, bucket)
+        }
+        bc += 1u64
+    }
+    let used: Map<str, u64> = Map.new()
+    let indent = ep_indent_char(actual)
+    let out: Vec<str> = Vec.new()
+    let li = 0u64
+    while li < new_lines.len() {
+        let line = new_lines[li]
+        if ep_is_blank_line(line) {
+            out.push(line.clone())
+            li += 1u64
+            continue
+        }
+        let trimmed = js_trim(line)
+        let handled = false
+        if by_content.lookup(trimmed) is .Some(matches) {
+            if matches.len() == 1u64 {
+                out.push(matches[0].clone())
+                handled = true
+            } else {
+                let exact_same = false
+                let c = 0u64
+                while c < matches.len() {
+                    if matches[c] == line {
+                        exact_same = true
+                        break
+                    }
+                    c += 1u64
+                }
+                if exact_same {
+                    out.push(line.clone())
+                    handled = true
+                } else {
+                    let index = used.lookup(trimmed) ?? 0u64
+                    if index < matches.len() {
+                        used.insert(trimmed, index + 1u64)
+                        out.push(matches[index].clone())
+                        handled = true
+                    }
+                }
+            }
+        }
+        if handled {
+            li += 1u64
+            continue
+        }
+        if pattern.len() == new_lines.len() {
+            if li < pattern.len() && li < actual.len() {
+                let pattern_line = pattern[li]
+                let actual_line = actual[li]
+                if !ep_is_blank_line(pattern_line) && !ep_is_blank_line(actual_line) {
+                    let local_delta = ep_count_leading_whitespace(actual_line).to_i64() - ep_count_leading_whitespace(pattern_line).to_i64()
+                    if local_delta != 0i64 {
+                        if ep_count_leading_whitespace(line) == ep_count_leading_whitespace(pattern_line) {
+                            out.push(ep_apply_indent_delta_line(line, local_delta, indent))
+                            li += 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if uniform_delta is .Some(delta) {
+            if delta != 0i64 {
+                if ep_count_leading_whitespace(line) == pattern_min_value {
+                    out.push(ep_apply_indent_delta_line(line, delta, indent))
+                    li += 1u64
+                    continue
+                }
+            }
+        }
+        out.push(line.clone())
+        li += 1u64
+    }
+    out
+}
+
+// ----- public API: argument parsing -----
+
+/// Parse the edit tool's `patch`-mode arguments: `{"path": str, "edits": [...]}`.
+/// Structural validation only (types, op vocabulary, empty batch); diff hunks,
+/// diff presence, and rename/existence checks happen in `apply_edit_patch`.
+pub fn parse_edit_patch_args(args: view std.json.Value) -> Result<EditPatchPlan, str> {
+    if !args.is_object() {
+        return .Err("tool arguments must be a JSON object")
+    }
+    let path: str = if args.get_view("path") is .None {
+        return .Err("Patch path is required")
+    } else if args.get_view("path") is .Some(value) {
+        if value.is_null() {
+            return .Err("Patch path is required")
+        }
+        if !value.is_str() {
+            return .Err("argument 'path' must be a string")
+        }
+        value.as_str() ?? ""
+    } else {
+        return .Err("Patch path is required")
+    }
+    let entries: Vec<EditPatchEntry> = Vec.new()
+    if args.get_view("edits") is .Some(edits) {
+        if !edits.is_null() {
+            if !edits.is_array() {
+                return .Err("argument 'edits' must be an array")
+            }
+            let count = edits.len()
+            let i = 0u64
+            while i < count {
+                let .Some(item) = edits.at_view(i) else {
+                    break
+                }
+                if !item.is_object() {
+                    return .Err("argument 'edits[${i}]' must be an object")
+                }
+                let op: EditPatchOp = .Update
+                if item.get_view("op") is .Some(op_value) {
+                    if !op_value.is_null() {
+                        if !op_value.is_str() {
+                            return .Err("argument 'edits[${i}].op' must be a string")
+                        }
+                        let text = op_value.as_str() ?? ""
+                        if text == "create" {
+                            op = .Create
+                        } else if text == "delete" {
+                            op = .Delete
+                        } else if text == "update" {
+                            op = .Update
+                        } else {
+                            return .Err("Invalid patch operation: ${text}")
+                        }
+                    }
+                }
+                let rename: Option<str> = .None
+                if item.get_view("rename") is .Some(value) {
+                    if !value.is_null() {
+                        if !value.is_str() {
+                            return .Err("argument 'edits[${i}].rename' must be a string")
+                        }
+                        rename = .Some(value.as_str() ?? "")
+                    }
+                }
+                let diff: Option<str> = .None
+                if item.get_view("diff") is .Some(value) {
+                    if !value.is_null() {
+                        if !value.is_str() {
+                            return .Err("argument 'edits[${i}].diff' must be a string")
+                        }
+                        diff = .Some(value.as_str() ?? "")
+                    }
+                }
+                entries.push(EditPatchEntry { op, rename, diff })
+                i += 1u64
+            }
+        }
+    }
+    if entries.is_empty() {
+        return .Err("No files were modified.")
+    }
+    .Ok(EditPatchPlan { path, entries })
+}
+
+/// Convenience: parse a raw JSON argument blob, then validate structure.
+pub fn parse_edit_patch_json(text: str) -> Result<EditPatchPlan, str> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = parsed else {
+        return .Err("arguments must be a JSON object")
+    }
+    parse_edit_patch_args(value)
+}
+
+/// Default apply options: fuzzy matching on at the harness threshold, and a
+/// create that refuses to overwrite an existing file.
+pub fn edit_patch_default_options() -> EditPatchApplyOptions {
+    EditPatchApplyOptions {
+        allow_fuzzy: true,
+        fuzzy_threshold: FUZZY_DEFAULT_THRESHOLD,
+        allow_create_overwrite: false,
+    }
+}
+
+// ----- public API: applying -----
+
+/// Diff presence for create/update entries, checked before rename resolution
+/// so a rename-only entry reports the missing diff instead of a destination
+/// error. `label` is the entry label ("entry N for PATH" in multi-entry
+/// batches, the bare path for a single entry).
+priv fn ep_require_diff(op: EditPatchOp, diff: Option<str>, rename: Option<str>, label: str) -> Result<(), str> {
+    if op is .Delete {
+        return .Ok(())
+    }
+    if op is .Create {
+        if diff is .None {
+            return .Err("Create operation requires diff (file content): ${label} has no diff. Set diff to the full file content. No file was changed.")
+        }
+        return .Ok(())
+    }
+    if diff is .None {
+        if rename is .Some(rename_value) {
+            return .Err("Update operation requires diff (hunks): ${label} carries rename=\"${rename_value}\" but no diff. rename moves the file only together with diff hunks in the same entry; omit rename entirely for a plain in-place update. Put `diff` first in the entry, before `op`. No file was changed.")
+        }
+        return .Err("Update operation requires diff (hunks): ${label} has no diff. Add @@ hunks to the entry's diff, or use op=delete to remove the file. Put `diff` first in the entry, before `op`. No file was changed.")
+    }
+    .Ok(())
+}
+
+priv fn ep_normalized_create_content(diff: str) -> str {
+    let normalized = normalize_edit_patch_create_content(diff)
+    if normalized.ends_with("\n") {
+        return normalized
+    }
+    "${normalized}\n"
+}
+
+priv fn ep_apply_single_entry(plan: EditPatchPlan, content: str, file_exists: bool, destination_exists: bool, options: EditPatchApplyOptions) -> Result<EditPatchApplied, str> {
+    let path = plan.path
+    let entry = plan.entries[0]
+    // Reference apply_entry resolves with must_exist first, so a missing file
+    // is reported before the diff-presence check.
+    if entry.op is .Update || entry.op is .Delete {
+        if !file_exists {
+            return .Err("File not found: ${path}")
+        }
+    }
+    let diff_text = ep_require_diff(entry.op, entry.diff, entry.rename, path)?
+    let move_to: Option<str> = .None
+    if entry.rename is .Some(rename) {
+        if rename == path {
+            return .Err("rename path is the same as source path")
+        }
+        if destination_exists {
+            return .Err("Cannot rename ${path} to ${rename}: destination already exists.")
+        }
+        if entry.op is .Update {
+            move_to = .Some(rename.clone())
+        }
+    }
+    if entry.op is .Create {
+        if file_exists {
+            if !options.allow_create_overwrite {
+                return .Err("Cannot create ${path}: file already exists. Use *** Update File to modify it in place.")
+            }
+        }
+        return .Ok(EditPatchApplied {
+            op: .Create,
+            content: .Some(ep_normalized_create_content(entry.diff ?? "")),
+            move_to: .None,
+            existed: false,
+            warnings: Vec.new<str>(),
+        })
+    }
+    if entry.op is .Delete {
+        return .Ok(EditPatchApplied {
+            op: .Delete,
+            content: .None,
+            move_to: .None,
+            existed: true,
+            warnings: Vec.new<str>(),
+        })
+    }
+    let hunks = parse_edit_patch_diff(entry.diff ?? "")?
+    if hunks.is_empty() {
+        return .Err("Diff contains no hunks")
+    }
+    let (next, warnings) = ep_apply_hunks(content, path, hunks.view_of(), options.fuzzy_threshold, options.allow_fuzzy)?
+    .Ok(EditPatchApplied {
+        op: .Update,
+        content: .Some(next),
+        move_to: move_to,
+        existed: true,
+        warnings: warnings,
+    })
+}
+
+priv fn ep_apply_multi_entries(plan: EditPatchPlan, content: str, file_exists: bool, destination_exists: bool, options: EditPatchApplyOptions) -> Result<EditPatchApplied, str> {
+    let path = plan.path
+    let first = plan.entries[0]
+    // Reference stage resolves the first entry with must_exist = op != Create.
+    if first.op is .Update || first.op is .Delete {
+        if !file_exists {
+            return .Err("File not found: ${path}")
+        }
+    }
+    let current: str = content.clone()
+    let exists = file_exists
+    let final_op: EditPatchOp = .Update
+    let warnings: Vec<str> = Vec.new()
+    let move_to: Option<str> = .None
+    let idx = 0u64
+    while idx < plan.entries.len() {
+        let entry = plan.entries[idx]
+        let label = "entry ${idx + 1u64} for ${path}"
+        ep_require_diff(entry.op, entry.diff, entry.rename, label)?
+        if entry.rename is .Some(rename) {
+            if rename == path {
+                return .Err("rename path is the same as source path")
+            }
+            if destination_exists {
+                return .Err("Cannot rename ${path} to ${rename}: destination already exists.")
+            }
+            if entry.op is .Update {
+                move_to = .Some(rename.clone())
+            }
+        }
+        if entry.op is .Create {
+            exists = true
+            final_op = .Create
+            current = ep_normalized_create_content(entry.diff ?? "")
+        } else if entry.op is .Delete {
+            if !exists {
+                return .Err("File not found: ${path}")
+            }
+            exists = false
+            final_op = .Delete
+        } else {
+            if !exists {
+                return .Err("File not found: ${path}")
+            }
+            let hunks = parse_edit_patch_diff(entry.diff ?? "")?
+            if hunks.is_empty() {
+                return .Err("Diff contains no hunks")
+            }
+            let (next, next_warnings) = ep_apply_hunks(current, path, hunks.view_of(), options.fuzzy_threshold, options.allow_fuzzy)?
+            current = next
+            for warning in next_warnings {
+                warnings.push(warning.clone())
+            }
+            final_op = .Update
+        }
+        idx += 1u64
+    }
+    let final_content: Option<str> = if final_op is .Delete { .None } else { .Some(current) }
+    .Ok(EditPatchApplied {
+        op: final_op,
+        content: final_content,
+        move_to,
+        existed: file_exists,
+        warnings,
+    })
+}
+
+/// Apply a parsed plan to `content`. Pure: every entry folds over the content
+/// in order and any error aborts before the caller sees a result, so multi-edit
+/// batches are atomic. `file_exists`/`destination_exists` are caller-supplied
+/// filesystem facts (the module never touches disk); `content` is the current
+/// file content (empty when the file does not exist) and is only consumed when
+/// an Update entry needs it.
+pub fn apply_edit_patch(plan: EditPatchPlan, content: str, file_exists: bool, destination_exists: bool, options: EditPatchApplyOptions) -> Result<EditPatchApplied, str> {
+    if plan.entries.is_empty() {
+        return .Err("No files were modified.")
+    }
+    if plan.entries.len() == 1u64 {
+        return ep_apply_single_entry(plan, content, file_exists, destination_exists, options)
+    }
+    ep_apply_multi_entries(plan, content, file_exists, destination_exists, options)
+}
+
+
+// ----- tests -----
+
+priv fn ep_plan(move path: str, move entries: Vec<EditPatchEntry>) -> EditPatchPlan {
+    EditPatchPlan { path, entries }
+}
+
+priv fn ep_entry(move op: EditPatchOp, move diff: Option<str>, move rename: Option<str>) -> EditPatchEntry {
+    EditPatchEntry { op, rename, diff }
+}
+
+priv fn ep_one(move op: EditPatchOp, move diff: Option<str>, move rename: Option<str>) -> Vec<EditPatchEntry> {
+    let v: Vec<EditPatchEntry> = Vec.new()
+    v.push(ep_entry(op, diff, rename))
+    v
+}
+
+priv fn ep_two(move e1: EditPatchEntry, move e2: EditPatchEntry) -> Vec<EditPatchEntry> {
+    let v: Vec<EditPatchEntry> = Vec.new()
+    v.push(e1)
+    v.push(e2)
+    v
+}
+
+priv fn ep_three(move e1: EditPatchEntry, move e2: EditPatchEntry, move e3: EditPatchEntry) -> Vec<EditPatchEntry> {
+    let v: Vec<EditPatchEntry> = Vec.new()
+    v.push(e1)
+    v.push(e2)
+    v.push(e3)
+    v
+}
+
+test "patch update single hunk exact match" {
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@\n-alpha\n+ALPHA\n"), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta\ngamma\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert applied.op is .Update
+            assert (applied.content ?? "") == "ALPHA\nbeta\ngamma\n"
+            assert applied.existed
+            assert applied.warnings.is_empty()
+            assert applied.move_to is .None
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch update multiple hunks in one diff" {
+    let diff = "@@\n-alpha\n+ALPHA\n@@\n-beta\n+BETA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta\ngamma\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "ALPHA\nBETA\ngamma\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch update context hunk anchors placement" {
+    let diff = "@@ function foo\n-line\n+LINE\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "function foo\nline\nother\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "function foo\nLINE\nother\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch update line hint places hunk" {
+    let diff = "@@ line 2\n-two\n+TWO\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "one\ntwo\nthree\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "one\nTWO\nthree\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch update end-of-file marker hunk" {
+    let diff = "@@\n-last\n+LAST\n*** End of File\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "one\ntwo\nlast\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "one\ntwo\nLAST\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch update recovers numbered read output" {
+    let diff = "@@\n-1 alpha\n-2 beta\n+1 ALPHA\n+2 BETA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta\ngamma\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "ALPHA\nBETA\ngamma\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch create strips plus prefixes and adds trailing newline" {
+    let plan = ep_plan("new.txt", ep_one(.Create, .Some("+line one\n+line two\n+"), .None))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert applied.op is .Create
+            assert (applied.content ?? "") == "line one\nline two\n"
+            assert !applied.existed
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch create without plus prefixes keeps content" {
+    let plan = ep_plan("new.txt", ep_one(.Create, .Some("plain\ntext"), .None))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "plain\ntext\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch create overwrite rejection and allowance" {
+    let plan = ep_plan("a.txt", ep_one(.Create, .Some("fresh\n"), .None))
+    let denied = apply_edit_patch(plan, "old\n", true, false, edit_patch_default_options())
+    match denied {
+        .Err(message) => assert message == "Cannot create a.txt: file already exists. Use *** Update File to modify it in place."
+        .Ok(applied) => assert false,
+    }
+    let options = EditPatchApplyOptions { allow_fuzzy: true, fuzzy_threshold: FUZZY_DEFAULT_THRESHOLD, allow_create_overwrite: true }
+    let allowed = apply_edit_patch(plan, "old\n", true, false, options)
+    match allowed {
+        .Ok(applied) => assert (applied.content ?? "") == "fresh\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch delete removes existing file content" {
+    let plan = ep_plan("a.txt", ep_one(.Delete, .None, .None))
+    let result = apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert applied.op is .Delete
+            assert applied.content is .None
+            assert applied.existed
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch delete of missing file fails" {
+    let plan = ep_plan("a.txt", ep_one(.Delete, .None, .None))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "File not found: a.txt"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch update of missing file fails" {
+    let diff = "@@\n-alpha\n+ALPHA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "File not found: a.txt"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch rename validates source and destination" {
+    let diff = "@@\n-alpha\n+ALPHA\n"
+    let same = ep_plan("a.txt", ep_one(.Update, .Some(diff.clone()), .Some("a.txt")))
+    match apply_edit_patch(same, "alpha\n", true, false, edit_patch_default_options()) {
+        .Err(message) => assert message == "rename path is the same as source path"
+        .Ok(applied) => assert false,
+    }
+    let moved = ep_plan("a.txt", ep_one(.Update, .Some(diff), .Some("b.txt")))
+    let result = apply_edit_patch(moved, "alpha\n", true, true, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Cannot rename a.txt to b.txt: destination already exists."
+        .Ok(applied) => assert false,
+    }
+    let ok = apply_edit_patch(moved, "alpha\n", true, false, edit_patch_default_options())
+    match ok {
+        .Ok(applied) => {
+            assert (applied.content ?? "") == "ALPHA\n"
+            assert (applied.move_to ?? "") == "b.txt"
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch rename ignored by create but still validated" {
+    let plan = ep_plan("a.txt", ep_one(.Create, .Some("x\n"), .Some("b.txt")))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert applied.move_to is .None
+            assert (applied.content ?? "") == "x\n"
+        }
+        .Err(message) => assert false,
+    }
+    let bad = ep_plan("a.txt", ep_one(.Create, .Some("x\n"), .Some("a.txt")))
+    match apply_edit_patch(bad, "", false, false, edit_patch_default_options()) {
+        .Err(message) => assert message == "rename path is the same as source path"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch require diff wording for single entry" {
+    let create = ep_plan("a.txt", ep_one(.Create, .None, .None))
+    match apply_edit_patch(create, "", false, false, edit_patch_default_options()) {
+        .Err(message) => assert message == "Create operation requires diff (file content): a.txt has no diff. Set diff to the full file content. No file was changed."
+        .Ok(applied) => assert false,
+    }
+    let update = ep_plan("a.txt", ep_one(.Update, .None, .None))
+    match apply_edit_patch(update, "alpha\n", true, false, edit_patch_default_options()) {
+        .Err(message) => assert message == "Update operation requires diff (hunks): a.txt has no diff. Add @@ hunks to the entry's diff, or use op=delete to remove the file. Put `diff` first in the entry, before `op`. No file was changed."
+        .Ok(applied) => assert false,
+    }
+    let renamed = ep_plan("a.txt", ep_one(.Update, .None, .Some("b.txt")))
+    match apply_edit_patch(renamed, "alpha\n", true, false, edit_patch_default_options()) {
+        .Err(message) => assert message == "Update operation requires diff (hunks): a.txt carries rename=\"b.txt\" but no diff. rename moves the file only together with diff hunks in the same entry; omit rename entirely for a plain in-place update. Put `diff` first in the entry, before `op`. No file was changed."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch multi-entry batch folds create update delete" {
+    let plan = ep_plan("a.txt", ep_three(
+        ep_entry(.Update, .Some("@@\n-alpha\n+ALPHA\n"), .None),
+        ep_entry(.Create, .Some("brand new\n"), .None),
+        ep_entry(.Delete, .None, .None),
+    ))
+    let result = apply_edit_patch(plan, "alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert applied.op is .Delete
+            assert applied.content is .None
+            assert applied.existed
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch multi-entry batch keeps created content" {
+    let plan = ep_plan("a.txt", ep_two(
+        ep_entry(.Create, .Some("+one\n"), .None),
+        ep_entry(.Update, .Some("@@\n-one\n+TWO\n"), .None),
+    ))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert applied.op is .Update
+            assert (applied.content ?? "") == "TWO\n"
+            assert !applied.existed
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch multi-entry batch is atomic on failure" {
+    let plan = ep_plan("a.txt", ep_three(
+        ep_entry(.Update, .Some("@@\n-alpha\n+ALPHA\n"), .None),
+        ep_entry(.Delete, .None, .None),
+        ep_entry(.Update, .Some("@@\n-x\n+X\n"), .None),
+    ))
+    let result = apply_edit_patch(plan, "alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "File not found: a.txt"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch multi-entry require diff uses entry label" {
+    let plan = ep_plan("a.txt", ep_two(
+        ep_entry(.Create, .Some("one\n"), .None),
+        ep_entry(.Update, .None, .None),
+    ))
+    let result = apply_edit_patch(plan, "", false, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Update operation requires diff (hunks): entry 2 for a.txt has no diff. Add @@ hunks to the entry's diff, or use op=delete to remove the file. Put `diff` first in the entry, before `op`. No file was changed."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch multi-entry rename tracked on update entries" {
+    let plan = ep_plan("a.txt", ep_two(
+        ep_entry(.Update, .Some("@@\n-alpha\n+ALPHA\n"), .None),
+        ep_entry(.Update, .Some("@@\n-beta\n+BETA\n"), .Some("b.txt")),
+    ))
+    let result = apply_edit_patch(plan, "alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert (applied.content ?? "") == "ALPHA\nBETA\n"
+            assert (applied.move_to ?? "") == "b.txt"
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch ambiguous hunk reports occurrences" {
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@\n-x\n+X\n"), .None))
+    let result = apply_edit_patch(plan, "x\nx\ny\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Found 2 occurrences in a.txt:\n\n  1 | x\n  2 | x\n  3 | y\n  4 | \n\n  1 | x\n  2 | x\n  3 | y\n  4 | \n\nAdd more context lines to disambiguate."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch line-path ambiguity reports second occurrence" {
+    let diff = "@@\n-x\n+X\n@@\n-x\n+XX\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "x\nx\ny\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message.contains("Found 2 occurrences in a.txt:"),
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch context ambiguity reports context matches" {
+    let diff = "@@ header\n-body\n+BODY\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "header\nbody\nheader\nbody\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => {
+            assert message.starts_with("Found 2 matches for context 'header' in a.txt.")
+            assert message.contains("Matching strategy: exact.")
+            assert message.contains("Add more surrounding context or additional @@ anchors to make it unique.")
+        }
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch missing context fails with context message" {
+    let diff = "@@ zzz_missing\n-qqq_missing2\n+www_missing3\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Failed to find context 'zzz_missing' in a.txt"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch character path closest match message" {
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@\n-alphx\n+ALPHX\n"), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Could not find a close enough match in a.txt. Closest match (86% similar) at line 1."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch character path no match message" {
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@\n-zzz\n+ZZZ\n"), .None))
+    let result = apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Could not find a close enough match in a.txt. Closest match (40% similar) at line 2."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch trim-trailing strategy matches and rewrites line" {
+    let diff = "@@\n-alpha\n+ALPHA\n@@\n-beta\n+BETA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha   \nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert (applied.content ?? "") == "ALPHA\nBETA\n"
+            assert applied.warnings.is_empty()
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch trim strategy re-indents replacement" {
+    let diff = "@@\n-alpha\n+ALPHA\n@@\n-beta\n+BETA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "  alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "  ALPHA\nBETA\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch comment-prefix strategy warns" {
+    let diff = "@@\n-alpha\n+ALPHA\n@@\n-beta\n+BETA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "// alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert (applied.content ?? "") == "ALPHA\nBETA\n"
+            assert applied.warnings.len() == 1u64
+            let warning = applied.warnings[0]
+            assert warning.contains("matched via comment-prefix strategy")
+            assert warning.contains("near line 1")
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch unicode normalization matches" {
+    let diff = "@@\n-the value != 5\n+THE VALUE != 5\n@@\n-alpha\n+ALPHA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "the value ≠ 5\nalpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "THE VALUE != 5\nALPHA\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch fuzzy strategy warns" {
+    let diff = "@@\n-function comput(a)\n+function compute_b\n@@\n-  return a\n+  return b\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "function compute(a)\n  return a\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => {
+            assert (applied.content ?? "") == "function compute_b\n  return b\n"
+            assert applied.warnings.len() == 1u64
+            assert applied.warnings[0].contains("matched via fuzzy strategy")
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch prefix strategy rejects partial line match" {
+    let diff = "@@\n-quick brown\n+SLOW snail\n@@\n-jumped\n+leapt\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "the quick brown fox\njumped\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Refusing partial-line match in a.txt at line 1: the file line also contains \"the\", which the replacement would silently drop. Provide the complete line in the hunk."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch overlapping hunks detected" {
+    let diff = "@@\n-x\n-y\n@@\n-b\n-x\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "a\nb\nx\ny\nz\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Overlapping hunks detected in a.txt at lines 2-3 and 3-4. Split hunks or add more context to avoid overlap."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch trailing newline preserved when present" {
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@\n-alpha\n+ALPHA\n"), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "ALPHA\nbeta\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch trailing newline dropped when absent" {
+    let diff = "@@ alpha\n-beta\n+BETA\n+\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\nbeta", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "alpha\nBETA"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch insertion into empty file" {
+    let diff = "@@\n+hello\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "hello"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch utf8 content round trip" {
+    let diff = "@@\n-wörld\n+WÖRLD\n@@\n-héllo\n+HÉLLO\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "héllo\nwörld\n", true, false, edit_patch_default_options())
+    match result {
+        .Ok(applied) => assert (applied.content ?? "") == "HÉLLO\nWÖRLD\n"
+        .Err(message) => assert false,
+    }
+}
+
+test "patch insertion hint out of range" {
+    let diff = "@@ line 99\n+new\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "one\ntwo\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Line hint 99 is out of range for insertion in a.txt (file has 2 lines)"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch line hint must be at least one" {
+    let diff = "@@ line 0\n-alpha\n+ALPHA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Line 1: Line hint must be >= 1"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch malformed hunk line reported with line number" {
+    let diff = "@@\nfoo\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Line 2: Unexpected line in hunk: 'foo'. Lines must start with ' ' (context), '+' (add), or '-' (remove)"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch diff without hunks" {
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@\n"), .None))
+    let result = apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Diff contains no hunks"
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch multi-file markers rejected" {
+    let diff = "diff --git a/one.txt b/one.txt\ndiff --git a/two.txt b/two.txt\n@@\n-alpha\n+ALPHA\n"
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some(diff), .None))
+    let result = apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options())
+    match result {
+        .Err(message) => assert message == "Diff contains 2 file markers. Single-file patches cannot contain multi-file markers."
+        .Ok(applied) => assert false,
+    }
+}
+
+test "patch parse accepts valid json arguments" {
+    let text = "{\"path\": \"a.txt\", \"edits\": [{\"op\": \"create\", \"diff\": \"x\"}, {\"rename\": \"b.txt\"}]}"
+    match parse_edit_patch_json(text) {
+        .Ok(plan) => {
+            assert plan.path == "a.txt"
+            assert plan.entries.len() == 2u64
+            assert plan.entries[0].op is .Create
+            assert plan.entries[1].op is .Update
+            assert (plan.entries[1].rename ?? "") == "b.txt"
+        }
+        .Err(message) => assert false,
+    }
+}
+
+test "patch parse requires path" {
+    match parse_edit_patch_json("{\"edits\": [{\"op\": \"update\"}]}") {
+        .Err(message) => assert message == "Patch path is required"
+        .Ok(plan) => assert false,
+    }
+    match parse_edit_patch_json("{\"path\": 7, \"edits\": [{\"op\": \"update\"}]}") {
+        .Err(message) => assert message == "argument 'path' must be a string"
+        .Ok(plan) => assert false,
+    }
+}
+
+test "patch parse rejects invalid op and empty batch" {
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": [{\"op\": \"bogus\"}]}") {
+        .Err(message) => assert message == "Invalid patch operation: bogus"
+        .Ok(plan) => assert false,
+    }
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": []}") {
+        .Err(message) => assert message == "No files were modified."
+        .Ok(plan) => assert false,
+    }
+    match parse_edit_patch_json("[]") {
+        .Err(message) => assert message == "tool arguments must be a JSON object"
+        .Ok(plan) => assert false,
+    }
+}
+
+test "patch parse rejects wrong field types" {
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": [{\"op\": 3}]}") {
+        .Err(message) => assert message == "argument 'edits[0].op' must be a string"
+        .Ok(plan) => assert false,
+    }
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": [{\"rename\": []}]}") {
+        .Err(message) => assert message == "argument 'edits[0].rename' must be a string"
+        .Ok(plan) => assert false,
+    }
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": \"x\"}") {
+        .Err(message) => assert message == "argument 'edits' must be an array"
+        .Ok(plan) => assert false,
+    }
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": [7]}") {
+        .Err(message) => assert message == "argument 'edits[0]' must be an object"
+        .Ok(plan) => assert false,
+    }
+}
+
+test "patch parse treats null fields as absent" {
+    match parse_edit_patch_json("{\"path\": \"a.txt\", \"edits\": [{\"op\": null, \"rename\": null, \"diff\": null}]}") {
+        .Ok(plan) => {
+            assert plan.entries.len() == 1u64
+            assert plan.entries[0].op is .Update
+            assert plan.entries[0].rename is .None
+            assert plan.entries[0].diff is .None
+        }
+        .Err(message) => assert false,
+    }
+}

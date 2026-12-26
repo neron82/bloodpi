@@ -1,0 +1,124 @@
+namespace bloodpi
+
+// POSIX shell quoting ported from
+// oh-my-pi/packages/coding-agent/src/utils/shell-quote.ts. Blood strings are
+// valid UTF-8, so code-point runs split at the same boundaries as the JS
+// implementation; non-ASCII bytes are escaped as octal printf sequences.
+
+/// Quote one argument for use in a POSIX shell command.
+pub fn quote_posix_argument(value: str) -> str {
+    let escaped = std.text.replace(value, "'", "'\\''")
+    std.text.concat("'", std.text.concat(escaped, "'"))
+}
+
+/// Quote argv for use as a POSIX shell command string.
+pub fn quote_posix_argv(argv: [str]) -> str {
+    let parts: Vec<str> = []
+    for arg in argv {
+        parts.push(quote_posix_argument(arg))
+    }
+    std.text.join(parts, " ")
+}
+
+/// Encode a run of non-ASCII text as octal escapes inside a command substitution.
+priv fn quote_posix_utf8_run(value: str) -> str {
+    let octal = std.text.with_capacity(value.len() * 4 + 16)
+    octal.push("\"$(printf '")
+    let i = 0u64
+    while i < value.len() {
+        let n = value.byte(i).to_u32()
+        octal.push("\\")
+        octal.push_scalar(48 + (n >> 6))
+        octal.push_scalar(48 + ((n >> 3) & 7))
+        octal.push_scalar(48 + (n & 7))
+        i = i + 1
+    }
+    octal.push("')\"")
+    octal
+}
+
+/// Quote one argument, keeping the result free of literal non-ASCII bytes.
+priv fn quote_posix_argument_ascii_safe(value: str) -> str {
+    let pieces: Vec<str> = []
+    let ascii_run: str = ""
+    let utf8_run: str = ""
+    for c: u32 in value.chars() {
+        if c <= 127 {
+            if !utf8_run.is_empty() {
+                pieces.push(quote_posix_utf8_run(utf8_run))
+                utf8_run = ""
+            }
+            ascii_run.push_scalar(c)
+        } else {
+            if !ascii_run.is_empty() {
+                pieces.push(quote_posix_argument(ascii_run))
+                ascii_run = ""
+            }
+            utf8_run.push_scalar(c)
+        }
+    }
+    if !ascii_run.is_empty() {
+        pieces.push(quote_posix_argument(ascii_run))
+    }
+    if !utf8_run.is_empty() {
+        pieces.push(quote_posix_utf8_run(utf8_run))
+    }
+    if pieces.is_empty() {
+        return quote_posix_argument("")
+    }
+    std.text.join(pieces, "")
+}
+
+/// Build a POSIX shell command without literal non-ASCII input.
+/// The optional cwd is quoted and changed to before invoking the command.
+pub fn quote_posix_argv_ascii_safe(argv: [str], cwd: Option<str>) -> str {
+    let parts: Vec<str> = []
+    for arg in argv {
+        parts.push(quote_posix_argument_ascii_safe(arg))
+    }
+    let command = std.text.join(parts, " ")
+    match cwd {
+        .Some(dir) => std.text.concat(std.text.concat("cd ", quote_posix_argument_ascii_safe(dir)), std.text.concat(" && ", command)),
+        .None => command,
+    }
+}
+
+test "quote posix argument wraps in single quotes" {
+    assert quote_posix_argument("hello") == "'hello'"
+    assert quote_posix_argument("") == "''"
+}
+
+test "quote posix argument escapes embedded single quotes" {
+    assert quote_posix_argument("it's") == "'it'\\''s'"
+    assert quote_posix_argument("a'b'c") == "'a'\\''b'\\''c'"
+}
+
+test "quote posix argv joins quoted arguments with a space" {
+    let argv: Vec<str> = ["echo", "hello world"]
+    assert quote_posix_argv(argv.view_of()) == "'echo' 'hello world'"
+}
+
+test "quote posix argv of an empty argv is the empty string" {
+    let argv: Vec<str> = []
+    assert quote_posix_argv(argv.view_of()) == ""
+}
+
+test "quote posix utf8 run emits octal escapes in a command substitution" {
+    assert quote_posix_utf8_run("é") == "\"$(printf '\\303\\251')\""
+}
+
+test "quote posix ascii safe handles empty and pure ascii input" {
+    assert quote_posix_argument_ascii_safe("") == "''"
+    assert quote_posix_argument_ascii_safe("plain") == "'plain'"
+}
+
+test "quote posix ascii safe splits ascii and non-ascii runs" {
+    assert quote_posix_argument_ascii_safe("café") == "'caf'\"$(printf '\\303\\251')\""
+}
+
+test "quote posix argv ascii safe joins and optionally changes directory" {
+    let argv: Vec<str> = ["ls", "-la"]
+    assert quote_posix_argv_ascii_safe(argv.view_of(), .None) == "'ls' '-la'"
+    let single: Vec<str> = ["ls"]
+    assert quote_posix_argv_ascii_safe(single.view_of(), .Some("/tmp")) == "cd '/tmp' && 'ls'"
+}

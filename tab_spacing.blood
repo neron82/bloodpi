@@ -1,0 +1,279 @@
+namespace bloodpi
+
+// Pure, bounded tab-spacing helpers ported from
+// oh-my-pi/packages/utils/src/tab-spacing.ts (see packages/utils/test/spacing.test.ts).
+// The editorconfig chain walking, glob matching, and fs caching from the
+// reference are deliberately NOT ported; only the pure value semantics
+// (clamp, digit parsing, path-component guard, indentation derivation,
+// and fixed-width tab expansion) live here.
+
+pub const MIN_TAB_WIDTH: u64 = 1u64
+pub const MAX_TAB_WIDTH: u64 = 16u64
+pub const DEFAULT_TAB_WIDTH: u64 = 3u64
+
+// Linux NAME_MAX: per-path-component byte ceiling used by the reference guard.
+priv const NAME_MAX_BYTES: u64 = 255u64
+
+// Pure result of the reference `getEditorConfigFormatting` derivation:
+// each field is None when the resolved section did not pin it.
+@derive(Copy, std.Eq, std.Show)
+pub struct EditorConfigFormatting {
+    pub tab_size: Option<u64>
+    pub insert_spaces: Option<bool>
+}
+
+// Clamp a tab width into [MIN_TAB_WIDTH, MAX_TAB_WIDTH], mirroring the
+// reference clampTabWidth (Math.min(16, Math.max(1, trunc(value)))).
+// Negatives floor at MIN_TAB_WIDTH.
+pub fn clamp_tab_width(value: i64) -> u64 {
+    if value <= std.u64.to_i64(MIN_TAB_WIDTH) {
+        return MIN_TAB_WIDTH
+    }
+    if value >= std.u64.to_i64(MAX_TAB_WIDTH) {
+        return MAX_TAB_WIDTH
+    }
+    std.i64.to_u64(value)
+}
+
+// Pure digit parsing shared by indent_size and tab_width resolution.
+// Accepts only non-empty ASCII digit runs; "0" and any non-digit input are
+// rejected (None); accepted values pass through clamp_tab_width.
+// Digit accumulation saturates at MAX_TAB_WIDTH so arbitrarily long digit
+// runs cannot overflow (any value >= 16 clamps to 16 anyway).
+pub fn parse_positive_integer(raw: str) -> Option<u64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let value = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let byte = raw.byte(i)
+        if byte < 48u8 || byte > 57u8 {
+            return .None
+        }
+        if value < MAX_TAB_WIDTH {
+            value = value * 10u64 + (byte - 48u8).to_u64()
+            if value > MAX_TAB_WIDTH {
+                value = MAX_TAB_WIDTH
+            }
+        }
+        i += 1u64
+    }
+    if value == 0u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+// True when any `/`- or `\`-separated component of `path` exceeds NAME_MAX
+// (255) bytes; mirrors the reference hasOverlongPathComponent. Empty
+// components (from repeated separators) are skipped.
+pub fn has_overlong_path_component(path: str) -> bool {
+    let start = 0u64
+    let i = 0u64
+    while i <= path.len() {
+        let is_boundary = i == path.len() || path.byte(i) == 47u8 || path.byte(i) == 92u8
+        if is_boundary {
+            let component_len = i - start
+            if component_len > 0u64 && component_len > NAME_MAX_BYTES {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Pure derivation of EditorConfigFormatting from the three indent-related
+// editorconfig property values (indent_style, indent_size, tab_width),
+// mirroring resolveEditorConfigMatch + getEditorConfigFormatting in the
+// reference. None means "property absent or unset in the resolved section".
+//
+// Rules (from the reference):
+// - tab_size: indent_size spaces wins; else tab_width; else None.
+// - insert_spaces: indent_style space -> true; indent_style tab or
+//   indent_size tab -> false; indent_size spaces -> true; else None.
+pub fn derive_formatting(
+    indent_style: Option<str>,
+    indent_size: Option<str>,
+    tab_width: Option<str>,
+) -> EditorConfigFormatting {
+    let style_space = false
+    let style_tab = false
+    if indent_style is .Some(raw) {
+        if raw == "space" {
+            style_space = true
+        } else if raw == "tab" {
+            style_tab = true
+        }
+    }
+    let size_tab = false
+    let size_is_spaces = false
+    let size_spaces = 0u64
+    if indent_size is .Some(raw) {
+        if raw == "tab" {
+            size_tab = true
+        } else if parse_positive_integer(raw) is .Some(parsed) {
+            size_is_spaces = true
+            size_spaces = parsed
+        }
+    }
+    let width: Option<u64> = .None
+    if tab_width is .Some(raw) {
+        if parse_positive_integer(raw) is .Some(parsed) {
+            width = .Some(parsed)
+        }
+    }
+    let tab_size: Option<u64> = .None
+    if size_is_spaces {
+        tab_size = .Some(clamp_tab_width(std.u64.to_i64(size_spaces)))
+    } else if width is .Some(parsed) {
+        tab_size = .Some(clamp_tab_width(std.u64.to_i64(parsed)))
+    }
+    let insert_spaces: Option<bool> = .None
+    if style_space {
+        insert_spaces = .Some(true)
+    } else if style_tab || size_tab {
+        insert_spaces = .Some(false)
+    } else if size_is_spaces {
+        insert_spaces = .Some(true)
+    }
+    EditorConfigFormatting {
+        tab_size: tab_size,
+        insert_spaces: insert_spaces,
+    }
+}
+
+// Expand every tab in `text` to `width` spaces (fixed-width expansion, the
+// behaviour the reference standardized on DEFAULT_TAB_WIDTH). Width is
+// clamped into [MIN_TAB_WIDTH, MAX_TAB_WIDTH]; width 0 expands to one space.
+pub fn replace_tabs(text: str, width: u64) -> str {
+    let effective = clamp_tab_width(std.u64.to_i64(width))
+    if !text.contains("\t") {
+        return text.clone()
+    }
+    let spaces = std.text.with_capacity(text.len() * effective)
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 9u8 {
+            let j = 0u64
+            while j < effective {
+                spaces.push_byte(32u8)
+                j += 1u64
+            }
+        } else {
+            spaces.push_byte(byte)
+        }
+        i += 1u64
+    }
+    spaces
+}
+
+test "clamp tab width bounds" {
+    assert clamp_tab_width(0) == 1u64
+    assert clamp_tab_width(-5) == 1u64
+    assert clamp_tab_width(1) == 1u64
+    assert clamp_tab_width(8) == 8u64
+    assert clamp_tab_width(16) == 16u64
+    assert clamp_tab_width(17) == 16u64
+    assert clamp_tab_width(1000) == 16u64
+}
+
+test "parse positive integer accepts digits and clamps" {
+    assert parse_positive_integer("2") == .Some(2u64)
+    assert parse_positive_integer("8") == .Some(8u64)
+    assert parse_positive_integer("16") == .Some(16u64)
+    assert parse_positive_integer("17") == .Some(16u64)
+    assert parse_positive_integer("0009") == .Some(9u64)
+    assert parse_positive_integer("999999999999999999999999") == .Some(16u64)
+}
+
+test "parse positive integer rejects invalid input" {
+    assert parse_positive_integer("") == .None
+    assert parse_positive_integer("0") == .None
+    assert parse_positive_integer("-1") == .None
+    assert parse_positive_integer("2.5") == .None
+    assert parse_positive_integer(" 4") == .None
+    assert parse_positive_integer("4 ") == .None
+    assert parse_positive_integer("abc") == .None
+}
+
+test "overlong path component detection" {
+    assert !has_overlong_path_component("src/main.blood")
+    assert !has_overlong_path_component("")
+    assert !has_overlong_path_component("a//b\\c")
+    let long_parts = Vec.new<str>()
+    long_parts.push("x".repeat(256u64))
+    assert has_overlong_path_component(std.text.join(long_parts, "/"))
+    let max_parts = Vec.new<str>()
+    max_parts.push("y".repeat(255u64))
+    assert !has_overlong_path_component(std.text.join(max_parts, "/"))
+    let mixed_parts = Vec.new<str>()
+    mixed_parts.push("dir")
+    mixed_parts.push("x".repeat(256u64))
+    assert has_overlong_path_component(std.text.join(mixed_parts, "\\"))
+}
+
+test "derive formatting from indent properties" {
+    let none = EditorConfigFormatting {
+        tab_size: .None,
+        insert_spaces: .None,
+    }
+    assert derive_formatting(.None, .None, .None) == none
+    assert derive_formatting(.Some("space"), .None, .None) == EditorConfigFormatting {
+        tab_size: .None,
+        insert_spaces: .Some(true),
+    }
+    assert derive_formatting(.Some("tab"), .None, .None) == EditorConfigFormatting {
+        tab_size: .None,
+        insert_spaces: .Some(false),
+    }
+    assert derive_formatting(.Some("space"), .Some("2"), .None) == EditorConfigFormatting {
+        tab_size: .Some(2u64),
+        insert_spaces: .Some(true),
+    }
+    assert derive_formatting(.Some("tab"), .Some("4"), .None) == EditorConfigFormatting {
+        tab_size: .Some(4u64),
+        insert_spaces: .Some(false),
+    }
+    // indent_style = space wins over indent_size = tab for insert_spaces
+    // (reference line 335 precedence); tab_size falls through to tab_width.
+    assert derive_formatting(.Some("space"), .Some("tab"), .Some("8")) == EditorConfigFormatting {
+        tab_size: .Some(8u64),
+        insert_spaces: .Some(true),
+    }
+    assert derive_formatting(.None, .Some("4"), .None) == EditorConfigFormatting {
+        tab_size: .Some(4u64),
+        insert_spaces: .Some(true),
+    }
+    assert derive_formatting(.None, .None, .Some("8")) == EditorConfigFormatting {
+        tab_size: .Some(8u64),
+        insert_spaces: .None,
+    }
+    assert derive_formatting(.Some("weird"), .Some("nope"), .Some("bad")) == none
+    assert derive_formatting(.Some("tab"), .None, .Some("0")) == EditorConfigFormatting {
+        tab_size: .None,
+        insert_spaces: .Some(false),
+    }
+}
+
+test "replace tabs expands with clamped fixed width" {
+    assert replace_tabs("\tfoo", DEFAULT_TAB_WIDTH) == "   foo"
+    assert replace_tabs("\t\tbar", 4u64) == "        bar"
+    assert replace_tabs("a\tb\tc", 2u64) == "a  b  c"
+    assert replace_tabs("no tabs here", 4u64) == "no tabs here"
+    assert replace_tabs("", 4u64) == ""
+    assert replace_tabs("\tx", 0u64) == " x"
+    assert replace_tabs("\tx", 100u64) == "${std.text.repeat(" ", 16u64)}x"
+}
+
+test "mixed indentation round trip" {
+    let mixed = "\tcode\n  spaced\n\t\tnested\nplain"
+    let expanded = replace_tabs(mixed, DEFAULT_TAB_WIDTH)
+    assert expanded == "   code\n  spaced\n      nested\nplain"
+    let derived = derive_formatting(.Some("space"), .Some("4"), .None)
+    assert derived.tab_size == .Some(4u64)
+    assert derived.insert_spaces == .Some(true)
+}

@@ -1,0 +1,172 @@
+namespace bloodpi
+
+pub enum PublishResult {
+    Published,
+    Full { event: Event },
+    Closed { event: Event },
+}
+
+pub fn queue_new(capacity: u64) -> std.sync.Channel<Event> {
+    std.sync.Channel.new<Event>(capacity)
+}
+
+pub fn queue_publish(ch: std.sync.Channel<Event>, move event: Event) -> PublishResult {
+    match ch.try_send(move event) {
+        .Ok(()) => .Published,
+        .Err(.Full { item }) => .Full { event: item },
+        .Err(.Closed { item }) => .Closed { event: item },
+    }
+}
+
+pub fn queue_drain(ch: std.sync.Channel<Event>, mut out: Vec<Event>) -> u64 {
+    ch.drain(mut out)
+}
+
+pub fn queue_len(ch: std.sync.Channel<Event>) -> u64 {
+    ch.len()
+}
+
+pub fn queue_is_closed(ch: std.sync.Channel<Event>) -> bool {
+    ch.is_closed()
+}
+
+pub fn queue_close(move ch: std.sync.Channel<Event>) {
+    std.sync.Channel.release(move ch)
+}
+
+pub struct RenderFrame {
+    /// Accumulated render text. The long-chat TUI path (tui.blood) bounds this
+    /// buffer with a documented retention cap (`TUI_TEXT_RETENTION_CAP`); the
+    /// batch renderers below build a fresh frame per call, so their text is
+    /// bounded by the input batch.
+    pub text: str
+    pub tool_results: u64
+    pub tools_started: u64
+    pub tools_completed: u64
+    pub errors: u64
+    pub done: bool
+    pub text_sanitizer: TextSanitizer
+    pub window: TranscriptWindow
+}
+
+pub fn RenderFrame.new() -> RenderFrame {
+    RenderFrame {
+        text: "",
+        tool_results: 0,
+        tools_started: 0,
+        tools_completed: 0,
+        errors: 0,
+        done: false,
+        text_sanitizer: TextSanitizer.new(),
+        window: transcript_window_new(4000u64, 80u64),
+    }
+}
+
+priv fn apply_event(mut frame: RenderFrame, move event: Event) {
+    match event {
+        .Text { delta } => frame.text.push(delta),
+        .Status { text } => frame.text.push(text),
+        .ToolResult { .. } => frame.tool_results += 1,
+        .ToolCallStarted { .. } => frame.tools_started += 1,
+        .ToolCallEnded { .. } => frame.tools_completed += 1,
+        .Error { message } => {
+            frame.errors += 1
+            frame.text.push(message)
+        },
+        .Done => frame.done = true,
+        .ToolCall { .. } => {},
+    }
+}
+
+pub fn render(move events: Vec<Event>) -> RenderFrame {
+    let frame = RenderFrame.new()
+    events.drain_with { move event => apply_event(mut frame, move event) }
+    frame
+}
+
+priv fn apply_stream_frame_event(mut frame: RenderFrame, move event: StreamEvent) {
+    match event {
+        .Text { delta } => frame.text.push(delta),
+        .Done => frame.done = true,
+        .Error { message } => {
+            frame.errors += 1
+            frame.text.push(message)
+        },
+        .Finish { error_message, .. } => {
+            if error_message is .Some(message) {
+                frame.errors += 1
+                frame.text.push(message)
+            }
+        },
+        .ToolCallDelta { .. } => {},
+        .ToolCallObjectDelta { .. } => {},
+        .ToolCallEnd { .. } => {},
+        .Usage { .. } => {},
+        // Reasoning is not visible frame text; it rides the dedicated channel.
+        .Reasoning { .. } => {},
+    }
+}
+
+pub fn render_stream(move events: Vec<StreamEvent>) -> RenderFrame {
+    let frame = RenderFrame.new()
+    events.drain_with { move event => apply_stream_frame_event(mut frame, move event) }
+    frame
+}
+
+test "bounded queue reports backpressure without losing the event" {
+    let queue = queue_new(1)
+    let first = queue_publish(queue, Event.Text { delta: "one" })
+    assert first is .Published
+    let second = queue_publish(queue, Event.Text { delta: "two" })
+    assert match second {
+        .Full { event } => match event {
+            .Text { delta } => delta == "two",
+            _ => false,
+        },
+        _ => false,
+    }
+    let received: Vec<Event> = []
+    assert queue_drain(queue, mut received) == 1
+    assert received.len() == 1
+    assert match received[0] {
+        .Text { delta } => delta == "one",
+        _ => false,
+    }
+    queue_close(queue)
+}
+
+test "renderer coalesces text and tracks terminal events" {
+    let events: Vec<Event> = [
+        Event.Text { delta: "hel" },
+        Event.Text { delta: "lo" },
+        Event.ToolCallStarted { call_id: "c", name: "bash" },
+        Event.ToolCallEnded { call_id: "c", name: "bash", ok: true, duration_ms: 0u64 },
+        Event.ToolResult { result: ToolResult { call_id: "c", ok: true, output: "ok", error: "" } },
+        Event.Error { message: "bad" },
+        Event.Done,
+    ]
+    let frame = render(events)
+    assert frame.text == "hellobad"
+    assert frame.tool_results == 1
+    assert frame.tools_started == 1
+    assert frame.tools_completed == 1
+    assert frame.errors == 1
+    assert frame.done
+}
+
+test "stream renderer surfaces finish errors and ignores usage" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "hi" },
+        StreamEvent.Usage { usage: StreamUsage { prompt_tokens: 1, completion_tokens: 2 } },
+        StreamEvent.Finish { stop_reason: "stop", error_message: .None },
+        StreamEvent.Done,
+    ]
+    let frame = render_stream(events)
+    assert frame.text == "hi"
+    assert frame.done
+    assert frame.errors == 0
+    let errored_events: Vec<StreamEvent> = [StreamEvent.Finish { stop_reason: "error", error_message: .Some("Provider returned error finish_reason") }]
+    let errored = render_stream(errored_events)
+    assert errored.errors == 1
+    assert errored.text == "Provider returned error finish_reason"
+}

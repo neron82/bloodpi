@@ -1,0 +1,467 @@
+namespace bloodpi
+
+// Runtime observation layer over prefix_stability.blood: watches serialized
+// provider requests (or live conversations serialized through build_request)
+// across turns, reports the common stable prefix, flags unsanctioned drift,
+// and turns compaction / model-switch events into sanctioned re-anchors.
+//
+// Pure deterministic layer: no IO, no clock, no tokenizer. Token accounting
+// stays with the caller (compaction_policy.blood keeps the same split); this
+// layer reports message counts and shared content characters only.
+//
+// Invalidation hooks (`invalidate_for_compaction`, `invalidate_for_model_switch`,
+// `invalidate_for_request_change`) record a pending sanctioned invalidation.
+// The next well-formed observation consumes it: the guard re-anchors on the
+// new body and reports no drift, even though the body departs from the previous
+// root. A malformed body never consumes a pending hook (it stays pending for
+// the next well-formed body). When several hooks fire before one observation,
+// the last one wins.
+//
+// Observation counting: every `observe_request` call increments `observations`. An
+// observation that establishes the root when none existed counts as an
+// `adoption`; an unsanctioned accepted observation over an existing root
+// counts as an `append`; a sanctioned accepted observation counts as a
+// `reanchor` (and also as an adoption when it is the first anchor). An
+// unsanctioned departure from the root counts as a `drift_report` and leaves
+// the guarded root unchanged.
+
+/// A recorded sanctioned invalidation: `reason` is "compaction",
+/// "model-switch", or a caller-provided label for a directly sanctioned
+/// request-shape change (for example "context-reset" or "plan-mode");
+/// `detail` describes the event (the compaction entry marker, the new model,
+/// or the change's own detail).
+pub struct PrefixInvalidation {
+    pub reason: str,
+    pub detail: str,
+}
+
+/// One observation result: `drift` is the unsanctioned drift report (None when
+/// accepted), `sanctioned` marks an observation that consumed an invalidation
+/// hook, and the common-prefix counts describe how far the observed body still
+/// matches the guarded root in messages and shared content characters.
+/// `epoch` is the guard epoch after the observation.
+pub struct PrefixObservation {
+    pub drift: Option<PrefixDrift>,
+    pub sanctioned: bool,
+    pub common_prefix_messages: u64,
+    pub common_prefix_chars: u64,
+    pub epoch: u64,
+}
+
+/// Aggregate counters for the runtime; see the file header for the counting
+/// rules. `root_messages` is the message count of the currently guarded root
+/// (0 when no root has been adopted yet).
+pub struct PrefixRuntimeReport {
+    pub observations: u64,
+    pub adoptions: u64,
+    pub appends: u64,
+    pub reanchors: u64,
+    pub drift_reports: u64,
+    pub invalidations_fired: u64,
+    pub epoch: u64,
+    pub root_messages: u64,
+}
+
+/// Per-turn observation state over a `PrefixGuard`: counters, the pending
+/// invalidation hook, and the last consumed one.
+pub struct PrefixRuntime {
+    pub guard: PrefixGuard,
+    pub observations: u64,
+    pub adoptions: u64,
+    pub appends: u64,
+    pub reanchors: u64,
+    pub drift_reports: u64,
+    pub invalidations_fired: u64,
+    pub pending: Option<PrefixInvalidation>,
+    pub last_invalidation: Option<PrefixInvalidation>,
+}
+
+pub fn PrefixRuntime.new() -> PrefixRuntime {
+    PrefixRuntime {
+        guard: PrefixGuard.new(),
+        observations: 0,
+        adoptions: 0,
+        appends: 0,
+        reanchors: 0,
+        drift_reports: 0,
+        invalidations_fired: 0,
+        pending: .None,
+        last_invalidation: .None,
+    }
+}
+
+/// Total content characters of the messages shared by `prev` and `next` (the
+/// leading `prefix_common_messages` entries of `prev`). A character-count
+/// proxy for prefix stability; token estimation stays with the caller.
+pub fn prefix_common_content_chars(prev: view PrefixView, next: view PrefixView) -> u64 {
+    let shared = prefix_common_messages(prev, next)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < shared {
+        total = total + prev.messages[i].len()
+        i = i + 1
+    }
+    total
+}
+
+/// Observe one serialized provider request body. Well-formed bodies are
+/// adopted, appended, or re-anchored as described in the file header; an
+/// unsanctioned departure from the guarded root is reported as `drift` and
+/// leaves the root (and epoch) unchanged. A pending invalidation hook is
+/// consumed only by a well-formed body.
+pub fn PrefixRuntime.observe_request(mut runtime: PrefixRuntime, move body: str) -> PrefixObservation {
+    runtime.observations += 1
+    let parsed = prefix_view(body.clone())
+    let has_next = parsed.is_some()
+    let common_messages: u64 = 0
+    let common_chars: u64 = 0
+    match runtime.guard.previous {
+        .Some(prev) => match parsed {
+            .Some(next) => {
+                common_messages = prefix_common_messages(prev, next)
+                common_chars = prefix_common_content_chars(prev, next)
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let had_previous = runtime.guard.previous.is_some()
+    let sanctioned = runtime.pending.is_some() && has_next
+    if sanctioned {
+        runtime.last_invalidation = runtime.pending
+        runtime.pending = .None
+    }
+    let drift = runtime.guard.observe(body, sanctioned)
+    if drift.is_some() {
+        runtime.drift_reports += 1
+    } else if !had_previous {
+        runtime.adoptions += 1
+        if sanctioned {
+            runtime.reanchors += 1
+        }
+    } else if sanctioned {
+        runtime.reanchors += 1
+    } else {
+        runtime.appends += 1
+    }
+    PrefixObservation {
+        drift,
+        sanctioned,
+        common_prefix_messages: common_messages,
+        common_prefix_chars: common_chars,
+        epoch: runtime.guard.epoch,
+    }
+}
+
+/// Record a sanctioned invalidation for a compaction boundary: the next
+/// well-formed observation re-anchors on the post-compaction body instead of
+/// reporting the rewritten message list as drift. `detail` is normally the
+/// compaction entry id or method marker. Returns the recorded invalidation.
+pub fn PrefixRuntime.invalidate_for_compaction(mut runtime: PrefixRuntime, move detail: str) -> PrefixInvalidation {
+    runtime.invalidate_for_request_change("compaction", detail)
+}
+
+/// Record a sanctioned invalidation for a model switch: the next well-formed
+/// observation re-anchors on the body sent under `new_model` instead of
+/// reporting the model change as drift. Returns the recorded invalidation.
+pub fn PrefixRuntime.invalidate_for_model_switch(mut runtime: PrefixRuntime, move new_model: str) -> PrefixInvalidation {
+    runtime.invalidate_for_request_change("model-switch", new_model)
+}
+
+/// Record a sanctioned invalidation for any other directly sanctioned
+/// request-shape change (a caller-labelled event such as a context/session
+/// reset or a plan-mode tool filter): the next well-formed observation
+/// re-anchors on the new body instead of reporting the change as drift.
+/// `reason` labels the change kind and `detail` describes it; both are
+/// recorded on the invalidation. Returns the recorded invalidation.
+pub fn PrefixRuntime.invalidate_for_request_change(mut runtime: PrefixRuntime, move reason: str, move detail: str) -> PrefixInvalidation {
+    runtime.invalidations_fired += 1
+    let invalidation = PrefixInvalidation { reason, detail }
+    runtime.pending = .Some(invalidation.clone())
+    invalidation
+}
+
+/// Aggregate snapshot of the runtime counters and the guarded root size.
+pub fn PrefixRuntime.report(runtime: PrefixRuntime) -> PrefixRuntimeReport {
+    let root_messages: u64 = match runtime.guard.previous {
+        .Some(prev) => prev.messages.len(),
+        .None => 0,
+    }
+    PrefixRuntimeReport {
+        observations: runtime.observations,
+        adoptions: runtime.adoptions,
+        appends: runtime.appends,
+        reanchors: runtime.reanchors,
+        drift_reports: runtime.drift_reports,
+        invalidations_fired: runtime.invalidations_fired,
+        epoch: runtime.guard.epoch,
+        root_messages,
+    }
+}
+
+/// Serialize `conversation` into the provider request that would be sent for
+/// it (via `build_request`) and observe that body against the runtime. The
+/// JSON failure of request building propagates through `fails`; observation
+/// itself is pure.
+pub fn observe_conversation(
+    mut runtime: PrefixRuntime,
+    conversation: view Conversation,
+    config: view Config,
+    specs: [ToolSpec],
+    stream: bool,
+) -> PrefixObservation fails { std.json.Bad } {
+    let request = build_request(conversation, config, specs, stream)?
+    let body = std.json.encode(request)
+    runtime.observe_request(body)
+}
+
+/// One live-turn observation for agent loops (CLI and TUI alike): observe the
+/// effective request body of `conversation`. When `compacted_entry` is
+/// `.Some`, the turn follows a compaction rewrite: record the sanctioned
+/// invalidation first so the rewritten body re-anchors instead of reporting
+/// drift. JSON failures propagate through `fails`; observation itself is pure.
+pub fn observe_turn(
+    mut runtime: PrefixRuntime,
+    conversation: view Conversation,
+    config: view Config,
+    specs: [ToolSpec],
+    move compacted_entry: Option<str>,
+) -> PrefixObservation fails { std.json.Bad } {
+    if compacted_entry is .Some(entry) {
+        let _ = runtime.invalidate_for_compaction(entry)
+    }
+    observe_conversation(mut runtime, conversation, config, specs, true)?
+}
+
+test "runtime adopts the first request and counts stable appends with shared prefix" {
+    let runtime = PrefixRuntime.new()
+    let first = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#)
+    assert first.drift.is_none()
+    assert !first.sanctioned
+    assert first.common_prefix_messages == 0
+    assert first.epoch == 1
+    let second = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#)
+    assert second.drift.is_none()
+    assert second.common_prefix_messages == 1
+    assert second.common_prefix_chars == 1
+    assert second.epoch == 2
+    let report = runtime.report()
+    assert report.observations == 2
+    assert report.adoptions == 1
+    assert report.appends == 1
+    assert report.drift_reports == 0
+    assert report.root_messages == 2
+}
+
+test "unsanctioned drift is reported and the guarded root is kept" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#).drift.is_none()
+    let drift = runtime.observe_request(r#"{"model":"m","system":"changed","tools":[],"messages":["a"]}"#).drift
+    assert match drift { .Some(value) => value.kind == "system", .None => false }
+    // The root did not move, so the original append is still stable.
+    let again = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#)
+    assert again.drift.is_none()
+    assert again.common_prefix_messages == 1
+    let report = runtime.report()
+    assert report.drift_reports == 1
+    assert report.adoptions == 1
+    assert report.appends == 1
+}
+
+test "unsanctioned model switch is reported as model drift" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"m1","system":"s","tools":[],"messages":["a"]}"#).drift.is_none()
+    let drift = runtime.observe_request(r#"{"model":"m2","system":"s","tools":[],"messages":["a"]}"#).drift
+    assert match drift { .Some(value) => value.kind == "model", .None => false }
+    // Without a hook the root still guards m1, so the switched body stays drift.
+    let again = runtime.observe_request(r#"{"model":"m2","system":"s","tools":[],"messages":["a","b"]}"#).drift
+    assert match again { .Some(value) => value.kind == "model", .None => false }
+}
+
+test "compaction hook sanctions the next observation and re-anchors the root" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#).drift.is_none()
+    let invalidation = runtime.invalidate_for_compaction("entry-7")
+    assert invalidation.reason == "compaction"
+    assert invalidation.detail == "entry-7"
+    let observation = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["summary"]}"#)
+    assert observation.drift.is_none()
+    assert observation.sanctioned
+    assert observation.epoch == 2
+    // After re-anchoring, the pre-compaction messages are unsanctioned drift again.
+    let stale = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#).drift
+    assert match stale { .Some(value) => value.kind == "messages", .None => false }
+    let report = runtime.report()
+    assert report.reanchors == 1
+    assert report.invalidations_fired == 1
+    assert report.root_messages == 1
+    assert match runtime.last_invalidation { .Some(value) => value.detail == "entry-7", .None => false }
+}
+
+test "malformed body does not consume a pending invalidation hook" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#).drift.is_none()
+    runtime.invalidate_for_compaction("entry-1")
+    let malformed = runtime.observe_request("{")
+    assert match malformed.drift { .Some(value) => value.kind == "malformed", .None => false }
+    assert !malformed.sanctioned
+    assert runtime.report().drift_reports == 1
+    // The hook is still pending: the next well-formed body is sanctioned.
+    let anchored = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["after"]}"#)
+    assert anchored.drift.is_none()
+    assert anchored.sanctioned
+    assert runtime.report().reanchors == 1
+}
+
+test "model switch hook records the new model and sanctions the switch" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"old-model","system":"s","tools":[],"messages":["a"]}"#).drift.is_none()
+    let invalidation = runtime.invalidate_for_model_switch("new-model")
+    assert invalidation.reason == "model-switch"
+    assert invalidation.detail == "new-model"
+    let switched = runtime.observe_request(r#"{"model":"new-model","system":"s","tools":[],"messages":["a"]}"#)
+    assert switched.drift.is_none()
+    assert switched.sanctioned
+    assert runtime.report().reanchors == 1
+    // The new root is the switched model: further appends stay stable.
+    let appended = runtime.observe_request(r#"{"model":"new-model","system":"s","tools":[],"messages":["a","b"]}"#)
+    assert appended.drift.is_none()
+    assert appended.common_prefix_messages == 1
+}
+
+test "a hook before the first observation counts the anchor as adoption and reanchor" {
+    let runtime = PrefixRuntime.new()
+    runtime.invalidate_for_compaction("entry-first")
+    let observation = runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#)
+    assert observation.drift.is_none()
+    assert observation.sanctioned
+    let report = runtime.report()
+    assert report.adoptions == 1
+    assert report.reanchors == 1
+    assert report.appends == 0
+    assert report.root_messages == 1
+}
+
+test "the last invalidation hook before an observation wins" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#).drift.is_none()
+    runtime.invalidate_for_compaction("entry-1")
+    runtime.invalidate_for_model_switch("m2")
+    let observation = runtime.observe_request(r#"{"model":"m2","system":"s","tools":[],"messages":["a"]}"#)
+    assert observation.drift.is_none()
+    assert observation.sanctioned
+    assert match runtime.last_invalidation { .Some(value) => value.detail == "m2", .None => false }
+    assert runtime.report().reanchors == 1
+}
+
+test "observe_conversation observes serialized turns with a shared prefix" {
+    let runtime = PrefixRuntime.new()
+    let config: Config = Config { model: "local-model", ..Config.default() }
+    let spec: ToolSpec = ToolSpec {
+        name: "read",
+        description: "read a file",
+        parameters: std.json.Value.parse(r#"{"type":"object"}"#)?,
+    }
+    let conversation = Conversation.new("stable system prompt", 8)
+    conversation.append_user("first")
+    let first = observe_conversation(mut runtime, conversation, config, [spec.clone()], true)?
+    assert first.drift.is_none()
+    assert first.epoch == 1
+    assert first.common_prefix_messages == 0
+    conversation.append_assistant(Message { role: "assistant", content: "answer", tool_calls: [], tool_call_id: .None })
+    conversation.append_user("second")
+    let second = observe_conversation(mut runtime, conversation, config, [spec.clone()], true)?
+    assert second.drift.is_none()
+    // The system prompt and the first user message are the shared prefix.
+    assert second.common_prefix_messages == 2
+    let report = runtime.report()
+    assert report.adoptions == 1
+    assert report.appends == 1
+}
+
+test "report aggregates the runtime counters" {
+    let runtime = PrefixRuntime.new()
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#).drift.is_none()
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#).drift.is_none()
+    let tools_drift = runtime.observe_request(r#"{"model":"m","system":"s","tools":["t2"],"messages":["a","b"]}"#).drift
+    assert match tools_drift { .Some(value) => value.kind == "tools", .None => false }
+    runtime.invalidate_for_compaction("entry-9")
+    assert runtime.observe_request(r#"{"model":"m","system":"s","tools":[],"messages":["c"]}"#).drift.is_none()
+    let report = runtime.report()
+    assert report.observations == 4
+    assert report.adoptions == 1
+    assert report.appends == 1
+    assert report.drift_reports == 1
+    assert report.reanchors == 1
+    assert report.invalidations_fired == 1
+    assert report.epoch == 3
+    assert report.root_messages == 1
+}
+
+test "observe_turn sanctions a compaction rewrite of the effective body" {
+    let runtime = PrefixRuntime.new()
+    let config: Config = Config { model: "local-model", ..Config.default() }
+    let conversation = Conversation.new("stable system prompt", 8)
+    conversation.append_user("first")
+    conversation.append_user("second")
+    let first = observe_turn(mut runtime, conversation, config, [], .None)?
+    assert first.drift.is_none()
+    // Simulate a compaction rewrite: the summary plus kept tail replaces the
+    // whole message list.
+    let compacted = Conversation.new("stable system prompt", 8)
+    compacted.append_assistant(Message { role: "assistant", content: "[compaction summary]\nrecent", tool_calls: [], tool_call_id: .None })
+    compacted.append_user("second")
+    // Without the hook the rewrite is unsanctioned drift.
+    let drift = observe_turn(mut runtime, compacted, config, [], .None)?
+    assert match drift.drift { .Some(value) => value.kind == "messages", .None => false }
+    // With the compaction entry recorded, the rewrite re-anchors.
+    let anchored = observe_turn(mut runtime, compacted, config, [], .Some("compaction-0".clone()))?
+    assert anchored.drift.is_none()
+    assert anchored.sanctioned
+    let report = runtime.report()
+    assert report.reanchors == 1
+    assert report.invalidations_fired == 1
+}
+
+test "observe_turn observes a model switch through the request body" {
+    let runtime = PrefixRuntime.new()
+    let config = Config { model: "first-model", ..Config.default() }
+    let switched = Config { model: "second-model", ..Config.default() }
+    let conversation = Conversation.new("sys", 4)
+    conversation.append_user("hello")
+    let first = observe_turn(mut runtime, conversation, config, [], .None)?
+    assert first.drift.is_none()
+    // Without a hook the model change is reported as drift against the root.
+    let drift = observe_turn(mut runtime, conversation, switched, [], .None)?
+    assert match drift.drift { .Some(value) => value.kind == "model", .None => false }
+    // The model-switch hook sanctions the next observation.
+    runtime.invalidate_for_model_switch("second-model")
+    let anchored = observe_turn(mut runtime, conversation, switched, [], .None)?
+    assert anchored.drift.is_none()
+    assert anchored.sanctioned
+}
+
+test "request-change hook sanctions a caller-labelled reset with reason and detail" {
+    let runtime = PrefixRuntime.new()
+    let config: Config = Config { model: "m", ..Config.default() }
+    let conversation = Conversation.new("sys", 8)
+    conversation.append_user("first")
+    conversation.append_user("second")
+    assert observe_turn(mut runtime, conversation, config, [], .None)?.drift.is_none()
+    // A context reset replaces the whole message list: unsanctioned, it is
+    // messages drift; the labelled hook sanctions the re-anchor.
+    let reset = Conversation.new("sys", 8)
+    reset.append_user("after reset")
+    let drift = observe_turn(mut runtime, reset, config, [], .None)?
+    assert match drift.drift { .Some(value) => value.kind == "messages", .None => false }
+    let invalidation = runtime.invalidate_for_request_change("context-reset", "context-cleared")
+    assert invalidation.reason == "context-reset"
+    assert invalidation.detail == "context-cleared"
+    let anchored = observe_turn(mut runtime, reset, config, [], .None)?
+    assert anchored.drift.is_none()
+    assert anchored.sanctioned
+    let report = runtime.report()
+    assert report.invalidations_fired == 1
+    assert report.reanchors == 1
+    assert match runtime.last_invalidation { .Some(value) => value.reason == "context-reset", .None => false }
+}

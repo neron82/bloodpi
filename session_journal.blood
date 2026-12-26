@@ -1,0 +1,630 @@
+namespace bloodpi
+
+// Session-JSONL journal wire layer ported from
+// oh-my-pi/packages/coding-agent/src/session/session-entries.ts,
+// session-loader.ts, and packages/utils/src/stream.ts (`parseJsonlLenient`).
+//
+// Pure layer: no filesystem, no streaming. The caller owns reading the file and
+// writing lines back; this module owns the wire shape, lenient decoding, and the
+// active-leaf resolution rules.
+//
+// Wire format (one JSON object per line, `\n` separated):
+// - Line 1 is a session header: `{"type":"session","version":3,"id":...,"title":...,
+//   "timestamp":...,"cwd":...,"parentSession":...,"generation":...}`. `version` is
+//   absent on v1 files; `title`, `parentSession`, and `generation` are optional and
+//   omitted when unset. `type` and `id` are the only fields the reference validates
+//   at load time; `timestamp` and `cwd` are required by the typed shape here.
+// - Every other line is an entry: the reference `SessionEntryBase` envelope
+//   (`type`, `id`, `parentId`, `timestamp`) plus the entry's own keys, all flat on
+//   one line. `parentId` is `null` for root entries; a missing `parentId` key also
+//   decodes to `.None` (leniency the reference's typed shape does not have).
+//   Unknown entry types and unknown keys round-trip untouched: `type` stays an
+//   opaque string and every non-envelope key rides in `payload`.
+//
+// Lenient parse rules (mirror `parseJsonlLenient` + `SessionLoadResult`):
+// - Blank or whitespace-only lines are skipped and never counted.
+// - A line that fails JSON parsing counts as malformed and is skipped.
+// - A line that parses but is not a JSON object, or whose envelope is ill-typed
+//   (non-string `type`/`id`/`timestamp`, or `parentId` that is neither string nor
+//   null), also counts as malformed. The reference keeps such records as opaque
+//   entries; this typed layer reports them instead of dropping them silently.
+// - `invalid_header` follows the reference formula: with at least one parsed
+//   record it is true unless the first record is a valid session header (the
+//   reference's shallow check: `type == "session"` with a string `id`); with no
+//   parsed records it is true exactly when malformed lines were seen.
+// - A header-shaped first record that fails the strict header decode falls through
+//   to entry decoding; the `invalid_header` flag still mirrors the shallow check,
+//   so such a file reports `invalid_header == false` with `header == .None`.
+//
+// Boundedness: every line is decoded through `std.json.Value.parse`, which enforces
+// the std nesting ceiling (`std.json.MAX_DEPTH`, 128 levels). There is no separate
+// line-length cap: the reference's 64 KiB streaming window is a read-loop concern
+// and is out of scope for this pure layer.
+//
+// Omitted versus the reference: title-slot folding, session migrations (v1->v2
+// tree, v2->v3 role rename), blob references, the streaming reader, and all
+// filesystem/atomic-write and branch/compaction logic.
+
+/// The reference `CURRENT_SESSION_VERSION`: v3 is the current on-disk wire version.
+pub const JOURNAL_CURRENT_VERSION: u64 = 3u64
+
+/// Session header record (first JSONL line). Field names follow the reference
+/// `SessionHeader` interface in camelCase; optional fields are omitted on encode
+/// and default to `.None` when the key is missing or `null` on decode.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct JournalSessionHeader {
+    pub r#type: str = "session"
+    @std.Json(omit_empty: true) pub version: Option<u64> = .None
+    pub id: str
+    pub timestamp: str
+    pub cwd: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub parent_session: Option<str> = .None
+    @std.Json(omit_empty: true) pub generation: Option<u64> = .None
+}
+
+/// One journal entry: the reference `SessionEntryBase` envelope plus every
+/// remaining wire key as an opaque payload. Entries encode flat - payload keys
+/// sit beside `type`/`id`/`parentId`/`timestamp` - so unknown entry types and
+/// unknown keys round-trip untouched.
+///
+/// No `std.Eq` derive: `std.json.Value` has no `Eq` impl. Compare encoded lines
+/// or individual fields instead.
+@derive(std.Show)
+pub struct JournalEntry {
+    pub r#type: str
+    pub id: str
+    /// `null` on the wire for root entries; a missing key decodes to `.None` too.
+    pub parent_id: Option<str>
+    pub timestamp: str
+    /// All non-envelope keys of the wire record, in wire order. Always a JSON
+    /// object on the wire; the encoder rejects any other payload kind.
+    pub payload: std.json.Value
+}
+
+/// Wire-layer failure: the entry payload is not a JSON object, so it cannot be
+/// merged flat onto one line.
+@derive(std.Show, Copy)
+pub enum JournalWireError {
+    PayloadNotObject
+}
+
+/// What `journal_parse_lenient` produced from a whole journal file's text.
+@derive(std.Show)
+pub struct JournalLoadResult {
+    /// The leading header, when the first parsed record was a valid session
+    /// header that also satisfied the strict typed shape.
+    pub header: Option<JournalSessionHeader>,
+    /// Entries after the header slot; empty when the file held nothing but a
+    /// valid header.
+    pub entries: Vec<JournalEntry>,
+    /// Lines skipped because they were not valid JSON or not a valid envelope.
+    /// Blank lines are never counted.
+    pub malformed_lines: u64,
+    /// Reference `invalidHeader`: non-empty session data without a valid leading
+    /// session header. True when any record parsed and the first was not a valid
+    /// header, or when nothing parsed but malformed lines were seen.
+    pub invalid_header: bool,
+}
+
+/// Encodes one header as a single JSONL line (no trailing newline).
+pub fn journal_encode_header(header: JournalSessionHeader) -> str {
+    std.json.encode(header)
+}
+
+/// Encodes one entry as a single JSONL line (no trailing newline): envelope keys
+/// first, then the payload's keys. Payload keys colliding with an envelope key
+/// (`type`, `id`, `parentId`, `timestamp`) are dropped - the envelope wins.
+pub fn journal_encode_entry(entry: JournalEntry) -> str fails { JournalWireError } {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    builder.push("type", .Str { value: entry.r#type.clone() })
+    builder.push("id", .Str { value: entry.id.clone() })
+    match entry.parent_id {
+        .Some(parent) => builder.push("parentId", .Str { value: parent.clone() }),
+        .None => builder.push("parentId", .Null),
+    }
+    builder.push("timestamp", .Str { value: entry.timestamp.clone() })
+    match entry.payload {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                if !journal_is_envelope_key(key) {
+                    builder.push(key, values.get(i))
+                }
+                i = i + 1
+            }
+        },
+        _ => fail JournalWireError.PayloadNotObject,
+    }
+    std.json.Value.encode(std.json.ObjectBuilder.finish(builder))
+}
+
+/// Whole-file encode: header line first, then one entry line each, `\n` joined
+/// with a trailing newline (the shape the reference writer produces).
+pub fn journal_encode(header: JournalSessionHeader, entries: Vec<JournalEntry>) -> str fails { JournalWireError } {
+    let lines: Vec<str> = []
+    lines.push(journal_encode_header(header))
+    for entry in entries {
+        lines.push(journal_encode_entry(entry)?)
+    }
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+/// Lenient whole-file decode, mirroring `parseSessionContent` +
+/// `parseJsonlLenient` counting rules (see the module header).
+pub fn journal_parse_lenient(text: str) -> JournalLoadResult {
+    let header: Option<JournalSessionHeader> = .None
+    let entries: Vec<JournalEntry> = []
+    let malformed_lines: u64 = 0
+    let header_slot_open: bool = true
+    let first_record_header_shaped: Option<bool> = .None
+    for line in text.split("\n") {
+        if line.trim().is_empty() {
+            continue()
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(record) = parsed else {
+            malformed_lines = malformed_lines + 1
+            continue()
+        }
+        if header_slot_open {
+            header_slot_open = false
+            let shaped = journal_record_is_header_shaped(record)
+            first_record_header_shaped = .Some(shaped)
+            if shaped {
+                match journal_header_from_record(record) {
+                    .Some(decoded) => {
+                        header = .Some(decoded)
+                        continue()
+                    },
+                    .None => (),
+                }
+            }
+        }
+        match journal_entry_from_record(record) {
+            .Some(entry) => entries.push(entry),
+            .None => malformed_lines = malformed_lines + 1,
+        }
+    }
+    let invalid_header: bool = match first_record_header_shaped {
+        .Some(shaped) => !shaped,
+        .None => malformed_lines > 0,
+    }
+    JournalLoadResult {
+        header: header,
+        entries: entries,
+        malformed_lines: malformed_lines,
+        invalid_header: invalid_header,
+    }
+}
+
+/// The reference `isValidSessionHeader`: an object whose `type` is `"session"`
+/// and whose `id` is a string. Deliberately shallow; deeper field problems show
+/// up as a failed strict decode, not here.
+priv fn journal_record_is_header_shaped(record: std.json.Value) -> bool {
+    match journal_record_str_field(record, "type") {
+        .Some(type_text) => {
+            if type_text != "session" {
+                return false
+            }
+            match journal_record_str_field(record, "id") {
+                .Some(_) => true,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Strict header decode of a header-shaped record through the derived codec;
+/// `.None` when a required field (`id`, `timestamp`, `cwd`) is missing or
+/// ill-typed, or an optional field holds the wrong kind.
+priv fn journal_header_from_record(record: std.json.Value) -> Option<JournalSessionHeader> {
+    let encoded: str = std.json.Value.encode(record)
+    try { .Some(std.json.decode<JournalSessionHeader>(encoded)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decodes one parsed record into a `JournalEntry`, or `.None` when the record
+/// is not an object or its envelope is ill-typed. Every non-envelope key becomes
+/// part of `payload`, in wire order; duplicate envelope keys resolve last-wins,
+/// matching JSON parse semantics.
+priv fn journal_entry_from_record(record: std.json.Value) -> Option<JournalEntry> {
+    match record {
+        .Object { keys, values } => {
+            let r#type: Option<str> = .None
+            let id: Option<str> = .None
+            let timestamp: Option<str> = .None
+            let parent_id: Option<str> = .None
+            let parent_invalid: bool = false
+            let payload: std.json.ObjectBuilder = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                if key == "type" {
+                    r#type = journal_value_as_str(values.get(i))
+                } else if key == "id" {
+                    id = journal_value_as_str(values.get(i))
+                } else if key == "timestamp" {
+                    timestamp = journal_value_as_str(values.get(i))
+                } else if key == "parentId" {
+                    if values.get(i).is_null() {
+                        parent_id = .None
+                    } else {
+                        parent_id = journal_value_as_str(values.get(i))
+                        if parent_id is .None {
+                            parent_invalid = true
+                        }
+                    }
+                } else {
+                    payload.push(key, values.get(i))
+                }
+                i = i + 1
+            }
+            if parent_invalid {
+                return .None
+            }
+            let .Some(type_value) = r#type else { return .None }
+            let .Some(id_value) = id else { return .None }
+            let .Some(timestamp_value) = timestamp else { return .None }
+            .Some(JournalEntry {
+                r#type: type_value,
+                id: id_value,
+                parent_id: parent_id,
+                timestamp: timestamp_value,
+                payload: std.json.ObjectBuilder.finish(payload),
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn journal_is_envelope_key(key: str) -> bool {
+    key == "type" || key == "id" || key == "parentId" || key == "timestamp"
+}
+
+priv fn journal_value_as_str(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn journal_record_str_field(record: std.json.Value, key: str) -> Option<str> {
+    let field: Option<std.json.Value> = try { .Some(std.json.Value.get(record, key)?) } catch { NotFound {} => .None }
+    match field {
+        .Some(value) => journal_value_as_str(value),
+        .None => .None,
+    }
+}
+
+/// The leaf a single entry selects: `activeLeafId` when the payload carries one
+/// (a `null` value means the leaf was cleared, yielding `.None`; any other
+/// non-string kind is treated as absent), otherwise the entry's own id.
+pub fn journal_entry_leaf_id(entry: JournalEntry) -> Option<str> {
+    let active: Option<std.json.Value> = try { .Some(std.json.Value.get(entry.payload, "activeLeafId")?) } catch { NotFound {} => .None }
+    match active {
+        .None => .Some(entry.id.clone()),
+        .Some(value) => {
+            if value.is_null() {
+                return .None
+            }
+            match journal_value_as_str(value) {
+                .Some(leaf) => .Some(leaf),
+                .None => .Some(entry.id.clone()),
+            }
+        },
+    }
+}
+
+/// The reference `lastSelfSelectedLeafId`: the last entry that selects itself,
+/// scanning from the end; `.None` when no entry does.
+priv fn journal_last_self_selected_leaf(entries: Vec<JournalEntry>) -> Option<str> {
+    let found: Option<str> = .None
+    for entry in entries {
+        match journal_entry_leaf_id(entry) {
+            .Some(leaf_id) => {
+                if leaf_id == entry.id {
+                    found = .Some(entry.id.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    found
+}
+
+/// The reference `resolveSessionLeafId`: the leaf selected by replaying the
+/// journal. `.None` for an empty journal or a cleared leaf; the last entry's
+/// captured leaf when it still exists in the journal; otherwise the last
+/// self-selected entry's id.
+pub fn journal_resolve_active_leaf(entries: Vec<JournalEntry>) -> Option<str> {
+    let last_leaf: Option<Option<str>> = .None
+    let last_id: str = ""
+    for entry in entries {
+        last_leaf = .Some(journal_entry_leaf_id(entry))
+        last_id = entry.id.clone()
+    }
+    match last_leaf {
+        .None => .None,
+        .Some(.None) => .None,
+        .Some(.Some(leaf)) => {
+            if leaf == last_id {
+                return .Some(leaf)
+            }
+            let exists: bool = false
+            for entry in entries {
+                if entry.id == leaf {
+                    exists = true
+                }
+            }
+            if exists {
+                return .Some(leaf)
+            }
+            journal_last_self_selected_leaf(entries)
+        },
+    }
+}
+
+test "journal header round-trips through one JSONL line" {
+    let header = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: "s1",
+        timestamp: "2026-12-25T00:00:00.000Z",
+        cwd: "/work",
+        title: .Some("Trip"),
+        parent_session: .Some("s0"),
+        generation: .Some(2),
+    }
+    let line = journal_encode_header(header)
+    assert line.contains(r#""type":"session""#)
+    assert line.contains(r#""parentSession":"s0""#)
+    assert line.contains(r#""version":3"#)
+    assert !line.contains("\n")
+    let loaded = journal_parse_lenient(line)
+    assert loaded.invalid_header == false
+    assert loaded.malformed_lines == 0
+    assert loaded.entries.len() == 0
+    assert loaded.header is .Some(value) && value == header
+    // Optional fields omitted when unset decode back to .None.
+    let bare = JournalSessionHeader {
+        r#type: "session",
+        version: .None,
+        id: "s2",
+        timestamp: "t",
+        cwd: "/w",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+    let bare_line = journal_encode_header(bare)
+    assert !bare_line.contains("version")
+    assert !bare_line.contains("title")
+    assert !bare_line.contains("parentSession")
+    assert !bare_line.contains("generation")
+    let reloaded = journal_parse_lenient(bare_line)
+    assert reloaded.header is .Some(value2) && value2.id == "s2"
+    assert reloaded.header is .Some(value3) && value3.version is .None
+    assert reloaded.header is .Some(value4) && value4.title is .None
+    assert reloaded.header is .Some(value5) && value5.parent_session is .None
+    assert reloaded.header is .Some(value6) && value6.generation is .None
+}
+
+test "journal entries round-trip flat and preserve unknown types and keys" {
+    let header = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: "s1",
+        timestamp: "t0",
+        cwd: "/work",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+    let entry = JournalEntry {
+        r#type: "message",
+        id: "e1",
+        parent_id: .None,
+        timestamp: "t1",
+        payload: std.json.decode<std.json.Value>(r#"{"role":"user","futureKey":{"n":1}}"#)?,
+    }
+    let captured = JournalEntry {
+        r#type: "capture",
+        id: "e2",
+        parent_id: .Some("e1"),
+        timestamp: "t2",
+        payload: std.json.decode<std.json.Value>(r#"{"activeLeafId":"e9"}"#)?,
+    }
+    let text = journal_encode(header, [entry, captured])?
+    let loaded = journal_parse_lenient(text)
+    assert loaded.invalid_header == false
+    assert loaded.malformed_lines == 0
+    assert loaded.entries.len() == 2
+    let first = loaded.entries[0]
+    assert first.r#type == "message"
+    assert first.id == "e1"
+    assert first.parent_id is .None
+    assert first.timestamp == "t1"
+    assert std.json.Value.encode(first.payload) == r#"{"role":"user","futureKey":{"n":1}}"#
+    let second = loaded.entries[1]
+    assert second.r#type == "capture"
+    assert second.parent_id is .Some(value) && value == "e1"
+    assert std.json.Value.encode(second.payload) == r#"{"activeLeafId":"e9"}"#
+    // A missing parentId key decodes to .None (documented leniency).
+    let no_parent = journal_parse_lenient(r#"{"type":"x","id":"e3","timestamp":"t3"}"#)
+    assert no_parent.invalid_header == true
+    assert no_parent.entries.len() == 1
+    assert no_parent.entries[0].parent_id is .None
+    // Payload keys colliding with envelope keys are dropped on encode.
+    let colliding = JournalEntry {
+        r#type: "x",
+        id: "e4",
+        parent_id: .None,
+        timestamp: "t4",
+        payload: std.json.decode<std.json.Value>(r#"{"type":"fake","id":"fake","extra":1}"#)?,
+    }
+    let colliding_line = journal_encode_entry(colliding)?
+    assert colliding_line.contains(r#""type":"x""#)
+    assert !colliding_line.contains("fake")
+    let reloaded = journal_parse_lenient(colliding_line)
+    assert reloaded.entries.len() == 1
+    assert std.json.Value.encode(reloaded.entries[0].payload) == r#"{"extra":1}"#
+    // A non-object payload cannot be encoded flat.
+    let scalar = JournalEntry {
+        r#type: "x",
+        id: "e5",
+        parent_id: .None,
+        timestamp: "t5",
+        payload: std.json.decode<std.json.Value>("42")?,
+    }
+    let rejected: Option<str> = try { .Some(journal_encode_entry(scalar)?) } catch { JournalWireError.PayloadNotObject => .None }
+    assert rejected is .None
+}
+
+test "journal lenient parse counts malformed and blank lines without crashing" {
+    let header_line = journal_encode_header(JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: "s1",
+        timestamp: "t0",
+        cwd: "/work",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    })
+    let text: str = header_line.clone()
+    text.push("\n\n   \n")
+    text.push("{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"t1\"}\n")
+    text.push("{not json\n")
+    text.push("[1,2,3]\n")
+    text.push("{\"type\":\"message\",\"id\":7,\"timestamp\":\"t2\"}\n")
+    text.push("{\"type\":\"message\",\"id\":\"e2\",\"timestamp\":\"t3\",\"parentId\":5}\n")
+    text.push("\n")
+    let loaded = journal_parse_lenient(text)
+    assert loaded.invalid_header == false
+    assert loaded.header is .Some(value) && value.id == "s1"
+    // Two blank lines skipped uncounted; four bad lines counted:
+    // `{not json`, the array, the numeric id, the numeric parentId.
+    assert loaded.malformed_lines == 4
+    assert loaded.entries.len() == 1
+    assert loaded.entries[0].id == "e1"
+    // An empty file is neither malformed nor invalid.
+    let empty = journal_parse_lenient("")
+    assert empty.invalid_header == false
+    assert empty.malformed_lines == 0
+    assert empty.header is .None
+    assert empty.entries.len() == 0
+    // A file of only blank lines behaves like an empty one.
+    let blanks = journal_parse_lenient("\n\n  \n")
+    assert blanks.invalid_header == false
+    assert blanks.malformed_lines == 0
+}
+
+test "journal parse tolerates trailing newline identically" {
+    let header = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: "s1",
+        timestamp: "t0",
+        cwd: "/work",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+    let entry_line = r#"{"type":"message","id":"e1","parentId":null,"timestamp":"t1"}"#
+    let hdr = journal_encode_header(header)
+    let with_trailing: str = hdr.clone()
+    with_trailing.push("\n")
+    with_trailing.push(entry_line)
+    with_trailing.push("\n")
+    let without_trailing: str = hdr.clone()
+    without_trailing.push("\n")
+    without_trailing.push(entry_line)
+    let a = journal_parse_lenient(with_trailing)
+    let b = journal_parse_lenient(without_trailing)
+    assert a.malformed_lines == 0
+    assert b.malformed_lines == 0
+    assert a.entries.len() == 1
+    assert b.entries.len() == 1
+    assert a.invalid_header == false
+    assert b.invalid_header == false
+    assert a.header is .Some(ha) && ha == header
+    // The whole-file encoder output ends with exactly one newline.
+    let encoded = journal_encode(header, [])?
+    assert encoded.ends_with("\n")
+    assert !encoded.ends_with("\n\n")
+}
+
+test "journal parse reports invalid and missing headers like the reference" {
+    // First record is an entry, not a header: invalid, but the entry is kept.
+    let entry_first = journal_parse_lenient(r#"{"type":"message","id":"e1","parentId":null,"timestamp":"t1"}"#)
+    assert entry_first.invalid_header == true
+    assert entry_first.header is .None
+    assert entry_first.entries.len() == 1
+    // Header-shaped but strict-undecodable (missing cwd): the shallow check still
+    // passes, so invalid_header stays false; the record falls through to entries.
+    let shallow = journal_parse_lenient(r#"{"type":"session","id":"s1","timestamp":"t0"}"#)
+    assert shallow.invalid_header == false
+    assert shallow.header is .None
+    assert shallow.malformed_lines == 0
+    assert shallow.entries.len() == 1
+    assert shallow.entries[0].r#type == "session"
+    // Only malformed lines and no records: invalid (reference formula).
+    let garbage = journal_parse_lenient("{oops\n{worse\n")
+    assert garbage.invalid_header == true
+    assert garbage.malformed_lines == 2
+    assert garbage.header is .None
+    assert garbage.entries.len() == 0
+    // A wrong-typed `type` on the first record is not header-shaped.
+    let wrong_type = journal_parse_lenient(r#"{"type":42,"id":"s1"}"#)
+    assert wrong_type.invalid_header == true
+    assert wrong_type.malformed_lines == 1
+}
+
+/// Test-only entry builder: a `"m"` entry with the given id, parent, and payload.
+priv fn journal_test_entry(move id: str, move parent: Option<str>, payload_json: str) -> JournalEntry fails { std.json.Bad } {
+    JournalEntry {
+        r#type: "m",
+        id: id,
+        parent_id: parent,
+        timestamp: "t",
+        payload: std.json.decode<std.json.Value>(payload_json)?,
+    }
+}
+
+test "journal resolves the active leaf like the reference" {
+    // Empty journal: no leaf.
+    assert journal_resolve_active_leaf([]) is .None
+    // Last entry self-selects: its own id wins.
+    let plain: Vec<JournalEntry> = []
+    plain.push(journal_test_entry("a", .None, "{}")?)
+    plain.push(journal_test_entry("b", .Some("a"), "{}")?)
+    assert journal_resolve_active_leaf(plain) is .Some(leaf) && leaf == "b"
+    // Last entry captures an existing earlier leaf: the captured id wins.
+    let capturing: Vec<JournalEntry> = []
+    capturing.push(journal_test_entry("a", .None, "{}")?)
+    capturing.push(journal_test_entry("b", .Some("a"), r#"{"activeLeafId":"a"}"#)?)
+    assert journal_resolve_active_leaf(capturing) is .Some(captured) && captured == "a"
+    // Last entry captures a dangling leaf: fall back to the last self-selected.
+    let dangling: Vec<JournalEntry> = []
+    dangling.push(journal_test_entry("a", .None, "{}")?)
+    dangling.push(journal_test_entry("b", .Some("a"), "{}")?)
+    dangling.push(journal_test_entry("c", .Some("b"), r#"{"activeLeafId":"zz"}"#)?)
+    assert journal_resolve_active_leaf(dangling) is .Some(fallback) && fallback == "b"
+    // Last entry cleared the leaf (activeLeafId null): no leaf.
+    let cleared: Vec<JournalEntry> = []
+    cleared.push(journal_test_entry("a", .None, "{}")?)
+    cleared.push(journal_test_entry("b", .Some("a"), r#"{"activeLeafId":null}"#)?)
+    assert journal_resolve_active_leaf(cleared) is .None
+    // A non-string activeLeafId is treated as absent: self-select.
+    let odd: Vec<JournalEntry> = []
+    odd.push(journal_test_entry("a", .None, r#"{"activeLeafId":42}"#)?)
+    assert journal_resolve_active_leaf(odd) is .Some(self_leaf) && self_leaf == "a"
+    // The single-entry helper agrees with the resolver.
+    assert journal_entry_leaf_id(odd[0]) is .Some(single) && single == "a"
+}

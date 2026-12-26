@@ -1,0 +1,564 @@
+namespace bloodpi
+
+// mcp_client — local stdio MCP client: one spawn, one initialize handshake,
+// one request, one teardown per operation.
+//
+// Design note (documented choice, per the wiring contract): this is a
+// one-shot-per-operation client, NOT a persistent session. Every
+// `mcp_client_*` call spawns the configured server with `std.sys.spawn_io`,
+// runs the MCP `initialize` / `notifications/initialized` handshake, sends
+// exactly one JSON-RPC request, reads the matching response (ignoring
+// notifications and answering server-to-client requests safely), then closes
+// stdin and aborts the child on every exit path. Rationale: Blood's
+// `IoChild` is a linear handle with no cross-fiber sharing story, the harness
+// tool layer is request/response, and a persistent session would need a
+// daemon or a global registry neither the LSP nor the hooks precedent has.
+// The cost is a server cold start per operation; the benefit is trivial
+// isolation, determinism, and zero leaked processes.
+//
+// Framing, JSON-RPC classification, codecs, and the `.mcp.json` parser all
+// live in mcp_protocol.blood; this module only drives the child.
+
+priv const MCP_CLIENT_READ_SLICE_NS: u64 = 20_000_000
+priv const MCP_CLIENT_REAP_WAIT_NS: u64 = 1_000_000_000
+priv const MCP_CLIENT_STDERR_MAX_BYTES: u64 = 8_192
+priv const MCP_CLIENT_STDERR_TAIL_BYTES: u64 = 512
+priv const MCP_CLIENT_NAME: str = "bloodpi"
+priv const MCP_CLIENT_VERSION: str = "0.1.0"
+
+// ---------------------------------------------------------------------------
+// Session state (one-shot)
+// ---------------------------------------------------------------------------
+
+priv struct McpClientSession {
+    priv framer: McpFramer
+    priv next_id: u64
+    priv await_id: u64
+    priv response_json: Option<str>
+    priv stderr: std.bytes.Bytes
+}
+
+priv enum McpWaitOutcome {
+    Done
+    Timeout
+    Cancelled
+    Eof { detail: str }
+    Failed { message: str }
+}
+
+priv enum McpReadOutcome {
+    Read { count: u64 }
+    TimedOutSlice
+    Failed { message: str }
+}
+
+priv fn mcp_client_session_new() -> McpClientSession {
+    McpClientSession {
+        framer: mcp_framer_new(),
+        next_id: 0u64,
+        await_id: 0u64,
+        response_json: .None,
+        stderr: std.bytes.Bytes.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spawn + environment
+// ---------------------------------------------------------------------------
+
+/// Builds the child environment for an MCP server: the filtered shell env
+/// (provider secrets, the configured secret name, and git repo pins stripped)
+/// with the server's own `env` overlay applied on top (last writer wins, so a
+/// server-declared value replaces an inherited one). Returns `KEY=VALUE`
+/// strings for `std.sys.Command.env`.
+pub fn mcp_client_build_env(
+    env: view std.sys.EnvMap,
+    server_env: view Vec<(str, str)>,
+) -> Vec<str> {
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(secret) => secret,
+        .None => "",
+    }
+    let base = filter_child_shell_env(env, configured_secret)
+    let mode = env.case_mode()
+    let out: Vec<str> = []
+    for entry in base.view_of() {
+        let name: str = ""
+        let eq: Option<u64> = try {
+            .Some(entry.find("=")?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if eq is .Some(pos) {
+            name = entry[0..pos].clone()
+        } else {
+            name = entry.clone()
+        }
+        let overlaid = false
+        for pair in server_env.view_of() {
+            let matches = match mode {
+                .Exact => name == pair.0,
+                .AsciiFold => std.text.eq_ignore_ascii_case(name, pair.0),
+            }
+            if matches {
+                out.push("${pair.0}=${pair.1}")
+                overlaid = true
+                break
+            }
+        }
+        if !overlaid {
+            out.push(entry.clone())
+        }
+    }
+    // Server env names that did not exist in the inherited env are appended.
+    for pair in server_env.view_of() {
+        let present = false
+        for entry in out.view_of() {
+            let name: str = ""
+            let eq: Option<u64> = try {
+                .Some(entry.find("=")?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            if eq is .Some(pos) {
+                name = entry[0..pos].clone()
+            }
+            let matches = match mode {
+                .Exact => name == pair.0,
+                .AsciiFold => std.text.eq_ignore_ascii_case(name, pair.0),
+            }
+            if matches {
+                present = true
+                break
+            }
+        }
+        if !present {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    out
+}
+
+/// Spawns the MCP server child. `timeout_ms == 0` disables the command budget
+/// (the per-operation deadline still applies through the wait loop).
+priv fn mcp_client_spawn(
+    server: view McpServerConfig,
+    env: view std.sys.EnvMap,
+) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(server.command.clone())
+    for arg in server.args.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    if server.cwd is .Some(cwd) {
+        if cwd.len() > 0u64 {
+            std.sys.in_dir(mut cmd, cwd.clone())
+        }
+    }
+    if server.timeout_ms > 0u64 {
+        cmd.timeout_ns = server.timeout_ms * 1_000_000u64
+    }
+    cmd.env = .Some(mcp_client_build_env(env, server.env))
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return .Err { error: "could not start MCP server '${server.name}': ${message}" }
+        },
+    }
+    .Ok { value: child }
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers
+// ---------------------------------------------------------------------------
+
+priv fn mcp_client_send_raw(mut child: std.sys.IoChild, line: str) -> Option<str> {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(line)
+    frame.push_byte(10u8)
+    let sent: Option<std.sys.IoError> = try {
+        child.write_all(frame.view_of())?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match sent {
+        .Some(error) => .Some(std.sys.IoKind.message(error.kind)),
+        .None => .None,
+    }
+}
+
+/// Sends a request and records it as the awaited response. Returns .Some(msg)
+/// on a write failure.
+priv fn mcp_client_send_request(
+    mut child: std.sys.IoChild,
+    mut state: McpClientSession,
+    method: view str,
+    params: Option<std.json.Value>,
+) -> Option<str> {
+    state.next_id = state.next_id + 1u64
+    let id = state.next_id
+    state.await_id = id
+    state.response_json = .None
+    let id_text = "${id}"
+    mcp_client_send_raw(mut child, mcp_build_request(id_text, method, params))
+}
+
+priv fn mcp_client_send_notification(
+    mut child: std.sys.IoChild,
+    method: view str,
+    params: Option<std.json.Value>,
+) -> Option<str> {
+    mcp_client_send_raw(mut child, mcp_build_notification(method, params))
+}
+
+/// Classifies one inbound line. Responses matching the awaited id are stored;
+/// unmatched responses and notifications are ignored; server-to-client
+/// requests are answered so the server never blocks (roots get an empty list,
+/// anything else a method-not-found error).
+priv fn mcp_client_dispatch(mut child: std.sys.IoChild, mut state: McpClientSession, line: str) {
+    let msg = mcp_parse_inbound(line)
+    match msg.kind {
+        McpMessageKind.Response => {
+            if msg.id is .Some(rid) {
+                if rid == "${state.await_id}" {
+                    if state.response_json is .None {
+                        state.response_json = .Some(line.clone())
+                    }
+                }
+            }
+        },
+        McpMessageKind.Notification => (),
+        McpMessageKind.Request => {
+            if msg.id is .Some(rid) {
+                if msg.method is .Some(m) {
+                    if m == "roots/list" {
+                        let roots = std.buf.new<std.json.Value>()
+                        let _send = mcp_client_send_raw(
+                            mut child,
+                            mcp_build_response(rid, .List { items: roots }),
+                        )
+                    } else {
+                        let _send = mcp_client_send_raw(
+                            mut child,
+                            mcp_build_error_response(rid, -32601i64, "method '${m}' is not supported by this client"),
+                        )
+                    }
+                }
+            }
+        },
+        McpMessageKind.Invalid => (),
+    }
+}
+
+priv fn mcp_client_dispatch_all(
+    mut child: std.sys.IoChild,
+    mut state: McpClientSession,
+) -> Option<str> {
+    loop {
+        let msg: Option<str> = try {
+            state.framer.next()?
+        } catch {
+            std.Malformed { .. } => return .Some("MCP server sent a malformed frame"),
+        }
+        match msg {
+            .Some(line) => mcp_client_dispatch(mut child, mut state, line),
+            .None => return .None,
+        }
+    }
+}
+
+priv fn mcp_client_drain_stderr(mut child: std.sys.IoChild, mut state: McpClientSession) {
+    if state.stderr.len() >= MCP_CLIENT_STDERR_MAX_BYTES {
+        return
+    }
+    let scratch = std.bytes.Bytes.new()
+    let drained: u64 = try {
+        child.read_stderr_within(mut scratch, 0u64)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if drained > 0u64 {
+        let room = MCP_CLIENT_STDERR_MAX_BYTES - state.stderr.len()
+        let taken = if scratch.len() > room { room } else { scratch.len() }
+        state.stderr.push_bytes(scratch.view_range(0u64, taken))
+    }
+}
+
+priv fn mcp_client_stderr_tail(state: McpClientSession) -> str {
+    let total = state.stderr.len()
+    if total == 0u64 {
+        return ""
+    }
+    let from = if total > MCP_CLIENT_STDERR_TAIL_BYTES { total - MCP_CLIENT_STDERR_TAIL_BYTES } else { 0u64 }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(state.stderr.view_range(from, total))
+    let text = copy.into_str_lossy()
+    "\nserver stderr: ${text}"
+}
+
+/// Pumps stdout (and polls stderr) until the awaited response arrives, the
+/// deadline passes, the server closes the connection, or the scope is
+/// cancelled. Read slices pace the loop; there is no sleep primitive here.
+priv fn mcp_client_wait(
+    mut child: std.sys.IoChild,
+    mut state: McpClientSession,
+    deadline_ns: u64,
+) -> McpWaitOutcome needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Cancelled
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Timeout
+        }
+        let scratch = std.bytes.Bytes.new()
+        let read: McpReadOutcome = try {
+            .Read { count: child.read_stdout_within(mut scratch, MCP_CLIENT_READ_SLICE_NS)? }
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .TimedOutSlice,
+            error => .Failed { message: std.sys.IoKind.message(error.kind) },
+        }
+        mcp_client_drain_stderr(mut child, mut state)
+        match read {
+            .TimedOutSlice => continue(),
+            .Failed { message } => return .Failed { message },
+            .Read { count } => {
+                if count > 0u64 {
+                    state.framer.feed(scratch.view_of())
+                }
+                if mcp_client_dispatch_all(mut child, mut state) is .Some(message) {
+                    return .Failed { message }
+                }
+                if state.response_json is .Some(_) {
+                    return .Done
+                }
+                if count == 0u64 {
+                    return .Eof { detail: mcp_client_stderr_tail(state) }
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake + one request
+// ---------------------------------------------------------------------------
+
+/// Runs the MCP initialize handshake on a fresh child: `initialize` request,
+/// wait for the response, then the `notifications/initialized` notification.
+/// On success the child and session state are returned for the caller's one
+/// request; on failure the child is aborted and the reason returned.
+priv fn mcp_client_initialize(
+    mut child: std.sys.IoChild,
+    mut state: McpClientSession,
+    deadline_ns: u64,
+) -> Option<str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let params = mcp_build_initialize_params(MCP_CLIENT_NAME, MCP_CLIENT_VERSION)
+    if mcp_client_send_request(mut child, mut state, "initialize", .Some(params)) is .Some(message) {
+        return .Some("could not write to the MCP server: ${message}")
+    }
+    match mcp_client_wait(mut child, mut state, deadline_ns) {
+        .Done => (),
+        .Timeout => return .Some("timed out waiting for the initialize response"),
+        .Cancelled => return .Some("cancelled"),
+        .Eof { detail } => return .Some("the MCP server closed the connection during initialize${detail}"),
+        .Failed { message } => return .Some(message),
+    }
+    let init_message = match state.response_json {
+        .Some(json) => json,
+        .None => return .Some("the MCP server did not answer initialize"),
+    }
+    let init_parsed: std.json.Value = try {
+        std.json.Value.parse(init_message)?
+    } catch {
+        std.json.Bad { .. } => return .Some("the MCP server sent a malformed initialize response"),
+    }
+    let init_error: str = match init_parsed.get_view("error") {
+        .Some(err) => match err.get_view("message") {
+            .Some(v) => v.as_str() ?? "server error",
+            .None => "server error",
+        },
+        .None => "",
+    }
+    if init_error.len() > 0u64 {
+        return .Some("initialize failed: ${init_error}")
+    }
+    if mcp_client_send_notification(mut child, "notifications/initialized", .None) is .Some(message) {
+        return .Some("could not write to the MCP server: ${message}")
+    }
+    .None
+}
+
+/// Best-effort teardown: close stdin, give the server a bounded window to
+/// exit, then abort. Never fails; the child handle is always consumed.
+priv fn mcp_client_teardown(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    let _reaped = try {
+        child.wait_within(MCP_CLIENT_REAP_WAIT_NS)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    child.abort()
+}
+
+/// The full one-shot operation: spawn, initialize, send one request, wait for
+/// the matching response, return the raw response JSON line. The child is
+/// torn down on every exit path.
+priv fn mcp_client_once(
+    server: view McpServerConfig,
+    env: view std.sys.EnvMap,
+    method: view str,
+    params: Option<std.json.Value>,
+) -> std.Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() {
+        return .Err { error: "cancelled" }
+    }
+    let timeout_ms = if server.timeout_ms > 0u64 { server.timeout_ms } else { MCP_DEFAULT_TIMEOUT_MS }
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + timeout_ms * 1_000_000u64
+    let child = match mcp_client_spawn(server, env) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    let state = mcp_client_session_new()
+    if mcp_client_initialize(mut child, mut state, deadline_ns) is .Some(error) {
+        child.abort()
+        return .Err { error }
+    }
+    if mcp_client_send_request(mut child, mut state, method, params) is .Some(message) {
+        child.abort()
+        return .Err { error: "could not write to the MCP server: ${message}" }
+    }
+    match mcp_client_wait(mut child, mut state, deadline_ns) {
+        .Done => (),
+        .Timeout => {
+            child.abort()
+            return .Err { error: "timed out waiting for the ${method} response" }
+        },
+        .Cancelled => {
+            child.abort()
+            return .Err { error: "cancelled" }
+        },
+        .Eof { detail } => {
+            child.abort()
+            return .Err { error: "the MCP server closed the connection during ${method}${detail}" }
+        },
+        .Failed { message } => {
+            child.abort()
+            return .Err { error: message }
+        },
+    }
+    let response_json = match state.response_json {
+        .Some(json) => json,
+        .None => {
+            child.abort()
+            return .Err { error: "the MCP server did not answer ${method}" }
+        },
+    }
+    mcp_client_teardown(move child)
+    .Ok { value: response_json }
+}
+
+/// Parses a raw JSON-RPC response line, surfacing a JSON-RPC `error` object as
+/// .Err and returning the `result` value otherwise.
+priv fn mcp_client_response_result(line: view str) -> std.Result<std.json.Value, str> {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(line.to_owned())?
+    } catch {
+        std.json.Bad { .. } => return .Err { error: "the MCP server sent a malformed response" },
+    }
+    let error_message: str = match parsed.get_view("error") {
+        .Some(err) => match err.get_view("message") {
+            .Some(v) => v.as_str() ?? "unknown error",
+            .None => "unknown error",
+        },
+        .None => "",
+    }
+    if error_message.len() > 0u64 {
+        return .Err { error: "MCP server error: ${error_message}" }
+    }
+    match parsed.get_view("result") {
+        .Some(result) => .Ok { value: result.to_owned() },
+        .None => .Err { error: "the MCP server response has no result" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public operations
+// ---------------------------------------------------------------------------
+
+/// Lists the tools a stdio MCP server advertises. Returns the parsed tools
+/// (name, description, and the raw `inputSchema` JSON text when declared).
+pub fn mcp_client_list_tools(
+    server: view McpServerConfig,
+    env: view std.sys.EnvMap,
+) -> std.Result<Vec<McpTool>, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let line = match mcp_client_once(server, env, "tools/list", .None) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    let result = match mcp_client_response_result(line) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    match mcp_parse_tools_result(result) {
+        .Ok { value: tools } => .Ok { value: tools },
+        .Err { error } => .Err { error },
+    }
+}
+
+/// Calls one tool on a stdio MCP server. `arguments` must be a JSON object;
+/// it is forwarded verbatim as the `arguments` member of `tools/call` params.
+pub fn mcp_client_call_tool(
+    server: view McpServerConfig,
+    env: view std.sys.EnvMap,
+    tool_name: view str,
+    arguments: view std.json.Value,
+) -> std.Result<McpToolResult, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let params = std.json.object()
+    params.push("name", .Str { value: tool_name.to_owned() })
+    params.push("arguments", arguments)
+    let line = match mcp_client_once(server, env, "tools/call", .Some(std.json.ObjectBuilder.finish(params))) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    let result = match mcp_client_response_result(line) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    match mcp_parse_tool_result(result) {
+        .Ok { value } => .Ok { value },
+        .Err { error } => .Err { error },
+    }
+}
+
+/// Reads one resource from a stdio MCP server by URI.
+pub fn mcp_client_read_resource(
+    server: view McpServerConfig,
+    env: view std.sys.EnvMap,
+    uri: view str,
+) -> std.Result<Vec<McpResourceContent>, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let params = std.json.object()
+    params.push("uri", .Str { value: uri.to_owned() })
+    let line = match mcp_client_once(server, env, "resources/read", .Some(std.json.ObjectBuilder.finish(params))) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    let result = match mcp_client_response_result(line) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    match mcp_parse_resources_result(result) {
+        .Ok { value } => .Ok { value },
+        .Err { error } => .Err { error },
+    }
+}

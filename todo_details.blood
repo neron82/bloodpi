@@ -1,0 +1,361 @@
+namespace bloodpi
+
+// Pure todo types and matching/target helpers from
+// oh-my-pi/packages/coding-agent/src/tools/details/todo.ts.
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "snake_case")
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Abandoned,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TodoOperation {
+    Init,
+    Start,
+    Done,
+    Rm,
+    Drop,
+    Append,
+    View,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TodoStorage {
+    Session,
+    Memory,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TodoUncommitted {
+    Refused,
+    Stale,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TodoItem {
+    pub content: str,
+    pub status: TodoStatus,
+    pub details: Option<str>,
+    pub notes: Option<Vec<str>>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TodoPhase {
+    pub name: str,
+    pub tasks: Vec<TodoItem>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TodoCompletionTransition {
+    pub phase: str,
+    pub content: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TodoToolDetails {
+    pub op: Option<TodoOperation>,
+    pub phases: Vec<TodoPhase>,
+    pub storage: TodoStorage,
+    pub completed_tasks: Option<Vec<TodoCompletionTransition>>,
+    pub uncommitted: Option<TodoUncommitted>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "kind", rename_all: "lowercase", rename_all_fields: "camelCase")
+pub enum TodoApplyOutcome {
+    Committed,
+    Refused { message: str },
+    Stale { message: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum TodoTaskInput {
+    None,
+    One { content: str },
+    Many { items: Vec<str> },
+}
+
+priv fn known_has(known: [str], content: str) -> bool {
+    for item in known {
+        if item == content {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_for_todo_match(value: str) -> str {
+    let lowered = std.text.lower(value)
+    let out = std.text.with_capacity(lowered.len())
+    let at = 0u64
+    let started = false
+    let pending_space = false
+    while at < lowered.len() {
+        let decoded = std.text.decode_char(lowered, at)
+        let ch = decoded.c
+        at = at + decoded.len
+        if std.text.is_alphanumeric(ch) {
+            if pending_space && started {
+                std.text.push_char(mut out, std.text.Char(0x20))
+            }
+            std.text.push_char(mut out, ch)
+            started = true
+            pending_space = false
+        } else {
+            pending_space = true
+        }
+    }
+    out
+}
+
+/// Report whether `content` likely names the same work as any entry in
+/// `descriptions`. Matching is normalize-then-equal first, with a substring
+/// fallback in either direction when the contained side has at least six
+/// characters.
+priv fn todo_matches_any_description(content: str, descriptions: [str]) -> bool {
+    let target = normalize_for_todo_match(content)
+    if target.is_empty() {
+        return false
+    }
+    for description in descriptions {
+        let candidate = normalize_for_todo_match(description)
+        if candidate.is_empty() {
+            continue()
+        }
+        if target == candidate {
+            return true
+        }
+        if std.text.char_count(target) >= 6u64 && candidate.contains(target) {
+            return true
+        }
+        if std.text.char_count(candidate) >= 6u64 && target.contains(candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a todo is settled: completed or deliberately abandoned.
+priv fn todo_is_closed(status: TodoStatus) -> bool {
+    match status {
+        .Completed => true,
+        .Abandoned => true,
+        .Pending => false,
+        .InProgress => false,
+    }
+}
+
+priv fn normalize_task_part(part: str) -> str {
+    let trimmed = std.text.trim(part)
+    if trimmed.len() >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(trimmed.len() - 1u64)
+        if (first == 34u8 || first == 39u8 || first == 96u8) && first == last {
+            let inner = trimmed[1u64..trimmed.len() - 1u64]
+            return std.text.trim(inner)
+        }
+    }
+    trimmed
+}
+
+priv fn normalize_parts(raw: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in raw {
+        let normalized = normalize_task_part(part)
+        if !normalized.is_empty() {
+            parts.push(normalized)
+        }
+    }
+    parts
+}
+
+priv fn split_whitespace_parts(content: str, include_punctuation: bool) -> Vec<str> {
+    let raw: Vec<str> = []
+    let current = std.text.with_capacity(content.len())
+    let at = 0u64
+    while at < content.len() {
+        let decoded = std.text.decode_char(content, at)
+        let ch = decoded.c
+        let split = std.text.is_whitespace(ch)
+            || (include_punctuation && (ch == std.text.Char(0x2c) || ch == std.text.Char(0x3b)))
+        if split {
+            if !current.is_empty() {
+                raw.push(current.clone())
+                current = std.text.with_capacity(content.len())
+            }
+        } else {
+            std.text.push_char(mut current, ch)
+        }
+        at = at + decoded.len
+    }
+    if !current.is_empty() {
+        raw.push(current)
+    }
+    normalize_parts(raw)
+}
+
+priv fn named_part_count(parts: [str], known: [str]) -> u64 {
+    let count = 0u64
+    for part in parts {
+        if known_has(known, part) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn split_task_list(content: str, known: [str]) -> Vec<str> {
+    if known_has(known, content) {
+        let single: Vec<str> = [content.clone()]
+        return single
+    }
+    let partial: Option<Vec<str>> = .None
+
+    let newline_parts = normalize_parts(content.split("\n"))
+    let newline_named = named_part_count(newline_parts.view_of(), known)
+    if newline_named > 0u64 && newline_named == newline_parts.len() {
+        return newline_parts
+    }
+    if partial is .None && newline_named > 0u64 && newline_parts.len() > 1u64 {
+        partial = .Some(newline_parts.clone())
+    }
+
+    let semicolon_parts = normalize_parts(content.split(";"))
+    let semicolon_named = named_part_count(semicolon_parts.view_of(), known)
+    if semicolon_named > 0u64 && semicolon_named == semicolon_parts.len() {
+        return semicolon_parts
+    }
+    if partial is .None && semicolon_named > 0u64 && semicolon_parts.len() > 1u64 {
+        partial = .Some(semicolon_parts.clone())
+    }
+
+    let comma_parts = normalize_parts(content.split(","))
+    let comma_named = named_part_count(comma_parts.view_of(), known)
+    if comma_named > 0u64 && comma_named == comma_parts.len() {
+        return comma_parts
+    }
+    if partial is .None && comma_named > 0u64 && comma_parts.len() > 1u64 {
+        partial = .Some(comma_parts.clone())
+    }
+
+    let whitespace_parts = split_whitespace_parts(content, false)
+    let whitespace_named = named_part_count(whitespace_parts.view_of(), known)
+    if whitespace_named > 0u64 && whitespace_named == whitespace_parts.len() {
+        return whitespace_parts
+    }
+
+    let mixed_parts = split_whitespace_parts(content, true)
+    let mixed_named = named_part_count(mixed_parts.view_of(), known)
+    if mixed_named > 0u64 && mixed_named == mixed_parts.len() {
+        return mixed_parts
+    }
+
+    match partial {
+        .Some(parts) => parts,
+        .None => {
+            let single: Vec<str> = [content.clone()]
+            single
+        },
+    }
+}
+
+/// Task contents a todo `task` arg targets: a string naming a task verbatim
+/// is one target; otherwise a string flattening several tasks splits like a
+/// path list, with parts trimmed and unquoted. Array entries expand the same
+/// way; absent, `""` and `[]` target none.
+pub fn todo_task_targets(phases: [TodoPhase], input: TodoTaskInput) -> Vec<str> {
+    let known: Vec<str> = []
+    for phase in phases {
+        for task in phase.tasks {
+            known.push(task.content.clone())
+        }
+    }
+    match input {
+        .None => [],
+        .One { content } => {
+            if content.is_empty() {
+                []
+            } else {
+                split_task_list(content, known.view_of())
+            }
+        },
+        .Many { items } => {
+            let targets: Vec<str> = []
+            for item in items {
+                if item.is_empty() {
+                    continue()
+                }
+                let parts = split_task_list(item, known.view_of())
+                for part in parts {
+                    targets.push(part.clone())
+                }
+            }
+            targets
+        },
+    }
+}
+
+test "todo description matching normalizes punctuation and uses bounded substrings" {
+    let descriptions: [str] = ["Sonnet #2: bug scan", "Review auth deployment"]
+    assert todo_matches_any_description("sonnet 2 bug scan", descriptions)
+    assert todo_matches_any_description("Sonnet #2", descriptions)
+    assert todo_matches_any_description("Review auth", descriptions)
+    assert todo_matches_any_description("bug scan", descriptions)
+    assert todo_matches_any_description("bug", descriptions) == false
+    assert todo_matches_any_description("   ...", descriptions) == false
+    assert todo_matches_any_description("Café review", ["café review"])
+}
+
+test "todo task targets split named lists and preserve partial fallbacks" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "Work",
+            tasks: [
+                TodoItem { content: "alpha", status: TodoStatus.Pending, details: .None, notes: .None },
+                TodoItem { content: "beta gamma", status: TodoStatus.InProgress, details: .None, notes: .None },
+                TodoItem { content: "delta", status: TodoStatus.Completed, details: .None, notes: .None },
+            ],
+        },
+    ]
+    let semicolon = todo_task_targets(phases.view_of(), TodoTaskInput.One { content: "alpha; \"delta\"" })
+    assert semicolon.len() == 2
+    assert semicolon[0] == "alpha" && semicolon[1] == "delta"
+    let newline = todo_task_targets(phases.view_of(), TodoTaskInput.One { content: "alpha\ndelta" })
+    assert newline.len() == 2
+    let whitespace = todo_task_targets(phases.view_of(), TodoTaskInput.One { content: "alpha delta" })
+    assert whitespace.len() == 2
+    let mixed = todo_task_targets(phases.view_of(), TodoTaskInput.One { content: "alpha, delta" })
+    assert mixed.len() == 2
+    let partial = todo_task_targets(phases.view_of(), TodoTaskInput.One { content: "alpha; missing" })
+    assert partial.len() == 2
+    assert partial[0] == "alpha" && partial[1] == "missing"
+    let verbatim = todo_task_targets(phases.view_of(), TodoTaskInput.One { content: "beta gamma" })
+    assert verbatim.len() == 1 && verbatim[0] == "beta gamma"
+    let many = todo_task_targets(phases.view_of(), TodoTaskInput.Many { items: ["", "alpha,delta"] })
+    assert many.len() == 2
+    assert many[0] == "alpha" && many[1] == "delta"
+    let none = todo_task_targets(phases.view_of(), TodoTaskInput.None)
+    assert none.len() == 0
+}
+
+test "todo closed states and JSON shapes" {
+    assert todo_is_closed(TodoStatus.Completed)
+    assert todo_is_closed(TodoStatus.Abandoned)
+    assert !todo_is_closed(TodoStatus.Pending)
+    assert !todo_is_closed(TodoStatus.InProgress)
+    let item = TodoItem { content: "x", status: TodoStatus.InProgress, details: .None, notes: .None }
+    assert std.json.encode(item).contains("\"status\":\"in_progress\"")
+    let outcome = TodoApplyOutcome.Refused { message: "no" }
+    assert std.json.encode(outcome).contains("\"kind\":\"refused\"")
+}

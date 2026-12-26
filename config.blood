@@ -1,0 +1,2267 @@
+namespace bloodpi
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(deny_unknown_fields: true)
+pub struct Config {
+    pub config_version: u64 = 1
+    pub provider: str = "openai-compatible"
+    pub provider_url: str = "http://127.0.0.1:8080/v1"
+    pub model: str = ""
+    pub api_key_env: str = "API_KEY"
+    pub api_key_file: str = ""
+    pub allow_http: bool = false
+    pub allow_private_ips: bool = false
+    /// Per-prompt agent-loop turn cap; 0 means unlimited (default).
+    pub max_turns: u64 = 0
+    pub max_output_bytes: u64 = 1048576
+    pub timeout_ms: u64 = 30000
+    pub workers: u64 = 4
+    pub retry_attempts: u64 = 5
+    pub retry_max_delay_ms: u64 = 60000
+    pub session_path: str = ""
+    pub grep_context_before: u64 = 0
+    pub grep_context_after: u64 = 0
+    pub read_line_numbers: bool = false
+    pub read_default_limit: u64 = 3000
+    pub edit_mode: str = "sloppy"
+    pub web_search_enabled: bool = false
+    pub web_search_searxng_url: str = ""
+    pub tool_approval: str = ""
+    pub github_enabled: bool = false
+    /// AST-grep toggle: gates the `ast_grep` tool spec and dispatch, mirroring
+    /// OMP's `astGrep.enabled` (default off); the tool adapts the external
+    /// ast-grep CLI (ast_grep_tool.blood).
+    pub ast_grep_enabled: bool = false
+    pub lsp_enabled: bool = false
+    /// DAP debug tool toggle: gates the `debug` tool spec and dispatch
+    /// (default on, matching OMP debug.enabled). See debug_tool.blood.
+    pub debug_enabled: bool = true
+    /// Ask toggle: gates the `ask` tool spec and dispatch (default on); the tool
+    /// questions the user through the interactive broker (interactive_channel.blood).
+    pub ask_enabled: bool = true
+    /// Memory toggle: gates the `retain`/`recall` tool specs and dispatch and
+    /// the system-prompt `<memory_recall>` injection (default off); the tools
+    /// use the project memory store `<project>/.blood/memory.jsonl`
+    /// (memory_store.blood), rooted at `PWD` from the run env (fallback ".").
+    pub memory_enabled: bool = false
+    /// User-defined local executable tools (custom_tools.blood): each entry
+    /// declares a local tool the harness runs through `sh -c` with the call
+    /// arguments as JSON on stdin. Valid, enabled entries advertise after the
+    /// built-in gated specs; invalid defs fail closed at config load. The
+    /// empty list is the default and is omitted from the serialized config.
+    @std.Json(omit_empty: true)
+    pub custom_tools: Vec<CustomToolDef> = []
+    pub providers: Vec<ProviderProfile> = []
+    pub models: Vec<ModelProfile> = []
+    pub active_provider: str = ""
+    pub context_window: u64 = 0
+    pub max_tokens: u64 = 0
+    pub compaction_enabled: bool = true
+    pub compaction_threshold_percent: u64 = 80
+    pub compaction_reserve_tokens: u64 = 0
+    pub compaction_output_reserve_tokens: u64 = 0
+    pub compaction_template_overhead_tokens: u64 = 0
+    pub advisor_enabled: bool = false
+    pub advisor_model: str = ""
+    pub compaction_model: str = ""
+    pub subagent_model: str = ""
+    pub default_profile: str = ""
+    pub task_profiles: Vec<TaskProfile> = []
+    pub model_prices: Vec<ModelPricing> = []
+    pub timeout_connect_ms: u64 = 30000
+    pub timeout_headers_ms: u64 = 30000
+    pub timeout_first_event_ms: u64 = 900000
+    pub timeout_idle_ms: u64 = 900000
+    pub timeout_stream_total_ms: u64 = 0
+    pub timeout_tool_ms: u64 = 3600000
+    pub system_prompt_override: str = ""
+    pub system_prompt_append: str = ""
+    pub system_prompt_file: str = ""
+    pub system_prompt_append_file: str = ""
+    pub prompt_context_enabled: bool = true
+    pub context_files: Vec<str> = []
+    pub context_disabled: Vec<str> = []
+    pub active_profile: str = ""
+    pub profiles: Vec<UserProfile> = []
+    pub agents: Vec<AgentProfile> = []
+    pub default_agent: str = ""
+    pub skills_dirs: Vec<str> = []
+    pub skills_enabled: Vec<str> = []
+    pub skills_disabled: Vec<str> = []
+    pub tools_enabled: Vec<str> = []
+    pub tools_disabled: Vec<str> = []
+    @std.Json(omit_empty: true) pub temperature: Option<f64> = .None
+    @std.Json(omit_empty: true) pub top_p: Option<f64> = .None
+    @std.Json(omit_empty: true) pub seed: Option<u64> = .None
+    pub stop: Vec<str> = []
+    pub reasoning_effort: str = ""
+    @std.Json(raw: true, omit_empty: true) pub request_params: str = ""
+}
+
+/// Build the staged timeout policy from the flat Config fields.
+pub fn Config.timeout_policy(config: Config) -> TimeoutPolicy {
+    TimeoutPolicy {
+        connect_ms: config.timeout_connect_ms,
+        queue_ms: config.timeout_connect_ms,
+        headers_ms: config.timeout_headers_ms,
+        first_event_ms: config.timeout_first_event_ms,
+        idle_ms: config.timeout_idle_ms,
+        stream_total_ms: config.timeout_stream_total_ms,
+        retry_attempt_ms: config.timeout_ms,
+        tool_max_ms: config.timeout_tool_ms,
+    }
+}
+
+/// Build compaction validation settings from Config.
+pub fn Config.compaction_policy(config: Config) -> CompactionPolicy {
+    CompactionPolicy {
+        enabled: config.compaction_enabled,
+        reserve_tokens: if config.compaction_reserve_tokens == 0u64 { .None } else { .Some(config.compaction_reserve_tokens) },
+        threshold_tokens: .None,
+        threshold_percent: if config.compaction_threshold_percent == 0u64 { .None } else { .Some(config.compaction_threshold_percent) },
+    }
+}
+
+/// Context window of a specific model id, falling back to the active window
+/// when the model is not separately profiled. Lookup goes through
+/// `model_profile`, the same alias-aware roster resolution the wire path
+/// uses, so compaction-model aliases and qualified references are measured
+/// against the actual model's budget.
+pub fn Config.model_context_window(config: Config, model_id: str) -> u64 {
+    if model_id.is_empty() || model_id == config.model {
+        return config.resolved_context_window()
+    }
+    match config.model_profile(model_id) {
+        .Some(model) => model.context_window,
+        .None => config.resolved_context_window(),
+    }
+}
+
+/// Maximum output tokens of a specific model id, falling back to the active
+/// configured output limit. Lookup goes through `model_profile`, the same
+/// alias-aware roster resolution the wire path uses.
+pub fn Config.model_max_tokens(config: Config, model_id: str) -> u64 {
+    if model_id.is_empty() || model_id == config.model {
+        return config.resolved_max_tokens()
+    }
+    match config.model_profile(model_id) {
+        .Some(model) => model.max_output_tokens,
+        .None => config.resolved_max_tokens(),
+    }
+}
+
+/// Config used to send the compaction summary request: the active config with
+/// the configured compaction model substituted when present.
+pub fn Config.compaction_request_config(config: Config) -> Config {
+    if config.compaction_model.is_empty() {
+        return config.clone()
+    }
+    let updated = config.clone()
+    updated.model = config.compaction_model.clone()
+    updated
+}
+
+/// Budget anchors for the live compaction loop: active model window, the
+/// compaction model's own window and output reserve, template overhead,
+/// policy, and the desired recent tail.
+pub fn Config.compaction_loop_facts(config: Config) -> CompactionLoopFacts {
+    let compaction_model = if config.compaction_model.is_empty() { config.model.clone() } else { config.compaction_model.clone() }
+    let compaction_window = config.model_context_window(compaction_model.clone())
+    let output_reserve = if config.compaction_output_reserve_tokens > 0u64 {
+        config.compaction_output_reserve_tokens
+    } else {
+        config.model_max_tokens(compaction_model.clone())
+    }
+    CompactionLoopFacts {
+        context_window: config.resolved_context_window(),
+        compaction_context_window: compaction_window,
+        output_reserve: output_reserve,
+        template_overhead: config.compaction_template_overhead_tokens,
+        policy: config.compaction_policy(),
+        keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+    }
+}
+
+/// Resolve the active provider profile by name, if configured.
+pub fn Config.active_provider_profile(config: Config) -> Option<ProviderProfile> {
+    if config.active_provider.is_empty() {
+        return .None
+    }
+    for profile in config.providers {
+        if profile.id == config.active_provider && !profile.disabled {
+            return .Some(profile.clone())
+        }
+    }
+    .None
+}
+
+/// Effective provider endpoint: active provider override, else provider_url.
+pub fn Config.resolved_provider_url(config: Config) -> str {
+    if config.resolved_provider_profile() is .Some(profile) {
+        return profile.base_url.clone()
+    }
+    config.provider_url.clone()
+}
+
+/// Effective API key env name: resolved provider override, else api_key_env.
+pub fn Config.resolved_api_key_env(config: Config) -> str {
+    if config.resolved_provider_profile() is .Some(profile) && profile.api_key_env is .Some(name) {
+        return name.clone()
+    }
+    config.api_key_env.clone()
+}
+
+/// Effective provider API-key file: provider profile override, then config.
+pub fn Config.resolved_api_key_file(config: Config) -> str {
+    if config.resolved_provider_profile() is .Some(profile) && profile.api_key_file is .Some(path) {
+        return path.clone()
+    }
+    config.api_key_file.clone()
+}
+
+/// Effective retry attempts: the resolved provider profile's explicit
+/// override wins, else the global config value. Provider resolution skips
+/// disabled profiles; provider validation already rejects a 0 override, so
+/// a present value is always at least 1. This is the single source for every
+/// transport retry decision, which all read `RunConfig.retry_attempts`.
+pub fn Config.resolved_retry_attempts(config: Config) -> u64 {
+    if config.resolved_provider_profile() is .Some(profile) && profile.retry_attempts is .Some(value) {
+        return value
+    }
+    config.retry_attempts
+}
+
+/// Custom headers from the resolved provider profile, in configured order.
+pub fn Config.resolved_request_headers(config: Config) -> Vec<HeaderEntry> {
+    if config.resolved_provider_profile() is .Some(profile) {
+        return profile.headers.clone()
+    }
+    []
+}
+
+/// Arbitrary provider request parameters merged by the transport: config
+/// defaults, then active provider profile, then active model profile. Each
+/// layer is a raw JSON object; empty means absent.
+pub fn Config.resolved_request_params(config: Config) -> str {
+    let merged = config.request_params.trim().clone()
+    if config.resolved_provider_profile() is .Some(profile) && !profile.request_params.trim().is_empty() {
+        if merged.is_empty() {
+            merged = profile.request_params.trim().clone()
+        } else {
+            merged = config_merge_json_object_text(merged, profile.request_params.trim().clone())
+        }
+    }
+    if config.model_profile(config.model.clone()) is .Some(model) && !model.request_params.trim().is_empty() {
+        if merged.is_empty() {
+            merged = model.request_params.trim().clone()
+        } else {
+            merged = config_merge_json_object_text(merged, model.request_params.trim().clone())
+        }
+    }
+    merged
+}
+
+/// Effective temperature/top_p/seed/reasoning_effort: model profile values
+/// override config-level defaults, which override the built-in absence.
+pub fn Config.resolved_temperature(config: Config) -> Option<f64> {
+    if config.model_profile(config.model.clone()) is .Some(model) && model.temperature is .Some(value) {
+        return .Some(value)
+    }
+    config.temperature
+}
+
+pub fn Config.resolved_top_p(config: Config) -> Option<f64> {
+    if config.model_profile(config.model.clone()) is .Some(model) && model.top_p is .Some(value) {
+        return .Some(value)
+    }
+    config.top_p
+}
+
+pub fn Config.resolved_seed(config: Config) -> Option<u64> {
+    if config.model_profile(config.model.clone()) is .Some(model) && model.seed is .Some(value) {
+        return .Some(value)
+    }
+    config.seed
+}
+
+pub fn Config.resolved_reasoning_effort(config: Config) -> str {
+    if config.model_profile(config.model.clone()) is .Some(model) && model.reasoning_effort is .Some(value) && !value.is_empty() {
+        return value.clone()
+    }
+    config.reasoning_effort.trim().clone()
+}
+
+/// Merge two raw JSON object texts (higher wins at top-level keys). Returns
+/// the higher text when either side is not a valid object.
+pub fn config_merge_json_object_text(base: str, higher: str) -> str {
+    let bv: Option<std.json.Value> = try { .Some(std.json.Value.parse(base.clone())?) } catch { std.json.Bad { .. } => .None }
+    let hv: Option<std.json.Value> = try { .Some(std.json.Value.parse(higher.clone())?) } catch { std.json.Bad { .. } => .None }
+    match (bv, hv) {
+        (.Some(b), .Some(h)) if b is .Object && h is .Object => {
+            let merged = merge_json_values_inner(b, h, true, 1u64)
+            std.json.encode(merged)
+        },
+        _ => higher,
+    }
+}
+
+/// Where a resolved API key came from. The reference KeyCascade layers
+/// (runtime override, stored OAuth, login key, extension fallback) have no
+/// counterpart in this local-first build: the cascade is the key file, then
+/// the environment.
+@derive(std.Eq, std.Show)
+pub enum ApiKeySource {
+    KeyFile,
+    EnvVar,
+    Missing,
+}
+
+pub fn ApiKeySource.label(source: ApiKeySource) -> str {
+    match source {
+        .KeyFile => "key_file",
+        .EnvVar => "env",
+        .Missing => "missing",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedApiKey {
+    pub key: str,
+    pub source: ApiKeySource,
+}
+
+/// Parse an optional raw JSON object field; empty text is valid/absent.
+fn config_raw_object_valid(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => value is .Object,
+        .None => false,
+    }
+}
+
+/// Find the configured model record for a model id, alias, or qualified
+/// reference (qualifiers stripped only for lookup after exact match).
+pub fn Config.model_profile(config: Config, model_id: str) -> Option<ModelProfile> {
+    let trimmed = model_id.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let direct = find_model(config.models.clone(), trimmed.clone())
+    if direct is .Some(_) {
+        return direct
+    }
+    let parsed = parse_model_ref(trimmed.clone())
+    if parsed.provider is .Some(provider) && !parsed.model.is_empty() {
+        let with_provider = "${provider}/${parsed.model}"
+        let hit = find_model(config.models.clone(), with_provider)
+        if hit is .Some(_) {
+            return hit
+        }
+    }
+    if !parsed.model.is_empty() {
+        let bare = find_model(config.models.clone(), parsed.model.clone())
+        if bare is .Some(_) {
+            return bare
+        }
+    }
+    .None
+}
+
+/// Resolve a model reference to the wire id (configured alias -> canonical id;
+/// otherwise qualified reference stripping as before).
+pub fn Config.resolve_model_id(config: Config, reference: str) -> str {
+    let trimmed = reference.trim()
+    if trimmed.is_empty() {
+        return "".clone()
+    }
+    match Config.model_profile(config.clone(), trimmed.clone()) {
+        .Some(profile) => profile.id.clone(),
+        .None => {
+            let known: Vec<str> = []
+            for model in config.models {
+                if !model.disabled {
+                    known.push(model.id.clone())
+                    for alias in model.aliases {
+                        known.push(alias.clone())
+                    }
+                }
+            }
+            resolve_wire_model_id(trimmed.clone(), known)
+        },
+    }
+}
+
+/// Effective provider profile: explicit active provider first, then the active
+/// model's bound provider. Disabled providers are ignored.
+pub fn Config.resolved_provider_profile(config: Config) -> Option<ProviderProfile> {
+    if !config.active_provider.is_empty() {
+        for profile in config.providers {
+            if profile.id == config.active_provider && !profile.disabled {
+                return .Some(profile.clone())
+            }
+        }
+    }
+    if config.model_profile(config.model.clone()) is .Some(model) {
+        if model.provider is .Some(provider_id) {
+            for profile in config.providers {
+                if profile.id == provider_id && !profile.disabled {
+                    return .Some(profile.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve the provider API key with provenance: `api_key_file` first (read
+/// bounded, whitespace-trimmed), then the resolved environment variable
+/// (active-provider profile override, else `api_key_env`). An empty or
+/// unreadable file falls through to the environment, exactly like
+/// `resolve_api_key`.
+pub fn Config.resolve_api_key_with_source(config: Config) -> ResolvedApiKey needs { std.sys.Env, std.sys.Fs } {
+    let key_file = config.resolved_api_key_file()
+    if !key_file.is_empty() {
+        let loaded: Option<str> = try {
+            let bytes = std.sys.Fs.read_regular_bounded(key_file.clone(), 65536u64)?
+            let text = bytes.to_str()?
+            .Some(text.trim().clone())
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if loaded is .Some(value) && !value.is_empty() {
+            return ResolvedApiKey { key: value, source: ApiKeySource.KeyFile }
+        }
+    }
+    let from_env = std.sys.Env.var(config.resolved_api_key_env()) ?? ""
+    if from_env.is_empty() {
+        ResolvedApiKey { key: "", source: ApiKeySource.Missing }
+    } else {
+        ResolvedApiKey { key: from_env, source: ApiKeySource.EnvVar }
+    }
+}
+
+/// Read one top-level Config field as its settings-surface text form. Used by
+/// the generic fallback for new scalar/array/raw fields so every canonical
+/// Config key is inspectable without duplicating per-field accessors.
+pub fn config_field_text(config: Config, key: str) -> Option<str> {
+    let encoded = std.json.encode(config)
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(encoded.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object { keys: ck, values: cv }) = parsed else { return .None }
+    let i = 0u64
+    while i < ck.len() && i < cv.len() {
+        if ck.get(i) == key {
+            return match cv.get(i) {
+                .Str { value } => .Some(value.clone()),
+                .Bool { value } => .Some(if value { "true".clone() } else { "false".clone() }),
+                .Number { value } => .Some(value.text.clone()),
+                .Null => .Some("".clone()),
+                .List { .. } => .Some(std.json.encode(cv.get(i).clone())),
+                .Object { .. } => .Some(std.json.encode(cv.get(i).clone())),
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolve the provider API key from `api_key_file` when configured, dropping
+/// Resolve the provider API key from `api_key_file` when configured, dropping
+/// trailing whitespace; otherwise fall back to the resolved env variable.
+pub fn Config.resolve_api_key(config: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    Config.resolve_api_key_with_source(config).key
+}
+
+/// Effective context window: explicit config value, else matching model entry.
+pub fn Config.resolved_context_window(config: Config) -> u64 {
+    if config.context_window > 0u64 {
+        return config.context_window
+    }
+    match config.model_profile(config.model.clone()) {
+        .Some(model) => model.context_window,
+        .None => 0u64,
+    }
+}
+
+/// Effective max output tokens: explicit config value, else matching model entry.
+pub fn Config.resolved_max_tokens(config: Config) -> u64 {
+    if config.max_tokens > 0u64 {
+        return config.max_tokens
+    }
+    match config.model_profile(config.model.clone()) {
+        .Some(model) => model.max_output_tokens,
+        .None => 0u64,
+    }
+}
+
+/// Resolve advisor policy from the persisted master switch, an explicit env
+/// value, and configured models. Profiles/sessions cannot implicitly enable.
+pub fn Config.resolve_advisor(config: Config, env_override: Option<str>) -> AdvisorResolution {
+    let inputs = AdvisorInputs {
+        master_switch: .Some(config.advisor_enabled),
+        env_override: env_override.clone(),
+        profile_override: .None,
+        session_default: .None,
+        resume_state: .None,
+        assigned_model: if config.advisor_model.is_empty() { .None } else { .Some(config.advisor_model.clone()) },
+        role_model: if config.advisor_model.is_empty() { .None } else { .Some(config.advisor_model.clone()) },
+        default_model: if config.model.is_empty() { .None } else { .Some(config.model.clone()) },
+    }
+    resolve_advisor(inputs)
+}
+
+/// Resolve a task/subagent model using the configured profile and default.
+/// Profile names that match a known model role also inherit through the
+/// role chain (tiny falls through smol, memory through tiny, smol/slow
+/// inherit default); non-role names behave exactly as before.
+pub fn Config.resolve_task_model(config: Config, requested_profile: Option<str>, request_model: Option<str>, agent_override: Option<str>) -> ResolvedTaskModel {
+    let profile = resolve_profile_with_roles(config.task_profiles.clone(), requested_profile, config.default_profile.clone())
+    resolve_model(request_model, profile, agent_override, .Some(config.subagent_model.clone()), config.model.clone())
+}
+
+/// Resolve a model role ("smol", "tiny", "memory", ...) to a concrete model
+/// through the task-profile inheritance chain, with the usual request/
+/// override precedence. Exposed for subagent/task routing surfaces.
+pub fn Config.resolve_role_model(config: Config, role: str, request_model: Option<str>, agent_override: Option<str>) -> ResolvedTaskModel {
+    Config.resolve_task_model(config, .Some(role.clone()), request_model, agent_override)
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+pub fn Config.run_config(config: Config) -> RunConfig {
+    RunConfig {
+        max_turns: config.max_turns,
+        max_output_bytes: config.max_output_bytes,
+        timeout_ms: config.timeout_ms,
+        tool_timeout_ms: config.timeout_tool_ms,
+        workers: config.workers,
+        retry_attempts: config.resolved_retry_attempts(),
+        retry_max_delay_ms: config.retry_max_delay_ms,
+        grep_context_before: config.grep_context_before,
+        grep_context_after: config.grep_context_after,
+        read_line_numbers: config.read_line_numbers,
+        read_default_limit: config.read_default_limit,
+        edit_hashline: config.edit_mode == "hashline",
+        edit_patch: config.edit_mode == "patch",
+        web_search_enabled: config.web_search_enabled,
+        web_search_searxng_url: config.web_search_searxng_url.clone(),
+        web_search_timeout: web_search_request_timeout(config),
+        tool_approval: config.tool_approval.clone(),
+        github_enabled: config.github_enabled,
+        ast_grep_enabled: config.ast_grep_enabled,
+        lsp_enabled: config.lsp_enabled,
+        debug_enabled: config.debug_enabled,
+        ask_enabled: config.ask_enabled,
+        memory_enabled: config.memory_enabled,
+        custom_tools: config.custom_tools.clone(),
+        tools_enabled: config.tools_enabled.clone(),
+        tools_disabled: config.tools_disabled.clone(),
+        skills_dirs: config.skills_dirs.clone(),
+        skills_enabled: config.skills_enabled.clone(),
+        skills_disabled: config.skills_disabled.clone(),
+    }
+}
+
+priv fn env_u64_or(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => {
+            try {
+                std.text.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn env_bool_or(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => is_truthy_env_flag(value),
+        .None => fallback,
+    }
+}
+
+priv fn env_string_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
+    let provider = std.sys.Env.var("HARNESS_PROVIDER")
+    if provider is .Some(value) {
+        config.provider = value
+    }
+    let provider_url = std.sys.Env.var("HARNESS_PROVIDER_URL")
+    if provider_url is .Some(value) {
+        config.provider_url = value
+    }
+    let model = std.sys.Env.var("HARNESS_MODEL")
+    if model is .Some(value) {
+        config.model = value
+    }
+    let api_key_env = std.sys.Env.var("HARNESS_API_KEY_ENV")
+    if api_key_env is .Some(value) {
+        // An override that is not a valid environment variable name is
+        // ignored; hard rejection of the effective value belongs at the
+        // load boundary (load_config), whose failure signature already
+        // includes std.Malformed.
+        if is_valid_env_name(value) {
+            config.api_key_env = value
+        }
+    }
+    let api_key_file = std.sys.Env.var("HARNESS_API_KEY_FILE")
+    if api_key_file is .Some(value) {
+        config.api_key_file = value
+    }
+    // The local-endpoint override feeds provider_url directly, matching the
+    // settings-schema descriptor for `providers.local_endpoint`.
+    let local_endpoint = std.sys.Env.var("HARNESS_PROVIDERS_LOCAL_ENDPOINT")
+    if local_endpoint is .Some(value) && !value.is_empty() {
+        config.provider_url = value
+    }
+    config.allow_http = env_bool_or("HARNESS_ALLOW_HTTP", config.allow_http)
+    config.allow_private_ips = env_bool_or("HARNESS_ALLOW_PRIVATE_IPS", config.allow_private_ips)
+    let session_path = std.sys.Env.var("HARNESS_SESSION_PATH")
+    if session_path is .Some(value) {
+        config.session_path = value
+    }
+    let edit_mode = std.sys.Env.var("HARNESS_EDIT_MODE")
+    if edit_mode is .Some(value) {
+        config.edit_mode = value
+    }
+    let web_search_enabled = std.sys.Env.var("HARNESS_WEB_SEARCH_ENABLED")
+    if web_search_enabled is .Some(value) {
+        config.web_search_enabled = is_truthy_env_flag(value)
+    }
+    let web_search_searxng_url = std.sys.Env.var("HARNESS_WEB_SEARCH_SEARXNG_URL")
+    if web_search_searxng_url is .Some(value) {
+        config.web_search_searxng_url = value
+    }
+    let tool_approval = std.sys.Env.var("HARNESS_TOOL_APPROVAL")
+    if tool_approval is .Some(value) {
+        config.tool_approval = value
+    }
+    let github_enabled = std.sys.Env.var("HARNESS_GITHUB_ENABLED")
+    if github_enabled is .Some(value) {
+        config.github_enabled = is_truthy_env_flag(value)
+    }
+    let ast_grep_enabled = std.sys.Env.var("HARNESS_AST_GREP_ENABLED")
+    if ast_grep_enabled is .Some(value) {
+        config.ast_grep_enabled = is_truthy_env_flag(value)
+    }
+    let lsp_enabled = std.sys.Env.var("HARNESS_LSP_ENABLED")
+    if lsp_enabled is .Some(value) {
+        config.lsp_enabled = is_truthy_env_flag(value)
+    }
+    let debug_enabled = std.sys.Env.var("HARNESS_DEBUG_ENABLED")
+    if debug_enabled is .Some(value) {
+        config.debug_enabled = is_truthy_env_flag(value)
+    }
+    let ask_enabled = std.sys.Env.var("HARNESS_ASK_ENABLED")
+    if ask_enabled is .Some(value) {
+        config.ask_enabled = is_truthy_env_flag(value)
+    }
+    let memory_enabled = std.sys.Env.var("HARNESS_MEMORY_ENABLED")
+    if memory_enabled is .Some(value) {
+        config.memory_enabled = is_truthy_env_flag(value)
+    }
+    let read_line_numbers = std.sys.Env.var("HARNESS_READ_LINE_NUMBERS")
+    if read_line_numbers is .Some(value) {
+        config.read_line_numbers = is_truthy_env_flag(value)
+    }
+    let read_default_limit = std.sys.Env.var("HARNESS_READ_DEFAULT_LIMIT")
+    if read_default_limit is .Some(value) {
+        let parsed = try {
+            std.text.parse_u64(value)?
+        } catch {
+            std.Malformed { .. } => 3000u64,
+            std.Overflow { .. } => 3000u64,
+        };
+        config.read_default_limit = parsed
+    }
+    let context_before = std.sys.Env.var("HARNESS_GREP_CONTEXT_BEFORE")
+    if context_before is .Some(value) {
+        let parsed = try {
+            std.text.parse_u64(value)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        };
+        config.grep_context_before = parsed
+    }
+    let context_after = std.sys.Env.var("HARNESS_GREP_CONTEXT_AFTER")
+    if context_after is .Some(value) {
+        let parsed = try {
+            std.text.parse_u64(value)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        };
+        config.grep_context_after = parsed
+    }
+    config.active_provider = env_string_or("HARNESS_ACTIVE_PROVIDER", config.active_provider.clone())
+    config.context_window = env_u64_or("HARNESS_CONTEXT_WINDOW", config.context_window)
+    config.max_tokens = env_u64_or("HARNESS_MAX_TOKENS", config.max_tokens)
+    config.compaction_enabled = env_bool_or("HARNESS_COMPACTION_ENABLED", config.compaction_enabled)
+    config.compaction_threshold_percent = env_u64_or("HARNESS_COMPACTION_THRESHOLD_PERCENT", config.compaction_threshold_percent)
+    config.compaction_reserve_tokens = env_u64_or("HARNESS_COMPACTION_RESERVE_TOKENS", config.compaction_reserve_tokens)
+    config.compaction_output_reserve_tokens = env_u64_or("HARNESS_COMPACTION_OUTPUT_RESERVE_TOKENS", config.compaction_output_reserve_tokens)
+    config.compaction_template_overhead_tokens = env_u64_or("HARNESS_COMPACTION_TEMPLATE_OVERHEAD_TOKENS", config.compaction_template_overhead_tokens)
+    // The advisor flag shares the runtime toggle vocabulary
+    // (parse_advisor_toggle): on/true enable, off/false disable, anything
+    // else leaves the configured value untouched. Parsing it with the strict
+    // truthy set here would let e.g. "True" enable the runtime advisor
+    // through resolve_advisor's env layer while this flag stayed false.
+    let advisor_env = std.sys.Env.var("HARNESS_ADVISOR_ENABLED")
+    if advisor_env is .Some(value) {
+        let toggle = parse_advisor_toggle(value)
+        if toggle is .On {
+            config.advisor_enabled = true
+        }
+        if toggle is .Off {
+            config.advisor_enabled = false
+        }
+    }
+    config.advisor_model = env_string_or("HARNESS_ADVISOR_MODEL", config.advisor_model.clone())
+    config.compaction_model = env_string_or("HARNESS_COMPACTION_MODEL", config.compaction_model.clone())
+    config.subagent_model = env_string_or("HARNESS_SUBAGENT_MODEL", config.subagent_model.clone())
+    config.default_profile = env_string_or("HARNESS_DEFAULT_PROFILE", config.default_profile.clone())
+    config.timeout_ms = env_u64_or("HARNESS_TIMEOUT_MS", config.timeout_ms)
+    config.max_turns = env_u64_or("HARNESS_MAX_TURNS", config.max_turns)
+    config.max_output_bytes = env_u64_or("HARNESS_MAX_OUTPUT_BYTES", config.max_output_bytes)
+    config.workers = env_u64_or("HARNESS_WORKERS", config.workers)
+    config.retry_attempts = env_u64_or("HARNESS_RETRY_ATTEMPTS", config.retry_attempts)
+    config.retry_max_delay_ms = env_u64_or("HARNESS_RETRY_MAX_DELAY_MS", config.retry_max_delay_ms)
+    config.timeout_connect_ms = env_u64_or("HARNESS_TIMEOUT_CONNECT_MS", config.timeout_connect_ms)
+    config.timeout_headers_ms = env_u64_or("HARNESS_TIMEOUT_HEADERS_MS", config.timeout_headers_ms)
+    config.timeout_first_event_ms = env_u64_or("HARNESS_TIMEOUT_FIRST_EVENT_MS", config.timeout_first_event_ms)
+    config.timeout_idle_ms = env_u64_or("HARNESS_TIMEOUT_IDLE_MS", config.timeout_idle_ms)
+    config.timeout_stream_total_ms = env_u64_or("HARNESS_TIMEOUT_STREAM_TOTAL_MS", config.timeout_stream_total_ms)
+    config.timeout_tool_ms = env_u64_or("HARNESS_TIMEOUT_TOOL_MS", config.timeout_tool_ms)
+    config.system_prompt_override = env_string_or("HARNESS_SYSTEM_PROMPT", config.system_prompt_override.clone())
+    config.system_prompt_append = env_string_or("HARNESS_SYSTEM_PROMPT_APPEND", config.system_prompt_append.clone())
+    config.system_prompt_file = env_string_or("HARNESS_SYSTEM_PROMPT_FILE", config.system_prompt_file.clone())
+    config.system_prompt_append_file = env_string_or("HARNESS_SYSTEM_PROMPT_APPEND_FILE", config.system_prompt_append_file.clone())
+    config.active_profile = env_string_or("HARNESS_PROFILE", config.active_profile.clone())
+    config.default_agent = env_string_or("HARNESS_DEFAULT_AGENT", config.default_agent.clone())
+    config.reasoning_effort = env_string_or("HARNESS_REASONING_EFFORT", config.reasoning_effort.clone())
+    let seed_env = std.sys.Env.var("HARNESS_SEED")
+    if seed_env is .Some(value) {
+        let parsed: Option<u64> = try { .Some(std.text.parse_u64(value)?) } catch { _ => .None }
+        if parsed is .Some(number) {
+            config.seed = .Some(number)
+        }
+    }
+    let temperature_env = std.sys.Env.var("HARNESS_TEMPERATURE")
+    if temperature_env is .Some(value) {
+        let parsed: Option<f64> = try {
+            let v = std.json.Value.parse(value.clone())?
+            v.as_f64()
+        } catch { _ => .None }
+        if parsed is .Some(number) && number >= 0.0 && number <= 2.0 {
+            config.temperature = .Some(number)
+        }
+    }
+    let top_p_env = std.sys.Env.var("HARNESS_TOP_P")
+    if top_p_env is .Some(value) {
+        let parsed: Option<f64> = try {
+            let v = std.json.Value.parse(value.clone())?
+            v.as_f64()
+        } catch { _ => .None }
+        if parsed is .Some(number) && number >= 0.0 && number <= 1.0 {
+            config.top_p = .Some(number)
+        }
+    }
+    config
+}
+
+/// Inventory of the HARNESS_* environment knobs `with_env` reads. The
+/// settings schema documents exactly this set; the drift tests in
+/// config.blood and settings_schema.blood keep both sides aligned.
+pub fn config_env_overrides() -> Vec<str> {
+    [
+        "HARNESS_PROVIDER",
+        "HARNESS_PROVIDER_URL",
+        "HARNESS_MODEL",
+        "HARNESS_API_KEY_ENV",
+        "HARNESS_API_KEY_FILE",
+        "HARNESS_PROVIDERS_LOCAL_ENDPOINT",
+        "HARNESS_ALLOW_HTTP",
+        "HARNESS_ALLOW_PRIVATE_IPS",
+        "HARNESS_SESSION_PATH",
+        "HARNESS_EDIT_MODE",
+        "HARNESS_WEB_SEARCH_ENABLED",
+        "HARNESS_WEB_SEARCH_SEARXNG_URL",
+        "HARNESS_TOOL_APPROVAL",
+        "HARNESS_GITHUB_ENABLED",
+        "HARNESS_AST_GREP_ENABLED",
+        "HARNESS_LSP_ENABLED",
+        "HARNESS_DEBUG_ENABLED",
+        "HARNESS_ASK_ENABLED",
+        "HARNESS_MEMORY_ENABLED",
+        "HARNESS_READ_LINE_NUMBERS",
+        "HARNESS_READ_DEFAULT_LIMIT",
+        "HARNESS_GREP_CONTEXT_BEFORE",
+        "HARNESS_GREP_CONTEXT_AFTER",
+        "HARNESS_ACTIVE_PROVIDER",
+        "HARNESS_CONTEXT_WINDOW",
+        "HARNESS_MAX_TOKENS",
+        "HARNESS_COMPACTION_ENABLED",
+        "HARNESS_COMPACTION_THRESHOLD_PERCENT",
+        "HARNESS_COMPACTION_RESERVE_TOKENS",
+        "HARNESS_COMPACTION_OUTPUT_RESERVE_TOKENS",
+        "HARNESS_COMPACTION_TEMPLATE_OVERHEAD_TOKENS",
+        "HARNESS_ADVISOR_ENABLED",
+        "HARNESS_ADVISOR_MODEL",
+        "HARNESS_COMPACTION_MODEL",
+        "HARNESS_SUBAGENT_MODEL",
+        "HARNESS_DEFAULT_PROFILE",
+        "HARNESS_TIMEOUT_MS",
+        "HARNESS_MAX_TURNS",
+        "HARNESS_MAX_OUTPUT_BYTES",
+        "HARNESS_WORKERS",
+        "HARNESS_RETRY_ATTEMPTS",
+        "HARNESS_RETRY_MAX_DELAY_MS",
+        "HARNESS_TIMEOUT_CONNECT_MS",
+        "HARNESS_TIMEOUT_HEADERS_MS",
+        "HARNESS_TIMEOUT_FIRST_EVENT_MS",
+        "HARNESS_TIMEOUT_IDLE_MS",
+        "HARNESS_TIMEOUT_STREAM_TOTAL_MS",
+        "HARNESS_TIMEOUT_TOOL_MS",
+        "HARNESS_SYSTEM_PROMPT",
+        "HARNESS_SYSTEM_PROMPT_APPEND",
+        "HARNESS_SYSTEM_PROMPT_FILE",
+        "HARNESS_SYSTEM_PROMPT_APPEND_FILE",
+        "HARNESS_PROFILE",
+        "HARNESS_DEFAULT_AGENT",
+        "HARNESS_REASONING_EFFORT",
+        "HARNESS_SEED",
+        "HARNESS_TEMPERATURE",
+        "HARNESS_TOP_P",
+    ]
+}
+
+/// The semantic validation every config load applies: the API-key env name,
+/// the timeout policy shape, and the custom tool definitions. True when any
+/// check fails; `load_config_file` turns that into its `std.Malformed` fail.
+pub fn config_validation_errors(config: Config) -> bool {
+    if !is_valid_env_name(config.api_key_env) {
+        return true
+    }
+    if config.config_version == 0u64 || config.config_version > 1u64 {
+        return true
+    }
+    if validate_timeout_policy(config.timeout_policy()) is .Err(_) {
+        return true
+    }
+    if !custom_tool_validation_errors(config.custom_tools.view_of()).is_empty() {
+        return true
+    }
+    if !config_raw_object_valid(config.request_params.clone()) {
+        return true
+    }
+    if config.temperature is .Some(value) && (value < 0.0 || value > 2.0) {
+        return true
+    }
+    if config.top_p is .Some(value) && (value < 0.0 || value > 1.0) {
+        return true
+    }
+    let provider_ids: Set<str> = Set.new()
+    for provider in config.providers {
+        if validate_provider_profile(provider.clone()) is .Err(_) {
+            return true
+        }
+        if !provider.id.is_empty() && provider_ids.contains(provider.id.clone()) {
+            return true
+        }
+        provider_ids.insert(provider.id.clone())
+        if !config_raw_object_valid(provider.request_params.clone()) {
+            return true
+        }
+        for header in provider.headers {
+            if header.name.trim().is_empty() || header.name.contains("\n") || header.name.contains("\r") || header.value.contains("\n") || header.value.contains("\r") {
+                return true
+            }
+        }
+        if provider.timeout_ms is .Some(value) && value == 0u64 {
+            return true
+        }
+        if provider.retry_attempts is .Some(value) && value == 0u64 {
+            return true
+        }
+    }
+    let model_ids: Set<str> = Set.new()
+    let model_aliases: Set<str> = Set.new()
+    for model in config.models {
+        if validate_model_profile(model.clone()) is .Err(_) {
+            return true
+        }
+        if !model.id.is_empty() && model_ids.contains(model.id.clone()) {
+            return true
+        }
+        if !model.id.is_empty() {
+            model_ids.insert(model.id.clone())
+        }
+        for alias in model.aliases {
+            let key = alias.trim()
+            if key.is_empty() || model_ids.contains(key.clone()) || model_aliases.contains(key.clone()) {
+                return true
+            }
+            model_aliases.insert(key.clone())
+        }
+        if model.temperature is .Some(value) && (value < 0.0 || value > 2.0) {
+            return true
+        }
+        if model.top_p is .Some(value) && (value < 0.0 || value > 1.0) {
+            return true
+        }
+        if !config_raw_object_valid(model.request_params.clone()) {
+            return true
+        }
+    }
+    for name in config.tools_enabled {
+        if name.trim().is_empty() {
+            return true
+        }
+    }
+    for name in config.tools_disabled {
+        if name.trim().is_empty() {
+            return true
+        }
+    }
+    for dir in config.skills_dirs {
+        if dir.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Decode and validate the config file at `path` without applying any
+/// HARNESS_* environment overrides: the result holds exactly the file's
+/// values (with built-in defaults for absent keys). `load_config` layers
+/// `with_env` on top; the settings surface uses this raw form so Save cannot
+/// bake transient environment values into the file.
+pub fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1024 * 1024u64)?
+    let text = bytes.to_str()?
+    let config: Config = std.json.decode(text)?
+    if config_validation_errors(config.clone()) {
+        fail std.Malformed { at: 0 }
+    }
+    if validate_profiles(config.clone()) is .Some(_) {
+        fail std.Malformed { at: 0 }
+    }
+    if prompt_validation_error(config.clone(), path.clone()) is .Some(_) {
+        fail std.Malformed { at: 0 }
+    }
+    config
+}
+
+/// Effective configuration: the raw file values from `load_config_file` with
+/// HARNESS_* environment overrides applied.
+pub fn load_config(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = load_config_file(path)?
+    // Single-file effective loading uses the same active-profile resolution
+    // as layered discovery: profile selection from HARNESS_PROFILE overrides
+    // the file, profile chain applies, then HARNESS_* env overlays apply.
+    let env_profile = std.sys.Env.var("HARNESS_PROFILE") ?? ""
+    if !env_profile.trim().is_empty() {
+        raw.active_profile = env_profile.trim().clone()
+    }
+    let profiled: Config = match resolve_effective_config(raw.clone()) {
+        .Ok(value) => value,
+        .Err(_) => fail std.Malformed { at: 0 },
+    }
+    let configured = profiled.with_env()
+    if validate_timeout_policy(configured.timeout_policy()) is .Err(_) {
+        fail std.Malformed { at: 0 }
+    }
+    if config_validation_errors(configured.clone()) {
+        fail std.Malformed { at: 0 }
+    }
+    if prompt_validation_error(configured.clone(), path.clone()) is .Some(_) {
+        fail std.Malformed { at: 0 }
+    }
+    configured
+}
+
+pub fn save_config(path: str, config: Config) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Atomic replacement; ensure the parent directory exists so first-run
+    // ~/.bloodpi/config.json and project layers can be created safely.
+    bloodpi_ensure_parent_dir(path)?
+    let encoded = std.json.encode_pretty(config)
+    std.sys.Fs.write_atomic(path, encoded)?
+}
+
+// ---- Layered config discovery ----
+//
+// Precedence (low -> high), each layer replacing whole top-level keys:
+//
+//   1. built-in defaults (this file's `Config.default()`)
+//   2. the global file  - `$HOME/.bloodpi/config.json`; inert when HOME is
+//      unusable
+//   3. the project file - `$HOME/.bloodpi/projects/<cwd-slug>/config.json`
+//      with `PWD` from the run env (fallback "."); only the current directory
+//      is consulted, never ancestors, and nothing is written into the project
+//   4. the launch target file - `--config`, then `HARNESS_CONFIG_PATH`, then a
+//      command `CONFIG_PATH` argument, then the default `$HOME/.bloodpi/config.json`;
+//      a missing default-global target is inert, another missing target fails
+//   5. the `HARNESS_*` environment overlay (`with_env`)
+//   6. runtime overrides applied by the launcher (`--model`/`--provider`)
+//
+// Merge semantics: scalars replace; nested JSON objects deep-merge; named
+// collections (providers/models by `id`, profiles/agents/task_profiles by
+// `name`, model_prices by `model`) merge by identity, with `disabled: true`
+// acting as a tombstone; other arrays replace wholesale. Keys a higher layer
+// does not carry keep the lower layer's value. Active profile/default-agent
+// chains and the HARNESS_* environment overlay apply after the file layers
+// (see CONFIGURATION_ARCHITECTURE.md). Missing global/project files are
+// inert; any present layer that is unreadable, not UTF-8, not a JSON object,
+// or fails config validation fails the load closed with its path.
+// `load_config`/`load_config_file` keep their single-file semantics;
+// `load_layered_config` is the layered entry point.
+
+/// The scope of one config file layer, reported through the settings origin
+/// surface. `Config` is the launch target file (the `--config`/
+/// `HARNESS_CONFIG_PATH`/default-chain file); `Global` and `Project` are the
+/// always-stacked layers below it.
+@derive(Copy, std.Eq)
+pub enum ConfigScope {
+    Global,
+    Project,
+    Config,
+}
+
+/// The origin code of one scope: `"global"`, `"project"`, or `"config"`.
+pub fn ConfigScope.code(scope: ConfigScope) -> str {
+    match scope {
+        .Global => "global",
+        .Project => "project",
+        .Config => "config",
+    }
+}
+
+/// Why a config file layer could not be loaded. Both variants carry the
+/// offending path so the launcher can report it verbatim.
+pub enum ConfigLayerError {
+    /// The file exists but cannot be read (I/O error or not valid UTF-8).
+    Unreadable { path: str },
+    /// The file is malformed JSON, not a JSON object, or carries a value that
+    /// fails config validation.
+    Malformed { path: str },
+    /// The config is structurally valid but a profile reference, inheritance
+    /// chain, or profile-produced setting is invalid.
+    Invalid { path: str, message: str },
+}
+
+/// The diagnostic the dispatcher prints for a layer failure.
+pub fn ConfigLayerError.message(error: ConfigLayerError) -> str {
+    match error {
+        .Unreadable { path } => "cannot read config file: ${path}",
+        .Malformed { path } => "malformed config file: ${path}",
+        .Invalid { path, message } => "invalid config in ${path}: ${message}",
+    }
+}
+
+/// One config file layer present on disk: its scope, path, decoded and
+/// validated values, and the top-level JSON keys the file carries (for
+/// origin reporting).
+pub struct ConfigLayer {
+    pub scope: ConfigScope,
+    pub path: str,
+    pub config: Config,
+    pub keys: Vec<str>,
+}
+
+/// The merged file layers for one launch target.
+pub struct LayeredConfig {
+    /// Merged file values (built-in defaults fill keys no layer carries),
+    /// without active-profile overlays or the HARNESS_* environment overlay.
+    pub config: Config,
+    /// File values with the active profile chain applied (before env).
+    pub profile_config: Config,
+    /// `profile_config` with the HARNESS_* environment overlay applied.
+    pub effective: Config,
+    /// Active profile selected by file or HARNESS_PROFILE (empty when none).
+    pub active_profile: str,
+    /// Top-level keys supplied by the active profile chain.
+    pub profile_keys: Vec<str>,
+    /// The layers that were present, lowest precedence first.
+    pub layers: Vec<ConfigLayer>,
+}
+
+/// The global config file path: `$HOME/.bloodpi/config.json`. Empty when
+/// HOME is unusable - the global layer is then inert.
+pub fn global_config_path() -> str needs { std.sys.Env } {
+    bloodpi_config_path()
+}
+
+/// The project config file path: `$HOME/.bloodpi/projects/<cwd-slug>/config.json`,
+/// with `PWD` from the run env falling back to ".". Only the current directory
+/// is consulted; there is no ancestor walk, and project config never pollutes
+/// the project directory itself.
+pub fn project_config_path() -> str needs { std.sys.Env } {
+    bloodpi_project_config_path()
+}
+
+/// True when `index` is the first occurrence of `keys[index]` within
+/// `keys[0..len)`; duplicate JSON keys collapse to their last value.
+priv fn layer_is_first_occurrence(keys: buf<str>, index: u64, len: u64) -> bool {
+    let i: u64 = 0u64
+    while i < index {
+        if keys.get(i) == keys.get(index) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// The index of the last occurrence of `keys[index]` within `keys[0..len)`.
+priv fn layer_last_occurrence_index(keys: buf<str>, index: u64, len: u64) -> u64 {
+    let last: u64 = index
+    let i: u64 = 0u64
+    while i < len {
+        if keys.get(i) == keys.get(index) && i > last {
+            last = i
+        }
+        i += 1u64
+    }
+    last
+}
+
+/// One layer file processed: the keys it carries and its decoded, validated
+/// config.
+priv struct ParsedLayer {
+    keys: Vec<str>,
+    config: Config,
+}
+
+/// Read, parse, and validate one layer file and apply its top-level keys to
+/// the merge builder. Later layers replace whole keys; duplicate keys within
+/// one file collapse to the last value. A missing file is inert (`.None`); an
+/// unreadable, non-object, or invalid layer fails closed with its path.
+priv fn apply_layer_to_builder(
+    mut builder: std.json.ObjectBuilder,
+    path: str,
+) -> Result<Option<ParsedLayer>, ConfigLayerError> needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .Ok(.None)
+    }
+    let read: Option<str> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path.clone(), 1024 * 1024u64)?.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let text: str = match read {
+        .Some(value) => value,
+        .None => return .Err(ConfigLayerError.Unreadable { path: path.clone() }),
+    }
+    let parsed_value: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let parsed: std.json.Value = match parsed_value {
+        .Some(value) => value,
+        .None => return .Err(ConfigLayerError.Malformed { path: path.clone() }),
+    }
+    let keys: Vec<str> = []
+    match parsed {
+        .Object { keys: object_keys, values: object_values } => {
+            let count: u64 = std.num.min<u64>(object_keys.len(), object_values.len())
+            let i: u64 = 0u64
+            while i < count {
+                let key: str = object_keys.get(i).clone()
+                if layer_is_first_occurrence(object_keys, i, count) {
+                    let at: u64 = layer_last_occurrence_index(object_keys, i, count)
+                    let value: std.json.Value = object_values.get(at).clone()
+                    let replaced: bool = false
+                    let j: u64 = 0u64
+                    while j < builder.keys.len() {
+                        if builder.keys.get(j) == key {
+                            // Higher scopes deep-merge objects and merge named
+                            // collections (providers/models/profiles/agents/
+                            // task_profiles/model_prices) by identity; unnamed
+                            // arrays still replace wholesale.
+                            let existing = builder.values.get(j).clone()
+                            let merge_key = named_collection_key(key.clone())
+                            let merged = if !merge_key.is_empty() && existing is .List && value is .List {
+                                merge_named_collection(existing, value.clone(), merge_key)
+                            } else {
+                                merge_json_values_inner(existing, value.clone(), true, 0u64)
+                            }
+                            builder.values[j] = merged
+                            replaced = true
+                            break()
+                        }
+                        j += 1u64
+                    }
+                    if !replaced {
+                        builder.push(key, value)
+                    }
+                }
+                if !keys.contains(key.clone()) {
+                    keys.push(key)
+                }
+                i += 1u64
+            }
+        },
+        _ => return .Err(ConfigLayerError.Malformed { path: path.clone() }),
+    }
+    // Validate the cumulative merged state so a higher layer may carry a
+    // partial named-collection override (for example disabling an inherited
+    // provider/model) while still failing closed for a standalone bad layer.
+    let snapshot = std.json.object()
+    let si = 0u64
+    while si < builder.keys.len() && si < builder.values.len() {
+        snapshot.push(builder.keys.get(si).clone(), builder.values.get(si).clone())
+        si += 1u64
+    }
+    let merged_so_far: str = std.json.encode(snapshot.finish())
+    let decoded: Option<Config> = try {
+        .Some(std.json.decode(merged_so_far)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let config: Config = match decoded {
+        .Some(value) => value,
+        .None => return .Err(ConfigLayerError.Malformed { path: path.clone() }),
+    }
+    if config_validation_errors(config.clone()) {
+        return .Err(ConfigLayerError.Malformed { path: path.clone() })
+    }
+    .Ok(.Some(ParsedLayer { keys: keys, config: config }))
+}
+
+/// Load the layered config for one launch target. Precedence (low -> high):
+/// built-in defaults, the global layer, the project layer, the target file,
+/// then the HARNESS_* environment overlay (`effective`). File layers merge
+/// per top-level key - a higher layer replaces whole keys, scalars and arrays
+/// alike. Missing global/project layers are inert; the target file must
+/// exist; any malformed layer fails closed with its path.
+pub fn load_layered_config(target: str) -> Result<LayeredConfig, ConfigLayerError> needs { std.sys.Fs, std.sys.Env } {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    let layers: Vec<ConfigLayer> = []
+    let global_path: str = global_config_path()
+    if !global_path.is_empty() && target != global_path {
+        match apply_layer_to_builder(mut builder, global_path.clone()) {
+            .Ok(option) => {
+                if option is .Some(parsed) {
+                    layers.push(ConfigLayer { scope: ConfigScope.Global, path: global_path.clone(), config: parsed.config, keys: parsed.keys })
+                }
+            },
+            .Err(error) => return .Err(error),
+        }
+    }
+    let project_path: str = project_config_path()
+    if !project_path.is_empty() {
+        match apply_layer_to_builder(mut builder, project_path.clone()) {
+            .Ok(option) => {
+                if option is .Some(parsed) {
+                    layers.push(ConfigLayer { scope: ConfigScope.Project, path: project_path.clone(), config: parsed.config, keys: parsed.keys })
+                }
+            },
+            .Err(error) => return .Err(error),
+        }
+    }
+    let target_is_default_global = !global_path.is_empty() && target == global_path
+    match apply_layer_to_builder(mut builder, target.clone()) {
+        .Ok(option) => {
+            if option is .Some(parsed) {
+                let scope = if target_is_default_global { ConfigScope.Global } else { ConfigScope.Config }
+                layers.push(ConfigLayer { scope: scope, path: target.clone(), config: parsed.config, keys: parsed.keys })
+            } else if !target_is_default_global {
+                return .Err(ConfigLayerError.Unreadable { path: target.clone() })
+            }
+        },
+        .Err(error) => return .Err(error),
+    }
+    let merged_text: str = std.json.encode(builder.finish())
+    let decoded: Option<Config> = try {
+        .Some(std.json.decode(merged_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let config: Config = match decoded {
+        .Some(value) => value,
+        .None => return .Err(ConfigLayerError.Malformed { path: target.clone() }),
+    }
+    if config_validation_errors(config.clone()) {
+        return .Err(ConfigLayerError.Malformed { path: target.clone() })
+    }
+    if validate_profiles(config.clone()) is .Some(message) {
+        return .Err(ConfigLayerError.Invalid { path: target.clone(), message })
+    }
+    let env_profile = std.sys.Env.var("HARNESS_PROFILE") ?? ""
+    let selected = config.clone()
+    if !env_profile.trim().is_empty() {
+        selected.active_profile = env_profile.trim().clone()
+    }
+    let active_profile = selected.active_profile.trim().clone()
+    let profiled: Config = match resolve_effective_config(selected.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(ConfigLayerError.Invalid { path: target.clone(), message: ProfileError.message(error) }),
+    }
+    if config_validation_errors(profiled.clone()) {
+        return .Err(ConfigLayerError.Malformed { path: target.clone() })
+    }
+    if prompt_validation_error(profiled.clone(), target.clone()) is .Some(message) {
+        return .Err(ConfigLayerError.Invalid { path: target.clone(), message })
+    }
+    let profile_keys = if active_profile.is_empty() { [] } else { profile_chain_keys(profiled.profiles.clone(), active_profile.clone()) }
+    let effective: Config = profiled.clone().with_env()
+    .Ok(LayeredConfig { config: config, profile_config: profiled, effective: effective, active_profile, profile_keys, layers: layers })
+}
+
+/// The scope codes of the layers whose files carry `key`, highest precedence
+/// first ("config", then "project", then "global").
+pub fn layer_carrying_codes(layers: [ConfigLayer], key: str) -> Vec<str> {
+    let forward: Vec<str> = []
+    for layer in layers {
+        if layer.keys.contains(key.clone()) {
+            forward.push(ConfigScope.code(layer.scope))
+        }
+    }
+    // Layers are stored lowest-precedence first; report the highest first.
+    let out: Vec<str> = []
+    let i: u64 = forward.len()
+    while i > 0u64 {
+        i -= 1u64
+        let item: str = forward[i].clone()
+        out.push(item)
+    }
+    out
+}
+
+test "api key resolves from key file and falls back to environment" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/key.txt", "  sk-local-file\n")?
+        let from_file = Config {
+            api_key_env: "TEST_KEY_FALLBACK".clone(),
+            api_key_file: "/key.txt".clone(),
+            ..Config.default()
+        }
+        std.sys.Env.Test.set("TEST_KEY_FALLBACK", "sk-from-env")
+        assert from_file.resolve_api_key() == "sk-local-file"
+
+        let from_env = Config {
+            api_key_env: "TEST_KEY_FALLBACK".clone(),
+            ..Config.default()
+        }
+        assert from_env.resolve_api_key() == "sk-from-env"
+
+        let missing_file = Config {
+            api_key_env: "TEST_KEY_FALLBACK".clone(),
+            api_key_file: "/missing-key.txt".clone(),
+            ..Config.default()
+        }
+        assert missing_file.resolve_api_key() == "sk-from-env"
+    }
+}
+
+test "configuration defaults and environment overrides" {
+    provide { std.sys.Env.Test } {
+        let config = Config.default()
+        assert config.max_turns == 0
+        std.sys.Env.Test.set("HARNESS_MODEL", "test-model")
+        let configured = config.with_env()
+        assert configured.model == "test-model"
+        assert configured.run_config().max_turns == 0
+    }
+}
+
+test "fresh Config snapshot retains all documented defaults" {
+    let config = Config.default()
+    assert config.config_version == 1u64
+    assert config.provider == "openai-compatible"
+    assert config.provider_url == "http://127.0.0.1:8080/v1"
+    assert config.model == ""
+    assert config.api_key_env == "API_KEY"
+    assert config.api_key_file == ""
+    assert !config.allow_http && !config.allow_private_ips
+    assert config.max_turns == 0u64
+    assert config.max_output_bytes == 1048576u64
+    assert config.timeout_ms == 30000u64
+    assert config.workers == 4u64
+    assert config.retry_attempts == 5u64
+    assert config.retry_max_delay_ms == 60000u64
+    assert config.session_path == ""
+    assert config.grep_context_before == 0u64 && config.grep_context_after == 0u64
+    assert !config.read_line_numbers && config.read_default_limit == 3000u64
+    assert config.edit_mode == "sloppy"
+    assert !config.web_search_enabled && config.web_search_searxng_url == ""
+    assert config.tool_approval == ""
+    assert !config.github_enabled && !config.ast_grep_enabled && !config.lsp_enabled
+    assert config.debug_enabled && config.ask_enabled && !config.memory_enabled
+    assert config.custom_tools.len() == 0u64
+    assert config.providers.len() == 0u64 && config.models.len() == 0u64
+    assert config.active_provider == "" && config.context_window == 0u64 && config.max_tokens == 0u64
+    assert config.compaction_enabled && config.compaction_threshold_percent == 80u64
+    assert config.compaction_reserve_tokens == 0u64
+    assert config.compaction_output_reserve_tokens == 0u64
+    assert config.compaction_template_overhead_tokens == 0u64
+    assert !config.advisor_enabled && config.advisor_model == "" && config.compaction_model == ""
+    assert config.subagent_model == "" && config.default_profile == ""
+    assert config.task_profiles.len() == 0u64 && config.model_prices.len() == 0u64
+    assert config.timeout_connect_ms == 30000u64 && config.timeout_headers_ms == 30000u64
+    assert config.timeout_first_event_ms == 900000u64 && config.timeout_idle_ms == 900000u64
+    assert config.timeout_stream_total_ms == 0u64 && config.timeout_tool_ms == 3600000u64
+    assert config.system_prompt_override == "" && config.system_prompt_append == ""
+    assert config.system_prompt_file == "" && config.system_prompt_append_file == ""
+    assert config.prompt_context_enabled
+    assert config.context_files.len() == 0u64 && config.context_disabled.len() == 0u64
+    assert config.active_profile == "" && config.profiles.len() == 0u64 && config.agents.len() == 0u64
+    assert config.default_agent == ""
+    assert config.skills_dirs.len() == 0u64 && config.skills_enabled.len() == 0u64 && config.skills_disabled.len() == 0u64
+    assert config.tools_enabled.len() == 0u64 && config.tools_disabled.len() == 0u64
+    assert config.temperature is .None && config.top_p is .None && config.seed is .None
+    assert config.stop.len() == 0u64 && config.reasoning_effort == "" && config.request_params == ""
+}
+
+test "sampling env parsing validates ranges and falls back on invalid values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_TEMPERATURE", "0.7")
+        std.sys.Env.Test.set("HARNESS_TOP_P", "0.9")
+        std.sys.Env.Test.set("HARNESS_SEED", "42")
+        let valid = Config.default().with_env()
+        assert valid.temperature == .Some(0.7)
+        assert valid.top_p == .Some(0.9)
+        assert valid.seed == .Some(42u64)
+        std.sys.Env.Test.set("HARNESS_TEMPERATURE", "2.1")
+        std.sys.Env.Test.set("HARNESS_TOP_P", "1.1")
+        std.sys.Env.Test.set("HARNESS_SEED", "not-a-number")
+        let base = Config { temperature: .Some(0.5), top_p: .Some(0.4), seed: .Some(7u64), ..Config.default() }
+        let invalid = base.clone().with_env()
+        assert invalid.temperature == .Some(0.5)
+        assert invalid.top_p == .Some(0.4)
+        assert invalid.seed == .Some(7u64)
+        std.sys.Env.Test.set("HARNESS_TEMPERATURE", "2.0")
+        std.sys.Env.Test.set("HARNESS_TOP_P", "1.0")
+        std.sys.Env.Test.set("HARNESS_SEED", "0")
+        std.sys.Env.Test.set("HARNESS_ASK_ENABLED", "false")
+        let boundaries = base.with_env()
+        assert boundaries.temperature == .Some(2.0)
+        assert boundaries.top_p == .Some(1.0)
+        assert boundaries.seed == .Some(0u64)
+        assert !boundaries.ask_enabled
+    }
+}
+
+test "run_config carries the tool-gating knobs from Config" {
+    provide { std.sys.Env.Test } {
+        let config = Config.default()
+        let default_run = config.run_config()
+        assert !default_run.web_search_enabled
+        assert default_run.web_search_searxng_url == ""
+        assert default_run.tool_approval == ""
+        assert !default_run.github_enabled
+        assert !default_run.ast_grep_enabled
+        assert default_run.debug_enabled
+        assert !default_run.memory_enabled
+        std.sys.Env.Test.set("HARNESS_WEB_SEARCH_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_WEB_SEARCH_SEARXNG_URL", "http://127.0.0.1:8888")
+        std.sys.Env.Test.set("HARNESS_TOOL_APPROVAL", "{\"mode\":\"write\"}")
+        std.sys.Env.Test.set("HARNESS_GITHUB_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_AST_GREP_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_LSP_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_DEBUG_ENABLED", "false")
+        std.sys.Env.Test.set("HARNESS_MEMORY_ENABLED", "true")
+        let run = config.with_env().run_config()
+        assert run.web_search_enabled
+        assert run.web_search_searxng_url == "http://127.0.0.1:8888"
+        assert run.tool_approval == "{\"mode\":\"write\"}"
+        assert run.github_enabled
+        assert run.ast_grep_enabled
+        assert run.lsp_enabled
+        assert !run.debug_enabled
+        assert run.memory_enabled
+    }
+}
+
+test "run_config uses the provider profile retry_attempts override" {
+    let profiled = Config {
+        providers: [ProviderProfile { id: "local", kind: ProviderKind.OpenAiCompatible, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None, retry_attempts: .Some(2) }],
+        active_provider: "local",
+        retry_attempts: 5,
+        ..Config.default()
+    }
+    assert profiled.resolved_retry_attempts() == 2u64
+    assert profiled.run_config().retry_attempts == 2u64
+    // Without a profile override the global value stands.
+    let plain = Config {
+        providers: [ProviderProfile { id: "local", kind: ProviderKind.OpenAiCompatible, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None }],
+        active_provider: "local",
+        retry_attempts: 5,
+        ..Config.default()
+    }
+    assert plain.run_config().retry_attempts == 5u64
+    // Disabled providers never contribute their override.
+    let disabled = Config {
+        providers: [ProviderProfile { id: "local", kind: ProviderKind.OpenAiCompatible, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None, retry_attempts: .Some(1), disabled: true }],
+        active_provider: "local",
+        retry_attempts: 5,
+        ..Config.default()
+    }
+    assert disabled.run_config().retry_attempts == 5u64
+    // A provider bound through the active model applies too.
+    let bound = Config {
+        providers: [ProviderProfile { id: "local", kind: ProviderKind.OpenAiCompatible, base_url: "http://127.0.0.1:8080/v1", api_key_env: .None, retry_attempts: .Some(2) }],
+        models: [ModelProfile { id: "bound-model", context_window: 1000u64, max_output_tokens: 100u64, local: true, provider: .Some("local") }],
+        model: "bound-model",
+        retry_attempts: 5,
+        ..Config.default()
+    }
+    assert bound.run_config().retry_attempts == 2u64
+    // No provider at all: the global value stands.
+    assert Config.default().run_config().retry_attempts == 5u64
+}
+
+test "read default limit defaults to 3000 and honors the environment override" {
+    provide { std.sys.Env.Test } {
+        let config = Config.default()
+        assert config.read_default_limit == 3000u64
+        assert config.run_config().read_default_limit == 3000u64
+        std.sys.Env.Test.set("HARNESS_READ_DEFAULT_LIMIT", "400")
+        assert Config.default().with_env().read_default_limit == 400u64
+        std.sys.Env.Test.set("HARNESS_READ_DEFAULT_LIMIT", "not-a-number")
+        assert Config.default().with_env().read_default_limit == 3000u64
+        std.sys.Env.Test.set("HARNESS_READ_DEFAULT_LIMIT", "99999999999999999999999999")
+        assert Config.default().with_env().read_default_limit == 3000u64
+        std.sys.Env.Test.unset("HARNESS_READ_DEFAULT_LIMIT")
+        assert Config.default().with_env().read_default_limit == 3000u64
+    }
+}
+
+test "configuration JSON round trip through MemFs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let config = Config.default()
+        save_config("/config.json", config)?
+        let loaded = load_config("/config.json")?
+        assert loaded.provider == "openai-compatible"
+        assert loaded.workers == 4
+    }
+}
+
+test "layered config precedence: defaults < global < project < target < env" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"global-model","workers":2}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"model":"project-model"}"#)?
+        std.sys.Fs.write_atomic("/target.json", r#"{"model":"target-model","max_turns":7}"#)?
+        std.sys.Env.Test.set("HARNESS_MAX_TURNS", "9")
+        let layered = load_layered_config("/target.json")?
+        // the target file wins over project and global; env wins over all files
+        assert layered.config.model == "target-model"
+        assert layered.config.workers == 2u64
+        assert layered.config.max_turns == 7u64
+        assert layered.effective.max_turns == 9u64
+        assert layered.effective.model == "target-model"
+        // layers report lowest-precedence first
+        assert layered.layers.len() == 3u64
+        assert layered.layers[0].scope is ConfigScope.Global
+        assert layered.layers[1].scope is ConfigScope.Project
+        assert layered.layers[2].scope is ConfigScope.Config
+    }
+}
+
+test "missing global and project layers are inert" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.write_atomic("/target.json", r#"{"model":"target-model"}"#)?
+        let layered = load_layered_config("/target.json")?
+        assert layered.layers.len() == 1u64
+        assert layered.layers[0].scope is ConfigScope.Config
+        assert layered.config.model == "target-model"
+        assert layered.config.workers == 4u64
+    }
+}
+
+test "project layer overrides the global layer per key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"global-model","workers":2,"read_default_limit":10}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"model":"project-model"}"#)?
+        std.sys.Fs.write_atomic("/target.json", r#"{}"#)?
+        let layered = load_layered_config("/target.json")?
+        assert layered.config.model == "project-model"
+        // keys the project layer does not carry keep the global value
+        assert layered.config.workers == 2u64
+        assert layered.config.read_default_limit == 10u64
+    }
+}
+
+test "named collections merge by identity while unnamed arrays replace across layers" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"models":[{"id":"global-model","context_window":1000,"max_output_tokens":100,"local":true}],"stop":["END","DONE"]}"#)?
+        std.sys.Fs.write_atomic("/target.json", r#"{"models":[{"id":"target-model","context_window":2000,"max_output_tokens":200,"local":true},{"id":"global-model","context_window":4096}],"stop":["STOP"]}"#)?
+        let layered = load_layered_config("/target.json")?
+        assert layered.config.models.len() == 2u64
+        assert layered.config.models[0].id == "global-model"
+        assert layered.config.models[0].context_window == 4096u64
+        assert layered.config.models[0].max_output_tokens == 100u64
+        assert layered.config.models[1].id == "target-model"
+        assert layered.config.stop == ["STOP".clone()]
+    }
+}
+
+test "malformed layer fails closed with its path" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"global-model"}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", "{not json")?
+        std.sys.Fs.write_atomic("/target.json", r#"{"model":"target-model"}"#)?
+        match load_layered_config("/target.json") {
+            .Err(ConfigLayerError.Malformed { path }) => assert path == "/home/u/.bloodpi/projects/work/config.json",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+        // a malformed target file fails too
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"model":"project-model"}"#)?
+        std.sys.Fs.write_atomic("/target.json", r#"{"max_turns":"not-a-number"}"#)?
+        match load_layered_config("/target.json") {
+            .Err(ConfigLayerError.Malformed { path }) => assert path == "/target.json",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+        // a non-object JSON document fails as malformed
+        std.sys.Fs.write_atomic("/target.json", r#"[1,2,3]"#)?
+        match load_layered_config("/target.json") {
+            .Err(ConfigLayerError.Malformed { path }) => assert path == "/target.json",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "missing target file fails closed as unreadable" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        match load_layered_config("/missing.json") {
+            .Err(ConfigLayerError.Unreadable { path }) => assert path == "/missing.json",
+            .Err(_) => assert false,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "global config path is always ~/.bloodpi/config.json and ignores XDG" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert global_config_path() == "/home/u/.bloodpi/config.json"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert global_config_path() == "/home/u/.bloodpi/config.json"
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.unset("HOME")
+        assert global_config_path() == ""
+    }
+}
+
+test "project config path lives under ~/.bloodpi/projects with a dot fallback" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        assert project_config_path() == "/home/u/.bloodpi/projects/work/config.json"
+        std.sys.Env.Test.unset("PWD")
+        assert project_config_path() == "/home/u/.bloodpi/projects/root/config.json"
+    }
+}
+
+test "layer carrying codes report the highest-precedence carrier first" {
+    let global = ConfigLayer { scope: ConfigScope.Global, path: "/g.json", config: Config.default(), keys: ["model", "workers"] }
+    let project = ConfigLayer { scope: ConfigScope.Project, path: "/p.json", config: Config.default(), keys: ["model"] }
+    let target = ConfigLayer { scope: ConfigScope.Config, path: "/t.json", config: Config.default(), keys: ["model"] }
+    let layers: Vec<ConfigLayer> = [global, project, target]
+    let codes = layer_carrying_codes(layers.view_of(), "model")
+    assert codes.len() == 3u64
+    assert codes[0] == "config"
+    assert codes[1] == "project"
+    assert codes[2] == "global"
+    let workers = layer_carrying_codes(layers.view_of(), "workers")
+    assert workers.len() == 1u64
+    assert workers[0] == "global"
+    assert layer_carrying_codes(layers.view_of(), "missing").len() == 0u64
+}
+
+test "provider profiles, advisor policy, task routing, and staged timeouts resolve" {
+    let local = ProviderProfile { id: "local", kind: ProviderKind.Ollama, base_url: "http://127.0.0.1:11434/v1", api_key_env: .None }
+    let config = Config {
+        providers: [local],
+        active_provider: "local",
+        model: "main-model",
+        advisor_enabled: false,
+        advisor_model: "advisor-model",
+        subagent_model: "sub-model",
+        default_profile: "fast",
+        task_profiles: [TaskProfile { name: "fast", model: .Some("profile-model") }],
+        timeout_connect_ms: 1000,
+        timeout_headers_ms: 2000,
+        timeout_idle_ms: 5000,
+        ..Config.default()
+    }
+    assert config.resolved_provider_url() == "http://127.0.0.1:11434/v1"
+    assert config.resolved_api_key_env() == "API_KEY"
+    let advisor_off = config.resolve_advisor(.None)
+    assert !advisor_off.active && advisor_off.model is .None
+    let advisor_on = Config { advisor_enabled: true, advisor_model: "advisor-model", ..Config.default() }.resolve_advisor(.None)
+    assert advisor_on.active && advisor_on.model == .Some("advisor-model")
+    let task = config.resolve_task_model(.Some("fast"), .None, .None)
+    assert task.model == "profile-model" && task.origin is .Profile
+    let policy = config.timeout_policy()
+    assert policy.connect_ms == 1000 && policy.headers_ms == 2000 && policy.idle_ms == 5000
+    assert validate_timeout_policy(policy) is .Ok
+    let compaction = config.compaction_policy()
+    assert compaction.enabled
+}
+
+test "compaction facts use the compaction model window and output reserve" {
+    let main_model = ModelProfile { id: "main-model", context_window: 100000u64, max_output_tokens: 8000u64, local: true }
+    let small_model = ModelProfile { id: "compact-model", context_window: 32000u64, max_output_tokens: 4096u64, local: true }
+    let config = Config {
+        model: "main-model",
+        models: [main_model.clone(), small_model.clone()],
+        compaction_model: "compact-model",
+        compaction_template_overhead_tokens: 512u64,
+        ..Config.default()
+    }
+    let facts = config.compaction_loop_facts()
+    assert facts.context_window == 100000u64
+    assert facts.compaction_context_window == 32000u64
+    assert facts.output_reserve == 4096u64
+    assert facts.template_overhead == 512u64
+    assert facts.policy.enabled
+    assert facts.keep_recent_tokens == DEFAULT_KEEP_RECENT_TOKENS
+    let summary_config = config.compaction_request_config()
+    assert summary_config.model == "compact-model"
+    assert summary_config.compaction_model == "compact-model"
+    let explicit_reserve = Config {
+        model: "main-model",
+        models: [main_model.clone(), small_model.clone()],
+        compaction_model: "compact-model",
+        compaction_output_reserve_tokens: 1024u64,
+        ..Config.default()
+    }
+    assert explicit_reserve.compaction_loop_facts().output_reserve == 1024u64
+    let same_model = Config { model: "main-model", models: [main_model.clone()], ..Config.default() }
+    let same_facts = same_model.compaction_loop_facts()
+    assert same_facts.context_window == 100000u64
+    assert same_facts.compaction_context_window == 100000u64
+    assert same_facts.output_reserve == 8000u64
+    let unchanged = same_model.compaction_request_config()
+    assert unchanged.model == "main-model"
+}
+
+test "compaction model aliases resolve against the model roster" {
+    let compact = ModelProfile { id: "compact-model", context_window: 32000u64, max_output_tokens: 4096u64, local: true, aliases: ["compact-alias"] }
+    let config = Config {
+        model: "main-model",
+        models: [ModelProfile { id: "main-model", context_window: 100000u64, max_output_tokens: 8000u64, local: true }, compact],
+        compaction_model: "compact-alias",
+        ..Config.default()
+    }
+    // The alias resolves through the roster, not the fallback window.
+    assert config.model_context_window("compact-alias") == 32000u64
+    assert config.model_max_tokens("compact-alias") == 4096u64
+    let facts = config.compaction_loop_facts()
+    assert facts.context_window == 100000u64
+    assert facts.compaction_context_window == 32000u64
+    assert facts.output_reserve == 4096u64
+    // Unknown ids still fall back to the active model's window.
+    assert config.model_context_window("no-such-model") == 100000u64
+    // A qualified reference to the alias resolves as well.
+    assert config.model_context_window("local/compact-alias") == 32000u64
+}
+
+test "read line numbers accepts the reference truthy set" {
+    provide { std.sys.Env.Test } {
+        for value in ["1", "Y", "y", "TRUE", "true", "YES", "yes", "ON", "on"] {
+            std.sys.Env.Test.set("HARNESS_READ_LINE_NUMBERS", value)
+            assert Config.default().with_env().read_line_numbers
+        }
+        for value in ["0", "F", "f", "FALSE", "false", "NO", "no", "OFF", "off", "True", "garbage"] {
+            std.sys.Env.Test.set("HARNESS_READ_LINE_NUMBERS", value)
+            assert !Config.default().with_env().read_line_numbers
+        }
+        std.sys.Env.Test.set("HARNESS_READ_LINE_NUMBERS", "")
+        assert !Config.default().with_env().read_line_numbers
+        std.sys.Env.Test.unset("HARNESS_READ_LINE_NUMBERS")
+        assert !Config.default().with_env().read_line_numbers
+    }
+}
+
+test "api key env override is applied only for valid names" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_API_KEY_ENV", "MY_KEY")
+        assert Config.default().with_env().api_key_env == "MY_KEY"
+        std.sys.Env.Test.set("HARNESS_API_KEY_ENV", "9BAD NAME")
+        assert Config.default().with_env().api_key_env == "API_KEY"
+    }
+}
+
+test "system prompt override and append honor config and environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_SYSTEM_PROMPT", "env base")
+        std.sys.Env.Test.set("HARNESS_SYSTEM_PROMPT_APPEND", "env tail")
+        let resolved = Config { system_prompt_override: "config base", system_prompt_append: "config tail", ..Config.default() }.with_env()
+        assert resolved.system_prompt_override == "env base"
+        assert resolved.system_prompt_append == "env tail"
+        std.sys.Env.Test.unset("HARNESS_SYSTEM_PROMPT")
+        std.sys.Env.Test.unset("HARNESS_SYSTEM_PROMPT_APPEND")
+        let kept = Config { system_prompt_override: "config base", system_prompt_append: "config tail", ..Config.default() }.with_env()
+        assert kept.system_prompt_override == "config base"
+        assert kept.system_prompt_append == "config tail"
+        let defaults = Config.default().with_env()
+        assert defaults.system_prompt_override == ""
+        assert defaults.system_prompt_append == ""
+    }
+}
+
+test "system prompt fields round trip through config JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let config = Config { system_prompt_override: "base", system_prompt_append: "tail", ..Config.default() }
+        save_config("/prompt.json", config)?
+        let loaded = load_config("/prompt.json")?
+        assert loaded.system_prompt_override == "base"
+        assert loaded.system_prompt_append == "tail"
+    }
+}
+
+test "load_config_file ignores env while load_config applies it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        save_config("/config.json", Config { model: "file-model", ..Config.default() })?
+        std.sys.Env.Test.set("HARNESS_MODEL", "env-model")
+        std.sys.Env.Test.set("HARNESS_API_KEY_FILE", "/env-key.txt")
+        std.sys.Env.Test.set("HARNESS_PROVIDERS_LOCAL_ENDPOINT", "http://127.0.0.1:9999/v1")
+        std.sys.Env.Test.set("HARNESS_ALLOW_HTTP", "true")
+        std.sys.Env.Test.set("HARNESS_ALLOW_PRIVATE_IPS", "true")
+        let raw = load_config_file("/config.json")?
+        assert raw.model == "file-model"
+        assert raw.api_key_file.is_empty()
+        assert raw.provider_url == "http://127.0.0.1:8080/v1"
+        assert !raw.allow_http
+        assert !raw.allow_private_ips
+        let effective = load_config("/config.json")?
+        assert effective.model == "env-model"
+        assert effective.api_key_file == "/env-key.txt"
+        assert effective.provider_url == "http://127.0.0.1:9999/v1"
+        assert effective.allow_http
+        assert effective.allow_private_ips
+    }
+}
+
+test "load config rejects an invalid api key env name" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let broken = Config { api_key_env: "9BAD", ..Config.default() }
+        save_config("/broken.json", broken)?
+        let rejected = try {
+            load_config("/broken.json")?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "custom tools parse, validate, and round trip through config JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let declared: std.json.Value = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+        let config = Config {
+            custom_tools: [
+                CustomToolDef { name: "git_status", description: "One-line git status", command: "git status --short", parameters: .Some(declared), timeout_ms: .Some(5000) },
+                CustomToolDef { name: "disabled_tool", description: "Off", command: "echo off", enabled: .Some(false) },
+            ],
+            ..Config.default()
+        }
+        save_config("/custom.json", config)?
+        let loaded = load_config_file("/custom.json")?
+        assert loaded.custom_tools.len() == 2u64
+        assert loaded.custom_tools[0].name == "git_status"
+        assert loaded.custom_tools[0].command == "git status --short"
+        assert loaded.custom_tools[0].timeout_ms == .Some(5000)
+        assert loaded.custom_tools[1].enabled == .Some(false)
+        assert !custom_tool_enabled(loaded.custom_tools[1])
+        // run_config carries the list into the dispatch config.
+        let run = config.run_config()
+        assert run.custom_tools.len() == 2u64
+        // The default config keeps the list empty and omits it from JSON.
+        assert Config.default().custom_tools.is_empty()
+        assert Config.default().run_config().custom_tools.is_empty()
+        let default_json = std.json.encode(Config.default())
+        assert !default_json.contains("custom_tools")
+    }
+}
+
+test "load config rejects invalid custom tool defs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let collision = Config { custom_tools: [CustomToolDef { name: "read", description: "", command: "x" }], ..Config.default() }
+        save_config("/bad-collision.json", collision)?
+        let rejected_collision = try {
+            load_config("/bad-collision.json")?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        assert rejected_collision
+        let dup = Config { custom_tools: [CustomToolDef { name: "d", description: "", command: "a" }, CustomToolDef { name: "d", description: "", command: "b" }], ..Config.default() }
+        save_config("/bad-dup.json", dup)?
+        let rejected_dup = try {
+            load_config("/bad-dup.json")?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        assert rejected_dup
+        let empty_command = Config { custom_tools: [CustomToolDef { name: "ok", description: "", command: "" }], ..Config.default() }
+        save_config("/bad-command.json", empty_command)?
+        let rejected_command = try {
+            load_config("/bad-command.json")?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+        assert rejected_command
+    }
+}
+
+test "api key cascade reports its source" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/key.txt", "  sk-local-file\n")?
+        std.sys.Env.Test.set("TEST_KEY_FALLBACK", "sk-from-env")
+        let with_file = Config { api_key_env: "TEST_KEY_FALLBACK".clone(), api_key_file: "/key.txt".clone(), ..Config.default() }
+        let from_file = with_file.resolve_api_key_with_source()
+        assert from_file.key == "sk-local-file"
+        assert from_file.source is ApiKeySource.KeyFile
+        let from_env = Config { api_key_env: "TEST_KEY_FALLBACK".clone(), ..Config.default() }.resolve_api_key_with_source()
+        assert from_env.key == "sk-from-env"
+        assert from_env.source is ApiKeySource.EnvVar
+        let no_key = Config { api_key_env: "DEFINITELY_UNSET_KEY".clone(), ..Config.default() }.resolve_api_key_with_source()
+        assert no_key.key.is_empty()
+        assert no_key.source is ApiKeySource.Missing
+        // an empty/whitespace-only key file falls through to the environment
+        std.sys.Fs.write_atomic("/empty-key.txt", "   \n")?
+        let empty_file = Config { api_key_env: "TEST_KEY_FALLBACK".clone(), api_key_file: "/empty-key.txt".clone(), ..Config.default() }
+        let fell_through = empty_file.resolve_api_key_with_source()
+        assert fell_through.key == "sk-from-env"
+        assert fell_through.source is ApiKeySource.EnvVar
+        // resolve_api_key stays the thin key-only view of the cascade
+        assert with_file.resolve_api_key() == "sk-local-file"
+    }
+}
+
+test "with_env applies every documented HARNESS_* knob" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_PROVIDER", "openai")
+        std.sys.Env.Test.set("HARNESS_PROVIDER_URL", "http://127.0.0.1:9/v1")
+        std.sys.Env.Test.set("HARNESS_MODEL", "env-model")
+        std.sys.Env.Test.set("HARNESS_API_KEY_ENV", "ENV_KEY")
+        std.sys.Env.Test.set("HARNESS_API_KEY_FILE", "/env-key.txt")
+        std.sys.Env.Test.set("HARNESS_PROVIDERS_LOCAL_ENDPOINT", "http://127.0.0.1:8/v1")
+        std.sys.Env.Test.set("HARNESS_ALLOW_HTTP", "true")
+        std.sys.Env.Test.set("HARNESS_ALLOW_PRIVATE_IPS", "true")
+        std.sys.Env.Test.set("HARNESS_SESSION_PATH", "/env-session.json")
+        std.sys.Env.Test.set("HARNESS_EDIT_MODE", "hashline")
+        std.sys.Env.Test.set("HARNESS_WEB_SEARCH_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_WEB_SEARCH_SEARXNG_URL", "http://127.0.0.1:8888")
+        std.sys.Env.Test.set("HARNESS_TOOL_APPROVAL", "{\"mode\":\"write\"}")
+        std.sys.Env.Test.set("HARNESS_GITHUB_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_AST_GREP_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_LSP_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_DEBUG_ENABLED", "false")
+        std.sys.Env.Test.set("HARNESS_MEMORY_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_READ_LINE_NUMBERS", "true")
+        std.sys.Env.Test.set("HARNESS_READ_DEFAULT_LIMIT", "4321")
+        std.sys.Env.Test.set("HARNESS_GREP_CONTEXT_BEFORE", "7")
+        std.sys.Env.Test.set("HARNESS_GREP_CONTEXT_AFTER", "8")
+        std.sys.Env.Test.set("HARNESS_ACTIVE_PROVIDER", "local-small")
+        std.sys.Env.Test.set("HARNESS_CONTEXT_WINDOW", "32768")
+        std.sys.Env.Test.set("HARNESS_MAX_TOKENS", "4096")
+        std.sys.Env.Test.set("HARNESS_COMPACTION_ENABLED", "false")
+        std.sys.Env.Test.set("HARNESS_COMPACTION_THRESHOLD_PERCENT", "91")
+        std.sys.Env.Test.set("HARNESS_COMPACTION_RESERVE_TOKENS", "1111")
+        std.sys.Env.Test.set("HARNESS_COMPACTION_OUTPUT_RESERVE_TOKENS", "2222")
+        std.sys.Env.Test.set("HARNESS_COMPACTION_TEMPLATE_OVERHEAD_TOKENS", "333")
+        std.sys.Env.Test.set("HARNESS_ADVISOR_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_ADVISOR_MODEL", "env-advisor")
+        std.sys.Env.Test.set("HARNESS_COMPACTION_MODEL", "env-compact-model")
+        std.sys.Env.Test.set("HARNESS_SUBAGENT_MODEL", "env-subagent")
+        std.sys.Env.Test.set("HARNESS_DEFAULT_PROFILE", "env-profile")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_MS", "1234")
+        std.sys.Env.Test.set("HARNESS_MAX_TURNS", "17")
+        std.sys.Env.Test.set("HARNESS_MAX_OUTPUT_BYTES", "9999")
+        std.sys.Env.Test.set("HARNESS_WORKERS", "3")
+        std.sys.Env.Test.set("HARNESS_RETRY_ATTEMPTS", "5")
+        std.sys.Env.Test.set("HARNESS_RETRY_MAX_DELAY_MS", "555")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_CONNECT_MS", "111")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_HEADERS_MS", "222")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_FIRST_EVENT_MS", "333")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_IDLE_MS", "444")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_STREAM_TOTAL_MS", "555")
+        std.sys.Env.Test.set("HARNESS_TIMEOUT_TOOL_MS", "666")
+        std.sys.Env.Test.set("HARNESS_SYSTEM_PROMPT", "env base")
+        std.sys.Env.Test.set("HARNESS_SYSTEM_PROMPT_APPEND", "env tail")
+        std.sys.Env.Test.set("HARNESS_SYSTEM_PROMPT_FILE", "/env-system.md")
+        std.sys.Env.Test.set("HARNESS_SYSTEM_PROMPT_APPEND_FILE", "/env-append.md")
+        std.sys.Env.Test.set("HARNESS_PROFILE", "env-active-profile")
+        std.sys.Env.Test.set("HARNESS_DEFAULT_AGENT", "env-agent")
+        std.sys.Env.Test.set("HARNESS_REASONING_EFFORT", "high")
+        std.sys.Env.Test.set("HARNESS_ASK_ENABLED", "false")
+        std.sys.Env.Test.set("HARNESS_SEED", "42")
+        std.sys.Env.Test.set("HARNESS_TEMPERATURE", "0.7")
+        std.sys.Env.Test.set("HARNESS_TOP_P", "0.9")
+        let c = Config.default().with_env()
+        assert c.provider == "openai"
+        // the local-endpoint override wins over the plain provider URL
+        assert c.provider_url == "http://127.0.0.1:8/v1"
+        assert c.model == "env-model"
+        assert c.api_key_env == "ENV_KEY"
+        assert c.api_key_file == "/env-key.txt"
+        assert c.allow_http
+        assert c.allow_private_ips
+        assert c.session_path == "/env-session.json"
+        assert c.edit_mode == "hashline"
+        assert c.web_search_enabled
+        assert c.web_search_searxng_url == "http://127.0.0.1:8888"
+        assert c.tool_approval == "{\"mode\":\"write\"}"
+        assert c.github_enabled
+        assert c.ast_grep_enabled
+        assert c.lsp_enabled
+        assert !c.debug_enabled
+        assert c.memory_enabled
+        assert c.read_line_numbers
+        assert c.read_default_limit == 4321u64
+        assert c.grep_context_before == 7u64
+        assert c.grep_context_after == 8u64
+        assert c.active_provider == "local-small"
+        assert c.context_window == 32768u64
+        assert c.max_tokens == 4096u64
+        assert !c.compaction_enabled
+        assert c.compaction_threshold_percent == 91u64
+        assert c.compaction_reserve_tokens == 1111u64
+        assert c.compaction_output_reserve_tokens == 2222u64
+        assert c.compaction_template_overhead_tokens == 333u64
+        assert c.advisor_enabled
+        assert c.advisor_model == "env-advisor"
+        assert c.compaction_model == "env-compact-model"
+        assert c.subagent_model == "env-subagent"
+        assert c.default_profile == "env-profile"
+        assert c.timeout_ms == 1234u64
+        assert c.max_turns == 17u64
+        assert c.max_output_bytes == 9999u64
+        assert c.workers == 3u64
+        assert c.retry_attempts == 5u64
+        assert c.retry_max_delay_ms == 555u64
+        assert c.timeout_connect_ms == 111u64
+        assert c.timeout_headers_ms == 222u64
+        assert c.timeout_first_event_ms == 333u64
+        assert c.timeout_idle_ms == 444u64
+        assert c.timeout_stream_total_ms == 555u64
+        assert c.timeout_tool_ms == 666u64
+        assert c.system_prompt_override == "env base"
+        assert c.system_prompt_append == "env tail"
+        assert c.system_prompt_file == "/env-system.md"
+        assert c.system_prompt_append_file == "/env-append.md"
+        assert c.active_profile == "env-active-profile"
+        assert c.default_agent == "env-agent"
+        assert c.reasoning_effort == "high"
+        assert !c.ask_enabled
+        assert c.seed == .Some(42u64)
+        assert c.temperature == .Some(0.7)
+        assert c.top_p == .Some(0.9)
+    }
+}
+
+test "advisor env override shares the toggle vocabulary with config" {
+    provide { std.sys.Env.Test } {
+        // On-tokens, including mixed case, enable the persisted flag and the
+        // runtime resolution agrees.
+        for value in ["true", "True", "TRUE", "on", "On", " true "] {
+            std.sys.Env.Test.set("HARNESS_ADVISOR_ENABLED", value)
+            let config = Config { advisor_model: "advisor-model", ..Config.default() }.with_env()
+            assert config.advisor_enabled
+            let resolution = config.resolve_advisor(.Some(value.clone()))
+            assert resolution.active
+        }
+        // Off-tokens disable even when the file switch is on.
+        for value in ["off", "Off", "OFF", "false", "False", " false "] {
+            std.sys.Env.Test.set("HARNESS_ADVISOR_ENABLED", value)
+            let config = Config { advisor_enabled: true, advisor_model: "advisor-model", ..Config.default() }.with_env()
+            assert !config.advisor_enabled
+            let resolution = config.resolve_advisor(.Some(value.clone()))
+            assert !resolution.active
+            assert resolution.source is .EnvOverride
+        }
+        // Non-toggle values (the old strict truthy members, garbage, empty)
+        // are ignored by both layers: the file switch stands.
+        for value in ["1", "yes", "Y", "garbage", ""] {
+            std.sys.Env.Test.set("HARNESS_ADVISOR_ENABLED", value)
+            let off = Config { advisor_model: "advisor-model", ..Config.default() }.with_env()
+            assert !off.advisor_enabled
+            assert !off.resolve_advisor(.Some(value.clone())).active
+            let on = Config { advisor_enabled: true, advisor_model: "advisor-model", ..Config.default() }.with_env()
+            assert on.advisor_enabled
+            assert on.resolve_advisor(.Some(value.clone())).active
+        }
+        std.sys.Env.Test.unset("HARNESS_ADVISOR_ENABLED")
+        let untouched = Config { advisor_enabled: true, advisor_model: "advisor-model", ..Config.default() }.with_env()
+        assert untouched.advisor_enabled
+    }
+}
+
+test "task profile resolution inherits through the role chain" {
+    let profiles: Vec<TaskProfile> = [
+        TaskProfile { name: "default", model: .Some("default-model") },
+        TaskProfile { name: "tiny", model: .None },
+    ]
+    let config = Config { task_profiles: profiles.clone(), model: "fallback-model", ..Config.default() }
+    // an exact profile carrying a model wins over inheritance
+    let with_model: Vec<TaskProfile> = [TaskProfile { name: "tiny", model: .Some("tiny-model") }]
+    let exact_config = Config { task_profiles: with_model, ..Config.default() }
+    let exact = exact_config.resolve_task_model(.Some("tiny"), .None, .None)
+    assert exact.model == "tiny-model"
+    assert exact.origin is .Profile
+    // an exact hit with no model inherits down the chain (tiny -> smol -> default)
+    let inherited = config.resolve_task_model(.Some("tiny"), .None, .None)
+    assert inherited.model == "default-model"
+    assert inherited.origin is .Profile
+    // roles resolve through Config.resolve_role_model with the same precedence
+    let role_resolved = config.resolve_role_model("memory", .None, .None)
+    assert role_resolved.model == "default-model"
+    let requested = config.resolve_task_model(.Some("tiny"), .Some("requested-model"), .None)
+    assert requested.model == "requested-model"
+    assert requested.origin is .Request
+    // non-role names keep the plain exact/default resolution
+    let plain = Config { task_profiles: [TaskProfile { name: "fast", model: .Some("fast-model") }], default_profile: "fast".clone(), ..Config.default() }
+    let plain_resolved = plain.resolve_task_model(.Some("fast"), .None, .None)
+    assert plain_resolved.model == "fast-model"
+    let missing = Config { model: "fallback-model", ..Config.default() }.resolve_task_model(.Some("nonexistent"), .None, .None)
+    assert missing.model == "fallback-model"
+    assert missing.origin is .ConfigDefault
+}
+
+test "resolved context window and max tokens prefer explicit config then model profiles" {
+    let profile = ModelProfile { id: "main-model", context_window: 262144u64, max_output_tokens: 32768u64, local: true }
+    let config = Config { model: "main-model", models: [profile.clone()], ..Config.default() }
+    assert config.resolved_context_window() == 262144u64
+    assert config.resolved_max_tokens() == 32768u64
+    let explicit = Config { model: "main-model", models: [profile.clone()], context_window: 65536u64, max_tokens: 4096u64, ..Config.default() }
+    assert explicit.resolved_context_window() == 65536u64
+    assert explicit.resolved_max_tokens() == 4096u64
+    let unknown = Config { model: "other-model", models: [profile], ..Config.default() }
+    assert unknown.resolved_context_window() == 0u64
+    assert unknown.resolved_max_tokens() == 0u64
+}
+
+test "model prices round trip through config JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let prices: Vec<ModelPricing> = [ModelPricing { model: "priced-model", input_micros_per_mtok: 3000000u64, output_micros_per_mtok: 15000000u64, cache_read_micros_per_mtok: 300000u64 }]
+        let config = Config { model_prices: prices, ..Config.default() }
+        save_config("/prices.json", config)?
+        let loaded = load_config("/prices.json")?
+        assert loaded.model_prices.len() == 1u64
+        assert loaded.model_prices[0].model == "priced-model"
+        assert loaded.model_prices[0].input_micros_per_mtok == 3000000u64
+        assert loaded.model_prices[0].cache_read_micros_per_mtok == 300000u64
+    }
+}
+
+test "layered config applies active profiles and exposes profile provenance keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"base-model","active_profile":"fast","profiles":[{"name":"base","settings":{"model":"profile-base","workers":2}},{"name":"fast","extends":"base","settings":{"model":"fast-model","temperature":0.4}}]}"#)?
+        let layered = load_layered_config("/home/u/.bloodpi/config.json")?
+        assert layered.active_profile == "fast"
+        assert layered.effective.model == "fast-model"
+        assert layered.effective.workers == 2u64
+        assert (layered.effective.temperature ?? 0.0) == 0.4
+        assert layered.config.model == "base-model"
+        assert layered.profile_keys.contains("model".clone())
+        assert layered.profile_keys.contains("temperature".clone())
+        // Env overlay still wins over the active profile.
+        std.sys.Env.Test.set("HARNESS_MODEL", "env-model")
+        let env_layered = load_layered_config("/home/u/.bloodpi/config.json")?
+        assert env_layered.effective.model == "env-model"
+    }
+}
+
+test "invalid profile cycles fail closed with an explicit layer error" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"active_profile":"a","profiles":[{"name":"a","extends":"b"},{"name":"b","extends":"a"}]}"#)?
+        match load_layered_config("/home/u/.bloodpi/config.json".clone()) {
+            .Err(ConfigLayerError.Invalid { message, .. }) => assert message.contains("cycle"),
+            _ => assert false,
+        }
+    }
+}
+
+test "higher layer can disable an inherited named provider or model" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"providers":[{"id":"local","kind":"vllm","base_url":"http://127.0.0.1:8080/v1"}],"models":[{"id":"m1","context_window":8192,"max_output_tokens":1024,"local":true}]}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"providers":[{"id":"local","disabled":true}],"models":[{"id":"m1","disabled":true}]}"#)?
+        std.sys.Fs.write_atomic("/target.json", "{}")?
+        let layered = load_layered_config("/target.json".clone())?
+        assert layered.effective.providers.len() == 1u64 && layered.effective.providers[0].disabled
+        assert layered.effective.models.len() == 1u64 && layered.effective.models[0].disabled
+        assert layered.effective.resolved_provider_profile() is .None
+        assert layered.effective.model_profile("m1".clone()) is .None
+    }
+}
+
+test "resolution uses model aliases and model/provider parameter precedence" {
+    let provider = ProviderProfile { id: "local".clone(), kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8080/v1".clone(), api_key_env: .None, request_params: r#"{"top_k":20,"chat_template_kwargs":{"enable_thinking":false}}"#.clone() }
+    let model = ModelProfile { id: "local-model".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true, aliases: ["local".clone()], provider: .Some("local".clone()), temperature: .Some(0.3), top_p: .Some(0.9), request_params: r#"{"top_k":40}"#.clone() }
+    let config = Config { active_provider: "local".clone(), providers: [provider], models: [model], model: "local".clone(), temperature: .Some(0.7), tools_disabled: ["web_search".clone()], ..Config.default() }
+    assert config.resolve_model_id("local".clone()) == "local-model"
+    assert config.resolved_context_window() == 8192u64
+    assert config.resolved_max_tokens() == 1024u64
+    assert (config.resolved_temperature() ?? 0.0) == 0.3
+    assert (config.resolved_top_p() ?? 0.0) == 0.9
+    assert config.resolved_request_params().contains("top_k")
+}

@@ -1,0 +1,873 @@
+namespace bloodpi
+
+// Core hashline edit engine. File headers bind a four-hex content tag to the
+// current file; line-range operations are planned against the original lines
+// and applied together, so line numbers stay anchored even for multi-op
+// payloads. Block operations approximate syntax blocks from indentation and
+// bracket balance; registers capture CUT rows for later PUT pastes.
+
+@derive(Copy)
+priv enum HashlineTarget {
+    Range(u64, u64),
+    Block(u64),
+    Before(u64),
+    After(u64),
+    AfterBlock(u64),
+    Append,
+    Bof,
+}
+
+priv struct HashlineTargetParse {
+    target: Option<HashlineTarget>,
+    suffix: str,
+    error: str,
+}
+
+priv struct HashlineSuffix {
+    register: Option<str>,
+    colon: bool,
+    error: str,
+}
+
+priv struct HashlineOpParse {
+    op: Option<HashlineOp>,
+    next: u64,
+    error: str,
+}
+
+priv enum HashlineOp {
+    Replace { start: u64, end: u64, body: Vec<str>, paste: Option<str>, explicit: bool },
+    BlockReplace { line: u64, body: Vec<str>, paste: Option<str>, explicit: bool },
+    InsertBefore { line: u64, body: Vec<str>, paste: Option<str>, explicit: bool },
+    InsertAfter { line: u64, body: Vec<str>, paste: Option<str>, explicit: bool },
+    InsertAfterBlock { line: u64, body: Vec<str>, paste: Option<str>, explicit: bool },
+    Append { body: Vec<str>, paste: Option<str>, explicit: bool },
+    Cut { start: u64, end: u64, register: Option<str> },
+    CutBlock { line: u64, register: Option<str> },
+    Rem,
+    Move { dest: str },
+}
+
+priv struct HashlineSection {
+    path: str,
+    tag: Option<str>,
+    ops: Vec<HashlineOp>,
+}
+
+priv struct HashlineParse {
+    sections: Vec<HashlineSection>,
+    error: str,
+}
+
+priv struct HashlinePlanEdit {
+    start: u64,
+    end: u64,
+    body: Vec<str>,
+}
+
+priv struct HashlineApply {
+    lines: Vec<str>,
+    error: str,
+    removed: bool,
+    move_to: Option<str>,
+}
+
+priv fn hashline_trim(text: str) -> str {
+    std.text.trim(text)
+}
+
+priv fn hashline_unquote_path(raw: str) -> str {
+    let trimmed = hashline_trim(raw)
+    if trimmed.len() >= 2u64
+        && ((trimmed.starts_with("\"") && trimmed.ends_with("\""))
+            || (trimmed.starts_with("'") && trimmed.ends_with("'")))
+    {
+        return trimmed[1u64..trimmed.len() - 1u64].clone()
+    }
+    trimmed
+}
+
+priv fn hashline_placeholder_tag(tag: str) -> bool {
+    if tag.len() > 16u64 {
+        return false
+    }
+    let i = 0u64
+    while i < tag.len() {
+        let b = tag.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 35u8 || b == 46u8
+            || b == 47u8 || b == 92u8 || b == 58u8 || b == 91u8 || b == 93u8
+        {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn hashline_is_blank(line: str) -> bool {
+    hashline_trim(line).is_empty()
+}
+
+priv fn hashline_leading_spaces(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn hashline_digits(text: str) -> u64 {
+    let i = 0u64
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn hashline_number(text: str, count: u64) -> u64 {
+    let value = 0u64
+    let i = 0u64
+    while i < count {
+        value = value * 10u64 + (text.byte(i) - 48u8).to_u64()
+        i = i + 1u64
+    }
+    value
+}
+
+priv fn hashline_target(text: str) -> HashlineTargetParse {
+    let lead = 0u64
+    while lead < text.len() && (text.byte(lead) == 32u8 || text.byte(lead) == 9u8) {
+        lead = lead + 1u64
+    }
+    let rest = text[lead..text.len()].clone()
+    if rest.is_empty() {
+        return HashlineTargetParse { target: .None, suffix: "", error: "Missing line target" }
+    }
+    if rest.starts_with("<") || rest.starts_with(">") {
+        let before = rest.starts_with("<")
+        let tail = hashline_trim(rest[1u64..rest.len()].clone())
+        if tail.starts_with("$") {
+            let suffix = hashline_trim(tail[1u64..tail.len()].clone())
+            return HashlineTargetParse { target: .Some(.Append), suffix, error: "" }
+        }
+        let count = hashline_digits(tail.clone())
+        if count == 0u64 {
+            return HashlineTargetParse { target: .None, suffix: "", error: "Expected a line number after ${rest[0..1]}" }
+        }
+        let line = hashline_number(tail.clone(), count)
+        let after = hashline_trim(tail[count..tail.len()].clone())
+        let star = after.starts_with("*")
+        let suffix = if star { hashline_trim(after[1u64..after.len()].clone()) } else { after }
+        let target: HashlineTarget = if before {
+            HashlineTarget.Before(line)
+        } else if star {
+            HashlineTarget.AfterBlock(line)
+        } else {
+            HashlineTarget.After(line)
+        }
+        return HashlineTargetParse { target: .Some(target), suffix, error: "" }
+    }
+    let count = hashline_digits(rest.clone())
+    if count == 0u64 {
+        return HashlineTargetParse { target: .None, suffix: "", error: "Expected a line number or <N/>N" }
+    }
+    let start = hashline_number(rest.clone(), count)
+    let cursor = count
+    if cursor < rest.len() && rest.byte(cursor) == 42u8 {
+        let suffix = hashline_trim(rest[cursor + 1u64..rest.len()].clone())
+        return HashlineTargetParse { target: .Some(.Block(start)), suffix, error: "" }
+    }
+    let saw_separator = false
+    while cursor < rest.len() {
+        let b = rest.byte(cursor)
+        if b == 32u8 || b == 9u8 || b == 45u8 || b == 46u8 || b == 61u8 {
+            if b != 32u8 && b != 9u8 {
+                saw_separator = true
+            }
+            cursor = cursor + 1u64
+        } else {
+            break
+        }
+    }
+    let end_count = hashline_digits(rest[cursor..rest.len()].clone())
+    if end_count > 0u64 {
+        let end = hashline_number(rest[cursor..rest.len()].clone(), end_count)
+        let suffix = hashline_trim(rest[cursor + end_count..rest.len()].clone())
+        return HashlineTargetParse { target: .Some(.Range(start, end)), suffix, error: "" }
+    }
+    let suffix = hashline_trim(rest[cursor..rest.len()].clone())
+    if saw_separator || suffix.starts_with(":") || suffix.starts_with("@") || suffix.is_empty() {
+        return HashlineTargetParse { target: .Some(.Range(start, start)), suffix, error: "" }
+    }
+    HashlineTargetParse { target: .None, suffix: "", error: "Invalid line range" }
+}
+
+priv fn hashline_suffix(text: str) -> HashlineSuffix {
+    let rest = hashline_trim(text)
+    if rest.is_empty() {
+        return HashlineSuffix { register: .None, colon: false, error: "" }
+    }
+    let register: Option<str> = .None
+    let cursor = 0u64
+    if rest.starts_with("@") {
+        let tail = rest[1u64..rest.len()].clone()
+        let count = 0u64
+        while count < tail.len() {
+            let b = tail.byte(count)
+            if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 {
+                count = count + 1u64
+            } else {
+                break
+            }
+        }
+        if count == 0u64 || count > 64u64 {
+            return HashlineSuffix { register: .None, colon: false, error: "Invalid register name" }
+        }
+        register = .Some(tail[0u64..count].clone())
+        cursor = 1u64 + count
+    }
+    let colon = cursor < rest.len() && rest.byte(cursor) == 58u8
+    if colon {
+        cursor = cursor + 1u64
+    }
+    let tail = hashline_trim(rest[cursor..rest.len()].clone())
+    if !tail.is_empty() {
+        return HashlineSuffix { register: .None, colon: false, error: "Unexpected text after operation header" }
+    }
+    HashlineSuffix { register, colon, error: "" }
+}
+
+priv fn hashline_parse_op(lines: [str], index: u64) -> HashlineOpParse {
+    let line = hashline_trim(lines[index].clone())
+    if line == "REM" {
+        return HashlineOpParse { op: .Some(.Rem), next: index + 1u64, error: "" }
+    }
+    if line.starts_with("MV ") {
+        let dest = hashline_unquote_path(line[3u64..line.len()].clone())
+        if dest.is_empty() {
+            return HashlineOpParse { op: .None, next: index, error: "MV needs a destination" }
+        }
+        return HashlineOpParse { op: .Some(.Move { dest }), next: index + 1u64, error: "" }
+    }
+    let is_put = line.starts_with("PUT")
+    let is_cut = line.starts_with("CUT")
+    if !is_put && !is_cut {
+        return HashlineOpParse { op: .None, next: index, error: "Unknown operation row" }
+    }
+    let keyword_len = if is_put { 3u64 } else { 3u64 }
+    let rest = line[keyword_len..line.len()].clone()
+    let parsed = hashline_target(rest)
+    if !parsed.error.is_empty() {
+        return HashlineOpParse { op: .None, next: index, error: parsed.error }
+    }
+    let .Some(target) = parsed.target else {
+        return HashlineOpParse { op: .None, next: index, error: "Missing line target" }
+    }
+    let suffix = hashline_suffix(parsed.suffix)
+    if !suffix.error.is_empty() {
+        return HashlineOpParse { op: .None, next: index, error: suffix.error }
+    }
+    if is_put && suffix.colon && !(suffix.register is .None) {
+        return HashlineOpParse { op: .None, next: index, error: "PUT takes either a colon body or a register paste, not both" }
+    }
+    if is_cut {
+        let op: HashlineOp = match target {
+            .Range(start, end) => HashlineOp.Cut { start, end, register: suffix.register },
+            .Block(line) => HashlineOp.CutBlock { line, register: suffix.register },
+            _ => return HashlineOpParse { op: .None, next: index, error: "CUT accepts a range or block target" },
+        }
+        return HashlineOpParse { op: .Some(op), next: index + 1u64, error: "" }
+    }
+    let next = index + 1u64
+    let body: Vec<str> = []
+    if suffix.colon {
+        while next < lines.len() {
+            let row = lines[next].clone()
+            if row.starts_with("+") {
+                if row.len() == 1u64 {
+                    body.push("".clone())
+                } else {
+                    body.push(row[1u64..row.len()].clone())
+                }
+                next = next + 1u64
+            } else {
+                break
+            }
+        }
+    } else if suffix.register is .None {
+        // Gap insertions may paste the anonymous register; ranges need a body or register.
+        match target {
+            .Before(_) | .After(_) | .AfterBlock(_) | .Append | .Bof => {}
+            _ => return HashlineOpParse { op: .None, next: index, error: "PUT range or block needs a colon body or @register paste" },
+        }
+    }
+    let paste = suffix.register
+    let explicit = suffix.colon
+    let op: HashlineOp = match target {
+        .Range(start, end) => HashlineOp.Replace { start, end, body, paste, explicit },
+        .Block(line) => HashlineOp.BlockReplace { line, body, paste, explicit },
+        .Before(line) => HashlineOp.InsertBefore { line, body, paste, explicit },
+        .After(line) => HashlineOp.InsertAfter { line, body, paste, explicit },
+        .AfterBlock(line) => HashlineOp.InsertAfterBlock { line, body, paste, explicit },
+        .Append => HashlineOp.Append { body, paste, explicit },
+        .Bof => HashlineOp.InsertBefore { line: 1u64, body, paste, explicit },
+    }
+    HashlineOpParse { op: .Some(op), next, error: "" }
+}
+
+priv fn hashline_parse_header(line: str) -> HashlineHeader {
+    let inner = line[1u64..line.len() - 1u64].clone()
+    let at = u64.MAX
+    let i = 0u64
+    while i < inner.len() {
+        if inner.byte(i) == 35u8 {
+            at = i
+        }
+        i = i + 1u64
+    }
+    let raw_path = if at == u64.MAX { inner.clone() } else { inner[0u64..at].clone() }
+    let path = hashline_unquote_path(raw_path)
+    let tag: Option<str> = if at == u64.MAX {
+        .None
+    } else {
+        let raw = inner[at + 1u64..inner.len()].clone()
+        if raw.len() == 4u64 {
+            let valid = true
+            let j = 0u64
+            while j < 4u64 {
+                let b = raw.byte(j)
+                if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)) {
+                    valid = false
+                }
+                j = j + 1u64
+            }
+            if valid { .Some(raw) } else { .Some(raw) }
+        } else {
+            .Some(raw)
+        }
+    }
+    HashlineHeader { path, tag }
+}
+
+priv struct HashlineHeader {
+    path: str,
+    tag: Option<str>,
+}
+
+priv fn hashline_parse(input: str) -> HashlineParse {
+    let normalized = std.text.replace(input, "\r\n", "\n")
+    let lines: Vec<str> = []
+    for line in normalized.split("\n") {
+        lines.push(line.clone())
+    }
+    if normalized.ends_with("\n") && lines.len() > 0u64 {
+        lines.truncate(lines.len() - 1u64)
+    }
+    let sections: Vec<HashlineSection> = []
+    let current: Option<HashlineSection> = .None
+    let i = 0u64
+    while i < lines.len() {
+        let line = hashline_trim(lines[i].clone())
+        if line.starts_with("*** Begin Patch") || line.starts_with("*** End Patch") || hashline_is_blank(line.clone()) {
+            i = i + 1u64
+            continue
+        }
+        if line.starts_with("*** Abort") {
+            break
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let header = hashline_parse_header(line)
+            let tag: Option<str> = match header.tag {
+                .Some(raw) => {
+                    if raw.len() == 4u64 {
+                        let valid = true
+                        let j = 0u64
+                        while j < 4u64 {
+                            let b = raw.byte(j)
+                            if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)) {
+                                valid = false
+                            }
+                            j = j + 1u64
+                        }
+                        if valid {
+                            .Some(raw)
+                        } else if hashline_placeholder_tag(raw.clone()) {
+                            .None
+                        } else {
+                            return HashlineParse { sections: [], error: "Invalid file tag: ${raw}" }
+                        }
+                    } else if hashline_placeholder_tag(raw.clone()) {
+                        .None
+                    } else {
+                        return HashlineParse { sections: [], error: "Invalid file tag: ${raw}" }
+                    }
+                }
+                .None => .None,
+            }
+            let path = header.path
+            if current is .Some(previous) {
+                let same_tag = match (previous.tag.clone(), tag.clone()) {
+                    (.Some(a), .Some(b)) => a == b,
+                    (.None, .None) => true,
+                    _ => false,
+                }
+                let same = previous.path == path.clone() && same_tag
+                if same {
+                    current = .Some(previous)
+                } else {
+                    sections.push(previous)
+                    current = .Some(HashlineSection { path, tag, ops: [] })
+                }
+            } else {
+                current = .Some(HashlineSection { path, tag, ops: [] })
+            }
+            i = i + 1u64
+            continue
+        }
+        if current is .None {
+            return HashlineParse { sections: [], error: "Expected a [path#TAG] file header" }
+        }
+        let parsed = hashline_parse_op(lines.view_of(), i)
+        if !parsed.error.is_empty() {
+            return HashlineParse { sections: [], error: parsed.error }
+        }
+        let .Some(op) = parsed.op else {
+            return HashlineParse { sections: [], error: "Missing operation" }
+        }
+        current = match current {
+            .Some(section) => .Some(HashlineSection { path: section.path, tag: section.tag, ops: { let ops = section.ops; ops.push(op); ops } }),
+            .None => .None,
+        }
+        i = parsed.next
+    }
+    if current is .Some(section) {
+        sections.push(section)
+    }
+    HashlineParse { sections, error: "" }
+}
+
+priv fn hashline_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() {
+        return lines
+    }
+    for line in text.split("\n") {
+        lines.push(line.clone())
+    }
+    if text.ends_with("\n") && lines.len() > 0u64 {
+        lines.truncate(lines.len() - 1u64)
+    }
+    lines
+}
+
+priv fn hashline_join_lines(lines: Vec<str>, trailing_newline: bool) -> str {
+    if lines.is_empty() {
+        return "".clone()
+    }
+    let joined = std.text.join(lines, "\n")
+    if trailing_newline {
+        let out = std.text.with_capacity(joined.len() + 1u64)
+        out.push(joined)
+        out.push("\n")
+        out
+    } else {
+        joined
+    }
+}
+
+priv fn hashline_bracket_delta(line: str) -> i64 {
+    let delta = 0i64
+    let in_quote = false
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if b == 123u8 || b == 91u8 || b == 40u8 {
+                delta = delta + 1i64
+            } else if b == 125u8 || b == 93u8 || b == 41u8 {
+                delta = delta - 1i64
+            }
+        }
+        i = i + 1u64
+    }
+    delta
+}
+
+priv fn hashline_block_end(lines: [str], start: u64) -> u64 {
+    let start_indent = hashline_leading_spaces(lines[start].clone())
+    let balance = hashline_bracket_delta(lines[start].clone())
+    let i = start + 1u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        balance = balance + hashline_bracket_delta(line.clone())
+        if balance <= 0i64 && !hashline_is_blank(line.clone()) && hashline_leading_spaces(line.clone()) <= start_indent {
+            return i + 1u64
+        }
+        i = i + 1u64
+    }
+    lines.len()
+}
+
+priv fn hashline_register_find(registers: Vec<(str, Vec<str>)>, name: str) -> Option<Vec<str>> {
+    let i = 0u64
+    while i < registers.len() {
+        if registers[i].0 == name {
+            return .Some(registers[i].1.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn hashline_register_store(move registers: Vec<(str, Vec<str>)>, move name: str, move value: Vec<str>) -> Vec<(str, Vec<str>)> {
+    let i = 0u64
+    while i < registers.len() {
+        if registers[i].0 == name {
+            registers[i].1 = value.clone()
+            return registers
+        }
+        i = i + 1u64
+    }
+    registers.push((name, value))
+    registers
+}
+
+priv fn hashline_resolve_body(move body: Vec<str>, move paste: Option<str>, explicit: bool, registers: Vec<(str, Vec<str>)>, anon: Vec<str>) -> Option<Vec<str>> {
+    if paste is .Some(name) {
+        return hashline_register_find(registers.clone(), name)
+    }
+    if explicit {
+        return .Some(body)
+    }
+    if !body.is_empty() {
+        return .Some(body)
+    }
+    .Some(anon.clone())
+}
+
+priv fn hashline_apply(move lines: Vec<str>, move ops: Vec<HashlineOp>) -> HashlineApply {
+    let original = lines
+    let edits: Vec<HashlinePlanEdit> = []
+    let registers: Vec<(str, Vec<str>)> = []
+    let anon: Vec<str> = []
+    let removed = false
+    let move_to: Option<str> = .None
+    for op in move ops {
+        match op {
+            .Rem => { removed = true }
+            .Move { dest } => { move_to = .Some(dest) }
+            .Cut { start, end, register } => {
+                let count = original.len()
+                let empty_line = count == 0u64 && start == 1u64 && end == 1u64
+                if start == 0u64 || end < start || (!empty_line && end > count) {
+                    return HashlineApply { lines: original, error: "CUT range out of bounds", removed, move_to }
+                }
+                let captured: Vec<str> = []
+                if !empty_line {
+                    let j = start - 1u64
+                    while j < end {
+                        captured.push(original[j].clone())
+                        j = j + 1u64
+                    }
+                }
+                if register is .Some(name) {
+                    registers = hashline_register_store(move registers, move name, captured.clone())
+                } else {
+                    anon = captured
+                }
+                let plan_start = if empty_line { 0u64 } else { start - 1u64 }
+                let plan_end = if empty_line { 0u64 } else { end }
+                edits.push(HashlinePlanEdit { start: plan_start, end: plan_end, body: [] })
+            }
+            .CutBlock { line, register } => {
+                let count = original.len()
+                let empty_line = count == 0u64 && line == 1u64
+                if line == 0u64 || (!empty_line && line > count) {
+                    return HashlineApply { lines: original, error: "CUT block out of bounds", removed, move_to }
+                }
+                let end = if empty_line { 0u64 } else { hashline_block_end(original.view_of(), line - 1u64) }
+                let captured: Vec<str> = []
+                if !empty_line {
+                    let j = line - 1u64
+                    while j < end {
+                        captured.push(original[j].clone())
+                        j = j + 1u64
+                    }
+                }
+                if register is .Some(name) {
+                    registers = hashline_register_store(move registers, move name, captured.clone())
+                } else {
+                    anon = captured
+                }
+                let plan_start = if empty_line { 0u64 } else { line - 1u64 }
+                edits.push(HashlinePlanEdit { start: plan_start, end, body: [] })
+            }
+            .Replace { start, end, body, paste, explicit } => {
+                let count = original.len()
+                let empty_line = count == 0u64 && start == 1u64 && end == 1u64
+                if start == 0u64 || end < start || (!empty_line && end > count) {
+                    return HashlineApply { lines: original, error: "PUT range out of bounds", removed, move_to }
+                }
+                let .Some(resolved) = hashline_resolve_body(move body, move paste, explicit, registers.clone(), anon.clone()) else {
+                    return HashlineApply { lines: original, error: "Unknown register for paste", removed, move_to }
+                }
+                let plan_start = if empty_line { 0u64 } else { start - 1u64 }
+                let plan_end = if empty_line { 0u64 } else { end }
+                edits.push(HashlinePlanEdit { start: plan_start, end: plan_end, body: resolved })
+            }
+            .BlockReplace { line, body, paste, explicit } => {
+                let count = original.len()
+                let empty_line = count == 0u64 && line == 1u64
+                if line == 0u64 || (!empty_line && line > count) {
+                    return HashlineApply { lines: original, error: "PUT block out of bounds", removed, move_to }
+                }
+                let end = if empty_line { 0u64 } else { hashline_block_end(original.view_of(), line - 1u64) }
+                let .Some(resolved) = hashline_resolve_body(move body, move paste, explicit, registers.clone(), anon.clone()) else {
+                    return HashlineApply { lines: original, error: "Unknown register for paste", removed, move_to }
+                }
+                let plan_start = if empty_line { 0u64 } else { line - 1u64 }
+                edits.push(HashlinePlanEdit { start: plan_start, end, body: resolved })
+            }
+            .InsertBefore { line, body, paste, explicit } => {
+                let count = original.len()
+                if line == 0u64 || line > count + 1u64 {
+                    return HashlineApply { lines: original, error: "PUT before line out of bounds", removed, move_to }
+                }
+                let .Some(resolved) = hashline_resolve_body(move body, move paste, explicit, registers.clone(), anon.clone()) else {
+                    return HashlineApply { lines: original, error: "Unknown register for paste", removed, move_to }
+                }
+                edits.push(HashlinePlanEdit { start: line - 1u64, end: line - 1u64, body: resolved })
+            }
+            .InsertAfter { line, body, paste, explicit } => {
+                let count = original.len()
+                if line == 0u64 || line > count {
+                    return HashlineApply { lines: original, error: "PUT after line out of bounds", removed, move_to }
+                }
+                let .Some(resolved) = hashline_resolve_body(move body, move paste, explicit, registers.clone(), anon.clone()) else {
+                    return HashlineApply { lines: original, error: "Unknown register for paste", removed, move_to }
+                }
+                edits.push(HashlinePlanEdit { start: line, end: line, body: resolved })
+            }
+            .InsertAfterBlock { line, body, paste, explicit } => {
+                let count = original.len()
+                if line == 0u64 || line > count {
+                    return HashlineApply { lines: original, error: "PUT after block out of bounds", removed, move_to }
+                }
+                let end = hashline_block_end(original.view_of(), line - 1u64)
+                let .Some(resolved) = hashline_resolve_body(move body, move paste, explicit, registers.clone(), anon.clone()) else {
+                    return HashlineApply { lines: original, error: "Unknown register for paste", removed, move_to }
+                }
+                edits.push(HashlinePlanEdit { start: end, end, body: resolved })
+            }
+            .Append { body, paste, explicit } => {
+                let .Some(resolved) = hashline_resolve_body(move body, move paste, explicit, registers.clone(), anon.clone()) else {
+                    return HashlineApply { lines: original, error: "Unknown register for paste", removed, move_to }
+                }
+                edits.push(HashlinePlanEdit { start: original.len(), end: original.len(), body: resolved })
+            }
+        }
+    }
+    edits.sort_by(|a: HashlinePlanEdit, b: HashlinePlanEdit| -> std.Ordering { a.start.cmp(b.start) })
+    let out: Vec<str> = []
+    let cursor = 0u64
+    for edit in move edits {
+        if edit.start < cursor {
+            return HashlineApply { lines: original, error: "Overlapping edits", removed, move_to }
+        }
+        let j = cursor
+        while j < edit.start {
+            out.push(original[j].clone())
+            j = j + 1u64
+        }
+        for row in move edit.body {
+            out.push(row)
+        }
+        cursor = edit.end
+    }
+    let j = cursor
+    while j < original.len() {
+        out.push(original[j].clone())
+        j = j + 1u64
+    }
+    HashlineApply { lines: out, error: "", removed, move_to }
+}
+
+priv struct StagedHashline {
+    path: str,
+    content: str,
+    removed: bool,
+    move_to: Option<str>,
+}
+
+priv fn hashline_shell(call_id: str, config: RunConfig, program: str, args: [str]) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    cmd.timeout_ns = config.timeout_ms * 1000000u64
+    run_process_cancellable(cmd, config, call_id.clone(), true)?
+}
+
+priv fn hashline_run(call_id: str, input: str, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let parsed = hashline_parse(input)
+    if !parsed.error.is_empty() {
+        return failure(call_id.clone(), parsed.error)
+    }
+    if parsed.sections.is_empty() {
+        return failure(call_id.clone(), "Missing file header: start with [path#TAG]")
+    }
+    let staged: Vec<StagedHashline> = []
+    for section in move parsed.sections {
+        let read_result: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Fs.read_regular_bounded(section.path.clone(), 64u64 * 1024u64 * 1024u64)?)
+        } catch {
+            error => Result<std.bytes.Bytes, std.sys.IoError>.Err(error)
+        }
+        let bytes: std.bytes.Bytes = match read_result {
+            .Ok(value) => value,
+            .Err(error) => {
+                if error.kind is std.sys.IoKind.NotFound {
+                    return failure(call_id.clone(), "File not found: ${section.path}. Use the write tool to create new files.")
+                }
+                fail error
+            }
+        }
+        let raw = bytes.to_str()?
+        let actual = file_hash(raw.clone())
+        let expected = section.tag.clone() ?? ""
+        if expected.is_empty() {
+            return failure(call_id.clone(), "the header needs this file's current tag, #${actual}.")
+        }
+        if !std.text.eq_ignore_ascii_case(actual.clone(), expected.clone()) {
+            return failure(call_id.clone(), "file changed between read and edit: [${section.path}#${expected}] (current #${actual})")
+        }
+        let bom = raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8
+        let crlf = edit_detect_crlf(raw.clone())
+        let body = if bom { raw[3u64..raw.len()].clone() } else { raw }
+        let normalized = std.text.replace(body, "\r\n", "\n")
+        let trailing = normalized.ends_with("\n")
+        let lines = hashline_split_lines(normalized)
+        let applied = hashline_apply(lines, move section.ops)
+        if !applied.error.is_empty() {
+            return failure(call_id.clone(), "${section.path}: ${applied.error}")
+        }
+        let joined = hashline_join_lines(applied.lines, trailing)
+        let restored = if crlf { std.text.replace(joined, "\n", "\r\n") } else { joined }
+        let persisted = if bom {
+            let prefix = std.text.from_utf8_lossy(b"\xEF\xBB\xBF")
+            let combined = std.text.with_capacity(prefix.len() + restored.len())
+            combined.push(prefix)
+            combined.push(restored)
+            combined
+        } else {
+            restored
+        }
+        staged.push(StagedHashline { path: section.path, content: persisted, removed: applied.removed, move_to: applied.move_to })
+    }
+    for file in staged {
+        if !file.removed {
+            std.sys.Fs.write_atomic(file.path.clone(), file.content)?
+        }
+        if file.move_to is .Some(dest) {
+            let args: [str] = [file.path.clone(), dest.clone()]
+            let moved = hashline_shell(call_id.clone(), config, "mv", args)?
+            if !moved.ok {
+                return moved
+            }
+        } else if file.removed {
+            let args: [str] = ["-f".clone(), file.path.clone()]
+            let removed = hashline_shell(call_id.clone(), config, "rm", args)?
+            if !removed.ok {
+                return removed
+            }
+        }
+    }
+    make_result(call_id.clone(), true, "edited ${staged.len()} file(s)", "")
+}
+
+pub fn execute_hashline(call_id: str, input: str, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let result = try {
+        hashline_run(call_id.clone(), input, config)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_kind_failure(call_id.clone(), kind),
+        std.Malformed { .. } => failure(call_id.clone(), "file content is not valid UTF-8"),
+    }
+    result
+}
+
+test "hashline applies range put and cut against original line numbers" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/h.txt", "one\ntwo\nthree\n")?
+        let tag = hashline_file_hash("/h.txt") ?? ""
+        let input = "[/h.txt#${tag}]\nPUT 2.=2:\n+TWO\nCUT 3.=3\n"
+        let result = execute_hashline("h1".clone(), input, RunConfig {})
+        assert result.ok && result.error == ""
+        assert std.sys.Fs.read_text("/h.txt")? == "one\nTWO\n"
+    }
+}
+
+test "hashline supports insert before/after, append, and register paste" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/h2.txt", "a\nb\n")?
+        let tag = hashline_file_hash("/h2.txt") ?? ""
+        let input = "[/h2.txt#${tag}]\nPUT <2:\n+first\nPUT >1:\n+second\nPUT >$:\n+last\nCUT 1.=1 @keep\nPUT >$ @keep\n"
+        let result = execute_hashline("h2".clone(), input, RunConfig {})
+        assert result.ok
+        assert std.sys.Fs.read_text("/h2.txt")? == "first\nsecond\nb\nlast\na\n"
+    }
+}
+
+test "hashline rejects stale tags and reports invalid headers" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/h3.txt", "a\n")?
+        let stale = execute_hashline("h3".clone(), "[/h3.txt#ABCD]\nPUT 1.=1:\n+b\n", RunConfig {})
+        assert !stale.ok && stale.error.contains("file changed between read and edit")
+        let placeholder = execute_hashline("h4".clone(), "[/h3.txt#ZZZZ]\nPUT 1.=1:\n+b\n", RunConfig {})
+        assert !placeholder.ok && placeholder.error.contains("the header needs this file's current tag")
+        let bad = execute_hashline("h5".clone(), "[/h3.txt#12G4 ]\nPUT 1.=1:\n+b\n", RunConfig {})
+        assert !bad.ok && bad.error.contains("Invalid file tag")
+        let missing = execute_hashline("h6".clone(), "[/h3.txt]\nPUT 1.=1:\n+b\n", RunConfig {})
+        assert !missing.ok && missing.error.contains("the header needs this file's current tag")
+        let absent = execute_hashline("h7".clone(), "[/missing.txt#ABCD]\nPUT 1.=1:\n+b\n", RunConfig {})
+        assert !absent.ok && absent.error == "File not found: /missing.txt. Use the write tool to create new files."
+    }
+}
+
+test "hashline explicit empty body deletes and empty files accept edits" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/h8.txt", "a\nb\nc\n")?
+        let tag = hashline_file_hash("/h8.txt") ?? ""
+        let deleted = execute_hashline("h8".clone(), "[/h8.txt#${tag}]\nPUT 2.=2:\n", RunConfig {})
+        assert deleted.ok
+        assert std.sys.Fs.read_text("/h8.txt")? == "a\nc\n"
+        std.sys.Fs.write_atomic("/h9.txt", "")?
+        let empty_tag = hashline_file_hash("/h9.txt") ?? ""
+        let created = execute_hashline("h9".clone(), "[/h9.txt#${empty_tag}]\nPUT 1.=1:\n+hello\n", RunConfig {})
+        assert created.ok
+        assert std.sys.Fs.read_text("/h9.txt")? == "hello"
+        let after = hashline_file_hash("/h9.txt") ?? ""
+        let appended = execute_hashline("h10".clone(), "[/h9.txt#${after}]\nPUT >$:\n+world\n", RunConfig {})
+        assert appended.ok
+        assert std.sys.Fs.read_text("/h9.txt")? == "hello\nworld"
+    }
+}
+
+test "hashline merges duplicate same-tag sections and rejects placeholders" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/h11.txt", "a\nb\n")?
+        let tag = hashline_file_hash("/h11.txt") ?? ""
+        let input = "[/h11.txt#${tag}]\nPUT 1.=1:\n+A\n[/h11.txt#${tag}]\nPUT 2.=2:\n+B\n"
+        let merged = execute_hashline("h11".clone(), input, RunConfig {})
+        assert merged.ok
+        assert std.sys.Fs.read_text("/h11.txt")? == "A\nB\n"
+        let current = hashline_file_hash("/h11.txt") ?? ""
+        let placeholder = execute_hashline("h12".clone(), "[/h11.txt#AUTO]\nPUT 1.=1:\n+C\n[/h11.txt#${current}]\nPUT 2.=2:\n+D\n", RunConfig {})
+        assert !placeholder.ok && placeholder.error.contains("the header needs this file's current tag")
+        assert std.sys.Fs.read_text("/h11.txt")? == "A\nB\n"
+        let colon = execute_hashline("h13".clone(), "[/h11.txt#${current}]\nCUT 1 @x\nPUT >$ @x:\n+body\n", RunConfig {})
+        assert !colon.ok && colon.error.contains("colon")
+        assert std.sys.Fs.read_text("/h11.txt")? == "A\nB\n"
+    }
+}

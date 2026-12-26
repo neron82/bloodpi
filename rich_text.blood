@@ -1,0 +1,79 @@
+namespace bloodpi
+
+// JSON-boundary port of oh-my-pi/packages/wire/src/rich-text.ts:
+// flattenRichText. Arrays are flattened recursively, adjacent strings are
+// coalesced, empty strings are ignored, and non-string values (including unknown
+// node objects and paste atoms) are preserved as opaque parts.
+
+priv fn append_rich_text(move value: std.json.Value, move parts: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    match move value {
+        .List { items } => {
+            let count = items.len()
+            let i = 0u64
+            while i < count {
+                let item = std.mem.replace(mut items[i], std.json.Value.Null)
+                parts = append_rich_text(move item, move parts)
+                i = i + 1u64
+            }
+            parts
+        },
+        .Str { value: text } => {
+            if text.is_empty() {
+                return parts
+            }
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] is .Str { .. } {
+                let last = parts.len() - 1u64
+                let previous = std.mem.replace(mut parts[last], std.json.Value.Null)
+                match previous {
+                    .Str { value: previous_text } => {
+                        previous_text.push(text)
+                        parts[last] = .Str { value: previous_text }
+                    },
+                    other => {
+                        parts[last] = other
+                        parts.push(.Str { value: text })
+                    },
+                }
+            } else {
+                parts.push(.Str { value: text })
+            }
+            parts
+        },
+        other => {
+            parts.push(other)
+            parts
+        },
+    }
+}
+
+pub fn flatten_rich_text(move input: std.json.Value) -> Vec<std.json.Value> {
+    let parts: Vec<std.json.Value> = []
+    append_rich_text(move input, move parts)
+}
+
+test "rich text flattens nested arrays and coalesces adjacent strings" {
+    let input: std.json.Value = std.json.Value.parse(r#"["a",["b",{"type":"md","data":"x"}],"",["c","d"],{"type":"paste","content":[]}]"#)?
+    let parts = flatten_rich_text(input)
+    assert parts.len() == 4u64
+    assert parts[0] == std.json.Value.parse(r#""ab""#)?
+    assert parts[1].get_view("type") is .Some
+    assert parts[2] == std.json.Value.parse(r#""cd""#)?
+    assert parts[3].get_view("type") is .Some
+}
+
+test "rich text handles single and empty strings" {
+    let single = flatten_rich_text(std.json.Value.parse(r#""hello""#)?)
+    assert single.len() == 1u64
+    assert single[0] == std.json.Value.parse(r#""hello""#)?
+    let empty = flatten_rich_text(std.json.Value.parse(r#"["",[""]]"#)?)
+    assert empty.len() == 0u64
+}
+
+test "rich text preserves opaque non-string JSON values" {
+    let input: std.json.Value = std.json.Value.parse(r#"[1,null,{"type":"image","data":"x"}]"#)?
+    let parts = flatten_rich_text(input)
+    assert parts.len() == 3u64
+    assert parts[0].is_number()
+    assert parts[1].is_null()
+    assert parts[2].get_view("type") is .Some
+}

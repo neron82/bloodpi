@@ -1,0 +1,240 @@
+namespace bloodpi
+
+// Pure picker-data builders for the interactive TUI. State and drawing live
+// in tui.blood; this module turns effective configuration into deterministic,
+// filterable selection rows with enough detail to make local/cloud choices
+// and task-profile routing legible.
+
+@derive(std.Eq, std.Show)
+pub struct PickerItem {
+    pub id: str
+    pub label: str
+    pub detail: str
+    pub value: str
+    pub current: bool
+}
+
+pub fn picker_filter_items(items: Vec<PickerItem>, query: str) -> Vec<PickerItem> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return items.clone()
+    }
+    let out: Vec<PickerItem> = []
+    for item in items {
+        let hay = std.text.ascii_lower_str("${item.label} ${item.detail} ${item.id}".clone())
+        if std.text.contains(hay, q.clone()) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn model_picker_items(config: Config) -> Vec<PickerItem> {
+    let out: Vec<PickerItem> = []
+    let seen_current = false
+    for model in config.models {
+        let current = model.id == config.model
+        if current { seen_current = true }
+        let locality = if model.local { "local" } else { "configured" }
+        out.push(PickerItem {
+            id: model.id.clone(),
+            label: model.id.clone(),
+            detail: "ctx ${format_token_count(model.context_window)} · out ${format_token_count(model.max_output_tokens)} · ${locality}",
+            value: model.id.clone(),
+            current,
+        })
+    }
+    if !config.model.is_empty() && !seen_current {
+        let current_window = config.resolved_context_window()
+        let current_out = config.resolved_max_tokens()
+        let detail = if current_window > 0u64 || current_out > 0u64 {
+            "ctx ${format_token_count(current_window)} · out ${format_token_count(current_out)} · active"
+        } else {
+            "active model (not in model profiles)".clone()
+        }
+        out.push(PickerItem { id: config.model.clone(), label: config.model.clone(), detail, value: config.model.clone(), current: true })
+    }
+    out
+}
+
+pub fn provider_picker_items(config: Config) -> Vec<PickerItem> {
+    let out: Vec<PickerItem> = []
+    for profile in config.providers {
+        let key = match profile.api_key_env {
+            .Some(name) => name,
+            .None => if config.api_key_env.is_empty() { "no key".clone() } else { config.api_key_env.clone() },
+        }
+        let kind = ProviderKind.as_str(profile.kind)
+        let wire = if provider_wire_kind_supported(profile.kind) { "wire:${kind}" } else { "unsupported wire:${kind}" }
+        out.push(PickerItem {
+            id: profile.id.clone(),
+            label: profile.id.clone(),
+            detail: "${profile.base_url} · ${wire} · key ${key}",
+            value: profile.id.clone(),
+            current: profile.id == config.active_provider,
+        })
+    }
+    if config.active_provider.is_empty() {
+        out.push(PickerItem {
+            id: "default".clone(),
+            label: "Default endpoint (provider_url)".clone(),
+            detail: "${config.resolved_provider_url()} · ${config.provider}",
+            value: "".clone(),
+            current: true,
+        })
+    }
+    out
+}
+
+pub fn apply_model_picker_choice(move config: Config, model_id: str) -> Config {
+    config.model = model_id.clone()
+    let i = 0u64
+    while i < config.models.len() {
+        if config.models[i].id == model_id {
+            config.context_window = config.models[i].context_window
+            config.max_tokens = config.models[i].max_output_tokens
+            break()
+        }
+        i = i + 1u64
+    }
+    config
+}
+
+pub fn apply_provider_picker_choice(move config: Config, provider_id: str) -> Config {
+    if provider_id.is_empty() {
+        config.active_provider = "".clone()
+        return config
+    }
+    let i = 0u64
+    while i < config.providers.len() {
+        let profile = config.providers[i].clone()
+        if profile.id == provider_id {
+            config.active_provider = profile.id.clone()
+            config.provider = ProviderKind.as_str(profile.kind)
+            config.provider_url = profile.base_url.clone()
+            if profile.api_key_env is .Some(name) {
+                config.api_key_env = name.clone()
+            }
+            break()
+        }
+        i = i + 1u64
+    }
+    config
+}
+
+pub fn cycle_model_choice(config: Config, forward: bool) -> Option<str> {
+    let ids: Vec<str> = []
+    for model in config.models {
+        ids.push(model.id.clone())
+    }
+    if ids.len() == 0u64 {
+        return .None
+    }
+    let index = 0u64
+    while index < ids.len() {
+        if ids[index] == config.model {
+            let next = if forward {
+                if index + 1u64 >= ids.len() { 0u64 } else { index + 1u64 }
+            } else {
+                if index == 0u64 { ids.len() - 1u64 } else { index - 1u64 }
+            }
+            return .Some(ids[next].clone())
+        }
+        index = index + 1u64
+    }
+    .Some(ids[0u64].clone())
+}
+
+pub fn agent_picker_items(config: Config) -> Vec<PickerItem> {
+    let out: Vec<PickerItem> = []
+    let add_override = config.default_profile.is_empty()
+    if add_override {
+        out.push(PickerItem {
+            id: "default_profile".clone(),
+            label: "(use task default / subagent override)".clone(),
+            detail: "subagent_model=${config.subagent_model} · default model=${config.model}",
+            value: "".clone(),
+            current: true,
+        })
+    }
+    for profile in config.task_profiles {
+        let resolved = config.resolve_task_model(.Some(profile.name.clone()), .None, .None)
+        let agent = profile.agent ?? ""
+        let detail = if agent.is_empty() {
+            "model ${resolved.model} (${resolved.origin})"
+        } else {
+            "agent ${agent} · model ${resolved.model} (${resolved.origin})"
+        }
+        out.push(PickerItem {
+            id: profile.name.clone(),
+            label: profile.name.clone(),
+            detail,
+            value: profile.name.clone(),
+            current: config.default_profile == profile.name,
+        })
+    }
+    out
+}
+
+test "model picker marks active profile and applies metadata" {
+    let config = Config {
+        model: "m2".clone(),
+        context_window: 4096u64,
+        max_tokens: 512u64,
+        models: [
+            ModelProfile { id: "m1".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ModelProfile { id: "m2".clone(), context_window: 32768u64, max_output_tokens: 4096u64, local: true },
+        ],
+        ..Config.default()
+    }
+    let items = model_picker_items(config.clone())
+    assert items.len() == 2u64
+    assert items[1u64].current && items[1u64].id == "m2"
+    let applied = apply_model_picker_choice(config.clone(), "m1".clone())
+    assert applied.model == "m1"
+    assert applied.context_window == 8192u64
+    assert applied.max_tokens == 1024u64
+    let cycle = cycle_model_choice(config, true) ?? ""
+    assert cycle == "m1"
+}
+
+test "provider picker exposes local endpoints and switch updates active fields" {
+    let config = Config {
+        provider_url: "http://127.0.0.1:8080/v1".clone(),
+        provider: "vllm".clone(),
+        active_provider: "local".clone(),
+        providers: [
+            ProviderProfile { id: "local".clone(), kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8080/v1".clone(), api_key_env: .Some("HARNESS_API_KEY".clone()) },
+            ProviderProfile { id: "local-llama".clone(), kind: ProviderKind.LlamaCpp, base_url: "http://127.0.0.1:8081/v1".clone(), api_key_env: .None },
+        ],
+        ..Config.default()
+    }
+    let items = provider_picker_items(config.clone())
+    assert items.len() == 2u64
+    assert items[0u64].current && items[0u64].label == "local"
+    assert items[1u64].detail.contains("wire:llama_cpp")
+    let switched = apply_provider_picker_choice(config.clone(), "local-llama".clone())
+    assert switched.active_provider == "local-llama"
+    assert switched.provider == "llama_cpp"
+    assert switched.provider_url == "http://127.0.0.1:8081/v1"
+}
+
+test "picker filtering and agent rows are deterministic" {
+    provide { std.sys.Env.Test } {
+    let items: Vec<PickerItem> = [
+        PickerItem { id: "local".clone(), label: "local".clone(), detail: "vllm".clone(), value: "local".clone(), current: true },
+        PickerItem { id: "cloud".clone(), label: "Cloud".clone(), detail: "https".clone(), value: "cloud".clone(), current: false },
+    ]
+    let filtered = picker_filter_items(items, "LLAMA".clone())
+    assert filtered.len() == 0u64
+    let cloud = picker_filter_items(items.clone(), "CLOUD".clone())
+    assert cloud.len() == 1u64 && cloud[0u64].id == "cloud"
+    let agents = agent_picker_items(Config {
+        default_profile: "task".clone(),
+        task_profiles: [TaskProfile { name: "task".clone(), model: .Some("m1".clone()), agent: .None, max_turns: .None, workers: .None }],
+        model: "m1".clone(),
+        ..Config.default()
+    })
+    assert agents.len() == 1u64 && agents[0u64].current
+    }
+}

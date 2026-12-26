@@ -1,0 +1,178 @@
+namespace bloodpi
+
+// Real-process integration tests for the bash tool's PTY, live notify, and
+// project-service surface. These supplement the MemFs/TestProcess unit tests
+// in tools.blood and bash_services.blood by exercising actual child processes,
+// the util-linux `script` PTY bridge, ripgrep regex notify, detached guardian
+// services, and the embedded `o2ctl services` control path.
+
+priv fn bash_test_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("PWD", root.clone()),
+        ("HOME", root.clone()),
+    ])?
+}
+
+priv fn bash_notify_call(
+    move call_id: str,
+    move args: str,
+    env: view std.sys.EnvMap,
+    notify: (move str) -> std.Result<(), AgentError> from {}
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    execute_tool_with_artifact_dir_env_notify(
+        ToolCall { id: call_id, name: "bash".clone(), arguments: args },
+        RunConfig {},
+        "",
+        env,
+        notify,
+    )
+}
+
+priv fn bash_plain_call(
+    move call_id: str,
+    move args: str,
+    env: view std.sys.EnvMap
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    bash_notify_call(call_id, args, env, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) })
+}
+
+test "bash finite notify delivers matching output lines as live events" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let env = bash_test_env("/tmp")?
+        let seen: Vec<str> = []
+        let result = bash_notify_call("n-lit", r#"{"command":"printf 'skip\nREADY one\nREADY two\n'","notify":"READY"}"#.clone(), env, { (move text: str) -> std.Result<(), AgentError> => {
+            seen.push(text)
+            .Ok(())
+        } })
+        assert result.ok && result.output == "skip\nREADY one\nREADY two\n"
+        assert seen.len() == 2u64
+        assert seen[0] == "[notify /READY/] READY one"
+        assert seen[1] == "[notify /READY/] READY two"
+        // Regex patterns route through the shared ripgrep engine.
+        if find_binary("rg", env) is .Some(_) {
+            let regex_seen: Vec<str> = []
+            let regex_result = bash_notify_call("n-regex", r#"{"command":"printf 'ID 12\nID nope\nID 99\n'","notify":"ID [0-9]+"}"#.clone(), env, { (move text: str) -> std.Result<(), AgentError> => {
+                regex_seen.push(text)
+                .Ok(())
+            } })
+            assert regex_result.ok
+            assert regex_seen.len() == 2u64
+            assert regex_seen[0].contains("ID 12") && regex_seen[1].contains("ID 99")
+        }
+        // An invalid regex must fail before the command runs.
+        let bad = bash_plain_call("n-bad", r#"{"command":"echo should-not-run","notify":"["}"#.clone(), env)
+        assert !bad.ok && bad.error.contains("Invalid notify pattern")
+    }
+}
+
+test "bash pty runs the command on a terminal and reports real terminal mode" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let env = bash_test_env("/tmp")?
+        if find_binary("script", env) is .None {
+            return
+        }
+        let tty = bash_plain_call("pty-on", r#"{"command":"if test -t 1; then printf TTY; else printf NOTTY; fi","pty":true}"#.clone(), env)
+        assert tty.ok && tty.output.contains("TTY") && !tty.output.contains("NOTTY")
+        let plain = bash_plain_call("pty-off", r#"{"command":"if test -t 1; then printf TTY; else printf NOTTY; fi"}"#.clone(), env)
+        assert plain.ok && plain.output == "NOTTY"
+    }
+}
+
+test "bash named services start, wait for readiness, log, restart, stop, and notify" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "blood-bash-services")?
+        let root = std.r#test.TempDir.keep(dir)
+        let env = bash_test_env(root.clone())?
+        if find_binary("script", env) is .None {
+            std.sys.Fs.remove_tree(root)?
+            return
+        }
+        let seen: Vec<str> = []
+        let started = bash_notify_call(
+            "svc-start",
+            r#"{"command":"echo NOTIFYLINE; echo READY; sleep 8","name":"web","ready":{"log":"READY","timeout":3},"notify":"NOTIFYLINE"}"#.clone(),
+            env,
+            { (move text: str) -> std.Result<(), AgentError> => {
+                seen.push(text)
+                .Ok(())
+            } },
+        )
+        assert started.ok
+        assert started.output.contains("web: running")
+        assert started.output.contains("ready")
+        assert seen.len() >= 1u64
+        let seen_notify = false
+        for event in seen.view_of() {
+            if event.contains("NOTIFYLINE") { seen_notify = true }
+        }
+        assert seen_notify
+        let list = bash_plain_call("svc-list", r#"{"command":"o2ctl services list"}"#.clone(), env)
+        assert list.ok && list.output.contains("web [service] — running")
+        let status = bash_plain_call("svc-status", r#"{"command":"o2ctl services status web"}"#.clone(), env)
+        assert status.ok && status.output.contains("running")
+        let logs = bash_plain_call("svc-logs", r#"{"command":"o2ctl services logs web --lines 5"}"#.clone(), env)
+        assert logs.ok && logs.output.contains("READY")
+        let restarted = bash_plain_call("svc-restart", r#"{"command":"o2ctl services restart web"}"#.clone(), env)
+        assert restarted.ok && restarted.output.contains("web: running")
+        let stopped = bash_plain_call("svc-stop", r#"{"command":"o2ctl services stop web"}"#.clone(), env)
+        assert stopped.ok && stopped.output.contains("exited")
+        let after = bash_plain_call("svc-after", r#"{"command":"o2ctl services status web"}"#.clone(), env)
+        assert after.ok && after.output.contains("exited")
+        let detached = bash_plain_call("svc-detach", r#"{"command":"o2ctl services detach web"}"#.clone(), env)
+        assert detached.ok && detached.output.contains("Detached web")
+        let no_services = bash_plain_call("svc-empty", r#"{"command":"o2ctl services list"}"#.clone(), env)
+        assert no_services.ok && no_services.output == "No services"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "bash service validation and notices match the reference rules" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "blood-bash-service-rules")?
+        let root = std.r#test.TempDir.keep(dir)
+        let env = bash_test_env(root.clone())?
+        let bad_name = bash_plain_call("svc-bad-name", r#"{"command":"true","name":"bad name"}"#.clone(), env)
+        assert !bad_name.ok && bad_name.error == SERVICE_NAME_RULE
+        let timeout_with_service = bash_plain_call("svc-timeout", r#"{"command":"sleep 1","name":"svc","timeout":5}"#.clone(), env)
+        assert !timeout_with_service.ok && timeout_with_service.error.contains("long-lived service")
+        let ready_without_name = bash_plain_call("ready-no-name", r#"{"command":"printf hi","ready":{"log":"never"}}"#.clone(), env)
+        assert ready_without_name.ok && ready_without_name.output.contains("hi") && ready_without_name.output.contains("[ready ignored: needs name]")
+        let ready_ignored = bash_plain_call("ready-ignored", r#"{"command":"sleep 2","name":"svc2","ready":{"host":"127.0.0.1"}}"#.clone(), env)
+        assert ready_ignored.ok && ready_ignored.output.contains("running") && ready_ignored.output.contains("[ready ignored: needs log or port]")
+        let stop_svc2 = bash_plain_call("svc2-stop", r#"{"command":"o2ctl services stop svc2"}"#.clone(), env)
+        assert stop_svc2.ok
+        let ready_timeout = bash_plain_call("ready-timeout", r#"{"command":"sleep 2","name":"svc3","ready":{"log":"NEVER","timeout":0.1}}"#.clone(), env)
+        assert ready_timeout.ok && ready_timeout.output.contains("[not ready: timed out after 100ms]")
+        let stop_svc3 = bash_plain_call("svc3-stop", r#"{"command":"o2ctl services stop svc3"}"#.clone(), env)
+        assert stop_svc3.ok
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "o2ctl services add adopts a running pid and detach drops only the registration" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, http.Client.Stub(.empty()) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "blood-bash-adopt")?
+        let root = std.r#test.TempDir.keep(dir)
+        let env = bash_test_env(root.clone())?
+        let self_pid = std.sys.Process.pid().to_u64()
+        let adopt_cmd = std.text.replace(r#"{"command":"o2ctl services add self PID"}"#, "PID", "${self_pid}")
+        let adopted = bash_plain_call("adopt", adopt_cmd, env)
+        assert adopted.ok && adopted.output.contains("self [service] — running") && adopted.output.contains("adopted")
+        let status = bash_plain_call("adopt-status", r#"{"command":"o2ctl services status self"}"#.clone(), env)
+        assert status.ok && status.output.contains("running") && status.output.contains("pid ${self_pid}")
+        let detached = bash_plain_call("adopt-detach", r#"{"command":"o2ctl services detach self"}"#.clone(), env)
+        assert detached.ok && detached.output.contains("Detached self")
+        let empty = bash_plain_call("adopt-empty", r#"{"command":"o2ctl services list"}"#.clone(), env)
+        assert empty.ok && empty.output == "No services"
+        // Adopting another process must never have killed the test process.
+        let self_alive = try {
+            std.sys.Process.kill(self_pid, 0)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert self_alive
+        std.sys.Fs.remove_tree(root)?
+    }
+}

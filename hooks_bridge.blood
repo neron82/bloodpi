@@ -1,0 +1,528 @@
+namespace bloodpi
+
+// hooks_bridge — wires the optional project hook configuration into ordinary
+// tool dispatch. A project opts in by placing `.blood/hooks.json` in its
+// working directory (or by setting `HARNESS_HOOKS_PATH`). No file means zero
+// overhead beyond one existence check and byte-for-byte unchanged tool
+// results.
+//
+// Fail-closed rules:
+//   * unreadable, unsafe, oversized, or malformed hook config blocks the tool
+//     call with a diagnostic instead of being silently ignored;
+//   * a hook that times out, errors while spawning/reading, or is cancelled
+//     blocks the call;
+//   * PreToolUse decision deny/block or ask fails closed (ask does not
+//     auto-approve; the tool is not executed);
+//   * PostToolUse deny/block/ask replaces the result with an honest failure;
+//   * PostToolUse additionalContext/systemMessage values are appended to the
+//     result output (or error) as newline-delimited notes so model and user
+//     both see them. No tool arguments are rewritten.
+//
+// Lifecycle events (SessionStart / UserPromptSubmit / Stop) follow the same
+// fail-closed rules through `hooks_lifecycle_run`:
+//   * a malformed or unreadable config blocks the event (the startup path
+//     fails closed consistently with the tool path; a missing file stays
+//     inert);
+//   * a hook that times out, errors, or is cancelled blocks;
+//   * deny/block/ask and `continue:false` block with an honest reason.
+// `hooks_session_start` runs once per session (source `startup`);
+// `hooks_user_prompt_submit` gates one prompt (subject = the prompt text);
+// `hooks_stop` runs after a cleanly completed final turn (subject `stop`,
+// payload carries a bounded `summary`). Notes from these events are injected
+// as hidden system notices via `hooks_append_context_notice` (SessionStart
+// notes stay pending until the first prompt) or surfaced as status (Stop);
+// Stop blocks mean the run must not report completion. Stop continuation
+// (steering the agent back into the loop) is deliberately not wired: it
+// would need loop-level changes and a loop guard, and a blocked Stop is
+// surfaced as an honest failure instead.
+//
+// Pre/Post payloads follow hooks_runtime.blood (`tool_name` + `tool_input`).
+
+pub const HOOKS_PATH_ENV: str = "HARNESS_HOOKS_PATH"
+
+/// Resolve the hooks file path: explicit `HARNESS_HOOKS_PATH` when non-blank,
+/// otherwise `<PWD or ".">/.blood/hooks.json`.
+pub fn hooks_bridge_path(env: view std.sys.EnvMap) -> str {
+    match env.get(HOOKS_PATH_ENV) {
+        .Some(value) => {
+            let trimmed: str = std.text.trim(value)
+            if trimmed.is_empty() {
+                hooks_default_path(memory_project_dir(env.get("PWD")))
+            } else {
+                trimmed
+            }
+        },
+        .None => hooks_default_path(memory_project_dir(env.get("PWD"))),
+    }
+}
+
+/// Load and validate the project hooks config. Missing file yields an empty
+/// config (inert); unreadable or invalid config yields a diagnostic for
+/// fail-closed dispatch.
+pub fn hooks_bridge_load(env: view std.sys.EnvMap) -> std.Result<HooksConfig, str> needs { std.sys.Fs } {
+    let path: str = hooks_bridge_path(env)
+    let loaded: std.Result<HooksConfig, Vec<str>> = try {
+        hooks_load_config_file(path, HOOKS_CONFIG_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Err { error: "hook configuration could not be read: ${path}" },
+    }
+    match loaded {
+        .Ok { value } => .Ok { value },
+        .Err { error } => .Err { error: "hook configuration is invalid (${path}): ${std.text.join(error, "; ")}" },
+    }
+}
+
+priv fn hooks_bridge_cwd(env: view std.sys.EnvMap) -> str {
+    memory_project_dir(env.get("PWD"))
+}
+
+/// Inspect a hook run for execution failures that must block the tool rather
+/// than silently degrade.
+priv fn hooks_bridge_run_failure(report: view HookEventReport) -> Option<str> {
+    for result in report.results.view_of() {
+        if result.cancelled {
+            return .Some("hook execution was cancelled".clone())
+        }
+        if result.timed_out {
+            return .Some("hook timed out: ${result.command}")
+        }
+        if result.error is .Some(message) {
+            return .Some("hook execution failed: ${message}")
+        }
+    }
+    .None
+}
+
+/// Run PreToolUse hooks for one tool invocation. `None` allows execution;
+/// `Some(reason)` blocks it with the returned failure message.
+pub fn hooks_pre_tool(tool_name: view str, arguments: view str, env: view std.sys.EnvMap) -> Option<str>
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let config: HooksConfig = match hooks_bridge_load(env) {
+        .Ok { value } => value,
+        .Err { error } => return .Some(error),
+    }
+    if hooks_select(config, HookEvent.PreToolUse, tool_name).len() == 0u64 {
+        return .None
+    }
+    let report: HookEventReport = hooks_run_event(config, HookEvent.PreToolUse, tool_name, arguments, env, hooks_bridge_cwd(env))
+    if hooks_bridge_run_failure(report) is .Some(message) {
+        return .Some(message)
+    }
+    if report.merged.stop {
+        let reason: str = match report.merged.stop_reason {
+            .Some(text) => text,
+            .None => "hook stopped the tool call".clone(),
+        }
+        return .Some(reason)
+    }
+    let reason: str = match report.merged.reason {
+        .Some(text) => text,
+        .None => "blocked by PreToolUse hook".clone(),
+    }
+    match report.merged.decision {
+        .Some(MergedDecision.Deny) => .Some(reason),
+        .Some(MergedDecision.Ask) => .Some("approval required by PreToolUse hook: ${reason}"),
+        _ => .None,
+    }
+}
+
+/// Result of PostToolUse hooks: `block` replaces the tool result with a
+/// failure; `notes` are appended to the unchanged result.
+pub struct HookPostOutcome {
+    pub block: Option<str>,
+    pub notes: Vec<str>,
+}
+
+/// Total character bound for hook context injected into a conversation or
+/// surfaced as status; keeps merged hook output from swelling a prompt.
+pub const HOOKS_CONTEXT_MAX_CHARS: u64 = 8192
+
+/// Result of a lifecycle hook event (SessionStart / UserPromptSubmit / Stop):
+/// `block` fails the event closed with an honest reason; `notes` are the
+/// merged additionalContext/systemMessage values for injection or status.
+pub struct HookLifecycleOutcome {
+    pub block: Option<str>,
+    pub notes: Vec<str>,
+}
+
+/// Shared lifecycle runner: loads the config (fail-closed on read/parse
+/// errors), selects the matching commands, runs the event, and translates the
+/// merged result into a block/notes outcome. `default_block` names the event
+/// in fallback block reasons (no reason supplied, `continue:false`).
+pub fn hooks_lifecycle_run(event: HookEvent, subject: view str, input_json: view str, default_block: view str, env: view std.sys.EnvMap) -> HookLifecycleOutcome
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let empty: Vec<str> = []
+    let config: HooksConfig = match hooks_bridge_load(env) {
+        .Ok { value } => value,
+        .Err { error } => return HookLifecycleOutcome { block: .Some(error), notes: empty },
+    }
+    if hooks_select(config, event, subject).len() == 0u64 {
+        return HookLifecycleOutcome { block: .None, notes: empty }
+    }
+    let report: HookEventReport = hooks_run_event(config, event, subject, input_json, env, hooks_bridge_cwd(env))
+    if hooks_bridge_run_failure(report) is .Some(message) {
+        return HookLifecycleOutcome { block: .Some(message), notes: empty }
+    }
+    if report.merged.stop {
+        let reason: str = match report.merged.stop_reason {
+            .Some(text) => text,
+            .None => default_block.to_owned(),
+        }
+        return HookLifecycleOutcome { block: .Some(reason), notes: empty }
+    }
+    let reason: str = match report.merged.reason {
+        .Some(text) => text,
+        .None => default_block.to_owned(),
+    }
+    let event_name: str = hooks_event_wire_name(event)
+    match report.merged.decision {
+        .Some(MergedDecision.Deny) => HookLifecycleOutcome { block: .Some(reason), notes: empty },
+        .Some(MergedDecision.Ask) => HookLifecycleOutcome { block: .Some("approval required by ${event_name} hook: ${reason}"), notes: empty },
+        _ => {
+            let notes: Vec<str> = []
+            for context in report.merged.additional_context.view_of() {
+                notes.push(context.clone())
+            }
+            for message in report.merged.system_messages.view_of() {
+                notes.push(message.clone())
+            }
+            HookLifecycleOutcome { block: .None, notes: notes }
+        },
+    }
+}
+
+/// SessionStart hooks run once per session with source `startup`. Notes stay
+/// pending and are injected with the first user prompt; a block fails the
+/// startup closed.
+pub fn hooks_session_start(env: view std.sys.EnvMap) -> HookLifecycleOutcome
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    hooks_lifecycle_run(HookEvent.SessionStart, "startup", "", "hook stopped the session start", env)
+}
+
+/// UserPromptSubmit hooks gate one prompt submission: subject is the prompt
+/// text. A block prevents the turn from starting; notes are injected as
+/// hidden context alongside the prompt.
+pub fn hooks_user_prompt_submit(prompt: view str, env: view std.sys.EnvMap) -> HookLifecycleOutcome
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    hooks_lifecycle_run(HookEvent.UserPromptSubmit, prompt, "", "hook stopped the prompt submission", env)
+}
+
+/// Stop hooks run after a cleanly completed final turn. `summary_json` is a
+/// small JSON summary delivered as the payload `summary` field. A block means
+/// the run must not report completion; notes surface as status.
+pub fn hooks_stop(summary_json: view str, env: view std.sys.EnvMap) -> HookLifecycleOutcome
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    hooks_lifecycle_run(HookEvent.Stop, "stop", summary_json, "hook stopped the run", env)
+}
+
+/// Render hook context notes as one clearly marked, bounded hidden system
+/// notice. `None` when there is nothing to inject.
+pub fn hooks_context_notice(source: view str, notes: view Vec<str>) -> Option<str> {
+    let body: str = ""
+    let count: u64 = 0u64
+    for note in notes.view_of() {
+        let trimmed: str = std.text.trim(note)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if count > 0u64 {
+            body.push("\n")
+        }
+        body.push(trimmed)
+        count = count + 1u64
+    }
+    if count == 0u64 {
+        return .None
+    }
+    let bounded: str = bloodpi.memory_bound_chars(body, HOOKS_CONTEXT_MAX_CHARS)
+    let text: str = "<hook-context source=\"${source}\">\n"
+    text.push(bounded)
+    if bounded.len() < body.len() {
+        text.push("...")
+    }
+    text.push("\n</hook-context>")
+    .Some(text)
+}
+
+/// Append hook context notes to the conversation as one hidden system
+/// message (the transcript renderer ignores system messages; the provider
+/// still receives them). No-op when there are no notes; user text is never
+/// rewritten.
+pub fn hooks_append_context_notice(mut conversation: Conversation, source: view str, notes: view Vec<str>) {
+    let notice: Option<str> = hooks_context_notice(source, notes)
+    if notice is .None {
+        return
+    }
+    conversation.messages.push(Message {
+        role: "system".clone(),
+        content: match notice { .Some(text) => text, .None => "" },
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+}
+
+/// Run PostToolUse hooks for one completed tool call. Missing config and
+/// nonmatching hooks preserve the result exactly.
+pub fn hooks_post_tool(tool_name: view str, arguments: view str, env: view std.sys.EnvMap) -> HookPostOutcome
+needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let empty: Vec<str> = []
+    let config: HooksConfig = match hooks_bridge_load(env) {
+        .Ok { value } => value,
+        .Err { error } => return HookPostOutcome { block: .Some(error), notes: empty },
+    }
+    if hooks_select(config, HookEvent.PostToolUse, tool_name).len() == 0u64 {
+        return HookPostOutcome { block: .None, notes: empty }
+    }
+    let report: HookEventReport = hooks_run_event(config, HookEvent.PostToolUse, tool_name, arguments, env, hooks_bridge_cwd(env))
+    if hooks_bridge_run_failure(report) is .Some(message) {
+        return HookPostOutcome { block: .Some(message), notes: empty }
+    }
+    if report.merged.stop {
+        let reason: str = match report.merged.stop_reason {
+            .Some(text) => text,
+            .None => "hook stopped after the tool call".clone(),
+        }
+        return HookPostOutcome { block: .Some(reason), notes: empty }
+    }
+    let reason: str = match report.merged.reason {
+        .Some(text) => text,
+        .None => "blocked by PostToolUse hook".clone(),
+    }
+    match report.merged.decision {
+        .Some(MergedDecision.Deny) => HookPostOutcome { block: .Some(reason), notes: empty },
+        .Some(MergedDecision.Ask) => HookPostOutcome { block: .Some("approval required by PostToolUse hook: ${reason}"), notes: empty },
+        _ => {
+            let notes: Vec<str> = []
+            for context in report.merged.additional_context.view_of() {
+                notes.push(context.clone())
+            }
+            for message in report.merged.system_messages.view_of() {
+                notes.push(message.clone())
+            }
+            HookPostOutcome { block: .None, notes: notes }
+        },
+    }
+}
+
+test "hooks bridge resolves env override and project default path" {
+    let override = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "/tmp/custom-hooks.json"), ("PWD", "/work/project")])?
+    assert hooks_bridge_path(override) == "/tmp/custom-hooks.json"
+    let blank = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "  "), ("PWD", "/work/project")])?
+    assert hooks_bridge_path(blank) == "/work/project/.blood/hooks.json"
+    let pwd = std.sys.EnvMap.from([("PWD", "/work/project")])?
+    assert hooks_bridge_path(pwd) == "/work/project/.blood/hooks.json"
+    let fallback = std.sys.EnvMap.empty()
+    assert hooks_bridge_path(fallback) == "./.blood/hooks.json"
+}
+
+test "hooks bridge missing config is inert" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        assert hooks_pre_tool("read", "{}", env) is .None
+        let post = hooks_post_tool("read", "{}", env)
+        assert post.block is .None && post.notes.len() == 0u64
+    }
+}
+
+test "hooks bridge malformed config fails closed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic("/work/.blood/hooks.json", "{not json")?
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let pre = hooks_pre_tool("read", "{}", env)
+        assert pre is .Some(_)
+        let message = match pre { .Some(text) => text, .None => "" }
+        assert message.contains("hook configuration is invalid")
+        let post = hooks_post_tool("read", "{}", env)
+        assert post.block is .Some(_)
+    }
+}
+
+test "hooks bridge wires block and post notes through execute_tool" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let hook_path = "/tmp/blood-hooks-bridge-wiring.json"
+        let target = "/tmp/blood-hooks-bridge-target.txt"
+        let _ = try { std.sys.Fs.remove(hook_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(target)?; true } catch { std.sys.IoError { .. } => false }
+        let text = r#"{"hooks":{"PreToolUse":[{"matcher":"write","hooks":[{"command":"printf '{\"decision\":\"block\",\"reason\":\"blocked write\"}'","timeout":5}]}],"PostToolUse":[{"matcher":"read","hooks":[{"command":"printf '{\"systemMessage\":\"read note\"}'","timeout":5}]}]}}"#
+        std.sys.Fs.write_atomic(hook_path, text)?
+        let env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", hook_path.clone())])?
+        let write_call = ToolCall { id: "hook-write", name: "write", arguments: r#"{"path":"/tmp/blood-hooks-bridge-target.txt","content":"x"}"# }
+        let blocked = execute_tool_with_artifact_dir_env(write_call, RunConfig {}, "", env)
+        assert !blocked.ok && blocked.error == "blocked write"
+        assert !std.sys.Fs.exists(target)?
+        std.sys.Fs.write_atomic(target, "hello")?
+        let read_call = ToolCall { id: "hook-read", name: "read", arguments: r#"{"path":"/tmp/blood-hooks-bridge-target.txt"}"# }
+        let read_result = execute_tool_with_artifact_dir_env(read_call, RunConfig {}, "", env)
+        assert read_result.ok
+        assert read_result.output.contains("hello")
+        assert read_result.output.contains("read note")
+        let _ = try { std.sys.Fs.remove(hook_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(target)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "hooks lifecycle missing config is inert" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let session = hooks_session_start(env)
+        assert session.block is .None && session.notes.len() == 0u64
+        let prompt = hooks_user_prompt_submit("hello", env)
+        assert prompt.block is .None && prompt.notes.len() == 0u64
+        let stop = hooks_stop("{\"turns\":1}", env)
+        assert stop.block is .None && stop.notes.len() == 0u64
+    }
+}
+
+test "hooks lifecycle malformed config fails closed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic("/work/.blood/hooks.json", "{not json")?
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let session = hooks_session_start(env)
+        assert session.block is .Some(_)
+        let message = match session.block { .Some(text) => text, .None => "" }
+        assert message.contains("hook configuration is invalid")
+        let prompt = hooks_user_prompt_submit("hello", env)
+        assert prompt.block is .Some(_)
+        let stop = hooks_stop("{\"turns\":1}", env)
+        assert stop.block is .Some(_)
+    }
+}
+
+test "hooks lifecycle unmatched events are inert" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic("/work/.blood/hooks.json", r#"{"hooks":{"PreToolUse":[{"matcher":"read","hooks":[{"command":"true","timeout":5}]}]}}"#)?
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let session = hooks_session_start(env)
+        assert session.block is .None && session.notes.len() == 0u64
+        let prompt = hooks_user_prompt_submit("hello", env)
+        assert prompt.block is .None && prompt.notes.len() == 0u64
+        let stop = hooks_stop("{\"turns\":1}", env)
+        assert stop.block is .None && stop.notes.len() == 0u64
+    }
+}
+
+test "hooks lifecycle spawn failure fails closed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic("/work/.blood/hooks.json", r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"true","timeout":5}]}]}}"#)?
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let prompt = hooks_user_prompt_submit("hello", env)
+        assert prompt.block is .Some(_)
+        let message = match prompt.block { .Some(text) => text, .None => "" }
+        assert message.contains("hook execution failed")
+    }
+}
+
+test "hooks context notice renders bounded marked notice" {
+    let none: Vec<str> = []
+    assert hooks_context_notice("UserPromptSubmit", none) is .None
+    let blanks: Vec<str> = ["", "   "]
+    assert hooks_context_notice("UserPromptSubmit", blanks) is .None
+    let sample: Vec<str> = ["first", "second", ""]
+    let notice = hooks_context_notice("SessionStart", sample)
+    assert notice is .Some(_)
+    let text = match notice { .Some(value) => value, .None => "" }
+    assert text.contains("<hook-context source=\"SessionStart\">")
+    assert text.contains("first\nsecond")
+    assert text.ends_with("</hook-context>")
+    let big: str = ""
+    let i = 0u64
+    while i < HOOKS_CONTEXT_MAX_CHARS + 100u64 {
+        big.push("x")
+        i = i + 1u64
+    }
+    let big_notes: Vec<str> = [big]
+    let bounded = hooks_context_notice("Stop", big_notes)
+    assert bounded is .Some(_)
+    let bounded_text = match bounded { .Some(value) => value, .None => "" }
+    assert bounded_text.contains("...")
+    assert bounded_text.len() < HOOKS_CONTEXT_MAX_CHARS + 200u64
+}
+
+test "hooks append context notice appends hidden system message only" {
+    let conversation = Conversation.new("sys", 4u64)
+    conversation.append_user("hello")
+    let none: Vec<str> = []
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", none)
+    assert conversation.messages.len() == 1u64
+    let notes: Vec<str> = ["remember the build flag"]
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", notes)
+    assert conversation.messages.len() == 2u64
+    assert conversation.messages[0u64].role == "user"
+    assert conversation.messages[0u64].content == "hello"
+    assert conversation.messages[1u64].role == "system"
+    assert conversation.messages[1u64].content.contains("<hook-context source=\"UserPromptSubmit\">")
+}
+
+test "hooks lifecycle real shell gates prompt stop and session start" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let prompt_path = "/tmp/blood-hooks-lifecycle-prompt.json"
+        let stop_path = "/tmp/blood-hooks-lifecycle-stop.json"
+        let session_path = "/tmp/blood-hooks-lifecycle-session.json"
+        let _ = try { std.sys.Fs.remove(prompt_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(stop_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(session_path)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.write_atomic(prompt_path, r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"printf '{\"decision\":\"block\",\"reason\":\"blocked prompt\"}'","timeout":5}]}]}}"#)?
+        std.sys.Fs.write_atomic(stop_path, r#"{"hooks":{"Stop":[{"hooks":[{"command":"printf '{\"decision\":\"block\",\"reason\":\"stop blocked\"}'","timeout":5}]}]}}"#)?
+        std.sys.Fs.write_atomic(session_path, r#"{"hooks":{"SessionStart":[{"hooks":[{"command":"printf '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"session context\"},\"systemMessage\":\"session note\"}'","timeout":5}]}]}}"#)?
+        let prompt_env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", prompt_path.clone())])?
+        let blocked = hooks_user_prompt_submit("do the thing", prompt_env)
+        assert blocked.block is .Some("blocked prompt")
+        assert blocked.notes.len() == 0u64
+        let allowed = hooks_user_prompt_submit("do the thing", std.sys.EnvMap.from([("PWD", "/nonexistent-dir")])?)
+        assert allowed.block is .None
+        let stop_env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", stop_path.clone())])?
+        let stop = hooks_stop("{\"turns\":2}", stop_env)
+        assert stop.block is .Some("stop blocked")
+        let session_env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", session_path.clone())])?
+        let session = hooks_session_start(session_env)
+        assert session.block is .None
+        assert session.notes.len() == 2u64
+        assert session.notes[0u64] == "session context"
+        assert session.notes[1u64] == "session note"
+        let _ = try { std.sys.Fs.remove(prompt_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(stop_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(session_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "hooks bridge real shell blocks pre and appends post context" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let pre_path = "/tmp/blood-hooks-bridge-pre-test.json"
+        let pre_config = r#"{"hooks":{"PreToolUse":[{"matcher":"bash","hooks":[{"command":"printf '{\"decision\":\"block\",\"reason\":\"no bash\"}'","timeout":5}]}]}}"#
+        let post_path = "/tmp/blood-hooks-bridge-post-test.json"
+        let post_config = r#"{"hooks":{"PostToolUse":[{"matcher":"read","hooks":[{"command":"printf '{\"systemMessage\":\"post note\"}'","timeout":5}]}]}}"#
+        let _ = try { std.sys.Fs.remove(pre_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(post_path)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.write_atomic(pre_path, pre_config)?
+        std.sys.Fs.write_atomic(post_path, post_config)?
+        let pre_env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", pre_path.clone())])?
+        let blocked = hooks_pre_tool("bash", r#"{"command":"echo hi"}"#, pre_env)
+        assert blocked is .Some(_)
+        let reason = match blocked { .Some(text) => text, .None => "" }
+        assert reason == "no bash"
+        assert hooks_pre_tool("read", "{}", pre_env) is .None
+        let post_env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", post_path.clone())])?
+        let out = hooks_post_tool("read", "{}", post_env)
+        assert out.block is .None && out.notes.len() == 1u64 && out.notes[0u64] == "post note"
+        let other = hooks_post_tool("write", "{}", post_env)
+        assert other.block is .None && other.notes.len() == 0u64
+        let _ = try { std.sys.Fs.remove(pre_path)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(post_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

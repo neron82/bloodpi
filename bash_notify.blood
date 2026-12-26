@@ -1,0 +1,178 @@
+namespace bloodpi
+
+// Live bash `notify` pattern matching. OMP compiles the notify argument as a
+// JavaScript-style regular expression (with multiline output matching) and
+// reports each matching output line to the session while the command runs.
+// Blood has no in-package regex engine; literal patterns (the common readiness
+// and progress case) are matched directly, while regex patterns are delegated
+// line-by-line to ripgrep (`rg`), the same external regex engine the grep tool
+// already requires. Missing ripgrep or an invalid regex fails before the
+// command starts, matching OMP's "compiled before anything runs" contract.
+
+/// Result of compiling one notify pattern.
+pub struct NotifyCompile {
+    pub matcher: Option<NotifyPattern>
+    pub error: str
+}
+
+/// One compiled notify pattern. `literal` patterns avoid spawning ripgrep.
+pub struct NotifyPattern {
+    pub pattern: str
+    pub literal: bool
+    pub rg_path: str
+}
+
+/// True when `pattern` contains no regex metacharacter and can be matched with
+/// a plain substring test. Backslash is treated as a metacharacter so escapes
+/// such as `\.` stay on the regex path rather than being misread literally.
+pub fn notify_is_literal(pattern: str) -> bool {
+    let i = 0u64
+    while i < pattern.len {
+        let b = pattern.byte(i)
+        let meta = b == 92u8 || b == 46u8 || b == 94u8 || b == 36u8 || b == 42u8
+            || b == 43u8 || b == 63u8 || b == 40u8 || b == 41u8 || b == 91u8
+            || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8
+        if meta {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Runs ripgrep over `text` on stdin, returning its Output or `.None` when the
+/// spawn/write/reap fails. The child is always consumed on every exit path.
+priv fn rg_match_stdin(cmd: std.sys.Command, text: str) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let spawned: Option<std.sys.PipeChild> = try {
+        .Some(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(child) = spawned else {
+        return .None
+    }
+    if !text.is_empty() {
+        let write_result: Option<()> = try {
+            std.sys.PipeChild.write_all(mut child, text)?;
+            .None
+        } catch {
+            _ => .Some(()),
+        }
+        if write_result is .Some(_) {
+            std.sys.PipeChild.abort(move child)
+            return .None
+        }
+    }
+    std.sys.PipeChild.close_stdin(mut child)
+    let closed: Option<std.sys.Output> = try {
+        .Some(std.sys.PipeChild.close(move child)?)
+    } catch {
+        _ => .None,
+    }
+    closed
+}
+
+/// Compiles one notify pattern from the dispatch environment. Blank patterns
+/// are absent (`.None`, no error); invalid regexes and missing ripgrep return
+/// an explicit error string.
+pub fn compile_notify_pattern(raw: str, env: view std.sys.EnvMap) -> NotifyCompile needs { std.sys.Fs, std.sys.Process } {
+    let pattern: str = std.text.trim(raw.clone())
+    if pattern.is_empty() {
+        return NotifyCompile { matcher: .None, error: "" }
+    }
+    if notify_is_literal(pattern.clone()) {
+        return NotifyCompile { matcher: .Some(NotifyPattern { pattern, literal: true, rg_path: "" }), error: "" }
+    }
+    let binary: str = match find_binary("rg", env) {
+        .Some(path) => path,
+        .None => return NotifyCompile { matcher: .None, error: "notify regex requires ripgrep (rg) on PATH" },
+    }
+    let cmd = std.sys.command(binary.clone())
+    std.sys.arg(mut cmd, "--no-config")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "--regexp")
+    std.sys.arg(mut cmd, pattern.clone())
+    cmd.timeout_ns = 5_000_000_000u64
+    let output = rg_match_stdin(cmd, "")
+    let invalid: Option<str> = match output {
+        .None => .Some("notify regex requires ripgrep (rg) on PATH"),
+        .Some(got) => match got.status {
+            .Code { code } => {
+                if code == 0u8 || code == 1u8 {
+                    .None
+                } else {
+                    let detail = std.text.trim(got.stderr)
+                    if detail.is_empty() {
+                        .Some("Invalid notify pattern")
+                    } else {
+                        .Some("Invalid notify pattern: ${detail}")
+                    }
+                }
+            },
+            .Signal { .. } => .Some("Invalid notify pattern"),
+            .Unknown => .Some("Invalid notify pattern"),
+        },
+    }
+    match invalid {
+        .Some(error) => NotifyCompile { matcher: .None, error },
+        .None => NotifyCompile { matcher: .Some(NotifyPattern { pattern, literal: false, rg_path: binary }), error: "" },
+    }
+}
+
+/// True when `line` (without its trailing newline) matches the compiled pattern.
+pub fn notify_line_matches(pattern: str, literal: bool, rg_path: str, line: str) -> bool needs { std.sys.Process } {
+    if literal {
+        return line.contains(pattern)
+    }
+    let cmd = std.sys.command(rg_path)
+    std.sys.arg(mut cmd, "--no-config")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "--regexp")
+    std.sys.arg(mut cmd, pattern)
+    cmd.timeout_ns = 5_000_000_000u64
+    let with_newline = "${line}\n"
+    match rg_match_stdin(cmd, with_newline) {
+        .None => false,
+        .Some(output) => match output.status {
+            .Code { code } => code == 0u8,
+            .Signal { .. } => false,
+            .Unknown => false,
+        },
+    }
+}
+
+/// True when any line of `text` matches the compiled pattern. Used by named
+/// service `ready.log` readiness checks against the accumulated log file.
+pub fn notify_text_matches(pattern: str, literal: bool, rg_path: str, text: str) -> bool needs { std.sys.Process } {
+    if literal {
+        return text.contains(pattern)
+    }
+    let cmd = std.sys.command(rg_path)
+    std.sys.arg(mut cmd, "--no-config")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "--regexp")
+    std.sys.arg(mut cmd, pattern)
+    cmd.timeout_ns = 5_000_000_000u64
+    match rg_match_stdin(cmd, text) {
+        .None => false,
+        .Some(output) => match output.status {
+            .Code { code } => code == 0u8,
+            .Signal { .. } => false,
+            .Unknown => false,
+        },
+    }
+}
+
+/// The visible Status event text for one matching output line.
+pub fn notify_status_text(pattern: str, line: str) -> str {
+    "[notify /${pattern}/] ${line}"
+}
+
+test "notify literal and regex classification" {
+    assert notify_is_literal("listening on")
+    assert notify_is_literal("ready: 8080")
+    assert !notify_is_literal("ready\\d+")
+    assert !notify_is_literal("^server")
+    assert !notify_is_literal("error|warn")
+    assert !notify_is_literal("a\\.b")
+}

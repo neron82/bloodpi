@@ -1,0 +1,1340 @@
+namespace bloodpi
+
+// One-shot LSP client for the `lsp` tool: spawns a language server per call,
+// speaks stdio JSON-RPC, runs one action, formats the answer, shuts the
+// server down. There is no daemon and no cross-call cache: every invocation
+// pays the server cold start, which keeps sessions trivially isolated and
+// deterministic. Framing, URIs, positions, the server registry and the
+// response formatters live in lsp_protocol.blood.
+//
+// Wiring contract (registry layer, outside this file):
+//   - advertise `lsp` in wire.blood ADVERTISED_TOOL_NAMES
+//   - `lsp_declared_fields()` feeds the tool field inventory
+//   - `lsp_validate_arguments(parsed)` is the per-tool validation gate
+//   - dispatch: `lsp_run(call.id.clone(), parsed, workspace_root, config.timeout_ms, config.max_output_bytes, env)`
+
+priv const LSP_READ_SLICE_NS: u64 = 20_000_000
+priv const LSP_DEFAULT_TIMEOUT_MS: u64 = 30_000
+priv const LSP_DEFAULT_OUTPUT_BYTES: u64 = 1_048_576
+priv const LSP_MAX_FILE_BYTES: u64 = 4_194_304
+priv const LSP_MAX_STDERR_BYTES: u64 = 8_192
+priv const LSP_INIT_BUDGET_NS: u64 = 20_000_000_000
+priv const LSP_DIAGNOSTICS_BUDGET_NS: u64 = 8_000_000_000
+priv const LSP_DIAGNOSTICS_QUIET_NS: u64 = 300_000_000
+priv const LSP_SHUTDOWN_BUDGET_NS: u64 = 2_000_000_000
+priv const LSP_REAP_WAIT_NS: u64 = 1_000_000_000
+priv const LSP_MAX_DIAGNOSTICS: u64 = 100
+priv const LSP_MAX_LOCATIONS: u64 = 50
+priv const LSP_MAX_SYMBOLS: u64 = 200
+priv const LSP_STDERR_TAIL_BYTES: u64 = 512
+
+priv const LSP_ACTIONS: [str; 7] = [
+    "diagnostics",
+    "definition",
+    "type_definition",
+    "implementation",
+    "hover",
+    "references",
+    "document_symbol",
+]
+
+// ---------------------------------------------------------------------------
+// Tool schema
+// ---------------------------------------------------------------------------
+
+pub fn lsp_declared_fields() -> Vec<(str, str, bool)> {
+    [
+        ("action", "string", true),
+        ("file", "string", true),
+        ("line", "integer", false),
+        ("column", "integer", false),
+    ]
+}
+
+pub fn lsp_tool_parameters() -> std.json.Value {
+    let properties = std.json.object()
+    let names: [(str, str); 4] = [
+        ("action", "string"),
+        ("file", "string"),
+        ("line", "integer"),
+        ("column", "integer"),
+    ]
+    let i = 0u64
+    while i < names.len() {
+        let (name, type_name) = names[i]
+        let property = std.json.object()
+        property.push("type", .Str { value: type_name.clone() })
+        if name == "action" {
+            let actions = std.buf.new<std.json.Value>()
+            for action in LSP_ACTIONS {
+                actions.push(.Str { value: action.clone() })
+            }
+            property.push("enum", .List { items: actions })
+        }
+        properties.push(name, std.json.ObjectBuilder.finish(property))
+        i += 1u64
+    }
+    let required = std.buf.new<std.json.Value>()
+    required.push(.Str { value: "action" })
+    required.push(.Str { value: "file" })
+    let root = std.json.object()
+    root.push("type", .Str { value: "object" })
+    root.push("properties", std.json.ObjectBuilder.finish(properties))
+    root.push("required", .List { items: required })
+    std.json.ObjectBuilder.finish(root)
+}
+
+pub fn lsp_tool_description() -> str {
+    "Query a language server for diagnostics, definition, hover, references, or document symbols in a file"
+}
+
+priv fn lsp_is_action(action: str) -> bool {
+    if action == "diagnostics" {
+        return true
+    }
+    if action == "definition" {
+        return true
+    }
+    if action == "type_definition" {
+        return true
+    }
+    if action == "implementation" {
+        return true
+    }
+    if action == "hover" {
+        return true
+    }
+    if action == "references" {
+        return true
+    }
+    if action == "document_symbol" {
+        return true
+    }
+    false
+}
+
+pub fn lsp_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let action = args.get_view("action")
+    if action is .None {
+        return .Some("missing required argument: action")
+    }
+    if action is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'action' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if !lsp_is_action(text) {
+            return .Some("argument 'action' must be one of: diagnostics, definition, type_definition, implementation, hover, references, document_symbol")
+        }
+    }
+    let file = args.get_view("file")
+    if file is .None {
+        return .Some("missing required argument: file")
+    }
+    if file is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'file' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+            return .Some("argument 'file' must not be empty")
+        }
+    }
+    if args.get_view("line") is .Some(value) {
+        if !value.is_number() {
+            return .Some("argument 'line' must be an integer")
+        }
+        let as_u = value.as_u64()
+        if as_u is .Some(0) {
+            return .Some("argument 'line' must be at least 1")
+        }
+        if as_u is .None {
+            match value.as_i64() {
+                .Some(number) if number < 0 => return .Some("argument 'line' must be at least 1"),
+                _ => return .Some("argument 'line' must be an integer"),
+            }
+        }
+    }
+    if args.get_view("column") is .Some(value) {
+        if !value.is_number() {
+            return .Some("argument 'column' must be an integer")
+        }
+        let as_u = value.as_u64()
+        if as_u is .Some(0) {
+            return .Some("argument 'column' must be at least 1")
+        }
+        if as_u is .None {
+            match value.as_i64() {
+                .Some(number) if number < 0 => return .Some("argument 'column' must be at least 1"),
+                _ => return .Some("argument 'column' must be an integer"),
+            }
+        }
+    }
+    .None
+}
+
+priv fn lsp_arg_str(args: view std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn lsp_opt_arg_u64(args: view std.json.Value, key: str) -> Option<u64> {
+    match args.get_view(key) {
+        .Some(value) => {
+            if !value.is_number() {
+                return .None
+            }
+            value.as_u64()
+        },
+        .None => .None,
+    }
+}
+
+priv fn lsp_failure(call_id: str, message: str) -> ToolResult {
+    ToolResult { call_id: call_id.clone(), ok: false, output: "", error: message.clone() }
+}
+
+priv fn lsp_parent_dir(path: str) -> str {
+    let slash = 0u64
+    let i = 0u64
+    let total = path.len()
+    while i < total {
+        if path.byte(i) == 47u8 {
+            slash = i
+        }
+        i += 1u64
+    }
+    if slash == 0u64 {
+        return "/"
+    }
+    path[0..slash].clone()
+}
+
+priv fn lsp_method_for_action(action: str) -> str {
+    if action == "definition" {
+        return "textDocument/definition"
+    }
+    if action == "type_definition" {
+        return "textDocument/typeDefinition"
+    }
+    if action == "implementation" {
+        return "textDocument/implementation"
+    }
+    if action == "hover" {
+        return "textDocument/hover"
+    }
+    if action == "references" {
+        return "textDocument/references"
+    }
+    if action == "document_symbol" {
+        return "textDocument/documentSymbol"
+    }
+    ""
+}
+
+priv fn lsp_empty_result_text(action: str) -> str {
+    if action == "references" {
+        return "No references found."
+    }
+    if action == "type_definition" {
+        return "No type definition found."
+    }
+    if action == "implementation" {
+        return "No implementation found."
+    }
+    "No definition found."
+}
+
+priv fn lsp_format_action_result(action: str, result: view std.json.Value, path: str) -> str {
+    if action == "hover" {
+        return lsp_format_hover(result, "No hover information.")
+    }
+    if action == "document_symbol" {
+        return lsp_format_document_symbols(result, "No symbols found.", LSP_MAX_SYMBOLS)
+    }
+    let empty = lsp_empty_result_text(action)
+    lsp_format_locations(result, empty, LSP_MAX_LOCATIONS)
+}
+
+// ---------------------------------------------------------------------------
+// One-shot session state
+// ---------------------------------------------------------------------------
+
+priv struct LspSession {
+    priv framer: LspFramer
+    priv next_id: u64
+    priv await_id: u64
+    priv response_json: Option<str>
+    priv stderr: std.bytes.Bytes
+    priv diag_uri: str
+    priv diagnostics_json: Option<str>
+    priv diag_seen: bool
+}
+
+priv enum LspWaitFor {
+    Response { id: u64 }
+    Diagnostics
+    Quiet { until_ns: u64 }
+}
+
+priv enum LspWaitOutcome {
+    Done
+    Timeout
+    Cancelled
+    Eof { detail: str }
+    Failed { message: str }
+}
+
+priv enum LspReadOutcome {
+    Read { count: u64 }
+    TimedOutSlice
+    Failed { message: str }
+}
+
+priv fn lsp_send_raw(mut child: std.sys.IoChild, json: str) -> Option<str> {
+    let frame = lsp_encode_message(json)
+    let sent: Option<std.sys.IoError> = try {
+        child.write_all(frame.view_of())?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    match sent {
+        .Some(error) => .Some(std.sys.IoKind.message(error.kind)),
+        .None => .None,
+    }
+}
+
+priv fn lsp_send_request(
+    mut child: std.sys.IoChild,
+    mut state: LspSession,
+    method: str,
+    params: std.json.Value,
+) -> Option<str> {
+    state.next_id = state.next_id + 1u64
+    let id = state.next_id
+    state.await_id = id
+    state.response_json = .None
+    let json = lsp_build_request(id, method, params)
+    lsp_send_raw(mut child, json)
+}
+
+priv fn lsp_send_notification(mut child: std.sys.IoChild, method: str, params: std.json.Value) -> Option<str> {
+    lsp_send_raw(mut child, lsp_build_notification(method, params))
+}
+
+priv fn lsp_dispatch(mut child: std.sys.IoChild, mut state: LspSession, json: str) {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(json)?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let method: Option<str> = match parsed.get_view("method") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let request_id: Option<u64> = match parsed.get_view("id") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    match method {
+        .Some(m) => {
+            match request_id {
+                .Some(rid) => {
+                    // A server-to-client request: answer so the server never
+                    // blocks. Configuration asks get an empty list; anything
+                    // else gets null.
+                    let result: std.json.Value = if m == "workspace/configuration" {
+                        let empty = std.buf.new<std.json.Value>()
+                        .List { items: empty }
+                    } else {
+                        .Null
+                    }
+                    let response = lsp_build_response(rid, result)
+                    let _send_error = lsp_send_raw(mut child, response)
+                },
+                .None => {
+                    if m == "textDocument/publishDiagnostics" {
+                        match parsed.get_view("params") {
+                            .Some(params) => {
+                                let uri: str = match params.get_view("uri") {
+                                    .Some(v) => v.as_str() ?? "",
+                                    .None => "",
+                                }
+                                if uri == state.diag_uri {
+                                    state.diagnostics_json = .Some(json.clone())
+                                    state.diag_seen = true
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+            }
+        },
+        .None => {
+            // A response to one of our requests.
+            match request_id {
+                .Some(rid) => {
+                    if rid == state.await_id {
+                        if state.response_json is .None {
+                            state.await_id = 0u64
+                            state.response_json = .Some(json.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+    }
+}
+
+priv fn lsp_dispatch_all(
+    mut child: std.sys.IoChild,
+    mut state: LspSession,
+) -> Option<str> {
+    loop {
+        let msg: Option<str> = try {
+            state.framer.next()?
+        } catch {
+            std.Malformed { .. } => return .Some("server sent a malformed LSP frame"),
+        }
+        match msg {
+            .Some(json) => lsp_dispatch(mut child, mut state, json),
+            .None => return .None,
+        }
+    }
+}
+
+priv fn lsp_drain_stderr(mut child: std.sys.IoChild, mut state: LspSession) {
+    if state.stderr.len() >= LSP_MAX_STDERR_BYTES {
+        return
+    }
+    let scratch = std.bytes.Bytes.new()
+    let drained: u64 = try {
+        child.read_stderr_within(mut scratch, 0u64)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if drained > 0u64 {
+        let room = LSP_MAX_STDERR_BYTES - state.stderr.len()
+        let taken = if scratch.len() > room { room } else { scratch.len() }
+        state.stderr.push_bytes(scratch.view_range(0u64, taken))
+    }
+}
+
+priv fn lsp_stderr_tail(state: LspSession) -> str {
+    let total = state.stderr.len()
+    if total == 0u64 {
+        return ""
+    }
+    let from = if total > LSP_STDERR_TAIL_BYTES { total - LSP_STDERR_TAIL_BYTES } else { 0u64 }
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(state.stderr.view_range(from, total))
+    let text = copy.into_str_lossy()
+    "\nserver stderr: ${text}"
+}
+
+priv fn lsp_wait_satisfied(state: LspSession, wait: LspWaitFor) -> bool {
+    match wait {
+        .Response { .. } => state.response_json is .Some(_),
+        .Diagnostics => state.diag_seen,
+        .Quiet { .. } => false,
+    }
+}
+
+/// Pumps stdout (and polls stderr) until `wait` is satisfied, the deadline
+/// passes, the server closes the connection, or the scope is cancelled. Read
+/// slices pace the loop; there is no sleep primitive in this runtime.
+priv fn lsp_wait(
+    mut child: std.sys.IoChild,
+    mut state: LspSession,
+    deadline_ns: u64,
+    wait: LspWaitFor,
+) -> LspWaitOutcome needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Cancelled
+        }
+        let now = std.sys.Clock.now()
+        match wait {
+            .Quiet { until_ns } => {
+                if now >= until_ns {
+                    return .Done
+                }
+            },
+            _ => {
+                if now >= deadline_ns {
+                    return .Timeout
+                }
+            },
+        }
+        let scratch = std.bytes.Bytes.new()
+        let read: LspReadOutcome = try {
+            .Read { count: child.read_stdout_within(mut scratch, LSP_READ_SLICE_NS)? }
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .TimedOutSlice,
+            error => .Failed { message: std.sys.IoKind.message(error.kind) },
+        }
+        lsp_drain_stderr(mut child, mut state)
+        match read {
+            .TimedOutSlice => continue(),
+            .Failed { message } => return .Failed { message },
+            .Read { count } => {
+                if count > 0u64 {
+                    state.framer.feed(scratch.view_of())
+                }
+                let drained = lsp_dispatch_all(mut child, mut state)
+                if drained is .Some(_) {
+                    match drained {
+                        .Some(message) => return .Failed { message },
+                        .None => (),
+                    }
+                }
+                if lsp_wait_satisfied(state, wait) {
+                    return .Done
+                }
+                if count == 0u64 {
+                    return .Eof { detail: lsp_stderr_tail(state) }
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Action phases
+// ---------------------------------------------------------------------------
+
+priv fn lsp_action_diagnostics(
+    mut child: std.sys.IoChild,
+    mut state: LspSession,
+    file_path: str,
+    deadline_ns: u64,
+) -> std.Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let diag_deadline = std.num.min<u64>(deadline_ns, std.sys.Clock.now() + LSP_DIAGNOSTICS_BUDGET_NS)
+    match lsp_wait(mut child, mut state, diag_deadline, .Diagnostics) {
+        .Done => (),
+        .Timeout => {
+            return .Err {
+                error: "the language server published no diagnostics within the wait budget (it may still be loading)"
+            }
+        },
+        .Cancelled => return .Err { error: "cancelled" },
+        .Eof { detail } => {
+            return .Err {
+                error: "the language server closed the connection before publishing diagnostics${detail}"
+            }
+        },
+        .Failed { message } => return .Err { error: message },
+    }
+    // Short quiet window so a fast follow-up publish replaces the first.
+    let quiet_until = std.num.min<u64>(deadline_ns, std.sys.Clock.now() + LSP_DIAGNOSTICS_QUIET_NS)
+    let _quiet = lsp_wait(mut child, mut state, deadline_ns, .Quiet { until_ns: quiet_until })
+    let diag_message = match state.diagnostics_json {
+        .Some(json) => json,
+        .None => return .Err { error: "the language server did not publish diagnostics" },
+    }
+    let diag_parsed: std.json.Value = try {
+        std.json.Value.parse(diag_message)?
+    } catch {
+        std.json.Bad { .. } => return .Err { error: "server sent a malformed diagnostics notification" },
+    }
+    let text = match diag_parsed.get_view("params") {
+        .Some(params) => match params.get_view("diagnostics") {
+            .Some(items) => lsp_format_diagnostics(items, file_path, LSP_MAX_DIAGNOSTICS),
+            .None => "No diagnostics.",
+        },
+        .None => "No diagnostics.",
+    }
+    return .Ok { value: text }
+}
+
+priv fn lsp_action_navigation(
+    mut child: std.sys.IoChild,
+    mut state: LspSession,
+    action: str,
+    file_uri: str,
+    file_path: str,
+    position: Option<(u64, u64)>,
+    deadline_ns: u64,
+) -> std.Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let method = lsp_method_for_action(action)
+    if method.len() == 0u64 {
+        return .Err { error: "unknown action '${action}'" }
+    }
+    let text_document = std.json.object()
+    text_document.push("uri", .Str { value: file_uri.clone() })
+    let params = std.json.object()
+    params.push("textDocument", std.json.ObjectBuilder.finish(text_document))
+    if action != "document_symbol" {
+        let (line0, character0) = match position {
+            .Some(pair) => pair,
+            .None => return .Err { error: "action '${action}' needs a line/column position" },
+        }
+        let pos = std.json.object()
+        pos.push("line", std.json.Value.from_u64(line0))
+        pos.push("character", std.json.Value.from_u64(character0))
+        params.push("position", std.json.ObjectBuilder.finish(pos))
+    }
+    if action == "references" {
+        let context = std.json.object()
+        context.push("includeDeclaration", .Bool { value: true })
+        params.push("context", std.json.ObjectBuilder.finish(context))
+    }
+    if lsp_send_request(mut child, mut state, method, std.json.ObjectBuilder.finish(params)) is .Some(message) {
+        return .Err { error: "could not write to the language server: ${message}" }
+    }
+    let request_id = state.next_id
+    match lsp_wait(mut child, mut state, deadline_ns, .Response { id: request_id }) {
+        .Done => (),
+        .Timeout => return .Err { error: "timed out waiting for the ${action} response" },
+        .Cancelled => return .Err { error: "cancelled" },
+        .Eof { detail } => {
+            return .Err {
+                error: "the language server closed the connection during ${action}${detail}"
+            }
+        },
+        .Failed { message } => return .Err { error: message },
+    }
+    let response_message = match state.response_json {
+        .Some(json) => json,
+        .None => return .Err { error: "the language server did not answer ${action}" },
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(response_message)?
+    } catch {
+        std.json.Bad { .. } => return .Err { error: "server sent a malformed response" },
+    }
+    let server_error: str = match parsed.get_view("error") {
+        .Some(err) => match err.get_view("message") {
+            .Some(v) => v.as_str() ?? "unknown error",
+            .None => "unknown error",
+        },
+        .None => "",
+    }
+    if server_error.len() > 0u64 {
+        return .Err { error: "server error: ${server_error}" }
+    }
+    let text = match parsed.get_view("result") {
+        .Some(result) => lsp_format_action_result(action, result, file_path),
+        .None => lsp_empty_result_text(action),
+    }
+    return .Ok { value: text }
+}
+
+// ---------------------------------------------------------------------------
+// Session driver
+// ---------------------------------------------------------------------------
+
+priv fn lsp_session(
+    program: str,
+    program_args: Vec<str>,
+    cwd: str,
+    file_path: str,
+    file_text: str,
+    language: str,
+    action: str,
+    position: Option<(u64, u64)>,
+    root_uri: Option<str>,
+    timeout_ms: u64,
+    env: view std.sys.EnvMap,
+) -> std.Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    for arg in program_args {
+        std.sys.arg(mut cmd, arg)
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(secret) => secret,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return .Err { error: "could not start ${program}: ${message}" }
+        }
+    }
+    let file_uri = match lsp_path_to_uri(file_path) {
+        .Some(uri) => uri,
+        .None => {
+            child.abort()
+            return .Err { error: "file path is not absolute: ${file_path}" }
+        },
+    }
+    let state = LspSession {
+        framer: lsp_framer_new(),
+        next_id: 0u64,
+        await_id: 0u64,
+        response_json: .None,
+        stderr: std.bytes.Bytes.new(),
+        diag_uri: file_uri.clone(),
+        diagnostics_json: .None,
+        diag_seen: false,
+    }
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + timeout_ms * 1_000_000u64
+    // initialize
+    let client_info = std.json.object()
+    client_info.push("name", .Str { value: "bloodpi" })
+    client_info.push("version", .Str { value: "0.1.0" })
+    let init_params = std.json.object()
+    init_params.push("processId", .Null)
+    init_params.push("clientInfo", std.json.ObjectBuilder.finish(client_info))
+    match root_uri {
+        .Some(uri) => init_params.push("rootUri", .Str { value: uri.clone() }),
+        .None => init_params.push("rootUri", .Null),
+    }
+    init_params.push("capabilities", std.json.ObjectBuilder.finish(std.json.object()))
+    if lsp_send_request(mut child, mut state, "initialize", std.json.ObjectBuilder.finish(init_params)) is .Some(message) {
+        child.abort()
+        return .Err { error: "could not write to the language server: ${message}" }
+    }
+    let init_deadline = std.num.min<u64>(deadline_ns, started_ns + LSP_INIT_BUDGET_NS)
+    match lsp_wait(mut child, mut state, init_deadline, .Response { id: state.next_id }) {
+        .Done => (),
+        .Timeout => {
+            child.abort()
+            return .Err { error: "timed out waiting for the initialize response" }
+        },
+        .Cancelled => {
+            child.abort()
+            return .Err { error: "cancelled" }
+        },
+        .Eof { detail } => {
+            child.abort()
+            return .Err {
+                error: "the language server closed the connection during initialize${detail}"
+            }
+        },
+        .Failed { message } => {
+            child.abort()
+            return .Err { error: message.clone() }
+        },
+    }
+    let init_message = match state.response_json {
+        .Some(json) => json,
+        .None => {
+            child.abort()
+            return .Err { error: "the language server did not answer initialize" }
+        },
+    }
+    let init_parsed: std.json.Value = try {
+        std.json.Value.parse(init_message)?
+    } catch {
+        std.json.Bad { .. } => {
+            child.abort()
+            return .Err { error: "server sent a malformed initialize response" }
+        }
+    }
+    let init_error: str = match init_parsed.get_view("error") {
+        .Some(err) => match err.get_view("message") {
+            .Some(v) => v.as_str() ?? "server error",
+            .None => "server error",
+        },
+        .None => "",
+    }
+    if init_error.len() > 0u64 {
+        child.abort()
+        return .Err { error: "initialize failed: ${init_error}" }
+    }
+    // initialized notification
+    if lsp_send_notification(mut child, "initialized", .Null) is .Some(message) {
+        child.abort()
+        return .Err { error: "could not write to the language server: ${message}" }
+    }
+    // didOpen
+    let text_document = std.json.object()
+    text_document.push("uri", .Str { value: file_uri.clone() })
+    text_document.push("languageId", .Str { value: language.clone() })
+    text_document.push("version", std.json.Value.from_u64(1))
+    text_document.push("text", .Str { value: file_text.clone() })
+    let did_open = std.json.object()
+    did_open.push("textDocument", std.json.ObjectBuilder.finish(text_document))
+    if lsp_send_notification(mut child, "textDocument/didOpen", std.json.ObjectBuilder.finish(did_open)) is .Some(message) {
+        child.abort()
+        return .Err { error: "could not write to the language server: ${message}" }
+    }
+    // action
+    let action_outcome = if action == "diagnostics" {
+        lsp_action_diagnostics(mut child, mut state, file_path, deadline_ns)
+    } else {
+        lsp_action_navigation(mut child, mut state, action, file_uri, file_path, position, deadline_ns)
+    }
+    let action_text = match action_outcome {
+        .Ok { value } => value,
+        .Err { error } => {
+            child.abort()
+            return .Err { error }
+        },
+    }
+    // best-effort graceful shutdown
+    if lsp_send_request(mut child, mut state, "shutdown", .Null) is .Some(message) {
+        child.abort()
+        return .Err { error: "could not write the shutdown request: ${message}" }
+    }
+    let shutdown_id = state.next_id
+    let shutdown_deadline = std.num.min<u64>(deadline_ns, std.sys.Clock.now() + LSP_SHUTDOWN_BUDGET_NS)
+    let _shutdown_wait = lsp_wait(mut child, mut state, shutdown_deadline, .Response { id: shutdown_id })
+    let _exit_note = lsp_send_notification(mut child, "exit", .Null)
+    child.close_stdin()
+    let _reaped = try {
+        child.wait_within(LSP_REAP_WAIT_NS)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    child.abort()
+    return .Ok { value: action_text }
+}
+
+// ---------------------------------------------------------------------------
+// Tool entry point
+// ---------------------------------------------------------------------------
+
+pub fn lsp_run(
+    call_id: str,
+    args: view std.json.Value,
+    workspace_root: str,
+    timeout_ms: u64,
+    max_output_bytes: u64,
+    env: view std.sys.EnvMap,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() {
+        return lsp_failure(call_id, "cancelled")
+    }
+    if lsp_validate_arguments(args) is .Some(message) {
+        return lsp_failure(call_id, message)
+    }
+    let action = lsp_arg_str(args, "action")
+    let file = lsp_arg_str(args, "file")
+    let line1 = match lsp_opt_arg_u64(args, "line") {
+        .Some(value) => value,
+        .None => 1u64,
+    }
+    let column1 = match lsp_opt_arg_u64(args, "column") {
+        .Some(value) => value,
+        .None => 1u64,
+    }
+    // Resolve the file path to an absolute one.
+    let path = file.clone()
+    if !path.starts_with("/") && workspace_root.len() > 0u64 {
+        path = std.path.join(workspace_root, path)
+    }
+    if !path.starts_with("/") {
+        let resolved = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            std.sys.IoError { .. } => "",
+        }
+        if resolved.len() > 0u64 && resolved.starts_with("/") {
+            path = resolved
+        } else {
+            return lsp_failure(call_id, "file '${file}' is not absolute and could not be resolved against the working directory")
+        }
+    }
+    // Server resolution first: a missing server is the actionable failure.
+    let extension = lsp_extension_of(path)
+    if extension.len() == 0u64 {
+        return lsp_failure(call_id, "cannot detect a language for '${path}': the file has no usable extension")
+    }
+    let spec = match lsp_spec_for_extension(extension) {
+        .Some(found) => found,
+        .None => {
+            return lsp_failure(call_id, "no LSP language server is registered for '.${extension}' files")
+        },
+    }
+    let program = match find_binary(spec.binary, env) {
+        .Some(found) => found,
+        .None => {
+            let binary = spec.binary
+            let language = spec.language
+            return lsp_failure(call_id, "the ${language} language server '${binary}' was not found on PATH")
+        },
+    }
+    // The file must exist and be a regular file.
+    let inspected: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if inspected is .None {
+        return lsp_failure(call_id, "file '${path}' does not exist")
+    }
+    match inspected {
+        .Some(info) => {
+            if info.kind is .Dir {
+                return lsp_failure(call_id, "file '${path}' is a directory")
+            }
+        },
+        .None => (),
+    }
+    let content = try {
+        std.sys.Fs.read_regular_bounded(path, LSP_MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return lsp_failure(call_id, "could not read '${path}': ${message}")
+        }
+    }
+    let file_text: str = try {
+        std.text.from_utf8_slice(content.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            return lsp_failure(call_id, "file '${path}' is not valid UTF-8")
+        }
+    }
+    // Position, 1-based line/column from the caller, 0-based for the wire.
+    let position: std.Option<(u64, u64)> = if action == "document_symbol" {
+        .Some((0u64, 0u64))
+    } else {
+        match lsp_position(file_text, line1, column1) {
+            .Some(pair) => .Some(pair),
+            .None => {
+                let line_count = std.text.split(file_text, "\n").len()
+                return lsp_failure(call_id, "line ${line1} is outside the file (${line_count} lines)")
+            },
+        }
+    }
+    // Server working directory and rootUri: the workspace root when it is a
+    // real directory, otherwise the file's parent.
+    let root_is_dir = if workspace_root.len() > 0u64 {
+        let inspected_root: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(workspace_root)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match inspected_root {
+            .Some(info) => info.kind is .Dir,
+            .None => false,
+        }
+    } else {
+        false
+    }
+    let cwd = if root_is_dir { workspace_root } else { lsp_parent_dir(path) }
+    let root_uri = lsp_path_to_uri(cwd)
+    let effective_timeout = if timeout_ms == 0u64 { LSP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let cap = if max_output_bytes == 0u64 { LSP_DEFAULT_OUTPUT_BYTES } else { max_output_bytes }
+    match lsp_session(
+        program,
+        spec.args,
+        cwd,
+        path,
+        file_text,
+        spec.language,
+        action,
+        position,
+        root_uri,
+        effective_timeout,
+        env,
+    ) {
+        .Ok { value } => ToolResult {
+            call_id: call_id.clone(),
+            ok: true,
+            output: cap_output_text(value, cap),
+            error: "",
+        },
+        .Err { error } => lsp_failure(call_id, error),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "lsp validation rejects malformed arguments with specific messages" {
+    let .Some(not_object) = parse_tool_arguments("[1]") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(not_object) == .Some("tool arguments must be a JSON object")
+    let .Some(missing_action) = parse_tool_arguments("{\"file\":\"a.rs\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(missing_action) == .Some("missing required argument: action")
+    let .Some(bad_action) = parse_tool_arguments("{\"action\":\"rename\",\"file\":\"a.rs\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(bad_action) == .Some("argument 'action' must be one of: diagnostics, definition, type_definition, implementation, hover, references, document_symbol")
+    let .Some(missing_file) = parse_tool_arguments("{\"action\":\"hover\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(missing_file) == .Some("missing required argument: file")
+    let .Some(blank_file) = parse_tool_arguments("{\"action\":\"hover\",\"file\":\"   \"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(blank_file) == .Some("argument 'file' must not be empty")
+    let .Some(numeric_file) = parse_tool_arguments("{\"action\":\"hover\",\"file\":7}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(numeric_file) == .Some("argument 'file' must be a string")
+    let .Some(zero_line) = parse_tool_arguments("{\"action\":\"hover\",\"file\":\"a.rs\",\"line\":0}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(zero_line) == .Some("argument 'line' must be at least 1")
+    let .Some(negative_column) = parse_tool_arguments("{\"action\":\"hover\",\"file\":\"a.rs\",\"column\":-2}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(negative_column) == .Some("argument 'column' must be at least 1")
+    let .Some(fractional_line) = parse_tool_arguments("{\"action\":\"hover\",\"file\":\"a.rs\",\"line\":1.5}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(fractional_line) == .Some("argument 'line' must be an integer")
+    let .Some(valid) = parse_tool_arguments("{\"action\":\"definition\",\"file\":\"a.rs\",\"line\":3,\"column\":7}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lsp_validate_arguments(valid) is .None
+}
+
+test "lsp tool schema and declared fields advertise the seven actions" {
+    let encoded = std.json.Value.encode(lsp_tool_parameters())
+    assert encoded.contains("\"action\"")
+    assert encoded.contains("\"file\"")
+    assert encoded.contains("diagnostics")
+    assert encoded.contains("document_symbol")
+    assert encoded.contains("\"required\":[\"action\",\"file\"]")
+    let fields = lsp_declared_fields()
+    assert fields.len() == 4u64
+    assert fields[0].0 == "action" && fields[0].1 == "string" && fields[0].2 == true
+    assert fields[1].0 == "file" && fields[1].2 == true
+    assert fields[2].0 == "line" && fields[2].2 == false
+    assert fields[3].0 == "column" && fields[3].1 == "integer"
+    assert lsp_tool_description().len() > 0u64
+}
+
+test "lsp run reports missing servers and unknown languages honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/sample.rs", "fn main() {}\n")?
+        std.sys.write_text("/proj/sample.txt", "hello\n")?
+        let env = std.sys.EnvMap.from([("PATH", "")])?
+        let .Some(rs_args) = parse_tool_arguments("{\"action\":\"diagnostics\",\"file\":\"/proj/sample.rs\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let rs = lsp_run("lsp-rs", rs_args, "", 5_000u64, 65_536u64, env)
+        assert !rs.ok
+        assert rs.error.contains("rust-analyzer")
+        let .Some(txt_args) = parse_tool_arguments("{\"action\":\"diagnostics\",\"file\":\"/proj/sample.txt\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let txt = lsp_run("lsp-txt", txt_args, "", 5_000u64, 65_536u64, env)
+        assert !txt.ok
+        assert txt.error.contains(".txt")
+        let .Some(missing_args) = parse_tool_arguments("{\"action\":\"hover\",\"file\":\"/proj/nope.rs\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing = lsp_run("lsp-missing", missing_args, "", 5_000u64, 65_536u64, env)
+        assert !missing.ok
+        assert missing.error.contains("rust-analyzer")
+    }
+}
+
+/// A tiny deterministic LSP server for the client tests: speaks the stdio
+/// framing, answers initialize, publishes one fake diagnostic on didOpen,
+/// and returns canned definition/hover/references/symbol results.
+priv fn lsp_fake_server_script() -> str {
+    std.text.join([
+        "import sys, json",
+        "",
+        "def read_message():",
+        "    headers = {}",
+        "    while True:",
+        "        line = sys.stdin.buffer.readline()",
+        "        if not line:",
+        "            return None",
+        "        line = line.strip()",
+        "        if not line:",
+        "            break",
+        "        if b':' in line:",
+        "            key, value = line.split(b':', 1)",
+        "            headers[key.strip().lower()] = value.strip()",
+        "    length = int(headers.get(b'content-length', b'0'))",
+        "    if length <= 0:",
+        "        return None",
+        "    return json.loads(sys.stdin.buffer.read(length))",
+        "",
+        "def send_message(obj):",
+        "    data = json.dumps(obj).encode('utf-8')",
+        "    header = b'Content-Length: ' + str(len(data)).encode('ascii') + b'\\r\\n\\r\\n'",
+        "    sys.stdout.buffer.write(header + data)",
+        "    sys.stdout.buffer.flush()",
+        "",
+        "doc_uri = ''",
+        "",
+        "while True:",
+        "    msg = read_message()",
+        "    if msg is None:",
+        "        break",
+        "    method = msg.get('method')",
+        "    msg_id = msg.get('id')",
+        "    if method == 'initialize':",
+        "        send_message({'jsonrpc': '2.0', 'id': msg_id, 'result': {'capabilities': {}}})",
+        "    elif method == 'initialized':",
+        "        pass",
+        "    elif method == 'textDocument/didOpen':",
+        "        doc_uri = msg['params']['textDocument']['uri']",
+        "        send_message({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': doc_uri, 'diagnostics': [{'range': {'start': {'line': 0, 'character': 4}, 'end': {'line': 0, 'character': 9}}, 'severity': 1, 'message': 'fake-error: undefined name', 'code': 42}]}})",
+        "    elif method == 'textDocument/definition':",
+        "        send_message({'jsonrpc': '2.0', 'id': msg_id, 'result': {'uri': doc_uri, 'range': {'start': {'line': 2, 'character': 3}, 'end': {'line': 2, 'character': 7}}}})",
+        "    elif method == 'textDocument/hover':",
+        "        send_message({'jsonrpc': '2.0', 'id': msg_id, 'result': {'contents': {'kind': 'markdown', 'value': 'fake-hover: (int) value'}}})",
+        "    elif method == 'textDocument/references':",
+        "        send_message({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'uri': doc_uri, 'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 4}}}, {'uri': doc_uri, 'range': {'start': {'line': 3, 'character': 1}, 'end': {'line': 3, 'character': 5}}}]})",
+        "    elif method == 'textDocument/documentSymbol':",
+        "        send_message({'jsonrpc': '2.0', 'id': msg_id, 'result': [{'name': 'fake_func', 'kind': 12, 'range': {'start': {'line': 1, 'character': 0}, 'end': {'line': 3, 'character': 0}}, 'selectionRange': {'start': {'line': 1, 'character': 4}, 'end': {'line': 1, 'character': 13}}, 'children': [{'name': 'inner', 'kind': 13, 'range': {'start': {'line': 2, 'character': 4}, 'end': {'line': 2, 'character': 9}}, 'selectionRange': {'start': {'line': 2, 'character': 8}, 'end': {'line': 2, 'character': 11}}}]}]})",
+        "    elif method == 'shutdown':",
+        "        send_message({'jsonrpc': '2.0', 'id': msg_id, 'result': None})",
+        "    elif method == 'exit':",
+        "        break",
+        "",
+        "sys.exit(0)",
+    ], "\n")
+}
+
+priv fn lsp_unwrap_text(move outcome: std.Result<str, str>) -> str fails { std.Malformed } {
+    match outcome {
+        .Ok { value } => value,
+        .Err { error } => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "lsp session drives a fake python language server end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary("python3", env) is .None {
+            return
+        }
+        let dir = std.r#test.TempDir.new_in("/tmp", "lsp-fake-server")?
+        let root = std.r#test.TempDir.keep(dir)
+        let script_path = std.path.join(root, "fake_server.py")
+        std.sys.write_text(script_path, lsp_fake_server_script())?
+        let source_path = std.path.join(root, "sample.py")
+        let source_text = "value = 1\nprint(value)\n"
+        std.sys.write_text(source_path, source_text)?
+        let root_uri = match lsp_path_to_uri(root) {
+            .Some(uri) => uri,
+            .None => fail std.Malformed { at: 0u64 },
+        }
+        let program_args: Vec<str> = [script_path]
+        let diag = lsp_session(
+            "python3",
+            program_args,
+            root,
+            source_path,
+            source_text,
+            "python",
+            "diagnostics",
+            .None,
+            .Some(root_uri.clone()),
+            8_000u64,
+            env,
+        )
+        let diag_text = lsp_unwrap_text(move diag)?
+        assert diag_text.contains("fake-error")
+        assert diag_text.contains(":1:5")
+        assert diag_text.contains("[42]")
+        let def = lsp_session(
+            "python3",
+            program_args,
+            root,
+            source_path,
+            source_text,
+            "python",
+            "definition",
+            .Some((0u64, 0u64)),
+            .Some(root_uri.clone()),
+            8_000u64,
+            env,
+        )
+        let def_text = lsp_unwrap_text(move def)?
+        assert def_text.contains(":3:4")
+        let hover = lsp_session(
+            "python3",
+            program_args,
+            root,
+            source_path,
+            source_text,
+            "python",
+            "hover",
+            .Some((0u64, 0u64)),
+            .Some(root_uri.clone()),
+            8_000u64,
+            env,
+        )
+        let hover_text = lsp_unwrap_text(move hover)?
+        assert hover_text.contains("fake-hover")
+        let refs = lsp_session(
+            "python3",
+            program_args,
+            root,
+            source_path,
+            source_text,
+            "python",
+            "references",
+            .Some((0u64, 0u64)),
+            .Some(root_uri.clone()),
+            8_000u64,
+            env,
+        )
+        let refs_text = lsp_unwrap_text(move refs)?
+        assert refs_text.contains(":1:1")
+        assert refs_text.contains(":4:2")
+        let symbols = lsp_session(
+            "python3",
+            program_args,
+            root,
+            source_path,
+            source_text,
+            "python",
+            "document_symbol",
+            .None,
+            .Some(root_uri.clone()),
+            8_000u64,
+            env,
+        )
+        let symbols_text = lsp_unwrap_text(move symbols)?
+        assert symbols_text.contains("fake_func (Function)")
+        assert symbols_text.contains("inner (Variable)")
+        std.sys.Fs.remove_tree(root)?
+
+    }
+}
+
+test "lsp session reports a silent server as a timeout" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary("python3", env) is .None {
+            return
+        }
+        let sleep_args: Vec<str> = ["-c", "import time; time.sleep(30)"]
+        let outcome = lsp_session(
+            "python3",
+            sleep_args,
+            "",
+            "/tmp/lsp-silent-sample.py",
+            "x = 1\n",
+            "python",
+            "diagnostics",
+            .None,
+            .None,
+            500u64,
+            env,
+        )
+        assert outcome is .Err
+        let message = match outcome {
+            .Err { error } => error,
+            .Ok { value } => fail std.Malformed { at: 0u64 },
+        }
+        assert message.contains("timed out")
+
+    }
+}
+
+test "lsp session reports a server that exits immediately" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary("python3", env) is .None {
+            return
+        }
+        let exit_args: Vec<str> = ["-c", "pass"]
+        let outcome = lsp_session(
+            "python3",
+            exit_args,
+            "",
+            "/tmp/lsp-exit-sample.py",
+            "x = 1\n",
+            "python",
+            "diagnostics",
+            .None,
+            .None,
+            5_000u64,
+            env,
+        )
+        // The server dies before or during initialize: either the write fails
+        // or the connection closes. Both surface as an honest error.
+        assert outcome is .Err
+        let message = match outcome {
+            .Err { error } => error,
+            .Ok { value } => fail std.Malformed { at: 0u64 },
+        }
+        assert message.len() > 0u64
+
+    }
+}
+
+/// Real-server integration guard: skips gracefully when the server binary is
+/// absent or the host is too slow to answer within the bounded budget, and
+/// fails on any other outcome. The deterministic framer/session regression
+/// coverage lives in the fake-server tests above; these tests prove the
+/// pipeline works against real pyright and rust-analyzer on this host.
+priv fn lsp_real_result_is_skippable(result: view ToolResult) -> bool {
+    if result.ok {
+        return false
+    }
+    result.error.contains("timed out") || result.error.contains("wait budget")
+}
+
+test "lsp run drives real pyright end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary("pyright-langserver", env) is .None {
+            return
+        }
+        let dir = std.r#test.TempDir.new_in("/tmp", "lsp-real-py")?
+        let root = std.r#test.TempDir.keep(dir)
+        std.sys.write_text(std.path.join(root, "sample.py"), "x: int = \"not an int\"\n")?
+        let .Some(args) = parse_tool_arguments("{\"action\":\"diagnostics\",\"file\":\"sample.py\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = lsp_run("lsp-real-py", args, root, 30_000u64, 65_536u64, env)
+        if lsp_real_result_is_skippable(result) {
+            return
+        }
+        assert result.ok
+        assert result.output.contains("sample.py")
+        assert result.output.contains("reportAssignmentType")
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "lsp run drives real rust-analyzer end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary("rust-analyzer", env) is .None {
+            return
+        }
+        let dir = std.r#test.TempDir.new_in("/tmp", "lsp-real-ra")?
+        let root = std.r#test.TempDir.keep(dir)
+        let src_dir = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.write_text(std.path.join(root, "Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+        std.sys.write_text(std.path.join(src_dir, "main.rs"), "fn main() {\n    let x: i32 = \"oops\";\n    println!(\"{}\", x);\n}\n")?
+        let .Some(args) = parse_tool_arguments("{\"action\":\"diagnostics\",\"file\":\"src/main.rs\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = lsp_run("lsp-real-ra", args, root, 30_000u64, 65_536u64, env)
+        if lsp_real_result_is_skippable(result) {
+            return
+        }
+        assert result.ok
+        assert result.output.contains("main.rs")
+        assert result.output.contains("E0308")
+        std.sys.Fs.remove_tree(root)?
+    }
+}

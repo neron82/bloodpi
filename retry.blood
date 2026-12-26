@@ -1,0 +1,407 @@
+namespace bloodpi
+
+pub const DEFAULT_MAX_DELAY_MS: u64 = 60000
+
+@derive(Copy)
+pub enum RetryPlan {
+    Stop,
+    Wait { delay_ms: u64 },
+}
+
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 425 || status == 429 || status >= 500
+}
+
+pub fn can_retry(failed_attempt: u64, max_attempts: u64) -> bool {
+    failed_attempt < max_attempts
+}
+
+pub fn backoff_ms(attempt: u64, max_delay_ms: u64) -> u64 {
+    if max_delay_ms == 0 {
+        return 0
+    }
+    let delay = if 500u64 < max_delay_ms { 500u64 } else { max_delay_ms }
+    let i = 0u64
+    while i < attempt && delay < max_delay_ms {
+        if delay > max_delay_ms / 2u64 {
+            return max_delay_ms
+        }
+        delay *= 2u64
+        i += 1u64
+    }
+    if delay > max_delay_ms { max_delay_ms } else { delay }
+}
+
+pub fn plan_retry(
+    status: u16,
+    verdict: Option<bool>,
+    hint_ms: Option<u64>,
+    failed_attempt: u64,
+    max_attempts: u64,
+    max_delay_ms: u64,
+) -> RetryPlan {
+    if !can_retry(failed_attempt, max_attempts) {
+        return .Stop
+    }
+    let allowed = if verdict is .Some(value) { value } else { is_retryable_status(status) }
+    if !allowed {
+        return .Stop
+    }
+    if hint_ms is .Some(delay) {
+        if delay > max_delay_ms {
+            return .Stop
+        }
+        return .Wait { delay_ms: delay }
+    }
+    let attempt = if failed_attempt == 0 { 0u64 } else { failed_attempt - 1u64 }
+    .Wait { delay_ms: backoff_ms(attempt, max_delay_ms) }
+}
+
+test "retryable statuses and explicit verdict override" {
+    assert is_retryable_status(408)
+    assert is_retryable_status(425)
+    assert is_retryable_status(429)
+    assert is_retryable_status(500)
+    assert is_retryable_status(503)
+    assert !is_retryable_status(400)
+    assert !is_retryable_status(404)
+    assert plan_retry(503, .Some(false), .None, 1, 5, DEFAULT_MAX_DELAY_MS) is .Stop
+    assert plan_retry(400, .Some(true), .None, 1, 5, DEFAULT_MAX_DELAY_MS) is .Wait
+}
+
+test "backoff is capped without overflowing large attempts" {
+    assert backoff_ms(0, DEFAULT_MAX_DELAY_MS) == 500
+    assert backoff_ms(1, DEFAULT_MAX_DELAY_MS) == 1000
+    assert backoff_ms(6, DEFAULT_MAX_DELAY_MS) == 32000
+    assert backoff_ms(7, DEFAULT_MAX_DELAY_MS) == DEFAULT_MAX_DELAY_MS
+    assert backoff_ms(u64.MAX, DEFAULT_MAX_DELAY_MS) == DEFAULT_MAX_DELAY_MS
+    assert backoff_ms(100, 0) == 0
+    assert backoff_ms(u64.MAX, u64.MAX) == u64.MAX
+}
+
+test "zero failed attempt uses the initial backoff" {
+    assert match plan_retry(503, .None, .None, 0, 5, DEFAULT_MAX_DELAY_MS) {
+        .Wait { delay_ms } => delay_ms == 500,
+        _ => false,
+    }
+}
+
+test "zero hints retry now and excessive hints stop" {
+    assert match plan_retry(429, .None, .Some(0), 1, 5, DEFAULT_MAX_DELAY_MS) {
+        .Wait { delay_ms } => delay_ms == 0,
+        _ => false,
+    }
+    assert plan_retry(429, .None, .Some(DEFAULT_MAX_DELAY_MS + 1), 1, 5, DEFAULT_MAX_DELAY_MS) is .Stop
+    assert plan_retry(429, .None, .None, 5, 5, DEFAULT_MAX_DELAY_MS) is .Stop
+    assert !can_retry(0, 0)
+    assert can_retry(4, 5)
+    assert !can_retry(u64.MAX, u64.MAX)
+}
+
+/// Provider retry status policy: 408, 429, and 5xx. The harness's legacy
+/// `is_retryable_status` additionally permits 425 and remains unchanged.
+pub fn is_provider_transient_status(status: u16) -> bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+priv fn contains_any(text: str, phrases: [str]) -> bool {
+    for phrase in phrases {
+        if text.contains(phrase) {
+            return true
+        }
+    }
+    false
+}
+
+/// Narrow account-quota phrases which must not be retried on the same credential.
+/// Generic rate limiting remains eligible for provider backoff.
+pub fn is_usage_limit_text(message: str) -> bool {
+    let text = std.text.lower(message)
+    contains_any(text, [
+        "insufficient credits",
+        "credits_required",
+        "usage credits are required",
+        "monthly spend limit",
+        "quota exhausted",
+        "quota_exhausted",
+        "usage limit",
+        "usage_limit",
+        "you exceeded your current quota, please check your plan and billing details",
+    ])
+}
+
+/// Throttle/overload wording that identifies an in-band provider failure
+/// frame (`data: Throttled`, a proxy capacity page, an Azure-style
+/// `server_error` body). Mirrors the reference `IN_BAND_RETRYABLE_TEXT_PATTERN`
+/// with Blood's substring matching; every phrase here is also recognized by
+/// `is_transient_error_text`, so a frame classified with this stays retryable
+/// downstream.
+pub fn is_throttle_error_text(message: str) -> bool {
+    contains_any(std.text.lower(message), [
+        "rate limit",
+        "rate-limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "too many concurrent",
+        "service unavailable",
+        "service-unavailable",
+        "service_unavailable",
+        "temporarily unavailable",
+        "server error",
+        "internal error",
+        "overloaded",
+        "capacity",
+        "throttl",
+        "retry request",
+        "retry your request",
+        "please retry",
+    ])
+}
+
+/// True when `message` begins with a retryable HTTP status token — `429` or
+/// `5xx`, optionally behind an `HTTP/1.1`-style prefix, delimited by a word
+/// boundary so identifiers (`chatcmpl-500321`, `req500502`) cannot fabricate
+/// a status. Mirrors the reference `LEADING_STATUS_PATTERN` plus
+/// `isRetryableStatus`.
+pub fn message_leads_with_retryable_status(message: str) -> bool {
+    let text = std.text.trim(std.text.lower(message))
+    let raw: [u8] = text
+    let i = 0u64
+    // Optional `HTTP/1.1` / `HTTP/1` prefix.
+    if raw.len() >= 5u64 && raw[0] == 104u8 && raw[1] == 116u8 && raw[2] == 116u8 && raw[3] == 112u8 && (raw[4] == 47u8 || raw[4] == 46u8) {
+        i = 5u64
+        while i < raw.len() && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            i += 1u64
+        }
+        if i < raw.len() && raw[i] == 46u8 {
+            i += 1u64
+            while i < raw.len() && raw[i] >= 48u8 && raw[i] <= 57u8 {
+                i += 1u64
+            }
+        }
+        while i < raw.len() && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 13u8 || raw[i] == 10u8) {
+            i += 1u64
+        }
+    }
+    if i + 3u64 > raw.len() {
+        return false
+    }
+    let d0 = raw[i]
+    let d1 = raw[i + 1u64]
+    let d2 = raw[i + 2u64]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        return false
+    }
+    // Word boundary: a longer digit or identifier run cannot fabricate a status.
+    if i + 3u64 < raw.len() {
+        let next = raw[i + 3u64]
+        if (next >= 48u8 && next <= 57u8) || (next >= 97u8 && next <= 122u8) || (next >= 65u8 && next <= 90u8) || next == 95u8 {
+            return false
+        }
+    }
+    // Retryable: exactly `429`, or any `5xx` (leading digit `5`).
+    (d0 == 52u8 && d1 == 50u8 && d2 == 57u8) || d0 == 53u8
+}
+
+/// Conservative transient transport/stream and in-band provider wording that
+/// is safe to retry once. This is deliberately not the full AIError bit-flag
+/// classifier; unknown messages remain non-retryable.
+pub fn is_transient_error_text(message: str) -> bool {
+    let text = std.text.lower(message)
+    let trimmed = std.text.trim(text)
+    if trimmed == "socket is closed" || trimmed == "error: socket is closed" {
+        return true
+    }
+    if text.contains("socket connection was closed unexpectedly") || text.contains("socket connection closed unexpectedly") {
+        return true
+    }
+    if text.contains("anthropic stream envelope error:") &&
+        (text.contains("before message_start") || text.contains("before message_delta") || text.contains("before message_stop")) {
+        return true
+    }
+    if message_leads_with_retryable_status(trimmed) {
+        return true
+    }
+    is_throttle_error_text(text) || contains_any(text, [
+        "tls: bad record mac",
+        "bad record mac",
+        "type=server_error",
+        "stream read error",
+        "stream_read_error",
+        "stream-read-error",
+        "incomplete chunked read",
+        "transport error reading codex response body",
+        "connection error",
+        "connection refused",
+        "connection reset",
+        "unable to connect",
+        "fetch failed",
+        "network error",
+        "stream stall",
+        "other side closed",
+        "socket hang up",
+        "timed out",
+        "timeout",
+        "terminated",
+        "retry delay",
+        "no error details in response",
+        "upstream connect",
+        "upstream request failed",
+        "reset before headers",
+        "use of closed network connection",
+        "provider returned error",
+        "http2streamreset",
+        "http2refusedstream",
+        "http2enhanceyourcalm",
+    ]) || (text.contains("stream error") && text.contains("received from peer")) || text.contains("1302")
+}
+
+/// Whether a persisted provider error is eligible for the reference's narrow
+/// stream-read/envelope/JSON-truncation tool-turn recovery. Bare truncation and
+/// general transport failures are intentionally excluded.
+pub fn is_recoverable_stream_error_text(message: str) -> bool {
+    let text = std.text.lower(message)
+    if text.contains("stream read error") || text.contains("stream_read_error") || text.contains("stream-read-error") {
+        return true
+    }
+    if text.contains("anthropic stream envelope error:") {
+        return true
+    }
+    if text.contains("json parse error:") && contains_any(text, [
+        "unterminated string",
+        "unexpected end of json input",
+        "unexpected end of data",
+        "unexpected eof",
+        "end of file",
+        "eof while parsing",
+        "truncated",
+    ]) {
+        return true
+    }
+    if text.contains("json.parse:") && (text.contains("unterminated string") || text.contains("unexpected end of data")) {
+        return true
+    }
+    contains_any(text, ["unexpected end of json input", "unexpected eof", "eof while parsing"])
+}
+
+/// Combines provider status, message, and an optional `x-should-retry` verdict.
+/// Explicit verdicts override status/text heuristics, except for known quota vetoes.
+pub fn provider_retry_allowed(status: Option<u16>, message: str, verdict: Option<bool>) -> bool {
+    if is_usage_limit_text(message) {
+        return false
+    }
+    if verdict is .Some(allowed) {
+        return allowed
+    }
+    if status is .Some(code) {
+        if code >= 400 && code < 500 && code != 408 && code != 429 {
+            return false
+        }
+        if is_provider_transient_status(code) {
+            return true
+        }
+    }
+    is_transient_error_text(message)
+}
+
+/// Plan a retry for a request that failed before any HTTP response arrived
+/// (connect/DNS/timeout/transport failures). Mirrors the reference's
+/// retryable-network-error path: bounded attempts with the default backoff,
+/// quota-shaped text vetoed, and non-transient text stopped. Cancellation
+/// never reaches this planner; callers handle it before classifying.
+pub fn plan_transport_retry(
+    message: str,
+    failed_attempt: u64,
+    max_attempts: u64,
+    max_delay_ms: u64,
+) -> RetryPlan {
+    if !can_retry(failed_attempt, max_attempts) {
+        return .Stop
+    }
+    if !provider_retry_allowed(.None, message, .None) {
+        return .Stop
+    }
+    let attempt = if failed_attempt == 0 { 0u64 } else { failed_attempt - 1u64 }
+    .Wait { delay_ms: backoff_ms(attempt, max_delay_ms) }
+}
+
+test "transport retry plan follows budget, veto, and transient text" {
+    assert match plan_transport_retry("connection reset by peer", 1, 3, DEFAULT_MAX_DELAY_MS) {
+        .Wait { delay_ms } => delay_ms == 500,
+        _ => false,
+    }
+    assert match plan_transport_retry("connection refused", 0, 2, 0) {
+        .Wait { delay_ms } => delay_ms == 0,
+        _ => false,
+    }
+    assert plan_transport_retry("connection reset by peer", 3, 3, DEFAULT_MAX_DELAY_MS) is .Stop
+    assert plan_transport_retry("invalid api key", 1, 3, DEFAULT_MAX_DELAY_MS) is .Stop
+    assert plan_transport_retry("rate limit: insufficient credits", 1, 3, DEFAULT_MAX_DELAY_MS) is .Stop
+}
+test "provider retry statuses and verdict precedence" {
+    assert is_provider_transient_status(408)
+    assert is_provider_transient_status(429)
+    assert is_provider_transient_status(500)
+    assert is_provider_transient_status(503)
+    assert !is_provider_transient_status(400)
+    assert !is_provider_transient_status(404)
+    assert !is_provider_transient_status(425)
+    assert !provider_retry_allowed(.Some(400), "connection reset", .None)
+    assert provider_retry_allowed(.Some(400), "bad request", .Some(true))
+    assert !provider_retry_allowed(.Some(429), "rate limit", .Some(false))
+    assert !provider_retry_allowed(.Some(503), "insufficient credits", .Some(true))
+}
+
+test "in-band throttle text and leading status recognition" {
+    assert is_throttle_error_text("rate_limit_exceeded")
+    assert is_throttle_error_text("ThrottlingException: Rate exceeded")
+    assert is_throttle_error_text("Too Many Requests")
+    assert !is_throttle_error_text("invalid_request_error")
+    assert !is_throttle_error_text("insufficient_quota")
+    assert message_leads_with_retryable_status("429 Too Many Requests")
+    assert message_leads_with_retryable_status("503 Service Unavailable")
+    assert message_leads_with_retryable_status("HTTP/1.1 429 Too Many Requests")
+    assert !message_leads_with_retryable_status("chatcmpl-500321 failed")
+    assert !message_leads_with_retryable_status("req500502 rejected")
+    assert !message_leads_with_retryable_status("400 Bad Request")
+    assert !message_leads_with_retryable_status("500321 request failed")
+}
+
+test "in-band provider messages stay retryable and unknown text stays terminal" {
+    assert is_transient_error_text("429 Too Many Requests")
+    assert is_transient_error_text("503 Service Unavailable")
+    assert is_transient_error_text("429")
+    assert is_transient_error_text("Throttling: please retry")
+    assert is_transient_error_text("provider error: rate_limit_exceeded")
+    assert is_transient_error_text("429 provider error")
+    assert !is_transient_error_text("provider error: invalid_request_error")
+    assert !is_transient_error_text("400 provider error")
+    assert !is_transient_error_text("invalid request")
+    assert provider_retry_allowed(.None, "429 Too Many Requests", .None)
+    assert !provider_retry_allowed(.None, "429 quota exhausted", .None)
+}
+
+test "provider retry text is conservative and case insensitive" {
+    assert is_transient_error_text("Connection RESET by peer")
+    assert is_transient_error_text("stream_read_error")
+    assert is_transient_error_text("TLS: BAD RECORD MAC")
+    assert is_transient_error_text("rate limit")
+    assert !is_transient_error_text("invalid request")
+    assert is_usage_limit_text("Insufficient credits")
+    assert is_usage_limit_text("quota_exhausted")
+    assert !is_usage_limit_text("rate limit")
+    assert provider_retry_allowed(.None, "rate limit", .None)
+    assert !provider_retry_allowed(.None, "invalid request", .None)
+}
+
+test "stream tool recovery requires specific diagnostics" {
+    assert is_recoverable_stream_error_text("stream read error")
+    assert is_recoverable_stream_error_text("Anthropic stream envelope error: before message_start")
+    assert is_recoverable_stream_error_text("json parse error: unexpected end of JSON input")
+    assert is_recoverable_stream_error_text("json.parse: unexpected end of data")
+    assert is_recoverable_stream_error_text("unexpected eof")
+    assert !is_recoverable_stream_error_text("offline")
+    assert !is_recoverable_stream_error_text("truncated")
+    assert !is_recoverable_stream_error_text("stream disconnected before completion")
+}

@@ -1,0 +1,979 @@
+namespace bloodpi
+
+// Native cancellation is owned by Blood task scopes; see loop.blood.
+priv fn id_present(ids: [str], id: str) -> bool {
+    for existing in ids {
+        if existing == id {
+            return true
+        }
+    }
+    false
+}
+
+// Borrowed precheck: true only when repair would actually change some id
+// (empty id, reserved collision, or duplicate within the message). When false,
+// repair_tool_call_ids is a no-op and can skip all cloning/reservation work.
+priv fn ids_need_repair(calls: [ToolCall], reserved: [str]) -> bool {
+    for i in 0u64..calls.len() {
+        let id = calls[i].id
+        if id.is_empty() || id_present(reserved, id) {
+            return true
+        }
+        for j in 0u64..i {
+            if calls[j].id == id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn append_segment_duplicate_suffix(segment: str, suffix: str) -> str {
+    if suffix.len() >= 64u64 {
+        return suffix[0..64u64].clone()
+    }
+    if segment.len() + suffix.len() <= 64u64 {
+        let result = segment.clone()
+        result.push(suffix)
+        return result
+    }
+    let budget = 64u64 - suffix.len()
+    let cut = std.text.floor_char_boundary(segment, budget)
+    let result = segment[0..cut].clone()
+    result.push(suffix)
+    result
+}
+
+priv fn append_duplicate_suffix(original: str, suffix: str) -> str {
+    if !original.contains("|") {
+        return append_segment_duplicate_suffix(original, suffix)
+    }
+    let segments = original.split("|")
+    let rewritten: Vec<str> = []
+    for segment in segments {
+        rewritten.push(append_segment_duplicate_suffix(segment, suffix))
+    }
+    std.text.join(rewritten, "|")
+}
+
+priv fn repair_tool_call_ids(move message: Message, reserved: [str], nonce: u64) -> Message {
+    if !ids_need_repair(message.tool_calls.view_of(), reserved) {
+        return message
+    }
+    let current: Vec<str> = []
+    for call in message.tool_calls {
+        if !call.id.is_empty() {
+            current.push(call.id.clone())
+        }
+    }
+    let seen: Vec<str> = []
+    for i in 0u64..message.tool_calls.len() {
+        let old_id = message.tool_calls[i].id.clone()
+        let keep = !old_id.is_empty() && !id_present(reserved, old_id) && !id_present(seen.view_of(), old_id)
+        if keep {
+            seen.push(old_id)
+            continue
+        }
+        let candidate = if old_id.is_empty() {
+            "ptc_${nonce}_${i}".clone()
+        } else {
+            append_duplicate_suffix(old_id, "_dup1".clone())
+        }
+        let suffix = 1u64
+        while id_present(reserved, candidate) || id_present(current.view_of(), candidate) || id_present(seen.view_of(), candidate) {
+            suffix = suffix + 1u64
+            candidate = if old_id.is_empty() {
+                "ptc_${nonce}_${i}_${suffix}".clone()
+            } else {
+                append_duplicate_suffix(old_id, "_dup${suffix}".clone())
+            }
+        }
+        message.tool_calls[i].id = candidate.clone()
+        seen.push(candidate)
+    }
+    message
+}
+
+priv fn conversation_tool_call_ids(c: view Conversation) -> Vec<str> {
+    let ids: Vec<str> = []
+    for message in c.messages {
+        for call in message.tool_calls {
+            if !call.id.is_empty() {
+                ids.push(call.id.clone())
+            }
+        }
+    }
+    ids
+}
+
+pub struct StreamAssembly {
+    pub content: str
+    pub calls: Vec<ToolCall>
+    priv completed_calls: Vec<bool>
+    pub errors: u64
+    pub error: Option<str>
+    // Mapped provider finish reason from a Finish event, when the stream carried one.
+    pub stop_reason: Option<str>
+    // `[DONE]` is an explicit terminal agreement to finalize pending calls.
+    priv completed: bool
+    // Maps provider stream indexes to dense call slots. u64.MAX means unassigned.
+    priv call_slots: Vec<u64>
+    priv object_arguments: Vec<Option<std.json.Value>>
+    // True while `calls[i].arguments` must still be re-encoded from
+    // `object_arguments[i]`. Object deltas only update `object_arguments`; the
+    // encoded text is produced once when the stream is assembled. String deltas
+    // and `ToolCallEnd` write `arguments` directly and clear the flag.
+    priv object_arguments_encoded: Vec<bool>
+    // Dedicated reasoning channel (provider-markup-reasoning): native provider
+    // reasoning deltas and reasoning idioms leaked out of visible text
+    // accumulate here, separate from `content`.
+    pub reasoning: str
+    priv reasoning_scanner: ReasoningScanner
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentTurn {
+    pub message: Message
+    pub results: Vec<ToolResult>
+    pub unresolved_tool_call_ids: Vec<str>
+}
+
+pub struct AgentTurnBatch {
+    pub turn: AgentTurn
+    pub error: Option<AgentError>
+}
+
+priv fn unresolved_tool_call_ids(calls: [ToolCall]) -> Vec<str> {
+    let ids = []
+    for call in calls {
+        if !is_known_tool(call.name) {
+            ids.push(call.id.clone())
+        }
+    }
+    ids
+}
+
+priv fn route_stream_call(mut assembly: StreamAssembly, index: u64, id: str, name: str) -> Option<u64> {
+    if index >= 256u64 {
+        assembly.errors += 1
+        if assembly.error is .None {
+            assembly.error = .Some("invalid tool call index".clone())
+        }
+        return .None
+    }
+    while assembly.call_slots.len() <= index {
+        assembly.call_slots.push(u64.MAX)
+    }
+    let mapped = assembly.call_slots[index]
+    let target: Option<u64> = .None
+    if !id.is_empty() {
+        for i in 0u64..assembly.calls.len() {
+            if assembly.calls[i].id == id {
+                target = .Some(i)
+                break
+            }
+        }
+    }
+    if target is .None && mapped != u64.MAX {
+        if id.is_empty() || assembly.calls[mapped].id.is_empty() || name.is_empty() {
+            target = .Some(mapped)
+        }
+    }
+    let slot = match target {
+        .Some(i) => i,
+        .None => assembly.calls.len(),
+    }
+    if slot == assembly.calls.len() {
+        assembly.calls.push(ToolCall { id: "", name: "", arguments: "" })
+        assembly.object_arguments.push(.None)
+        assembly.completed_calls.push(false)
+        assembly.object_arguments_encoded.push(false)
+    }
+    assembly.call_slots[index] = slot
+    if !id.is_empty() {
+        assembly.calls[slot].id = id.clone()
+    }
+    if !name.is_empty() {
+        assembly.calls[slot].name = name.clone()
+    }
+    .Some(slot)
+}
+
+priv fn apply_stream_event(mut assembly: StreamAssembly, move event: StreamEvent) {
+    match event {
+        .Text { delta } => {
+            // Visible text routes through the reasoning scanner: reasoning
+            // idioms leaked into the text channel are split back out, tags
+            // split across deltas are held until they resolve.
+            let scan_events = ReasoningScanner.feed(mut assembly.reasoning_scanner, delta)
+            scan_events.drain_with { move event => apply_scan_event(mut assembly, move event) }
+        },
+        .Reasoning { delta } => {
+            // Native provider reasoning channel: plain reasoning text, no
+            // markup scanning needed.
+            assembly.reasoning.push(delta)
+        },
+        .ToolCallDelta { index, id, name, arguments } => {
+            if route_stream_call(mut assembly, index, id, name) is .Some(slot) {
+                let previous = std.mem.replace(mut assembly.object_arguments[slot], .None)
+                if previous is .Some(_) {
+                    assembly.calls[slot].arguments = arguments
+                } else {
+                    assembly.calls[slot].arguments.push(arguments)
+                }
+                // `arguments` now carries the string delta's own text; no
+                // pending object re-encode.
+                assembly.object_arguments_encoded[slot] = false
+            }
+        },
+        .ToolCallObjectDelta { index, id, name, arguments } => {
+            if route_stream_call(mut assembly, index, id, name) is .Some(slot) {
+                let parsed: Option<std.json.Value> = try {
+                    .Some(std.json.Value.parse(arguments)?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if parsed is .Some(value) {
+                    let previous = std.mem.replace(mut assembly.object_arguments[slot], .None)
+                    let merged = match previous {
+                        .Some(old) => merge_argument_value(old, value),
+                        .None => merge_argument_object(std.json.object().finish(), value),
+                    }
+                    // Encoding the whole accumulated object after every fragment
+                    // was O(fragments x size); the merged value is the source of
+                    // truth and `arguments` is encoded once when the stream ends.
+                    assembly.object_arguments[slot] = .Some(merged)
+                    assembly.object_arguments_encoded[slot] = true
+                } else {
+                    assembly.errors += 1
+                    if assembly.error is .None {
+                        assembly.error = .Some("invalid object tool arguments".clone())
+                    }
+                }
+            }
+        },
+        .ToolCallEnd { index, call } => {
+            if route_stream_call(mut assembly, index, call.id.clone(), call.name.clone()) is .Some(slot) {
+                if assembly.calls[slot].name.is_empty() {
+                    assembly.errors += 1
+                    if assembly.error is .None {
+                        assembly.error = .Some("invalid tool call completion".clone())
+                    }
+                } else if !valid_tool_arguments(call.arguments.clone()) {
+                    assembly.errors += 1
+                    if assembly.error is .None {
+                        assembly.error = .Some("invalid tool call arguments".clone())
+                    }
+                } else {
+                    assembly.calls[slot].arguments = call.arguments.clone()
+                    assembly.completed_calls[slot] = true
+                    // The final arguments text is authoritative; no pending
+                    // object re-encode.
+                    assembly.object_arguments_encoded[slot] = false
+                }
+            }
+        },
+        .Done => assembly.completed = true,
+        .Error { message } => {
+            if assembly.error is .None {
+                assembly.error = .Some(message)
+            }
+        },
+        .Finish { stop_reason, error_message } => {
+            assembly.stop_reason = .Some(stop_reason)
+            if error_message is .Some(message) {
+                if assembly.error is .None {
+                    assembly.error = .Some(message)
+                }
+            }
+        },
+        .Usage { .. } => {},
+    }
+}
+
+/// Routes one scanner event into the assembly: visible text stays visible,
+/// reasoning deltas accumulate on the reasoning channel, and an implied close
+/// reclassifies the whole leading text (reference LeakedThinkingProjector.
+/// #closeImpliedThinking: a bare reasoning close with no open in this stream
+/// means the chat template prefilled the opener, DeepSeek-R1/Qwen3-style).
+priv fn apply_scan_event(mut assembly: StreamAssembly, move event: ReasoningScanEvent) {
+    match event {
+        .VisibleText { text } => assembly.content.push(text),
+        .ReasoningDelta { delta } => assembly.reasoning.push(delta),
+        .ImpliedReasoningEnd => {
+            // Only when the visible text is the whole message so far; any
+            // other position is a stray tag, dropped so it never reaches the
+            // stored turn.
+            if assembly.calls.len() == 0u64 && assembly.reasoning.len() == 0u64 && std.text.trim(assembly.content).len() > 0u64 {
+                let prior = std.mem.replace(mut assembly.content, std.text.with_capacity(0))
+                assembly.reasoning = prior
+            }
+        },
+    }
+}
+
+priv fn valid_tool_arguments(text: str) -> bool {
+    if parse_tool_arguments(text) is .Some(value) {
+        value.is_object()
+    } else {
+        false
+    }
+}
+
+pub fn assemble_stream(move events: Vec<StreamEvent>) -> StreamAssembly {
+    let assembly = StreamAssembly { content: "", calls: [], completed_calls: [], errors: 0, error: .None, stop_reason: .None, completed: false, call_slots: [], object_arguments: [], object_arguments_encoded: [], reasoning: "", reasoning_scanner: ReasoningScanner.new() }
+    events.drain_with { move event => apply_stream_event(mut assembly, move event) }
+    // End the reasoning channel: an unterminated section ends as reasoning, a
+    // held tail becomes visible text, and held placeholder filler is dropped.
+    let final_scan = ReasoningScanner.finish(mut assembly.reasoning_scanner)
+    final_scan.drain_with { move event => apply_scan_event(mut assembly, move event) }
+    // Object-argument calls accumulate merged values only; encode each pending
+    // slot once here. Intermediate `arguments` text was never observable during
+    // assembly, so the deferred encode is observationally identical.
+    for i in 0u64..assembly.calls.len() {
+        if assembly.object_arguments_encoded[i] {
+            let pending = std.mem.replace(mut assembly.object_arguments[i], .None)
+            if pending is .Some(value) {
+                assembly.calls[i].arguments = std.json.encode(value)
+            }
+        }
+    }
+    assembly
+}
+
+/// Finalize pending calls at a transport failure boundary. Only complete JSON
+/// objects are completion evidence; partial or malformed calls stay dropped.
+pub fn assemble_stream_for_error(move events: Vec<StreamEvent>) -> StreamAssembly {
+    let assembly = assemble_stream(move events)
+    for i in 0u64..assembly.calls.len() {
+        if !assembly.completed_calls[i] && !assembly.calls[i].name.is_empty() && valid_tool_arguments(assembly.calls[i].arguments.clone()) {
+            assembly.completed_calls[i] = true
+        }
+    }
+    // A transport failure is not a clean terminal stream, even if a Done frame
+    // preceded it; do not let that frame authorize incomplete calls.
+    assembly.completed = false
+    assembly
+}
+
+priv fn retained_completed_calls(assembly: view StreamAssembly) -> Vec<ToolCall> {
+    let calls = []
+    for i in 0u64..assembly.calls.len() {
+        if assembly.completed_calls[i] {
+            calls.push(assembly.calls[i].clone())
+        }
+    }
+    calls
+}
+
+// Converting a stream that carried a provider error into assistant content would
+// silently record the error text as the model's reply, so the assembly refuses it.
+//
+// On the clean path only, provider markup leaked into the reply text (Hermes/Qwen/
+// Kimi/DSML call envelopes written as plain text) is healed before finalization:
+// each recognised envelope leaves the visible content and is appended as a
+// structured call with an empty id, so the existing id-repair pass assigns real
+// ids later. Ordinary text without a live opener is returned byte-identical.
+// Error and aborted synthesis never heal: failed or partial replies stay faithful.
+pub fn StreamAssembly.into_message(move assembly: StreamAssembly) -> Message fails { AgentError } {
+    let provider_error = assembly.error
+    if provider_error is .Some(message) {
+        fail AgentError.Provider { message }
+    }
+    let content = assembly.content
+    let tool_calls = assembly.calls
+    let reasoning = assembly.reasoning
+    if markup_text_needs_heal(content) {
+        let healed = heal_leaked_markup(content)
+        for call in healed.calls {
+            tool_calls.push(ToolCall { id: "".clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+        }
+        content = healed.visible
+    }
+    Message {
+        role: "assistant",
+        content,
+        tool_calls,
+        tool_call_id: .None,
+        stop_reason: assembly.stop_reason,
+        reasoning: clean_reasoning(reasoning),
+    }
+}
+
+// Reasoning is retained separately from visible content. A run that is nothing
+// but dot/ellipsis wire filler never claims the channel (reference
+// isReasoningPlaceholder): it is dropped, matching the reference's suppression
+// of an empty thinking panel.
+priv fn clean_reasoning(reasoning: str) -> Option<str> {
+    if reasoning.len() == 0u64 {
+        return .None
+    }
+    if is_reasoning_placeholder(reasoning) {
+        return .None
+    }
+    .Some(reasoning.clone())
+}
+
+// Provider errors retain only calls with explicit completion evidence. A clean
+// terminal Done remains sufficient; otherwise incomplete calls are dropped.
+pub fn StreamAssembly.into_error_message(move assembly: StreamAssembly, message: str) -> Message {
+    let keep_calls = assembly.completed && assembly.errors == 0u64 && assembly.error is .None
+    let calls = if keep_calls { assembly.calls } else { retained_completed_calls(assembly) }
+    let reasoning = assembly.reasoning
+    Message {
+        role: "assistant",
+        content: assembly.content,
+        tool_calls: calls,
+        tool_call_id: .None,
+        stop_reason: .Some("error".clone()),
+        error_message: .Some(message.clone()),
+        reasoning: clean_reasoning(reasoning),
+    }
+}
+
+// Abort synthesis keeps partial text. A clean terminal Done authorizes all
+// calls; otherwise only calls with an explicit toolcall_end are retained.
+pub fn StreamAssembly.into_aborted_message(move assembly: StreamAssembly) -> Message {
+    let keep_calls = assembly.completed && assembly.errors == 0u64 && assembly.error is .None
+    let calls = if keep_calls { assembly.calls } else { retained_completed_calls(assembly) }
+    let reasoning = assembly.reasoning
+    Message {
+        role: "assistant",
+        content: assembly.content,
+        tool_calls: calls,
+        tool_call_id: .None,
+        stop_reason: .Some("aborted".clone()),
+        reasoning: clean_reasoning(reasoning),
+    }
+}
+
+pub fn execute_turn(move message: Message, config: RunConfig) -> AgentTurn needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let message = repair_tool_call_ids(message, [], std.sys.Clock.now())
+    let unresolved = unresolved_tool_call_ids(message.tool_calls.view_of())
+    let results = execute_tools_parallel(message.tool_calls, config)
+    AgentTurn { message, results, unresolved_tool_call_ids: unresolved }
+}
+
+pub fn execute_turn_observed(
+    move message: Message,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {}
+) -> std.Result<AgentTurn, AgentError> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    execute_turn_observed_with_artifacts(message, config, emit, mut ArtifactContext.disabled())
+}
+
+pub fn execute_turn_observed_with_artifacts(
+    move message: Message,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    mut artifacts: ArtifactContext
+) -> std.Result<AgentTurn, AgentError> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let batch = execute_turn_batch_observed_with_artifacts(message, config, emit, mut artifacts)
+    let AgentTurnBatch { turn, error } = batch
+    match error {
+        .Some(error) => .Err(error),
+        .None => .Ok(turn),
+    }
+}
+
+pub fn execute_turn_batch_observed_with_artifacts(
+    move message: Message,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    mut artifacts: ArtifactContext
+) -> AgentTurnBatch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
+    let message = repair_tool_call_ids(message, [], std.sys.Clock.now())
+    let unresolved = unresolved_tool_call_ids(message.tool_calls.view_of())
+    let batch = execute_tools_batch_observed_with_artifacts(message.tool_calls, config, emit, mut artifacts)
+    let ToolBatch { results, error } = batch
+    AgentTurnBatch {
+        turn: AgentTurn { message, results, unresolved_tool_call_ids: unresolved },
+        error,
+    }
+}
+
+pub fn run_stream_turn(move events: Vec<StreamEvent>, config: RunConfig) -> AgentTurn needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let assembly = assemble_stream(events)
+    execute_turn(assembly.into_message()?, config)
+}
+
+
+test "stream deltas assemble text and fragmented tool calls" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "hel" },
+        StreamEvent.Text { delta: "lo" },
+        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "bash", arguments: "{" },
+        StreamEvent.ToolCallDelta { index: 0, id: "", name: "", arguments: "}" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "hello"
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id == "c1"
+    assert message.tool_calls[0].arguments == "{}"
+}
+
+test "provider stream errors fail assembly instead of becoming assistant content" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "partial" },
+        StreamEvent.Error { message: "offline" },
+        StreamEvent.Done,
+    ]
+    let assembly = assemble_stream(events)
+    assert assembly.content == "partial"
+    assert assembly.error == .Some("offline")
+    assert assembly.errors == 0
+    let failed = try {
+        let _ = StreamAssembly.into_message(assembly)?
+        false
+    } catch {
+        AgentError.Provider { message } => message == "offline",
+        AgentError.Cancelled => false,
+    }
+    assert failed
+}
+
+test "run stream turn propagates provider stream errors" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let failed = try {
+            let _ = run_stream_turn([
+                StreamEvent.Text { delta: "partial" },
+                StreamEvent.Error { message: "offline" },
+                StreamEvent.Done,
+            ], RunConfig {})?
+            false
+        } catch {
+            AgentError.Provider { message } => message == "offline",
+            AgentError.Cancelled => false,
+        }
+        assert failed
+    }
+}
+
+test "duplicate repair keeps composite id segments bounded" {
+    let long_segment = "x".repeat(80u64)
+    let original = "call_${long_segment}|item_${long_segment}".clone()
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+            ToolCall { id: original.clone(), name: "missing", arguments: "{}" },
+            ToolCall { id: original.clone(), name: "missing", arguments: "{}" },
+        ],
+        tool_call_id: .None,
+    }
+    let repaired = repair_tool_call_ids(message, [original], 42u64)
+    assert repaired.tool_calls[0].id != repaired.tool_calls[1].id
+    for i in 0u64..repaired.tool_calls.len() {
+        let expected_suffix = if i == 0u64 { "_dup1" } else { "_dup2" }
+        for segment in repaired.tool_calls[i].id.split("|") {
+            assert segment.len() <= 64u64
+            assert segment.ends_with(expected_suffix)
+        }
+    }
+}
+
+test "tool call id repair handles missing, duplicate, and reserved ids" {
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+            ToolCall { id: "", name: "missing", arguments: "{}" },
+            ToolCall { id: "dup", name: "missing", arguments: "{}" },
+            ToolCall { id: "dup", name: "missing", arguments: "{}" },
+        ],
+        tool_call_id: .None,
+    }
+    let repaired = repair_tool_call_ids(message, ["dup"], 42u64)
+    assert repaired.tool_calls.len() == 3
+    assert !repaired.tool_calls[0].id.is_empty()
+    assert repaired.tool_calls[1].id != "dup"
+    assert repaired.tool_calls[2].id != "dup"
+    assert repaired.tool_calls[1].id != repaired.tool_calls[2].id
+    for i in 0u64..repaired.tool_calls.len() {
+        assert repaired.tool_calls[i].id.len() <= 64u64
+        for j in i + 1u64..repaired.tool_calls.len() {
+            assert repaired.tool_calls[i].id != repaired.tool_calls[j].id
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_repair_clean_ids(move message: Message, reserved: [str]) -> Message {
+    repair_tool_call_ids(message, reserved, 42u64)
+}
+
+test "budget: clean id repair fast path allocates nothing" {
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+            ToolCall { id: "a1", name: "read", arguments: "{}" },
+            ToolCall { id: "b2", name: "bash", arguments: "{}" },
+        ],
+        tool_call_id: .None,
+    }
+    let repaired = budget_repair_clean_ids(message, ["z9"])
+    assert repaired.tool_calls[0].id == "a1"
+    assert repaired.tool_calls[1].id == "b2"
+}
+
+test "turn reports unresolved tool call ids" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let message = Message {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+                ToolCall { id: "known", name: "read", arguments: "{}" },
+                ToolCall { id: "unknown", name: "missing", arguments: "{}" },
+            ],
+            tool_call_id: .None,
+        }
+        let turn = execute_turn(message, RunConfig {})
+        assert turn.results.len() == 2
+        assert turn.unresolved_tool_call_ids.len() == 1
+        assert turn.unresolved_tool_call_ids[0] == "unknown"
+    }
+}
+
+test "turn execution preserves call correlation" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let message = Message {
+            role: "assistant",
+            content: "",
+            tool_calls: [ToolCall { id: "c1", name: "missing", arguments: "{}" }],
+            tool_call_id: .None,
+        }
+        let turn = execute_turn(message, RunConfig {})
+        assert turn.results.len() == 1
+        assert turn.results[0].call_id == "c1"
+        assert !turn.results[0].ok
+    }
+}
+
+test "interleaved tool call ids keep fragments correlated" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "a", name: "bash", arguments: "{" },
+        StreamEvent.ToolCallDelta { index: 0, id: "b", name: "read", arguments: "{" },
+        StreamEvent.ToolCallDelta { index: 0, id: "a", name: "", arguments: "\"command\":\"x\"}" },
+        StreamEvent.ToolCallDelta { index: 0, id: "b", name: "", arguments: "\"path\":\"y\"}" },
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.tool_calls.len() == 2
+    assert message.tool_calls[0].id == "a" && message.tool_calls[0].arguments == "{\"command\":\"x\"}"
+    assert message.tool_calls[1].id == "b" && message.tool_calls[1].arguments == "{\"path\":\"y\"}"
+}
+
+test "unkeyed batched calls use array offsets" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"bash","arguments":"{\"command\":\"a\"}"}},{"function":{"name":"read","arguments":"{\"path\":\"b\"}"}}]}}]}"#)?
+    let message = assemble_stream(events).into_message()?
+    assert message.tool_calls.len() == 2
+    assert message.tool_calls[0].name == "bash" && message.tool_calls[0].arguments == "{\"command\":\"a\"}"
+    assert message.tool_calls[1].name == "read" && message.tool_calls[1].arguments == "{\"path\":\"b\"}"
+}
+
+test "object argument deltas decode and deep merge" {
+    let events = decode_chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"obj","function":{"name":"bash","arguments":{"command":"printf","timeout_ms":1000}}},{"index":0,"id":"obj","function":{"arguments":{"timeout_ms":2000,"cwd":"/tmp"}}}]}}]}"#)?
+    let message = assemble_stream(events).into_message()?
+    assert message.tool_calls.len() == 1
+    let encoded = message.tool_calls[0].arguments
+    assert encoded.contains("\"command\":\"printf\"")
+    assert encoded.contains("\"timeout_ms\":2000")
+    assert encoded.contains("\"cwd\":\"/tmp\"")
+    assert !encoded.contains("}{")
+}
+
+test "object argument deltas encode the merged value once at assembly" {
+    // Three object fragments: the deferred encode must produce exactly the JSON
+    // the old per-fragment `encode(merged)` produced for the final accumulated
+    // value (command accumulated "printf" -> "printf hi", timeout_ms preserved).
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallObjectDelta { index: 0, id: "obj", name: "bash", arguments: "{\"command\":\"printf\"}" },
+        StreamEvent.ToolCallObjectDelta { index: 0, id: "", name: "", arguments: "{\"timeout_ms\":1000}" },
+        StreamEvent.ToolCallObjectDelta { index: 0, id: "", name: "", arguments: "{\"command\":\"printf hi\"}" },
+        StreamEvent.Done,
+    ]
+    let assembly = assemble_stream(events)
+    assert assembly.calls.len() == 1
+    let expected: std.json.Value = std.json.Value.parse("{\"command\":\"printf hi\",\"timeout_ms\":1000}")?
+    assert assembly.calls[0].arguments == expected.encode()
+}
+
+test "string delta after object delta replaces accumulated arguments" {
+    // A string delta following object deltas takes over the slot: the object's
+    // accumulated value is dropped and `arguments` becomes the string delta text.
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallObjectDelta { index: 0, id: "obj", name: "bash", arguments: "{\"command\":\"printf\"}" },
+        StreamEvent.ToolCallDelta { index: 0, id: "", name: "", arguments: "{\"command\":\"raw\"}" },
+        StreamEvent.Done,
+    ]
+    let assembly = assemble_stream(events)
+    assert assembly.calls.len() == 1
+    assert assembly.calls[0].arguments == "{\"command\":\"raw\"}"
+}
+
+test "object delta after string delta re-encodes the accumulated object" {
+    // A raw string fragment followed by an object delta: the object delta's merged
+    // value is encoded once and replaces the raw text (matching the old behavior).
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "obj", name: "bash", arguments: "{\"a\":" },
+        StreamEvent.ToolCallObjectDelta { index: 0, id: "", name: "", arguments: "{\"a\":1}" },
+        StreamEvent.Done,
+    ]
+    let assembly = assemble_stream(events)
+    assert assembly.calls.len() == 1
+    assert assembly.calls[0].arguments == "{\"a\":1}"
+}
+
+test "invalid tool call indexes fail message assembly" {
+    let events: Vec<StreamEvent> = [StreamEvent.ToolCallDelta { index: 256, id: "bad", name: "read", arguments: "{}" }]
+    let assembly = assemble_stream(events)
+    assert assembly.errors == 1
+    assert assembly.calls.len() == 0
+    let failed = try {
+        let _ = assembly.into_message()?
+        false
+    } catch {
+        AgentError.Provider { message } => message == "invalid tool call index",
+        AgentError.Cancelled => false,
+    }
+    assert failed
+}
+
+test "abort synthesis requires terminal completion instead of identifiers" {
+    let incomplete_events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "partial" },
+        StreamEvent.ToolCallDelta { index: 0, id: "partial-id", name: "bash", arguments: "{" },
+    ]
+    let incomplete = assemble_stream(incomplete_events).into_aborted_message()
+    assert incomplete.content == "partial"
+    assert incomplete.tool_calls.len() == 0
+    assert incomplete.stop_reason == .Some("aborted".clone())
+    let complete_events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "done-id", name: "read", arguments: "{}" },
+        StreamEvent.Done,
+    ]
+    let complete = assemble_stream(complete_events).into_aborted_message()
+    assert complete.tool_calls.len() == 1
+    assert complete.tool_calls[0].id == "done-id"
+}
+
+test "abort synthesis drops calls from an errored completed stream" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{}" },
+        StreamEvent.Error { message: "offline" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_aborted_message()
+    assert message.tool_calls.len() == 0
+    assert message.stop_reason == .Some("aborted".clone())
+}
+
+test "transport error finalization retains only valid complete calls" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{}" },
+        StreamEvent.ToolCallDelta { index: 1, id: "c2", name: "bash", arguments: "{" },
+    ]
+    let message = assemble_stream_for_error(events).into_error_message("stream read error".clone())
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id == "c1"
+}
+
+test "explicit tool call end retains only completed calls on stopped streams" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{" },
+        StreamEvent.ToolCallEnd { index: 0, call: ToolCall { id: "c1", name: "read", arguments: "{}" } },
+        StreamEvent.ToolCallDelta { index: 1, id: "c2", name: "bash", arguments: "{" },
+        StreamEvent.Error { message: "offline" },
+    ]
+    let assembly = assemble_stream(events)
+    let errored = StreamAssembly.into_error_message(assembly, "offline".clone())
+    assert errored.tool_calls.len() == 1
+    assert errored.tool_calls[0].id == "c1"
+    assert errored.tool_calls[0].arguments == "{}"
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{" },
+        StreamEvent.ToolCallEnd { index: 0, call: ToolCall { id: "c1", name: "read", arguments: "{}" } },
+        StreamEvent.ToolCallDelta { index: 1, id: "c2", name: "bash", arguments: "{" },
+    ]
+    let aborted = assemble_stream(events).into_aborted_message()
+    assert aborted.tool_calls.len() == 1
+    assert aborted.tool_calls[0].id == "c1"
+}
+
+test "finish reason propagates into message stop reason" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "hi" },
+        StreamEvent.Finish { stop_reason: "stop", error_message: .None },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "hi"
+    assert message.stop_reason == .Some("stop")
+}
+
+test "length and tool use finish reasons survive clean assembly" {
+    let length_events: Vec<StreamEvent> = [StreamEvent.Finish { stop_reason: "length", error_message: .None }]
+    let length = assemble_stream(length_events).into_message()?
+    assert length.stop_reason == .Some("length")
+    let tool_events: Vec<StreamEvent> = [StreamEvent.Finish { stop_reason: "toolUse", error_message: .None }]
+    let tools = assemble_stream(tool_events).into_message()?
+    assert tools.stop_reason == .Some("toolUse")
+}
+
+test "missing finish reason leaves stop reason unset" {
+    let events: Vec<StreamEvent> = [StreamEvent.Text { delta: "hi" }, StreamEvent.Done]
+    let message = assemble_stream(events).into_message()?
+    assert message.stop_reason is .None
+    assert !std.json.encode(message).contains("stop_reason")
+}
+
+test "error finish reason fails assembly with provider wording" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "partial" },
+        StreamEvent.Finish { stop_reason: "error", error_message: .Some("Provider finish_reason: content_filter") },
+        StreamEvent.Done,
+    ]
+    let assembly = assemble_stream(events)
+    assert assembly.content == "partial"
+    assert assembly.error == .Some("Provider finish_reason: content_filter")
+    let failed = try {
+        let _ = StreamAssembly.into_message(assembly)?
+        false
+    } catch {
+        AgentError.Provider { message } => message == "Provider finish_reason: content_filter",
+        AgentError.Cancelled => false,
+    }
+    assert failed
+}
+
+test "error and abort synthesis override recorded finish reasons" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "partial" },
+        StreamEvent.Finish { stop_reason: "stop", error_message: .None },
+    ]
+    let aborted = assemble_stream(events).into_aborted_message()
+    assert aborted.stop_reason == .Some("aborted")
+    let clean_events: Vec<StreamEvent> = [StreamEvent.Text { delta: "x" }]
+    let errored = assemble_stream(clean_events).into_error_message("stream read error")
+    assert errored.stop_reason == .Some("error")
+}
+
+test "usage events do not disturb message assembly" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "hi" },
+        StreamEvent.Usage { usage: StreamUsage { prompt_tokens: 3, completion_tokens: 4, cached_tokens: 1 } },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "hi"
+    assert message.stop_reason is .None
+}
+
+test "leaked hermes call in clean text is healed into a structured call" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "Before\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"}}</tool_call>\nAfter" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "Before\n\nAfter"
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id.is_empty()
+    assert message.tool_calls[0].name == "read"
+    assert message.tool_calls[0].arguments == "{\"path\":\"a.ts\"}"
+}
+
+test "leaked qwen function xml in clean text is healed into a structured call" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "<tool_call>\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content.len() == 0u64
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id.is_empty()
+    assert message.tool_calls[0].name == "bash"
+    assert message.tool_calls[0].arguments == "{\"command\":\"echo hi\"}"
+}
+
+test "leaked kimi call in clean text is healed into a structured call" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "pre <|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>{\"path\":\"x\"}<|tool_call_end|> post" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "pre  post"
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id.is_empty()
+    assert message.tool_calls[0].name == "write"
+    assert message.tool_calls[0].arguments == "{\"path\":\"x\"}"
+}
+
+test "leaked dsml section in clean text is healed into a structured call" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "intro\n<\u{ff5c}\u{200b}DSML\u{ff5c}tool_calls>\n<\u{ff5c}\u{200b}DSML\u{ff5c}invoke name=\"read\">\n<\u{ff5c}\u{200b}DSML\u{ff5c}parameter name=\"path\" string=\"true\">src/a.ts</\u{ff5c}\u{200b}DSML\u{ff5c}parameter>\n</\u{ff5c}\u{200b}DSML\u{ff5c}invoke>\n</\u{ff5c}\u{200b}DSML\u{ff5c}tool_calls>\noutro" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "intro\n\noutro"
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id.is_empty()
+    assert message.tool_calls[0].name == "read"
+    assert message.tool_calls[0].arguments == "{\"path\":\"src/a.ts\"}"
+}
+
+test "ordinary assistant text passes through clean assembly unchanged" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "Prose with <angle> tags, 1 < 2, and no live envelopes." },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.content == "Prose with <angle> tags, 1 < 2, and no live envelopes."
+    assert message.tool_calls.len() == 0
+}
+
+test "healed leaked calls get ids from the existing repair pass" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Text { delta: "<tool_call>{\"name\":\"read\",\"arguments\":{}}</tool_call>" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.tool_calls.len() == 1
+    assert message.tool_calls[0].id.is_empty()
+    let repaired = repair_tool_call_ids(message, [], 42u64)
+    assert repaired.tool_calls[0].id == "ptc_42_0"
+}
+
+test "healed calls append after structured stream calls" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "bash", arguments: "{}" },
+        StreamEvent.ToolCallEnd { index: 0, call: ToolCall { id: "c1", name: "bash", arguments: "{}" } },
+        StreamEvent.Text { delta: "<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.ts\"}}</tool_call>" },
+        StreamEvent.Done,
+    ]
+    let message = assemble_stream(events).into_message()?
+    assert message.tool_calls.len() == 2
+    assert message.tool_calls[0].id == "c1"
+    assert message.tool_calls[0].name == "bash"
+    assert message.tool_calls[1].id.is_empty()
+    assert message.tool_calls[1].name == "read"
+    assert message.content.len() == 0u64
+}
+
+test "error and aborted synthesis never heal leaked markup" {
+    let leaked = "<tool_call>{\"name\":\"read\",\"arguments\":{}}</tool_call>"
+    let errored = StreamAssembly.into_error_message(
+        assemble_stream([
+            StreamEvent.Text { delta: leaked.clone() },
+            StreamEvent.Error { message: "offline" },
+        ]),
+        "offline".clone(),
+    )
+    assert errored.content == leaked
+    assert errored.tool_calls.len() == 0
+    let aborted = StreamAssembly.into_aborted_message(
+        assemble_stream([StreamEvent.Text { delta: leaked.clone() }]),
+    )
+    assert aborted.content == leaked
+    assert aborted.tool_calls.len() == 0
+}

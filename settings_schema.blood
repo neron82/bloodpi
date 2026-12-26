@@ -1,0 +1,457 @@
+namespace bloodpi
+
+// Concise settings metadata for the harness configuration surface. Pure
+// tables and lookups only: no I/O, no env reads, no storage; Config stays
+// the source of truth for defaults.
+
+/// Value shape of one setting: how its text form parses and validates.
+@derive(Copy, std.Eq)
+pub enum SettingKind {
+    Bool,
+    Number,
+    Float,
+    String,
+    Enum,
+    Json,
+}
+
+/// Presentation grouping of one setting in the settings surface.
+@derive(Copy, std.Eq)
+pub enum SettingGroup {
+    ModelsProviders,
+    AgentsSubagents,
+    ContextCompaction,
+    ToolsFiles,
+    PerformanceNetwork,
+    Security,
+    Advanced,
+}
+
+/// One descriptor: stable dotted `id`, `label`, `description`, `group` and
+/// `kind`, the `advanced` flag, the `env` override variable, and the
+/// `options` vocabulary for `SettingKind.Enum` (empty otherwise).
+pub struct SettingMeta {
+    pub id: str
+    pub label: str
+    pub description: str
+    pub group: SettingGroup
+    pub kind: SettingKind
+    pub advanced: bool
+    pub env: str
+    pub options: Vec<str>
+}
+
+priv fn setting_meta(id: str, label: str, description: str, group: SettingGroup, kind: SettingKind, advanced: bool, env: str, options: Vec<str>) -> SettingMeta {
+    SettingMeta {
+        id: id.clone(), label: label.clone(), description: description.clone(),
+        group: group, kind: kind, advanced: advanced,
+        env: env.clone(), options: options.clone(),
+    }
+}
+
+/// The full descriptor table, ordered by group then by id within a group.
+pub fn all_settings() -> Vec<SettingMeta> {
+    let out: Vec<SettingMeta> = []
+    out.push(setting_meta("provider_url", "Provider URL", "Base URL of the OpenAI-compatible chat completions endpoint; the Local endpoint row is an alias for the same field.", SettingGroup.ModelsProviders, SettingKind.String, false, "HARNESS_PROVIDER_URL", []))
+    out.push(setting_meta("model", "Model", "Default chat model name sent to the provider.", SettingGroup.ModelsProviders, SettingKind.String, false, "HARNESS_MODEL", []))
+    out.push(setting_meta("providers.local_endpoint", "Local endpoint", "Alias of the base URL row: the endpoint override applied when the provider runs on localhost; wins when both overrides are set.", SettingGroup.ModelsProviders, SettingKind.String, false, "HARNESS_PROVIDERS_LOCAL_ENDPOINT", []))
+    out.push(setting_meta("context_window", "Context window", "Provider context window in tokens; drives compaction budgets.", SettingGroup.ModelsProviders, SettingKind.Number, false, "HARNESS_CONTEXT_WINDOW", []))
+    out.push(setting_meta("max_tokens", "Max tokens", "Upper bound on completion tokens requested per call.", SettingGroup.ModelsProviders, SettingKind.Number, true, "HARNESS_MAX_TOKENS", []))
+    out.push(setting_meta("advisor_enabled", "Advisor enabled", "Master switch for the secondary advisor review model.", SettingGroup.ModelsProviders, SettingKind.Bool, false, "HARNESS_ADVISOR_ENABLED", []))
+    out.push(setting_meta("advisor_model", "Advisor model", "Model used for advisor review calls; falls back to the main model.", SettingGroup.ModelsProviders, SettingKind.String, true, "HARNESS_ADVISOR_MODEL", []))
+    out.push(setting_meta("task_profiles.default_profile", "Default task profile", "Task profile applied when a subagent task does not name one.", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_DEFAULT_PROFILE", []))
+    out.push(setting_meta("subagent_model", "Subagent model", "Model override used by spawned subagents.", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_SUBAGENT_MODEL", []))
+    out.push(setting_meta("system_prompt_override", "System prompt override", "Replacement for the built-in base system prompt; empty uses the built-in prompt.", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_SYSTEM_PROMPT", []))
+    out.push(setting_meta("system_prompt_append", "System prompt append", "Text appended after the base system prompt, before the project-context block.", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_SYSTEM_PROMPT_APPEND", []))
+    out.push(setting_meta("active_profile", "Active profile", "Named user profile applied over file layers (select with /profiles use or --profile).", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_PROFILE", []))
+    out.push(setting_meta("profiles", "User profiles", "Named configuration profiles in JSON: [{name, description?, extends?, settings:{...}, disabled?}].", SettingGroup.AgentsSubagents, SettingKind.Json, false, "", []))
+    out.push(setting_meta("agents", "Agent profiles", "Named agent role profiles in JSON: [{name, description?, extends?, settings:{...}, disabled?}].", SettingGroup.AgentsSubagents, SettingKind.Json, false, "", []))
+    out.push(setting_meta("default_agent", "Default agent profile", "Agent profile applied when no explicit agent is selected.", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_DEFAULT_AGENT", []))
+    out.push(setting_meta("system_prompt_file", "System prompt file", "Path to a file replacing the built-in base system prompt (relative to config directory).", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_SYSTEM_PROMPT_FILE", []))
+    out.push(setting_meta("system_prompt_append_file", "System prompt append file", "Path to a file appended after the base/override system prompt.", SettingGroup.AgentsSubagents, SettingKind.String, false, "HARNESS_SYSTEM_PROMPT_APPEND_FILE", []))
+    out.push(setting_meta("prompt_context_enabled", "Include prompt context", "Include discovered context files, skills and memory recall blocks in the system prompt (false gives strict base-prompt replacement).", SettingGroup.AgentsSubagents, SettingKind.Bool, true, "", []))
+    out.push(setting_meta("context_files", "Extra context files", "Additional instruction files included in the project-context block (relative to config directory or absolute).", SettingGroup.AgentsSubagents, SettingKind.Json, true, "", []))
+    out.push(setting_meta("context_disabled", "Disabled context names", "Context file basenames or paths excluded from prompt assembly (e.g. [\"CLAUDE.md\"]).", SettingGroup.AgentsSubagents, SettingKind.Json, true, "", []))
+    out.push(setting_meta("reasoning_effort", "Reasoning effort", "Default reasoning effort for requests (empty uses the model default).", SettingGroup.ModelsProviders, SettingKind.Enum, true, "HARNESS_REASONING_EFFORT", ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"]))
+    out.push(setting_meta("temperature", "Temperature", "Default sampling temperature (0..2); model profile overrides this.", SettingGroup.ModelsProviders, SettingKind.Float, true, "HARNESS_TEMPERATURE", []))
+    out.push(setting_meta("top_p", "Top P", "Default nucleus sampling probability (0..1).", SettingGroup.ModelsProviders, SettingKind.Float, true, "HARNESS_TOP_P", []))
+    out.push(setting_meta("seed", "Seed", "Optional deterministic sampling seed.", SettingGroup.ModelsProviders, SettingKind.Number, true, "HARNESS_SEED", []))
+    out.push(setting_meta("stop", "Stop sequences", "Optional stop sequence list in JSON.", SettingGroup.ModelsProviders, SettingKind.Json, true, "", []))
+    out.push(setting_meta("request_params", "Extra request params", "Arbitrary provider-specific JSON request parameters merged into the chat completions body (reserved protocol keys are protected).", SettingGroup.ModelsProviders, SettingKind.Json, true, "", []))
+    out.push(setting_meta("compaction_enabled", "Compaction enabled", "Enable automatic transcript compaction near the context limit.", SettingGroup.ContextCompaction, SettingKind.Bool, false, "HARNESS_COMPACTION_ENABLED", []))
+    out.push(setting_meta("compaction_threshold", "Compaction threshold", "Prompt token count at which compaction starts.", SettingGroup.ContextCompaction, SettingKind.Number, false, "HARNESS_COMPACTION_THRESHOLD_PERCENT", []))
+    out.push(setting_meta("compaction_reserve", "Compaction reserve", "Tokens reserved for the compaction summary itself.", SettingGroup.ContextCompaction, SettingKind.Number, true, "HARNESS_COMPACTION_RESERVE_TOKENS", []))
+    out.push(setting_meta("compaction_output_reserve", "Output reserve", "Tokens reserved for model output when computing compaction limits.", SettingGroup.ContextCompaction, SettingKind.Number, true, "HARNESS_COMPACTION_OUTPUT_RESERVE_TOKENS", []))
+    out.push(setting_meta("max_output_bytes", "Max output bytes", "Byte cap on a single tool result before head and tail elision.", SettingGroup.ToolsFiles, SettingKind.Number, false, "HARNESS_MAX_OUTPUT_BYTES", []))
+    out.push(setting_meta("read_default_limit", "Read default limit", "Default line count returned by the read tool when no range is given.", SettingGroup.ToolsFiles, SettingKind.Number, false, "HARNESS_READ_DEFAULT_LIMIT", []))
+    out.push(setting_meta("edit_mode", "Edit mode", "Text edit strategy: sloppy script, hashline, or structured patch mode (edits array with unified diff hunks).", SettingGroup.ToolsFiles, SettingKind.Enum, false, "HARNESS_EDIT_MODE", ["sloppy", "hashline", "patch"]))
+    out.push(setting_meta("web_search_enabled", "Web search enabled", "Advertise and run the local-first web_search tool (keyless SearXNG or Hacker News).", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_WEB_SEARCH_ENABLED", []))
+    out.push(setting_meta("web_search_searxng_url", "SearXNG URL", "Optional self-hosted SearXNG base URL preferred over the Hacker News fallback.", SettingGroup.ToolsFiles, SettingKind.String, true, "HARNESS_WEB_SEARCH_SEARXNG_URL", []))
+    out.push(setting_meta("github_enabled", "GitHub tool enabled", "Advertise and run the github tool (gh CLI adapter); requires gh on PATH.", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_GITHUB_ENABLED", []))
+    out.push(setting_meta("ast_grep_enabled", "AST grep tool enabled", "Advertise and run the ast_grep tool (ast-grep CLI adapter); requires ast-grep on PATH.", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_AST_GREP_ENABLED", []))
+    out.push(setting_meta("lsp_enabled", "LSP tool enabled", "Advertise and run the lsp tool (stdlib language servers found on PATH).", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_LSP_ENABLED", []))
+    out.push(setting_meta("debug_enabled", "Debug tool enabled", "Advertise and run the debug tool (DAP debugger: gdb, lldb-dap, debugpy; Python broker and adapters found on PATH).", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_DEBUG_ENABLED", []))
+    out.push(setting_meta("ask_enabled", "Ask tool enabled", "Advertise and run the ask tool (question the user through the interactive channel; interactive runs only).", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_ASK_ENABLED", []))
+    out.push(setting_meta("memory_enabled", "Memory enabled", "Advertise and run the retain/recall long-term memory tools backed by the project .blood/memory.jsonl store, and inject recalled memories into the system prompt.", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_MEMORY_ENABLED", []))
+    out.push(setting_meta("custom_tools", "Custom tools", "User-defined local executable tools declared in the config file as JSON: [{name, description, command, parameters?, timeout_ms?, cwd?, enabled?}]. Advertised after the built-in tools; an enabled:false entry stays unadvertised and refuses dispatch.", SettingGroup.ToolsFiles, SettingKind.Json, false, "", []))
+    out.push(setting_meta("tools_enabled", "Tools enabled", "Optional allowlist of canonical tool names advertised and dispatchable (empty = all enabled tools).", SettingGroup.ToolsFiles, SettingKind.Json, false, "", []))
+    out.push(setting_meta("tools_disabled", "Tools disabled", "Denylist of canonical tool names removed from specs and refused at dispatch (wins over tools_enabled).", SettingGroup.ToolsFiles, SettingKind.Json, false, "", []))
+    out.push(setting_meta("skills_dirs", "Skill directories", "Additional skill roots scanned in addition to the default skills directory (relative to config directory or absolute).", SettingGroup.ToolsFiles, SettingKind.Json, false, "", []))
+    out.push(setting_meta("skills_enabled", "Skills enabled", "Optional allowlist of skill names/ids (empty = all non-disabled skills).", SettingGroup.ToolsFiles, SettingKind.Json, true, "", []))
+    out.push(setting_meta("skills_disabled", "Skills disabled", "Skill names/ids excluded from the catalog and skill:// readback.", SettingGroup.ToolsFiles, SettingKind.Json, true, "", []))
+    out.push(setting_meta("tool_approval", "Tool approval", "JSON approval policy: {\"mode\":\"yolo|write|always-ask|always-ask-cached\",\"approval\":{\"tool\":\"allow|deny|prompt\"}}.", SettingGroup.Security, SettingKind.Json, true, "HARNESS_TOOL_APPROVAL", []))
+    out.push(setting_meta("timeout_ms", "Request timeout", "Overall per-request timeout in milliseconds.", SettingGroup.PerformanceNetwork, SettingKind.Number, false, "HARNESS_TIMEOUT_MS", []))
+    out.push(setting_meta("timeout_connect_ms", "Connect timeout", "Milliseconds allowed to establish the provider connection.", SettingGroup.PerformanceNetwork, SettingKind.Number, false, "HARNESS_TIMEOUT_CONNECT_MS", []))
+    out.push(setting_meta("timeout_headers_ms", "Headers timeout", "Milliseconds allowed to receive response headers.", SettingGroup.PerformanceNetwork, SettingKind.Number, true, "HARNESS_TIMEOUT_HEADERS_MS", []))
+    out.push(setting_meta("timeout_first_event_ms", "First event timeout", "Milliseconds allowed before the first stream event arrives.", SettingGroup.PerformanceNetwork, SettingKind.Number, true, "HARNESS_TIMEOUT_FIRST_EVENT_MS", []))
+    out.push(setting_meta("timeout_idle_ms", "Idle timeout", "Milliseconds of stream silence before the watchdog fires.", SettingGroup.PerformanceNetwork, SettingKind.Number, false, "HARNESS_TIMEOUT_IDLE_MS", []))
+    out.push(setting_meta("timeout_stream_total_ms", "Stream total timeout", "Total stream duration cap in milliseconds; 0 disables it.", SettingGroup.PerformanceNetwork, SettingKind.Number, true, "HARNESS_TIMEOUT_STREAM_TOTAL_MS", []))
+    out.push(setting_meta("timeout_tool_ms", "Tool timeout", "Wall-clock cap for a single tool call in milliseconds.", SettingGroup.PerformanceNetwork, SettingKind.Number, true, "HARNESS_TIMEOUT_TOOL_MS", []))
+    out.push(setting_meta("workers", "Workers", "Number of parallel tool workers.", SettingGroup.PerformanceNetwork, SettingKind.Number, false, "HARNESS_WORKERS", []))
+    out.push(setting_meta("retry_attempts", "Retry attempts", "Total attempts for a retryable provider request.", SettingGroup.PerformanceNetwork, SettingKind.Number, false, "HARNESS_RETRY_ATTEMPTS", []))
+    out.push(setting_meta("retry_max_delay_ms", "Retry max delay", "Backoff ceiling in milliseconds between retry attempts.", SettingGroup.PerformanceNetwork, SettingKind.Number, true, "HARNESS_RETRY_MAX_DELAY_MS", []))
+    out.push(setting_meta("max_turns", "Max turns", "Optional hard cap on agent loop turns per prompt; 0 (default) means unlimited.", SettingGroup.Advanced, SettingKind.Number, true, "HARNESS_MAX_TURNS", []))
+    out.push(setting_meta("api_key_env", "API key env", "Environment variable holding the provider API key.", SettingGroup.Security, SettingKind.String, false, "HARNESS_API_KEY_ENV", []))
+    out.push(setting_meta("api_key_file", "API key file", "Optional file containing the provider API key; trims trailing whitespace.", SettingGroup.Security, SettingKind.String, false, "HARNESS_API_KEY_FILE", []))
+    out.push(setting_meta("allow_http", "Allow HTTP", "Permit plain HTTP provider endpoints from config.", SettingGroup.Security, SettingKind.Bool, true, "HARNESS_ALLOW_HTTP", []))
+    out.push(setting_meta("allow_private_ips", "Allow private IPs", "Permit provider endpoints on private/loopback IP ranges.", SettingGroup.Security, SettingKind.Bool, true, "HARNESS_ALLOW_PRIVATE_IPS", []))
+    out.push(setting_meta("provider", "Provider kind", "Configured provider kind label.", SettingGroup.ModelsProviders, SettingKind.String, false, "HARNESS_PROVIDER", []))
+    out.push(setting_meta("active_provider", "Active provider", "Named provider profile selected as the active endpoint.", SettingGroup.ModelsProviders, SettingKind.String, false, "HARNESS_ACTIVE_PROVIDER", []))
+    out.push(setting_meta("providers", "Provider profiles", "Configured provider profiles including local endpoints in JSON.", SettingGroup.ModelsProviders, SettingKind.Json, true, "", []))
+    out.push(setting_meta("models", "Model profiles", "Configured model context/output metadata in JSON.", SettingGroup.ModelsProviders, SettingKind.Json, true, "", []))
+    out.push(setting_meta("compaction_model", "Compaction model", "Model used for compaction summaries; defaults to the active model.", SettingGroup.ContextCompaction, SettingKind.String, true, "HARNESS_COMPACTION_MODEL", []))
+    out.push(setting_meta("compaction_template_overhead_tokens", "Compaction template overhead", "Tokens reserved for compaction prompt template overhead.", SettingGroup.ContextCompaction, SettingKind.Number, true, "HARNESS_COMPACTION_TEMPLATE_OVERHEAD_TOKENS", []))
+    out.push(setting_meta("task_profiles", "Task profiles", "Named task/subagent routing profiles in JSON.", SettingGroup.AgentsSubagents, SettingKind.Json, true, "", []))
+    out.push(setting_meta("read_line_numbers", "Read line numbers", "Show line numbers by default when reading files.", SettingGroup.ToolsFiles, SettingKind.Bool, false, "HARNESS_READ_LINE_NUMBERS", []))
+    out.push(setting_meta("grep_context_before", "Grep context before", "Default lines of context before grep matches.", SettingGroup.ToolsFiles, SettingKind.Number, true, "HARNESS_GREP_CONTEXT_BEFORE", []))
+    out.push(setting_meta("grep_context_after", "Grep context after", "Default lines of context after grep matches.", SettingGroup.ToolsFiles, SettingKind.Number, true, "HARNESS_GREP_CONTEXT_AFTER", []))
+    out.push(setting_meta("session_path", "Session path", "Persistent session journal path.", SettingGroup.Advanced, SettingKind.String, true, "HARNESS_SESSION_PATH", []))
+    out
+}
+
+/// Look up one descriptor by its dotted id; `.None` when unknown.
+pub fn find_setting(id: str) -> Option<SettingMeta> {
+    let settings = all_settings()
+    for i in 0u64..settings.len() {
+        if settings[i].id == id {
+            return .Some(settings[i].clone())
+        }
+    }
+    .None
+}
+
+/// Descriptors of one group; advanced entries only with `show_advanced`.
+pub fn settings_for_group(group: SettingGroup, show_advanced: bool) -> Vec<SettingMeta> {
+    let out: Vec<SettingMeta> = []
+    let settings = all_settings()
+    for i in 0u64..settings.len() {
+        if settings[i].group == group {
+            if show_advanced || !settings[i].advanced {
+                out.push(settings[i].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn text_matches_query(query: str, meta: SettingMeta) -> bool {
+    meta.id.contains(query) || std.text.ascii_lower_str(meta.label).contains(query) || std.text.ascii_lower_str(meta.description).contains(query)
+}
+
+/// Substring search over the lowered `id`, `label`, and `description`; empty matches all.
+pub fn search_settings(query: str) -> Vec<SettingMeta> {
+    let lowered = std.text.ascii_lower_str(query)
+    if lowered.is_empty() {
+        return all_settings()
+    }
+    let out: Vec<SettingMeta> = []
+    let settings = all_settings()
+    for i in 0u64..settings.len() {
+        if text_matches_query(lowered, settings[i]) {
+            out.push(settings[i].clone())
+        }
+    }
+    out
+}
+
+/// Human label for a settings-origin code.
+pub fn origin_label(code: str) -> str {
+    if code == "default" {
+        return "Default"
+    }
+    if code == "file" {
+        return "Config file"
+    }
+    if code == "env" {
+        return "Environment"
+    }
+    if code == "profile" {
+        return "Profile"
+    }
+    if code == "project" {
+        return "Project"
+    }
+    if code == "session" {
+        return "Session"
+    }
+    if code == "runtime" {
+        return "Runtime"
+    }
+    if code == "config" {
+        return "Config file"
+    }
+    if code == "global" {
+        return "Global"
+    }
+    "Unknown"
+}
+
+/// Classify the origin of one setting's displayed value. `effective` is the
+/// value after the HARNESS_* overlay, `raw` the value straight from the
+/// config file, `default` the built-in default. An env override counts only
+/// when it actually changed the value: a variable that is set but ignored
+/// (invalid name, malformed number, empty override) must not be tagged
+/// `env`. When the env value happens to equal the file value the layers are
+/// indistinguishable and the file/default tag stands.
+pub fn origin_code_for_values(raw_value: str, effective_value: str, default_value: str) -> str {
+    if effective_value != raw_value {
+        return "env"
+    }
+    if raw_value == default_value {
+        return "default"
+    }
+    "config"
+}
+
+/// The config JSON key a setting id reads and writes. Most ids are their own
+/// key; the exceptions are the schema's presentation aliases (the settings
+/// surface exposes friendlier ids than the flat config schema uses).
+pub fn setting_config_key(id: str) -> str {
+    if id == "compaction_threshold" {
+        return "compaction_threshold_percent"
+    }
+    if id == "compaction_reserve" {
+        return "compaction_reserve_tokens"
+    }
+    if id == "compaction_output_reserve" {
+        return "compaction_output_reserve_tokens"
+    }
+    if id == "task_profiles.default_profile" {
+        return "default_profile"
+    }
+    if id == "providers.local_endpoint" {
+        return "provider_url"
+    }
+    id.clone()
+}
+
+/// Origin code for one setting row in the layered surface. `carrying` lists
+/// the scope codes of the layers whose files carry the setting's key,
+/// highest precedence first (`layer_carrying_codes`). Precedence:
+/// - `edited`: the user changed the row this session - the edit is the
+///   `config`-level value the next Save writes, so it claims `config` even
+///   when a lower layer or the env also touches the key;
+/// - `env`: the HARNESS_* overlay actually changed the merged file value (a
+///   variable that is set but ignored never claims `env`);
+/// - else the highest-precedence layer carrying the key (`config`,
+///   `project`, or `global`);
+/// - else `default`.
+pub fn layered_origin_code(file_value: str, env_value: str, edited: bool, carrying: Vec<str>) -> str {
+    if edited {
+        return "config"
+    }
+    if env_value != file_value {
+        return "env"
+    }
+    if carrying.len() > 0u64 {
+        return carrying[0].clone()
+    }
+    "default"
+}
+
+/// Parse a boolean text form (`1`/`true`/`yes`/`on` and falsy counterparts,
+/// case-insensitive); else `.None`.
+pub fn parse_bool_text(text: str) -> Option<bool> {
+    let lowered = std.text.ascii_lower_str(text)
+    if lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on" {
+        return .Some(true)
+    }
+    if lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn number_text_is_valid(text: str) -> bool {
+    let parsed: Option<u64> = try { .Some(std.text.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed.is_some()
+}
+
+priv fn option_selected(options: [str], value: str) -> bool {
+    for option in options {
+        if option == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate one text form against the descriptor's kind; strings accept anything.
+pub fn validate_setting_value(meta: SettingMeta, text: str) -> bool {
+    let kind = meta.kind
+    match kind {
+        .Bool => parse_bool_text(text).is_some(),
+        .Number => number_text_is_valid(text),
+        .Float => try {
+            let parsed = std.json.Value.parse(text.clone())?
+            parsed.as_f64().is_some()
+        } catch {
+            _ => false,
+        },
+        .String => true,
+        .Enum => option_selected(meta.options.view_of(), text),
+        .Json => try_parse_json(text).is_some(),
+    }
+}
+
+test "all settings have unique ids" {
+    let settings = all_settings()
+    let seen: Set<str> = []
+    for m in settings.view_of() {
+        assert seen.insert(m.id.clone())
+    }
+    assert seen.len() == settings.len()
+}
+test "settings_for_group filters by group and advanced flag" {
+    let models = settings_for_group(SettingGroup.ModelsProviders, false)
+    assert models.len() == 7u64
+    for m in models.view_of() {
+        assert m.group == SettingGroup.ModelsProviders
+        assert !m.advanced
+    }
+    let models_all = settings_for_group(SettingGroup.ModelsProviders, true)
+    assert models_all.len() == 17u64
+    let advanced_hidden = settings_for_group(SettingGroup.Advanced, false)
+    assert advanced_hidden.len() == 0u64
+    let advanced_shown = settings_for_group(SettingGroup.Advanced, true)
+    assert advanced_shown.len() == 2u64
+    assert advanced_shown[0].id == "max_turns"
+}
+test "find_setting locates known ids and misses unknown ones" {
+    if find_setting("edit_mode") is .Some(meta) {
+        assert meta.kind == SettingKind.Enum
+        assert meta.options[0] == "sloppy"
+    }
+    assert find_setting("no_such_setting").is_none()
+}
+test "search_settings matches id, label, and description case-insensitively" {
+    let by_id = search_settings("provider_url")
+    assert by_id.len() == 1u64
+    assert by_id[0].id == "provider_url"
+    let by_label = search_settings("PROVIDER URL")
+    assert by_label.len() == 1u64
+    assert by_label[0].id == "provider_url"
+    let by_description = search_settings("hashline")
+    assert by_description.len() == 1u64
+    assert by_description[0].id == "edit_mode"
+    assert search_settings("").len() == all_settings().len()
+    assert search_settings("zzz_no_match").len() == 0u64
+}
+test "parse_bool_text accepts the reference boolean vocabulary" {
+    assert parse_bool_text("1").unwrap_or(false)
+    assert parse_bool_text("true").unwrap_or(false)
+    assert parse_bool_text("TRUE").unwrap_or(false)
+    assert parse_bool_text("yes").unwrap_or(false)
+    assert parse_bool_text("on").unwrap_or(false)
+    assert !parse_bool_text("0").unwrap_or(true)
+    assert !parse_bool_text("False").unwrap_or(true)
+    assert !parse_bool_text("no").unwrap_or(true)
+    assert !parse_bool_text("off").unwrap_or(true)
+    assert parse_bool_text("maybe").is_none()
+    assert parse_bool_text("").is_none()
+}
+test "validate_setting_value checks each kind" {
+    let bool_meta = setting_meta("b", "B", "d", SettingGroup.Advanced, SettingKind.Bool, false, "", [])
+    assert validate_setting_value(bool_meta, "true")
+    assert !validate_setting_value(bool_meta, "maybe")
+    let number_meta = setting_meta("n", "N", "d", SettingGroup.Advanced, SettingKind.Number, false, "", [])
+    assert validate_setting_value(number_meta, "42")
+    assert !validate_setting_value(number_meta, "-1")
+    assert !validate_setting_value(number_meta, "1.5")
+    let enum_meta = setting_meta("e", "E", "d", SettingGroup.Advanced, SettingKind.Enum, false, "", ["sloppy", "hashline"])
+    assert validate_setting_value(enum_meta, "sloppy")
+    assert !validate_setting_value(enum_meta, "strict")
+    let json_meta = setting_meta("j", "J", "d", SettingGroup.Advanced, SettingKind.Json, false, "", [])
+    assert validate_setting_value(json_meta, r#"{"a": [1, 2]}"#)
+    assert !validate_setting_value(json_meta, "{bad}")
+}
+test "origin_label maps every origin code" {
+    assert origin_label("default") == "Default"
+    assert origin_label("file") == "Config file"
+    assert origin_label("env") == "Environment"
+    assert origin_label("profile") == "Profile"
+    assert origin_label("project") == "Project"
+    assert origin_label("session") == "Session"
+    assert origin_label("runtime") == "Runtime"
+    assert origin_label("config") == "Config file"
+    assert origin_label("global") == "Global"
+    assert origin_label("nonsense") == "Unknown"
+}
+
+test "setting_config_key maps presentation aliases to config keys" {
+    assert setting_config_key("model") == "model"
+    assert setting_config_key("workers") == "workers"
+    assert setting_config_key("compaction_threshold") == "compaction_threshold_percent"
+    assert setting_config_key("compaction_reserve") == "compaction_reserve_tokens"
+    assert setting_config_key("compaction_output_reserve") == "compaction_output_reserve_tokens"
+    assert setting_config_key("task_profiles.default_profile") == "default_profile"
+    assert setting_config_key("providers.local_endpoint") == "provider_url"
+}
+
+test "layered_origin_code distinguishes env, edited, layer, and default" {
+    // the env overlay changed the merged file value
+    assert layered_origin_code("3000", "4000", false, []) == "env"
+    // no env change: the highest-precedence carrying layer claims the row
+    assert layered_origin_code("5000", "5000", false, ["project", "global"]) == "project"
+    assert layered_origin_code("5000", "5000", false, ["config"]) == "config"
+    assert layered_origin_code("5000", "5000", false, ["global"]) == "global"
+    // nothing carries the key and no env change: built-in default
+    assert layered_origin_code("3000", "3000", false, []) == "default"
+    // a fresh edit claims config even when the env also touches the key
+    assert layered_origin_code("3000", "4000", true, []) == "config"
+}
+
+test "origin_code_for_values distinguishes env, config, and default" {
+    assert origin_code_for_values("3000", "4000", "3000") == "env"
+    assert origin_code_for_values("3000", "3000", "3000") == "default"
+    assert origin_code_for_values("5000", "5000", "3000") == "config"
+    assert origin_code_for_values("5000", "5000", "5000") == "default"
+}
+
+test "every schema env name is a knob the config overlay reads" {
+    let read_names = config_env_overrides()
+    let settings = all_settings()
+    let i = 0u64
+    while i < settings.len() {
+        let meta = settings[i].clone()
+        if !meta.env.is_empty() {
+            assert read_names.contains(meta.env.clone())
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < read_names.len() {
+        let name = read_names[j].clone()
+        let documented = false
+        for meta in all_settings() {
+            if meta.env == name {
+                documented = true
+            }
+        }
+        assert documented
+        j = j + 1u64
+    }
+}

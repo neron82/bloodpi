@@ -1,0 +1,390 @@
+namespace bloodpi
+
+priv struct DirectoryNode {
+    name: str,
+    is_dir: bool,
+    mtime_ns: i64,
+    size: u64,
+    special: Option<str>,
+    depth: u64,
+    children: Vec<DirectoryNode>,
+    dropped_count: u64,
+    unreadable: Option<str>,
+}
+
+priv struct DirectoryScan {
+    children: Vec<DirectoryNode>,
+    dropped_count: u64,
+}
+
+pub struct DirectoryTree {
+    pub rendered: str,
+    pub total_lines: u64,
+    pub truncated: bool,
+}
+
+/// Human-readable byte count matching the reference directory metadata column.
+priv fn directory_format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "${bytes}B"
+    }
+    let value = std.u64.to_f64(bytes) / 1024.0
+    let unit = 0u64
+    while unit < 2u64 && std.f64.round(value * 10.0) / 10.0 >= 1024.0 {
+        value = value / 1024.0
+        unit = unit + 1u64
+    }
+    let suffix = if unit == 0u64 {
+        "KB"
+    } else if unit == 1u64 {
+        "MB"
+    } else {
+        "GB"
+    }
+    "${std.text.fmt_f64_fixed(value, 1u64)}${suffix}"
+}
+
+/// Relative age string ("5m ago", "just now", …) for a modification timestamp.
+priv fn directory_format_age(mtime_ns: i64, now_ns: i64) -> str {
+    let diff = now_ns - mtime_ns
+    let seconds = if diff <= 0i64 {
+        1u64
+    } else {
+        let whole = std.i64.to_u64(diff / 1000000000i64)
+        if whole < 1u64 { 1u64 } else { whole }
+    }
+    let mins = seconds / 60u64
+    let hours = mins / 60u64
+    let days = hours / 24u64
+    let weeks = days / 7u64
+    let months = days / 30u64
+    let years = days / 365u64
+    if years > 0u64 {
+        return "${years}y ago"
+    }
+    if months > 0u64 {
+        return "${months}mo ago"
+    }
+    if weeks > 0u64 {
+        return "${weeks}w ago"
+    }
+    if days > 0u64 {
+        return "${days}d ago"
+    }
+    if hours > 0u64 {
+        return "${hours}h ago"
+    }
+    if mins > 0u64 {
+        return "${mins}m ago"
+    }
+    "just now"
+}
+
+/// Classify POSIX special file kinds from a raw `st_mode` word.
+priv fn directory_special_kind(mode: u16) -> Option<str> {
+    let format = mode & 61440u16
+    if format == 4096u16 {
+        return .Some("fifo".clone())
+    }
+    if format == 8192u16 {
+        return .Some("char-device".clone())
+    }
+    if format == 24576u16 {
+        return .Some("block-device".clone())
+    }
+    if format == 49152u16 {
+        return .Some("socket".clone())
+    }
+    .None
+}
+
+/// Render an OS I/O failure kind as the reference's directory error text.
+pub fn directory_io_message(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .Other { code } => "os error ${code}",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "would block",
+    }
+}
+
+priv fn scan_directory(
+    path: str,
+    parent_depth: u64,
+    max_depth: u64,
+    per_dir_limit: Option<u64>,
+    root_limit: Option<u64>
+) -> DirectoryScan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path.clone())?
+    let depth = parent_depth + 1u64
+    let nodes: Vec<DirectoryNode> = []
+    for entry in entries {
+        let is_dir = entry.kind is std.sys.FileKind.Dir
+        let full_path = std.path.join(path.clone(), entry.name.clone())
+        let stat_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full_path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        };
+        let mtime_ns = 0i64
+        let size = 0u64
+        let special: Option<str> = .None
+        if stat_opt is .Some(stat) {
+            mtime_ns = stat.modified.ns
+            size = stat.len
+            special = directory_special_kind(stat.mode)
+        }
+        let children: Vec<DirectoryNode> = []
+        let dropped_count = 0u64
+        let unreadable: Option<str> = .None
+        if is_dir && depth < max_depth {
+            let child_scan: Option<DirectoryScan> = try {
+                .Some(scan_directory(full_path.clone(), depth, max_depth, per_dir_limit, root_limit)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    unreadable = .Some(directory_io_message(kind))
+                    .None
+                }
+            };
+            if child_scan is .Some(scan) {
+                children = scan.children
+                dropped_count = scan.dropped_count
+            }
+        }
+        nodes.push(DirectoryNode {
+            name: entry.name.clone(),
+            is_dir,
+            mtime_ns,
+            size,
+            special,
+            depth,
+            children,
+            dropped_count,
+            unreadable,
+        })
+    }
+    nodes.sort_by(|a: DirectoryNode, b: DirectoryNode| -> std.Ordering {
+        let order = b.mtime_ns.cmp(a.mtime_ns)
+        if order is std.Ordering.Equal {
+            return a.name.cmp(b.name)
+        }
+        order
+    })
+    let limit = if parent_depth == 0u64 { root_limit } else { per_dir_limit }
+    let dropped = 0u64
+    if limit is .Some(max_children) && nodes.len() > max_children {
+        let original = nodes.len()
+        if max_children <= 1u64 {
+            nodes.truncate(max_children)
+        } else {
+            let oldest: Option<DirectoryNode> = nodes.try_pop()
+            if oldest is .Some(child) {
+                nodes.truncate(max_children - 1u64)
+                nodes.push(child)
+            }
+        }
+        dropped = original - max_children
+    }
+    DirectoryScan { children: nodes, dropped_count: dropped }
+}
+
+priv fn render_directory_node(
+    move node: DirectoryNode,
+    now_ns: i64,
+    mut out: Vec<str>,
+    mut truncated: bool
+) {
+    let DirectoryNode {
+        name,
+        is_dir,
+        mtime_ns,
+        size,
+        special,
+        depth,
+        children,
+        dropped_count,
+        unreadable,
+    } = move node
+    if depth == 0u64 {
+        out.push(".".clone())
+    } else {
+        let indent = std.text.repeat("  ", depth)
+        let suffix = if is_dir { "/" } else { "" }
+        let unreadable_suffix: str = match unreadable {
+            .Some(message) => " [unreadable: ${message}]",
+            .None => "",
+        }
+        let label = "${indent}- ${name}${suffix}${unreadable_suffix}"
+        let age = if mtime_ns > 0i64 { directory_format_age(mtime_ns, now_ns) } else { "" }
+        let line = if age.is_empty() {
+            label
+        } else if is_dir {
+            "${label} ${age}"
+        } else {
+            let size_text: str = match special {
+                .Some(kind) => kind,
+                .None => directory_format_bytes(size),
+            }
+            "${label} ${size_text} ${age}"
+        }
+        out.push(line)
+    }
+    if dropped_count > 0u64 {
+        truncated = true
+        let oldest: Option<DirectoryNode> = children.try_pop()
+        children.drain_with { move child => render_directory_node(move child, now_ns, mut out, mut truncated) }
+        let child_depth = depth + 1u64
+        let marker = "${std.text.repeat("  ", child_depth)}- … ${dropped_count} more"
+        out.push(marker)
+        if oldest is .Some(child) {
+            render_directory_node(move child, now_ns, mut out, mut truncated)
+        }
+    } else {
+        children.drain_with { move child => render_directory_node(move child, now_ns, mut out, mut truncated) }
+    }
+}
+
+/// Build the reference directory tree for the read tool: root entries are
+/// uncapped, child directories cap at `per_dir_limit` entries, and depth is
+/// bounded by `max_depth`.
+pub fn build_directory_tree(
+    path: str,
+    max_depth: u64,
+    per_dir_limit: Option<u64>,
+    root_limit: Option<u64>
+) -> DirectoryTree needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let scan = scan_directory(path.clone(), 0u64, max_depth, per_dir_limit, root_limit)?
+    let root = DirectoryNode {
+        name: ".".clone(),
+        is_dir: true,
+        mtime_ns: 0i64,
+        size: 0u64,
+        special: .None,
+        depth: 0u64,
+        children: scan.children,
+        dropped_count: scan.dropped_count,
+        unreadable: .None,
+    }
+    let now_ns = std.time.wall_ns()
+    let lines: Vec<str> = []
+    let truncated = false
+    render_directory_node(move root, now_ns, mut lines, mut truncated)
+    let total_lines = lines.len()
+    let rendered = std.text.join(lines, "\n")
+    DirectoryTree { rendered, total_lines, truncated }
+}
+
+priv fn directory_slice_listing(base: str, move selector: ReadSelector) -> str {
+    let all = base.split("\n")
+    let resolved = resolve_tail_selector(move selector, all.len())
+    let .Some((offset, limit)) = sel_to_offset_limit(resolved) else {
+        return base.clone()
+    }
+    let start = if offset > 0u64 { offset - 1u64 } else { 0u64 }
+    if start >= all.len() {
+        let suggestion = if all.len() == 0u64 {
+            "The listing is empty.".clone()
+        } else {
+            "Use :1- to read from the start, or :${all.len()} to read the last line.".clone()
+        }
+        return "Line ${start + 1u64} is beyond end of listing (${all.len()} lines total). ${suggestion}"
+    }
+    let end = match limit {
+        .Some(count) => {
+            if count > all.len() - start { all.len() } else { start + count }
+        }
+        .None => all.len(),
+    }
+    let selected: Vec<str> = []
+    for i in start..end {
+        selected.push(all[i].clone())
+    }
+    let text = std.text.join(selected, "\n")
+    if end < all.len() {
+        let remaining = all.len() - end
+        text.push("\n\n[${remaining} more lines in listing. Use :${end + 1u64}- to continue]")
+    }
+    text
+}
+
+/// Apply a read selector to a built directory tree, including the reference's
+/// continuation and beyond-end notices for line selectors.
+pub fn directory_read_output(tree: DirectoryTree, move selector: ReadSelector) -> str {
+    let base = if tree.total_lines <= 1u64 {
+        "(empty directory)".clone()
+    } else {
+        tree.rendered
+    }
+    directory_slice_listing(base, move selector)
+}
+
+test "directory metadata formatting and special kinds match reference units" {
+    assert directory_format_bytes(512u64) == "512B"
+    assert directory_format_bytes(1024u64) == "1.0KB"
+    assert directory_format_bytes(1536u64) == "1.5KB"
+    assert directory_format_bytes(1048575u64) == "1.0MB"
+    assert directory_format_age(60_000_000_000i64, 360_000_000_000i64) == "5m ago"
+    assert directory_format_age(60_000_000_000i64, 61_000_000_000i64) == "just now"
+    assert directory_special_kind(4096u16) == .Some("fifo".clone())
+    assert directory_special_kind(49152u16) == .Some("socket".clone())
+    assert directory_special_kind(32768u16) is .None
+}
+
+test "directory tree builds root entries and caps child directories inline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/tree/child")?
+        std.sys.Fs.write_atomic("/tree/a.txt", "a")?
+        std.sys.Fs.write_atomic("/tree/b.txt", "b")?
+        let i = 1u64
+        while i <= 13u64 {
+            let name = if i < 10u64 { "c-0${i}.txt" } else { "c-${i}.txt" }
+            std.sys.Fs.write_atomic("/tree/child/${name}", "x")?
+            i = i + 1u64
+        }
+        let tree = build_directory_tree("/tree", 2u64, .Some(12u64), .None)?
+        assert tree.total_lines == 17u64
+        assert tree.truncated
+        assert tree.rendered.contains("  - a.txt\n  - b.txt\n  - child/\n")
+        assert tree.rendered.contains("    - c-01.txt\n")
+        assert tree.rendered.contains("    - c-11.txt\n    - … 1 more\n    - c-13.txt")
+        assert !tree.rendered.contains("c-12.txt")
+    }
+}
+
+test "directory read output slices ranges tails and beyond-end notices" {
+    let tree = DirectoryTree {
+        rendered: ".\n  - a.txt\n  - b.txt\n  - c.txt\n  - d.txt".clone(),
+        total_lines: 5u64,
+        truncated: false,
+    }
+    let range = directory_read_output(tree, parse_read_selector(.Some("2-3"))?)
+    assert range == "  - a.txt\n  - b.txt\n\n[2 more lines in listing. Use :4- to continue]"
+    let tail_tree = DirectoryTree {
+        rendered: ".\n  - a.txt\n  - b.txt\n  - c.txt\n  - d.txt".clone(),
+        total_lines: 5u64,
+        truncated: false,
+    }
+    let tail = directory_read_output(tail_tree, parse_read_selector(.Some("-2"))?)
+    assert tail == "  - c.txt\n  - d.txt"
+    let beyond_tree = DirectoryTree {
+        rendered: ".\n  - a.txt".clone(),
+        total_lines: 2u64,
+        truncated: false,
+    }
+    let beyond = directory_read_output(beyond_tree, parse_read_selector(.Some("99"))?)
+    assert beyond == "Line 99 is beyond end of listing (2 lines total). Use :1- to read from the start, or :2 to read the last line."
+    let empty_tree = DirectoryTree {
+        rendered: ".".clone(),
+        total_lines: 1u64,
+        truncated: false,
+    }
+    assert directory_read_output(empty_tree, .NoSelector) == "(empty directory)"
+}

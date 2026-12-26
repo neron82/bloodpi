@@ -1,0 +1,1150 @@
+// hooks_runtime.blood — hook configuration, matching, payload building,
+// output decoding/merging, and an isolated shell runner.
+//
+// Wire dialect: Claude-Code `hooks.json` — a top-level `"hooks"` object keyed
+// by event name, each value an array of matcher groups, each group a
+// `"hooks"` array of command entries:
+//
+//   { "hooks": { "PreToolUse": [ { "matcher": "bash|write",
+//       "hooks": [ { "type": "command", "command": "guard.sh", "timeout": 30 } ] } ] } }
+//
+// Events: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop.
+// `hooks_event_parse` also accepts OMP snake_case aliases (session_start,
+// user_prompt_submit, pre_tool_use/tool_call, post_tool_use/tool_result, stop).
+//
+// Deliberate deviations from the deepseek/OMP reference (documented for Main):
+//   * Matcher is LITERAL pipe-alternation only (`[A-Za-z0-9_|]+`, exact-match
+//     alternatives; `*` or empty/absent matches everything). No regex engine —
+//     `pkg/regex` would require editing the forbidden `package.blood`.
+//   * The runner uses `spawn_io` (stdin = Pipe) so the JSON payload can be
+//     fed to the hook; `std.sys.Process.Test` cannot drive it (spawn_io is
+//     Denied there), so runner tests are skip-guarded on a real `sh`.
+//   * `timeout` in config is integer SECONDS (1..3600), stored as milliseconds;
+//     absent -> HOOKS_DEFAULT_TIMEOUT_MS (600_000, the reference default).
+//   * Unknown event key is a fatal parse error; a non-command hook `type` is a
+//     warning + skip (parsed-and-ignored, mirroring the reference).
+//   * Merge: deny/block (rank 3) > ask (2) > approve/allow (1); reasons are
+//     joined from the winning rank only; `continue:false` is sticky (first
+//     wins, carries its stopReason); additionalContext/systemMessage accumulate
+//     in hook order.
+//
+// Wiring contract for Main: load `<project>/.blood/hooks.json` (or the config
+// key) via `hooks_load_config_file`, select with `hooks_select`, build the
+// payload with `hooks_build_payload`, run each entry with `hooks_run_command`
+// (or `hooks_run_event` for the whole matched set), decode with
+// `hooks_decode_output`, and combine with `hooks_merge_outputs`.
+
+// ---------------------------------------------------------------------------
+// Bounds and defaults
+// ---------------------------------------------------------------------------
+
+pub const HOOKS_CONFIG_MAX_BYTES: u64 = 262_144
+pub const HOOKS_MAX_GROUPS_PER_EVENT: u64 = 32
+pub const HOOKS_MAX_COMMANDS_PER_GROUP: u64 = 16
+pub const HOOKS_MAX_TOTAL_COMMANDS: u64 = 64
+pub const HOOKS_COMMAND_MAX_CHARS: u64 = 4096
+pub const HOOKS_MATCHER_MAX_CHARS: u64 = 256
+pub const HOOKS_TIMEOUT_MIN_SECONDS: u64 = 1
+pub const HOOKS_TIMEOUT_MAX_SECONDS: u64 = 3600
+pub const HOOKS_DEFAULT_TIMEOUT_MS: u64 = 600_000
+pub const HOOKS_OUTPUT_MAX_BYTES: u64 = 65_536
+pub const HOOKS_SUBJECT_MAX_CHARS: u64 = 8192
+pub const HOOKS_INPUT_MAX_CHARS: u64 = 32_000
+pub const HOOKS_STDERR_SUMMARY_MAX_CHARS: u64 = 500
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HookEvent {
+    SessionStart,
+    UserPromptSubmit,
+    PreToolUse,
+    PostToolUse,
+    Stop,
+}
+
+/// Canonical wire name for an event (the `hooks.json` key).
+pub fn hooks_event_wire_name(event: HookEvent) -> str {
+    match event {
+        HookEvent.SessionStart => "SessionStart",
+        HookEvent.UserPromptSubmit => "UserPromptSubmit",
+        HookEvent.PreToolUse => "PreToolUse",
+        HookEvent.PostToolUse => "PostToolUse",
+        HookEvent.Stop => "Stop",
+    }
+}
+
+/// Parse an event name: canonical wire name or an OMP snake_case alias.
+pub fn hooks_event_parse(name: view str) -> Option<HookEvent> {
+    if name == "SessionStart" || name == "session_start" {
+        return .Some(HookEvent.SessionStart)
+    }
+    if name == "UserPromptSubmit" || name == "user_prompt_submit" {
+        return .Some(HookEvent.UserPromptSubmit)
+    }
+    if name == "PreToolUse" || name == "pre_tool_use" || name == "tool_call" {
+        return .Some(HookEvent.PreToolUse)
+    }
+    if name == "PostToolUse" || name == "post_tool_use" || name == "tool_result" {
+        return .Some(HookEvent.PostToolUse)
+    }
+    if name == "Stop" || name == "stop" {
+        return .Some(HookEvent.Stop)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Config model
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct HookCommandEntry {
+    pub event: HookEvent,
+    pub matcher: Option<str>,
+    pub command: str,
+    pub timeout_ms: Option<u64>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HooksConfig {
+    pub commands: Vec<HookCommandEntry>,
+    pub warnings: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Matcher (literal pipe-alternation only)
+// ---------------------------------------------------------------------------
+
+priv fn hooks_is_matcher_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) // a-z
+        || (c >= 65u8 && c <= 90u8) // A-Z
+        || (c >= 48u8 && c <= 57u8) // 0-9
+        || c == 95u8 // _
+        || c == 124u8 // |
+}
+
+/// True when every alternative is a non-empty run of `[A-Za-z0-9_|]`.
+priv fn hooks_matcher_is_literal(matcher: view str) -> bool {
+    let alts: Vec<str> = std.text.split(matcher.to_owned(), "|")
+    if alts.len() == 0u64 {
+        return false
+    }
+    for alt in alts {
+        if alt.len() == 0u64 {
+            return false
+        }
+        let j: u64 = 0
+        while j < alt.len() {
+            let c: u8 = alt.byte(j)
+            if !hooks_is_matcher_byte(c) {
+                return false
+            }
+            j += 1u64
+        }
+    }
+    true
+}
+
+/// A matcher matches when absent/empty (`None`), `*`, or one alternative is
+/// an exact string equal to `subject` (no substring or regex semantics).
+pub fn hooks_matcher_matches(matcher: Option<str>, subject: view str) -> bool {
+    if matcher is .None {
+        return true
+    }
+    if matcher is .Some(m) {
+        if m == "*" {
+            return true
+        }
+        let alts: Vec<str> = std.text.split(m, "|")
+        for alt in alts {
+            if alt == subject {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Config parsing
+// ---------------------------------------------------------------------------
+
+priv struct HooksEntryParse {
+    priv entry: Option<HookCommandEntry>,
+    priv error: Option<str>,
+    priv warning: Option<str>,
+}
+
+/// Parse one command entry: optional `type` (must be "command"), required
+/// `command`, optional integer-seconds `timeout`.
+priv fn hooks_parse_entry(hook: view std.json.Value, event: HookEvent) -> HooksEntryParse {
+    let error_slot: Option<str> = .None
+    let warning_slot: Option<str> = .None
+    let command_slot: Option<str> = .None
+    let timeout_slot: Option<u64> = .None
+    let type_field: Option<view std.json.Value> = hook.get_view("type")
+    if type_field is .Some(type_value) {
+        let type_str: Option<str> = type_value.as_str()
+        if type_str is .Some(t) {
+            if t != "command" {
+                warning_slot = .Some("skipping non-command hook type \"${t}\"")
+            }
+        } else {
+            error_slot = .Some("hook type must be a string")
+        }
+    }
+    let proceed: bool = error_slot is .None && warning_slot is .None
+    if proceed {
+        let command_field: Option<view std.json.Value> = hook.get_view("command")
+        if command_field is .Some(command_value) {
+            let command_str: Option<str> = command_value.as_str()
+            if command_str is .Some(c) {
+                if c.len() == 0u64 {
+                    error_slot = .Some("hook command must not be empty")
+                } else if c.len() > HOOKS_COMMAND_MAX_CHARS {
+                    error_slot = .Some("hook command exceeds ${HOOKS_COMMAND_MAX_CHARS} characters")
+                } else {
+                    command_slot = .Some(c)
+                }
+            } else {
+                error_slot = .Some("hook command must be a string")
+            }
+        } else {
+            error_slot = .Some("hook entry is missing \"command\"")
+        }
+    }
+    let timeout_proceed: bool = error_slot is .None && command_slot is .Some(_)
+    if timeout_proceed {
+        let timeout_field: Option<view std.json.Value> = hook.get_view("timeout")
+        if timeout_field is .Some(timeout_value) {
+            let timeout_sec: Option<u64> = timeout_value.as_u64()
+            if timeout_sec is .Some(sec) {
+                if sec < HOOKS_TIMEOUT_MIN_SECONDS || sec > HOOKS_TIMEOUT_MAX_SECONDS {
+                    error_slot = .Some("hook timeout must be between 1 and 3600 seconds")
+                } else {
+                    timeout_slot = .Some(sec * 1000u64)
+                }
+            } else {
+                error_slot = .Some("hook timeout must be an integer number of seconds")
+            }
+        }
+    }
+    let entry_slot: Option<HookCommandEntry> = .None
+    if error_slot is .None {
+        if command_slot is .Some(c) {
+            entry_slot = .Some(HookCommandEntry {
+                event: event,
+                matcher: .None,
+                command: c,
+                timeout_ms: timeout_slot,
+            })
+        }
+    }
+    HooksEntryParse { entry: entry_slot, error: error_slot, warning: warning_slot }
+}
+
+/// Parse the whole `hooks.json` document. Returns every fatal diagnostic at
+/// once; non-fatal skips arrive as `warnings`.
+pub fn hooks_parse_config(text: view str) -> std.Result<HooksConfig, Vec<str>> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = parsed else {
+        return .Err { error: ["hook config is not valid JSON"] }
+    }
+    if !root.is_object() {
+        return .Err { error: ["hook config root must be a JSON object"] }
+    }
+    let hooks_field: Option<view std.json.Value> = root.get_view("hooks")
+    if hooks_field is .None {
+        return .Err { error: ["hook config must contain a \"hooks\" object"] }
+    }
+    let .Some(hooks_value) = hooks_field else {
+        return .Err { error: ["hook config must contain a \"hooks\" object"] }
+    }
+    let commands: Vec<HookCommandEntry> = []
+    let warnings: Vec<str> = []
+    let errors: Vec<str> = []
+    match hooks_value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let event_name: str = keys.get(i)
+                let event_value: std.json.Value = values.get(i)
+                match hooks_event_parse(event_name) {
+                    .None => errors.push("unknown hook event \"${event_name}\""),
+                    .Some(event) => match event_value {
+                        .List { items } => {
+                            if items.len() > HOOKS_MAX_GROUPS_PER_EVENT {
+                                errors.push("\"${event_name}\" has more than ${HOOKS_MAX_GROUPS_PER_EVENT} hook groups")
+                            }
+                            let g: u64 = 0
+                            while g < items.len() {
+                                let group: std.json.Value = items.get(g)
+                                if group.is_object() {
+                                    let gm_field: Option<view std.json.Value> = group.get_view("matcher")
+                                    let gm_slot: Option<str> = .None
+                                    if gm_field is .Some(gmfv) {
+                                        let gm_str: Option<str> = gmfv.as_str()
+                                        if gm_str is .None {
+                                            errors.push("hook matcher must be a string")
+                                        }
+                                        if gm_str is .Some(gm_m) {
+                                            if gm_m.len() == 0u64 {
+                                                ()
+                                            } else if gm_m.len() > HOOKS_MATCHER_MAX_CHARS {
+                                                errors.push("hook matcher exceeds ${HOOKS_MATCHER_MAX_CHARS} characters")
+                                            } else if gm_m != "*" && !hooks_matcher_is_literal(gm_m) {
+                                                errors.push("hook matcher supports only literal [A-Za-z0-9_|] alternatives")
+                                            } else {
+                                                gm_slot = .Some(gm_m)
+                                            }
+                                        }
+                                    }
+                                    let gh_field: Option<view std.json.Value> = group.get_view("hooks")
+                                    if gh_field is .Some(gh_value) {
+                                        match gh_value {
+                                            .List { items: cmds } => {
+                                                if cmds.len() > HOOKS_MAX_COMMANDS_PER_GROUP {
+                                                    errors.push("hook group has more than ${HOOKS_MAX_COMMANDS_PER_GROUP} commands")
+                                                }
+                                                let ci: u64 = 0
+                                                while ci < cmds.len() {
+                                                    let hook_val: std.json.Value = cmds.get(ci)
+                                                    if hook_val.is_object() {
+                                                        let eparsed = hooks_parse_entry(hook_val, event)
+                                                        if eparsed.warning is .Some(ew) {
+                                                            warnings.push(ew)
+                                                        }
+                                                        if eparsed.error is .Some(eerr) {
+                                                            errors.push(eerr)
+                                                        }
+                                                        if eparsed.entry is .Some(eentry) {
+                                                            let e_matcher: Option<str> = .None
+                                                            if gm_slot is .Some(gm_m) {
+                                                                e_matcher = .Some(gm_m.clone())
+                                                            }
+                                                            commands.push(HookCommandEntry {
+                                                                event: event,
+                                                                matcher: e_matcher,
+                                                                command: eentry.command,
+                                                                timeout_ms: eentry.timeout_ms,
+                                                            })
+                                                        }
+                                                    } else {
+                                                        errors.push("hook entry must be an object")
+                                                    }
+                                                    ci += 1u64
+                                                }
+                                            }
+                                            _ => errors.push("hook group \"hooks\" must be an array"),
+                                        }
+                                    } else {
+                                        errors.push("hook group is missing \"hooks\" array")
+                                    }
+                                } else {
+                                    errors.push("hook group for \"${event_name}\" must be an object")
+                                }
+                                g += 1u64
+                            }
+                        }
+                        _ => errors.push("\"${event_name}\" must be an array of hook groups"),
+                    },
+                }
+                i += 1u64
+            }
+        }
+        _ => errors.push("\"hooks\" must be a JSON object"),
+    }
+    if commands.len() > HOOKS_MAX_TOTAL_COMMANDS {
+        errors.push("hook config has more than ${HOOKS_MAX_TOTAL_COMMANDS} commands")
+    }
+    if errors.len() > 0u64 {
+        return .Err { error: errors }
+    }
+    .Ok { value: HooksConfig { commands: commands, warnings: warnings } }
+}
+
+/// An empty config (no commands, no warnings) — used when the file is absent.
+pub fn hooks_empty_config() -> HooksConfig {
+    HooksConfig { commands: [], warnings: [] }
+}
+
+/// Default on-disk location for the hooks config inside a project directory.
+pub fn hooks_default_path(project_dir: view str) -> str {
+    let base: str = std.path.join(project_dir.to_owned(), ".blood")
+    std.path.join(base, "hooks.json")
+}
+
+/// Load and parse a hooks config file. A missing file yields an empty config;
+/// an unsafe path or unreadable/oversize file fails with `IoError`.
+pub fn hooks_load_config_file(path: view str, max_bytes: u64) -> std.Result<HooksConfig, Vec<str>>
+needs { std.sys.Fs }
+fails { std.sys.IoError } {
+    if !bloodpi.memory_path_is_safe(path) {
+        return .Err { error: ["hook config path is not safe"] }
+    }
+    let exists: bool = std.sys.Fs.exists(path.to_owned())?
+    if !exists {
+        return .Ok { value: hooks_empty_config() }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path.to_owned(), max_bytes)?
+    let text: str = bytes.into_str_lossy()
+    hooks_parse_config(text)
+}
+
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
+
+/// Indices (into `config.commands`, config order) of entries that fire for
+/// `event` with the given `subject` (tool name or prompt).
+pub fn hooks_select(config: view HooksConfig, event: HookEvent, subject: view str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    for entry in config.commands.view_of() {
+        if entry.event == event {
+            if hooks_matcher_matches(entry.matcher, subject) {
+                out.push(i)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Payload
+// ---------------------------------------------------------------------------
+
+/// Build the JSON payload a hook receives on stdin. Tool events carry
+/// `tool_name` + `tool_input`; UserPromptSubmit carries `prompt`; SessionStart
+/// carries `source`; Stop carries a bounded `summary`. Oversized tool input
+/// degrades to a bounded string.
+pub fn hooks_build_payload(event: HookEvent, subject: view str, input_json: view str, cwd: view str) -> str {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    builder.push("hook_event_name", .Str { value: hooks_event_wire_name(event) })
+    if event == HookEvent.PreToolUse || event == HookEvent.PostToolUse {
+        builder.push("tool_name", .Str { value: subject.to_owned() })
+        let input_trimmed: str = std.text.trim(input_json.to_owned())
+        if input_trimmed.len() == 0u64 {
+            builder.push("tool_input", std.json.ObjectBuilder.finish(std.json.object()))
+        } else if input_trimmed.len() > HOOKS_INPUT_MAX_CHARS {
+            builder.push("tool_input", .Str { value: bloodpi.memory_bound_chars(input_trimmed, HOOKS_INPUT_MAX_CHARS) })
+        } else {
+            let parsed: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(input_trimmed.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if parsed is .Some(value) {
+                builder.push("tool_input", value)
+            } else {
+                builder.push("tool_input", .Str { value: input_trimmed })
+            }
+        }
+    } else if event == HookEvent.UserPromptSubmit {
+        builder.push("prompt", .Str { value: bloodpi.memory_bound_chars(subject, HOOKS_SUBJECT_MAX_CHARS) })
+    } else if event == HookEvent.SessionStart {
+        builder.push("source", .Str { value: subject.to_owned() })
+    } else if event == HookEvent.Stop {
+        let input_trimmed: str = std.text.trim(input_json.to_owned())
+        if input_trimmed.len() > 0u64 {
+            if input_trimmed.len() > HOOKS_INPUT_MAX_CHARS {
+                builder.push("summary", .Str { value: bloodpi.memory_bound_chars(input_trimmed, HOOKS_INPUT_MAX_CHARS) })
+            } else {
+                let parsed: Option<std.json.Value> = try {
+                    .Some(std.json.Value.parse(input_trimmed.clone())?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if parsed is .Some(value) {
+                    builder.push("summary", value)
+                } else {
+                    builder.push("summary", .Str { value: input_trimmed })
+                }
+            }
+        }
+    }
+    builder.push("cwd", .Str { value: cwd.to_owned() })
+    std.json.ObjectBuilder.finish(builder).encode()
+}
+
+// ---------------------------------------------------------------------------
+// Output decoding
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HookDecision {
+    Approve,
+    Allow,
+    Block,
+    Deny,
+    Ask,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HookOutput {
+    pub exit_code: Option<u8>,
+    pub decision: Option<HookDecision>,
+    pub reason: Option<str>,
+    pub cont: Option<bool>,
+    pub stop_reason: Option<str>,
+    pub system_message: Option<str>,
+    pub additional_context: Option<str>,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Decode one hook result. Exit 2 blocks (trimmed stderr is the reason);
+/// exit 0 with a `{`-leading stdout parses structured fields. Event-scoped
+/// `hookSpecificOutput` fields are discarded unless `hookEventName` matches
+/// `expected_event` (or no expectation was given). Anything else is inert.
+pub fn hooks_decode_output(exit_code: Option<u8>, stdout: view str, stderr: view str, expected_event: Option<HookEvent>) -> HookOutput {
+    let stdout_text: str = stdout.to_owned()
+    let stderr_text: str = stderr.to_owned()
+    let stdout_trimmed: str = std.text.trim(stdout_text.clone())
+    let stderr_trimmed: str = std.text.trim(stderr_text.clone())
+    let decision_slot: Option<HookDecision> = .None
+    let reason_slot: Option<str> = .None
+    let cont_slot: Option<bool> = .None
+    let stop_reason_slot: Option<str> = .None
+    let system_message_slot: Option<str> = .None
+    let additional_context_slot: Option<str> = .None
+    if exit_code is .Some(code) {
+        if code == 2u8 {
+            decision_slot = .Some(HookDecision.Block)
+            if stderr_trimmed.len() > 0u64 {
+                reason_slot = .Some(stderr_trimmed)
+            }
+        }
+    }
+    let exit_zero: bool = match exit_code {
+        .Some(c) => c == 0u8,
+        .None => false,
+    }
+    if exit_zero && stdout_trimmed.starts_with("{") {
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(stdout_trimmed.clone())?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed is .Some(value) {
+            let cont_field: Option<view std.json.Value> = value.get_view("continue")
+            if cont_field is .Some(field) {
+                cont_slot = field.as_bool()
+            }
+            let stop_field: Option<view std.json.Value> = value.get_view("stopReason")
+            if stop_field is .Some(field) {
+                if field.as_str() is .Some(s) {
+                    if s.len() > 0u64 {
+                        stop_reason_slot = .Some(s)
+                    }
+                }
+            }
+            let sys_field: Option<view std.json.Value> = value.get_view("systemMessage")
+            if sys_field is .Some(field) {
+                if field.as_str() is .Some(s) {
+                    if s.len() > 0u64 {
+                        system_message_slot = .Some(s)
+                    }
+                }
+            }
+            let dec_field: Option<view std.json.Value> = value.get_view("decision")
+            if dec_field is .Some(field) {
+                if field.as_str() is .Some(d) {
+                    if d == "approve" {
+                        decision_slot = .Some(HookDecision.Approve)
+                    } else if d == "block" {
+                        decision_slot = .Some(HookDecision.Block)
+                    }
+                }
+            }
+            let reason_field: Option<view std.json.Value> = value.get_view("reason")
+            if reason_field is .Some(field) {
+                if field.as_str() is .Some(r) {
+                    if r.len() > 0u64 {
+                        reason_slot = .Some(r)
+                    }
+                }
+            }
+            let hso_field: Option<view std.json.Value> = value.get_view("hookSpecificOutput")
+            if hso_field is .Some(hso) {
+                let event_name_ok: bool = false
+                let name_field: Option<view std.json.Value> = hso.get_view("hookEventName")
+                if name_field is .Some(name_value) {
+                    if name_value.as_str() is .Some(name) {
+                        if expected_event is .Some(expected) {
+                            event_name_ok = name == hooks_event_wire_name(expected)
+                        } else {
+                            event_name_ok = true
+                        }
+                    }
+                }
+                if event_name_ok {
+                    let pd_field: Option<view std.json.Value> = hso.get_view("permissionDecision")
+                    if pd_field is .Some(field) {
+                        if field.as_str() is .Some(d) {
+                            if d == "allow" {
+                                decision_slot = .Some(HookDecision.Allow)
+                            } else if d == "deny" {
+                                decision_slot = .Some(HookDecision.Deny)
+                            } else if d == "ask" {
+                                decision_slot = .Some(HookDecision.Ask)
+                            }
+                        }
+                    }
+                    let pdr_field: Option<view std.json.Value> = hso.get_view("permissionDecisionReason")
+                    if pdr_field is .Some(field) {
+                        if field.as_str() is .Some(r) {
+                            if r.len() > 0u64 {
+                                reason_slot = .Some(r)
+                            }
+                        }
+                    }
+                    let ac_field: Option<view std.json.Value> = hso.get_view("additionalContext")
+                    if ac_field is .Some(field) {
+                        if field.as_str() is .Some(c) {
+                            if c.len() > 0u64 {
+                                additional_context_slot = .Some(c)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    HookOutput {
+        exit_code: exit_code,
+        decision: decision_slot,
+        reason: reason_slot,
+        cont: cont_slot,
+        stop_reason: stop_reason_slot,
+        system_message: system_message_slot,
+        additional_context: additional_context_slot,
+        stdout: stdout_text,
+        stderr: stderr_text,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Merging
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MergedDecision {
+    Deny,
+    Ask,
+    Allow,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MergedHookOutcome {
+    pub decision: Option<MergedDecision>,
+    pub reason: Option<str>,
+    pub stop: bool,
+    pub stop_reason: Option<str>,
+    pub additional_context: Vec<str>,
+    pub system_messages: Vec<str>,
+}
+
+priv fn hooks_decision_rank(decision: Option<HookDecision>) -> u64 {
+    match decision {
+        .None => 0u64,
+        .Some(d) => {
+            if d == HookDecision.Deny || d == HookDecision.Block {
+                3u64
+            } else if d == HookDecision.Ask {
+                2u64
+            } else {
+                1u64
+            }
+        }
+    }
+}
+
+/// Combine decoded hook outputs: highest decision rank wins (reasons from the
+/// winning rank only, joined by a blank line), the first `continue:false` is
+/// sticky, and context/system messages accumulate in hook order.
+pub fn hooks_merge_outputs(outputs: view Vec<HookOutput>) -> MergedHookOutcome {
+    let max_rank: u64 = 0
+    for output in outputs.view_of() {
+        let rank = hooks_decision_rank(output.decision)
+        if rank > max_rank {
+            max_rank = rank
+        }
+    }
+    let decision_slot: Option<MergedDecision> = .None
+    if max_rank == 3u64 {
+        decision_slot = .Some(MergedDecision.Deny)
+    } else if max_rank == 2u64 {
+        decision_slot = .Some(MergedDecision.Ask)
+    } else if max_rank == 1u64 {
+        decision_slot = .Some(MergedDecision.Allow)
+    }
+    let reasons: Vec<str> = []
+    if max_rank >= 1u64 {
+        for output in outputs.view_of() {
+            if hooks_decision_rank(output.decision) == max_rank {
+                if output.reason is .Some(r) {
+                    if r.len() > 0u64 {
+                        reasons.push(r.clone())
+                    }
+                }
+            }
+        }
+    }
+    let reason_slot: Option<str> = .None
+    if reasons.len() > 0u64 {
+        reason_slot = .Some(std.text.join(reasons, "\n\n"))
+    }
+    let stop_slot: bool = false
+    let stop_reason_slot: Option<str> = .None
+    let stop_found: bool = false
+    for output in outputs.view_of() {
+        if !stop_found {
+            if output.cont is .Some(c) {
+                if !c {
+                    stop_slot = true
+                    stop_found = true
+                    if output.stop_reason is .Some(sr) {
+                        stop_reason_slot = .Some(sr.clone())
+                    }
+                }
+            }
+        }
+    }
+    let additional_context: Vec<str> = []
+    let system_messages: Vec<str> = []
+    for output in outputs.view_of() {
+        if output.additional_context is .Some(c) {
+            if c.len() > 0u64 {
+                additional_context.push(c.clone())
+            }
+        }
+        if output.system_message is .Some(m) {
+            if m.len() > 0u64 {
+                system_messages.push(m.clone())
+            }
+        }
+    }
+    MergedHookOutcome {
+        decision: decision_slot,
+        reason: reason_slot,
+        stop: stop_slot,
+        stop_reason: stop_reason_slot,
+        additional_context: additional_context,
+        system_messages: system_messages,
+    }
+}
+
+/// Trim stderr and cut to `max_chars` with an ellipsis; empty yields `None`.
+pub fn hooks_summarize_stderr(stderr: view str, max_chars: u64) -> Option<str> {
+    let trimmed: str = std.text.trim(stderr.to_owned())
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let cut: str = bloodpi.memory_bound_chars(trimmed, max_chars)
+    if cut.len() == trimmed.len() {
+        return .Some(trimmed)
+    }
+    .Some("${cut}...")
+}
+
+// ---------------------------------------------------------------------------
+// Runner (real process only; never fails — every outcome is contained)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct HookRunResult {
+    pub command: str,
+    pub exit_code: Option<u8>,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub limited: bool,
+    pub error: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HookEventReport {
+    pub results: Vec<HookRunResult>,
+    pub merged: MergedHookOutcome,
+    pub warnings: Vec<str>,
+}
+
+/// Filtered environment for hook children (secrets stripped by child_env).
+pub fn hooks_child_env(env: view std.sys.EnvMap) -> Vec<str> {
+    let api_key: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    bloodpi.filter_child_shell_env(env, api_key)
+}
+
+priv fn hooks_contained(command: str, stdout: str, stderr: str, exit_code: Option<u8>, timed_out: bool, cancelled: bool, limited: bool, error: Option<str>) -> HookRunResult {
+    HookRunResult {
+        command: command.clone(),
+        exit_code: exit_code,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        timed_out: timed_out,
+        cancelled: cancelled,
+        limited: limited,
+        error: error.clone(),
+    }
+}
+
+/// Run one hook command via `sh -c <command>` with the payload on stdin.
+/// Mirrors `tools.blood`'s cancellable pump: bounded by `entry.timeout_ms`
+/// (or `HOOKS_DEFAULT_TIMEOUT_MS`), capped at `HOOKS_OUTPUT_MAX_BYTES` per
+/// stream, abortable on task cancellation. Never fails — spawn/read/timeout
+/// problems are returned as contained flags plus a decoded `HookOutput`.
+pub fn hooks_run_command(entry: view HookCommandEntry, event: HookEvent, payload: view str, env: view std.sys.EnvMap, cwd: view str) -> HookRunResult
+needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let command_text: str = entry.command.clone()
+    let timeout_ms: u64 = match entry.timeout_ms {
+        .Some(t) => t,
+        .None => HOOKS_DEFAULT_TIMEOUT_MS,
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command_text.clone())
+    let cwd_owned: str = cwd.to_owned()
+    if cwd_owned.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd_owned)
+    }
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    cmd.env = .Some(hooks_child_env(env))
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(child) = child_opt else {
+        return hooks_contained(command_text, "", "", .None, false, false, false, .Some("hook spawn failed"))
+    }
+    let payload_bytes: Vec<u8> = std.bytes.of_str("${payload}\n")
+    try {
+        child.write_all(payload_bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    child.close_stdin()
+    let cap = HOOKS_OUTPUT_MAX_BYTES
+    let started_ns = std.sys.Clock.now()
+    let budget_ns = timeout_ms * 1_000_000u64
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, true, false, .Some("hook cancelled"))
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, true, false, false, .Some("hook timed out"))
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 {
+                    stdout_eof = true
+                }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 {
+                    stderr_eof = true
+                }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(_) {
+            child.abort()
+            return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, false, false, .Some("hook stream read failed"))
+        }
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if wait_error is .Some(_) {
+            child.abort()
+            return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, false, false, .Some("hook wait failed"))
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, false, true, .Some("hook output limit reached"))
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof {
+            break
+        }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, true, false, .Some("hook cancelled"))
+    }
+    let exit_opt: Option<std.sys.Exit> = try {
+        .Some(child.close_exit()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exit_opt is .None {
+        return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, false, false, .Some("hook exit collection failed"))
+    }
+    let .Some(exit) = exit_opt else {
+        return hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), .None, false, false, false, .Some("hook exit collection failed"))
+    }
+    let exit_code: Option<u8> = .None
+    let signal_error: Option<str> = .None
+    match exit {
+        .Code { code } => {
+            exit_code = .Some(code)
+        }
+        .Signal { .. } => {
+            signal_error = .Some("hook terminated by signal")
+        }
+        .Unknown => {
+            signal_error = .Some("hook exit status unknown")
+        }
+    }
+    hooks_contained(command_text, stdout.into_str_lossy(), stderr.into_str_lossy(), exit_code, false, false, false, signal_error)
+}
+
+/// Run every command selected for `event`/`subject`, decode each result, and
+/// merge them. Config warnings are surfaced verbatim.
+pub fn hooks_run_event(config: view HooksConfig, event: HookEvent, subject: view str, input_json: view str, env: view std.sys.EnvMap, cwd: view str) -> HookEventReport
+needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let payload: str = hooks_build_payload(event, subject, input_json, cwd)
+    let results: Vec<HookRunResult> = []
+    let outputs: Vec<HookOutput> = []
+    for entry in config.commands.view_of() {
+        if entry.event == event {
+            if hooks_matcher_matches(entry.matcher, subject) {
+                let result = hooks_run_command(entry, event, payload, env, cwd)
+                let output = hooks_decode_output(result.exit_code, result.stdout, result.stderr, .Some(event))
+                outputs.push(output)
+                results.push(result)
+            }
+        }
+    }
+    let merged = hooks_merge_outputs(outputs)
+    HookEventReport { results: results, merged: merged, warnings: config.warnings.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "hooks event parse accepts wire names and omp aliases" {
+    assert hooks_event_parse("PreToolUse") is .Some(HookEvent.PreToolUse)
+    assert hooks_event_parse("pre_tool_use") is .Some(HookEvent.PreToolUse)
+    assert hooks_event_parse("tool_call") is .Some(HookEvent.PreToolUse)
+    assert hooks_event_parse("PostToolUse") is .Some(HookEvent.PostToolUse)
+    assert hooks_event_parse("tool_result") is .Some(HookEvent.PostToolUse)
+    assert hooks_event_parse("SessionStart") is .Some(HookEvent.SessionStart)
+    assert hooks_event_parse("session_start") is .Some(HookEvent.SessionStart)
+    assert hooks_event_parse("UserPromptSubmit") is .Some(HookEvent.UserPromptSubmit)
+    assert hooks_event_parse("Stop") is .Some(HookEvent.Stop)
+    assert hooks_event_parse("stop") is .Some(HookEvent.Stop)
+    assert hooks_event_parse("Nope") is .None
+    assert hooks_event_wire_name(HookEvent.PreToolUse) == "PreToolUse"
+}
+
+test "hooks matcher is literal alternation only" {
+    assert hooks_matcher_matches(.None, "bash") == true
+    assert hooks_matcher_matches(.Some("*"), "anything") == true
+    assert hooks_matcher_matches(.Some("bash"), "bash") == true
+    assert hooks_matcher_matches(.Some("bash|write"), "write") == true
+    assert hooks_matcher_matches(.Some("bash|write"), "WRITE") == false
+    assert hooks_matcher_matches(.Some("bash"), "bashful") == false
+    assert hooks_matcher_is_literal("bash|write_1") == true
+    assert hooks_matcher_is_literal("a.*b") == false
+    assert hooks_matcher_is_literal("a||b") == false
+    assert hooks_matcher_is_literal("") == false
+}
+
+test "hooks parse config accepts the claude dialect" {
+    let text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"bash|write\",\"hooks\":[{\"type\":\"command\",\"command\":\"guard.sh\",\"timeout\":30}]}]}}"
+    let .Ok { value: config } = hooks_parse_config(text) else {
+        assert false
+        return
+    }
+    assert config.commands.len() == 1u64
+    assert config.commands[0].event == HookEvent.PreToolUse
+    assert config.commands[0].matcher is .Some("bash|write")
+    assert config.commands[0].command == "guard.sh"
+    assert config.commands[0].timeout_ms is .Some(30_000u64)
+    assert config.warnings.len() == 0u64
+}
+
+test "hooks parse config reports fatal and warning cases" {
+    let bad_json = hooks_parse_config("not json")
+    assert bad_json is .Err { .. }
+    let no_hooks = hooks_parse_config("{}")
+    assert no_hooks is .Err { .. }
+    let unknown_event = hooks_parse_config("{\"hooks\":{\"Nope\":[]}}")
+    assert unknown_event is .Err { .. }
+    let bad_matcher = hooks_parse_config("{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"a.*b\",\"hooks\":[{\"command\":\"x\"}]}]}}")
+    assert bad_matcher is .Err { .. }
+    let warned = hooks_parse_config("{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"other\",\"command\":\"x\"}]}]}}")
+    if warned is .Ok { value: cfg } {
+        assert cfg.commands.len() == 0u64
+        assert cfg.warnings.len() == 1u64
+    } else {
+        assert false
+    }
+}
+
+test "hooks select filters by event and matcher" {
+    let text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"bash\",\"hooks\":[{\"command\":\"a\"}]},{\"hooks\":[{\"command\":\"b\"}]}],\"Stop\":[{\"hooks\":[{\"command\":\"c\"}]}]}}"
+    let .Ok { value: config } = hooks_parse_config(text) else {
+        assert false
+        return
+    }
+    let pre = hooks_select(config, HookEvent.PreToolUse, "bash")
+    assert pre.len() == 2u64 && pre[0] == 0u64 && pre[1] == 1u64
+    let pre_other = hooks_select(config, HookEvent.PreToolUse, "read")
+    assert pre_other.len() == 1u64 && pre_other[0] == 1u64
+    let stop = hooks_select(config, HookEvent.Stop, "bash")
+    assert stop.len() == 1u64 && stop[0] == 2u64
+}
+
+test "hooks build payload per event" {
+    let tool = hooks_build_payload(HookEvent.PreToolUse, "bash", "{\"cmd\":\"ls\"}", "/work")
+    assert tool.contains("\"hook_event_name\":\"PreToolUse\"")
+    assert tool.contains("\"tool_name\":\"bash\"")
+    assert tool.contains("\"tool_input\"")
+    assert tool.contains("\"cwd\":\"/work\"")
+    let prompt = hooks_build_payload(HookEvent.UserPromptSubmit, "fix the bug", "", "/work")
+    assert prompt.contains("\"prompt\":\"fix the bug\"")
+    let session = hooks_build_payload(HookEvent.SessionStart, "startup", "", "/work")
+    assert session.contains("\"source\":\"startup\"")
+    let empty_input = hooks_build_payload(HookEvent.PostToolUse, "read", "", "/work")
+    assert empty_input.contains("\"tool_input\":{}")
+    let stop = hooks_build_payload(HookEvent.Stop, "stop", "{\"turns\":3}", "/work")
+    assert stop.contains("\"hook_event_name\":\"Stop\"")
+    assert stop.contains("\"summary\":{\"turns\":3}")
+    let stop_plain = hooks_build_payload(HookEvent.Stop, "stop", "not json", "/work")
+    assert stop_plain.contains("\"summary\":\"not json\"")
+    let stop_empty = hooks_build_payload(HookEvent.Stop, "stop", "", "/work")
+    assert !stop_empty.contains("summary")
+}
+
+test "hooks decode exit 2 blocks with stderr reason" {
+    let out = hooks_decode_output(.Some(2u8), "", "because no\n", .Some(HookEvent.PreToolUse))
+    assert out.decision is .Some(HookDecision.Block)
+    assert out.reason is .Some("because no")
+}
+
+test "hooks decode structured stdout on exit zero" {
+    let stdout = "{\"decision\":\"block\",\"reason\":\"nope\",\"continue\":false,\"stopReason\":\"done\"}"
+    let out = hooks_decode_output(.Some(0u8), stdout, "", .Some(HookEvent.Stop))
+    assert out.decision is .Some(HookDecision.Block)
+    assert out.reason is .Some("nope")
+    assert out.cont is .Some(false)
+    assert out.stop_reason is .Some("done")
+    let inert = hooks_decode_output(.Some(1u8), stdout, "", .Some(HookEvent.Stop))
+    assert inert.decision is .None
+}
+
+test "hooks decode discards mismatched hook event name" {
+    let good = "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"bad\",\"additionalContext\":\"ctx\"}}"
+    let matched = hooks_decode_output(.Some(0u8), good, "", .Some(HookEvent.PreToolUse))
+    assert matched.decision is .Some(HookDecision.Deny)
+    assert matched.reason is .Some("bad")
+    assert matched.additional_context is .Some("ctx")
+    let mismatched = hooks_decode_output(.Some(0u8), good, "", .Some(HookEvent.Stop))
+    assert mismatched.decision is .None
+    assert mismatched.additional_context is .None
+}
+
+test "hooks merge ranks deny over allow and accumulates context" {
+    let a = hooks_decode_output(.Some(0u8), "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}", "", .Some(HookEvent.PreToolUse))
+    let b = hooks_decode_output(.Some(0u8), "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no\",\"additionalContext\":\"one\"}}", "", .Some(HookEvent.PreToolUse))
+    let c = hooks_decode_output(.Some(0u8), "{\"continue\":false,\"stopReason\":\"halt\",\"systemMessage\":\"sys\"}", "", .None)
+    let outputs: Vec<HookOutput> = [a, b, c]
+    let merged = hooks_merge_outputs(outputs)
+    assert merged.decision is .Some(MergedDecision.Deny)
+    assert merged.reason is .Some("no")
+    assert merged.stop == true
+    assert merged.stop_reason is .Some("halt")
+    assert merged.additional_context.len() == 1u64 && merged.additional_context[0] == "one"
+    assert merged.system_messages.len() == 1u64 && merged.system_messages[0] == "sys"
+}
+
+test "hooks summarize stderr trims and cuts" {
+    assert hooks_summarize_stderr("   ", 10u64) is .None
+    assert hooks_summarize_stderr("short", 10u64) is .Some("short")
+    let long = "abcdefghij"
+    let cut = hooks_summarize_stderr(long, 5u64)
+    assert cut is .Some("abcde...")
+}
+
+test "hooks load config file missing yields empty" {
+    provide { std.sys.MemFs } {
+        let .Ok { value: config } = hooks_load_config_file("/work/.blood/hooks.json", HOOKS_CONFIG_MAX_BYTES)? else {
+            assert false
+            return
+        }
+        assert config.commands.len() == 0u64
+    }
+}
+
+test "hooks load config file parses present file" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/hooks.json"
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic(path, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"x\"}]}]}}")?
+        let .Ok { value: config } = hooks_load_config_file(path, HOOKS_CONFIG_MAX_BYTES)? else {
+            assert false
+            return
+        }
+        assert config.commands.len() == 1u64
+        assert config.commands[0].event == HookEvent.Stop
+    }
+}
+
+test "hooks run command isolates exit codes via real shell" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env) is .None {
+            return
+        }
+        let entry = HookCommandEntry { event: HookEvent.PreToolUse, matcher: .None, command: "exit 2", timeout_ms: .Some(5_000u64) }
+        let result = hooks_run_command(entry, HookEvent.PreToolUse, "{}", env, "")
+        assert result.exit_code is .Some(2u8)
+        assert result.error is .None
+        let decoded = hooks_decode_output(result.exit_code, result.stdout, result.stderr, .Some(HookEvent.PreToolUse))
+        assert decoded.decision is .Some(HookDecision.Block)
+    }
+}

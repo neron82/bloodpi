@@ -1,0 +1,119 @@
+namespace bloodpi
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Conversation {
+    pub system_prompt: str
+    pub messages: Vec<Message>
+    pub turns: u64
+    pub max_turns: u64
+}
+
+pub fn Conversation.new(move system_prompt: str, max_turns: u64) -> Conversation {
+    Conversation { system_prompt, messages: [], turns: 0, max_turns }
+}
+
+pub fn Conversation.append_user(mut conversation: Conversation, move content: str) {
+    conversation.messages.push(Message {
+        role: "user",
+        content,
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+}
+
+pub fn Conversation.append_assistant(mut conversation: Conversation, move message: Message) {
+    conversation.messages.push(message)
+}
+
+priv fn append_tool_result(mut conversation: Conversation, move result: ToolResult) {
+    let ToolResult { call_id, ok, output, error, .. } = result
+    let content = if ok || error.is_empty() {
+        output
+    } else if output.is_empty() {
+        error
+    } else {
+        "${output}\n${error}"
+    }
+    conversation.messages.push(Message {
+        role: "tool",
+        content,
+        tool_calls: [],
+        tool_call_id: .Some(call_id),
+    })
+}
+
+pub fn Conversation.append_tool_results(mut conversation: Conversation, move results: Vec<ToolResult>) {
+    results.drain_with { move result => append_tool_result(mut conversation, move result) }
+}
+
+pub fn Conversation.record_turn(mut conversation: Conversation) -> bool {
+    if conversation.max_turns != 0u64 && conversation.turns >= conversation.max_turns {
+        return false
+    }
+    conversation.turns += 1
+    true
+}
+
+pub fn Conversation.is_exhausted(conversation: Conversation) -> bool {
+    conversation.max_turns != 0u64 && conversation.turns >= conversation.max_turns
+}
+
+/// Appends a settled agent turn and increments the lifetime turn counter.
+/// Run budgets count from zero per entry into the loop, so a long-lived or
+/// resumed interactive conversation is not permanently exhausted at
+/// `max_turns`; the counter is metadata/history, not the current run budget.
+pub fn Conversation.record_turn_result(mut conversation: Conversation, move turn: AgentTurn) {
+    conversation.append_assistant(move turn.message)
+    conversation.append_tool_results(move turn.results)
+    conversation.turns += 1u64
+}
+
+test "conversation correlates tool results with assistant calls" {
+    let conversation = Conversation.new("system", 2)
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
+        tool_call_id: .None,
+    }
+    let results: Vec<ToolResult> = [ToolResult { call_id: "c1", ok: true, output: "text", error: "" }]
+    let turn = AgentTurn { message, results, unresolved_tool_call_ids: [] }
+    let stored = conversation
+    stored.record_turn_result(turn)
+    assert stored.messages.len() == 2
+    assert stored.messages[0].role == "assistant"
+    assert stored.messages[1].role == "tool"
+    assert stored.messages[1].tool_call_id == .Some("c1")
+    assert stored.messages[1].content == "text"
+    assert stored.turns == 1
+}
+
+test "failed tool results retain output and error for provider feedback" {
+    let conversation = Conversation.new("system", 2)
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "bash", arguments: "{}" }],
+        tool_call_id: .None,
+    }
+    let results: Vec<ToolResult> = [ToolResult { call_id: "c1", ok: false, output: "partial", error: "timed out" }]
+    conversation.record_turn_result(AgentTurn { message, results, unresolved_tool_call_ids: [] })
+    assert conversation.messages[1].content == "partial\ntimed out"
+}
+
+test "conversation enforces turn budget" {
+    let conversation = Conversation.new("system", 1)
+    assert conversation.record_turn()
+    assert !conversation.record_turn()
+    assert conversation.is_exhausted()
+}
+
+test "conversation zero turn budget means unlimited" {
+    let conversation = Conversation.new("system", 0)
+    let i = 0u64
+    while i < 40u64 {
+        assert conversation.record_turn()
+        i += 1u64
+    }
+    assert !conversation.is_exhausted()
+}

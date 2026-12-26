@@ -1,0 +1,1916 @@
+namespace bloodpi
+
+// OMP-style settings window (`prefs`): rounded frame, page tab strip, left
+// section sidebar beside grouped setting rows (on wide terminals), inverse
+// caret search banner with live cross-group filtering, choice submenus and
+// text editors replacing the rows, selected-row description block, and an
+// in-frame key footer. Value changes emit SettingsMenuIntent.Apply and are
+// applied and persisted immediately by the caller.
+
+pub enum SettingsMenuIntent {
+    None,
+    Close,
+    Apply { id: str, value: str },
+}
+
+pub struct SettingsMenuState {
+    pub group_index: u64,
+    pub pre_search_group: u64,
+    pub selected_id: str,
+    pub search_active: bool,
+    pub search_input: tui.TextInputState,
+    pub show_advanced: bool,
+    pub editing: bool,
+    pub choice_open: bool,
+    pub edit_id: str,
+    pub edit_input: tui.TextInputState,
+    pub choice_filter: tui.TextInputState,
+    pub choice_selected: u64,
+    pub edit_error: str,
+    pub note: str,
+}
+
+pub fn SettingsMenuState.new() -> SettingsMenuState {
+    SettingsMenuState {
+        group_index: 0u64,
+        pre_search_group: 0u64,
+        selected_id: "",
+        search_active: false,
+        search_input: tui.TextInputState.single_line(),
+        show_advanced: false,
+        editing: false,
+        choice_open: false,
+        edit_id: "",
+        edit_input: tui.TextInputState.single_line(),
+        choice_filter: tui.TextInputState.single_line(),
+        choice_selected: 0u64,
+        edit_error: "",
+        note: "",
+    }
+}
+
+pub fn settings_menu_group_at(index: u64) -> SettingGroup {
+    match index {
+        0u64 => SettingGroup.ModelsProviders,
+        1u64 => SettingGroup.AgentsSubagents,
+        2u64 => SettingGroup.ContextCompaction,
+        3u64 => SettingGroup.ToolsFiles,
+        4u64 => SettingGroup.PerformanceNetwork,
+        5u64 => SettingGroup.Security,
+        _ => SettingGroup.Advanced,
+    }
+}
+
+priv fn settings_menu_group_index(group: SettingGroup) -> u64 {
+    if group == SettingGroup.ModelsProviders { return 0u64 }
+    if group == SettingGroup.AgentsSubagents { return 1u64 }
+    if group == SettingGroup.ContextCompaction { return 2u64 }
+    if group == SettingGroup.ToolsFiles { return 3u64 }
+    if group == SettingGroup.PerformanceNetwork { return 4u64 }
+    if group == SettingGroup.Security { return 5u64 }
+    6u64
+}
+
+priv fn settings_menu_tab_short(group_index: u64) -> str {
+    match group_index {
+        0u64 => "Models",
+        1u64 => "Agents",
+        2u64 => "Context",
+        3u64 => "Tools",
+        4u64 => "Perf",
+        5u64 => "Security",
+        _ => "Advanced",
+    }
+}
+
+priv fn settings_menu_tab_tiny(group_index: u64) -> str {
+    match group_index {
+        0u64 => "Mdl",
+        1u64 => "Agt",
+        2u64 => "Ctx",
+        3u64 => "Tool",
+        4u64 => "Prf",
+        5u64 => "Sec",
+        _ => "Adv",
+    }
+}
+
+/// Lead sentence per page (mirrors OMP's SETTINGS_PAGES lead copy).
+pub fn settings_menu_lead(group_index: u64) -> str {
+    match group_index {
+        0u64 => "Models, providers, context limits, sampling and the advisor.",
+        1u64 => "Subagent routing, model profiles, system prompt and context files.",
+        2u64 => "When and how conversation compaction runs, and which model summarizes.",
+        3u64 => "File and shell output limits, tool enablement, skills and integrations.",
+        4u64 => "Request, stream and tool timeouts, retries, and parallel tool workers.",
+        5u64 => "Tool approval policy, credentials, and HTTP/private-network access.",
+        _ => "Session journal path and optional agent loop turn cap.",
+    }
+}
+
+/// Sub-section (`def.group` in OMP) grouping within a top-level settings page.
+pub fn settings_menu_section(meta: SettingMeta) -> str {
+    let id = meta.id
+    if meta.group == SettingGroup.ModelsProviders {
+        if id == "advisor_enabled" || id == "advisor_model" { return "Advisor" }
+        if id == "provider" || id == "provider_url" || id == "providers.local_endpoint" || id == "active_provider" || id == "providers" {
+            return "Endpoint & Providers"
+        }
+        if id == "model" || id == "models" || id == "context_window" || id == "max_tokens" {
+            return "Model & Limits"
+        }
+        return "Sampling & Requests"
+    }
+    if meta.group == SettingGroup.AgentsSubagents {
+        if id == "system_prompt_override" || id == "system_prompt_append" || id == "system_prompt_file" || id == "system_prompt_append_file" {
+            return "System Prompt"
+        }
+        if id == "prompt_context_enabled" || id == "context_files" || id == "context_disabled" {
+            return "Context Files"
+        }
+        return "Profiles & Routing"
+    }
+    if meta.group == SettingGroup.ContextCompaction {
+        if id == "compaction_model" { return "Summary Model" }
+        if id == "compaction_enabled" || id == "compaction_threshold" { return "Automatic Compaction" }
+        return "Token Budgets"
+    }
+    if meta.group == SettingGroup.ToolsFiles {
+        if id == "max_output_bytes" || id == "read_default_limit" || id == "edit_mode" || id == "read_line_numbers" || id == "grep_context_before" || id == "grep_context_after" {
+            return "File & Output"
+        }
+        if id == "custom_tools" || id == "tools_enabled" || id == "tools_disabled" || id == "skills_dirs" || id == "skills_enabled" || id == "skills_disabled" {
+            return "Custom Tools & Skills"
+        }
+        return "Integrations"
+    }
+    if meta.group == SettingGroup.PerformanceNetwork {
+        if id.starts_with("timeout_") || id == "timeout_ms" { return "Timeouts" }
+        return "Workers & Retries"
+    }
+    if meta.group == SettingGroup.Security {
+        if id == "api_key_env" || id == "api_key_file" { return "Credentials" }
+        if id == "tool_approval" { return "Approvals" }
+        return "Network Policy"
+    }
+    "Session & Loop"
+}
+
+priv fn sm_width(s: str) -> u64 {
+    ui.tokens.str_width_with(s, ui.tokens.WidthMethod.Unicode)
+}
+
+priv fn sm_u16(n: u64) -> u16 {
+    if n > 65535u64 { return 65535u16 }
+    n.to_u16()
+}
+
+priv fn sm_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.with_capacity(16u64)
+    let i = 0u64
+    while i < text.len {
+        let d = text.decode_char(i)
+        i = i + d.len
+        if d.c == 32u32 || d.c == 9u32 || d.c == 10u32 || d.c == 13u32 {
+            if cur.len > 0 {
+                out.push(cur)
+                cur = std.text.with_capacity(16u64)
+            }
+        } else {
+            cur.push_char(d.c)
+        }
+    }
+    if cur.len > 0 { out.push(cur) }
+    out
+}
+
+priv fn sm_str_vec_has(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Score 0..3 for one setting against whitespace-separated tokens, or none when any token misses.
+priv fn settings_menu_match_score(meta: SettingMeta, raw_query: str) -> Option<u64> {
+    let lowered = std.text.ascii_lower_str(raw_query)
+    let q = lowered.trim()
+    if q.is_empty() { return .Some(0u64) }
+    let tokens = sm_tokens(q)
+    if tokens.len() == 0u64 { return .Some(0u64) }
+    let id_l = std.text.ascii_lower_str(meta.id)
+    let label_l = std.text.ascii_lower_str(meta.label)
+    let desc_l = std.text.ascii_lower_str(meta.description)
+    let group_l = std.text.ascii_lower_str(group_label(meta.group))
+    for token in tokens {
+        if !id_l.contains(token.clone()) && !label_l.contains(token.clone()) && !desc_l.contains(token.clone()) && !group_l.contains(token.clone()) {
+            return .None
+        }
+    }
+    if id_l == q || label_l == q { return .Some(0u64) }
+    if id_l.starts_with(q) || label_l.starts_with(q) { return .Some(1u64) }
+    if id_l.contains(q) || label_l.contains(q) { return .Some(2u64) }
+    .Some(3u64)
+}
+
+/// Ranked indices into `all_settings()` matching a tokenized AND query across
+/// id, label, description, and group label. Advanced settings are included so
+/// searching finds parameters without toggling advanced disclosure first.
+pub fn settings_menu_search_indices(query: str) -> Vec<u64> {
+    let all = all_settings()
+    let out: Vec<u64> = []
+    if query.trim().is_empty() {
+        for i in 0u64..all.len() {
+            out.push(i)
+        }
+        return out
+    }
+    let b0: Vec<u64> = []
+    let b1: Vec<u64> = []
+    let b2: Vec<u64> = []
+    let b3: Vec<u64> = []
+    for i in 0u64..all.len() {
+        let score = settings_menu_match_score(all[i].clone(), query)
+        if score is .Some(s) {
+            if s == 0u64 { b0.push(i) } else if s == 1u64 { b1.push(i) } else if s == 2u64 { b2.push(i) } else { b3.push(i) }
+        }
+    }
+    for i in b0 { out.push(i) }
+    for i in b1 { out.push(i) }
+    for i in b2 { out.push(i) }
+    for i in b3 { out.push(i) }
+    out
+}
+
+pub struct SettingsMenuItem {
+    pub heading: bool,
+    pub meta_index: u64,
+    pub id: str,
+    pub label: str,
+    pub section: str,
+    pub group_index: u64,
+}
+
+/// Items drawn in the body: browse mode emits section headings (when a page has
+/// >= 2 sections) and that page's rows; search mode groups matches under page
+/// headings like OMP's `prefsItems` with `term.order`.
+pub fn settings_menu_items(state: SettingsMenuState) -> Vec<SettingsMenuItem> {
+    let out: Vec<SettingsMenuItem> = []
+    let all = all_settings()
+    if state.search_active {
+        let hits = settings_menu_search_indices(state.search_input.text())
+        let group_order: Vec<u64> = []
+        let h0 = 0u64
+        while h0 < hits.len() {
+            let gi = settings_menu_group_index(all[hits[h0]].group)
+            let already = false
+            let k = 0u64
+            while k < group_order.len() {
+                if group_order[k] == gi { already = true; break() }
+                k = k + 1u64
+            }
+            if !already { group_order.push(gi) }
+            h0 = h0 + 1u64
+        }
+        for g in group_order {
+            let group = settings_menu_group_at(g)
+            out.push(SettingsMenuItem { heading: true, meta_index: 0u64, id: "__group-${g}", label: group_label(group), section: "", group_index: g })
+            let hi = 0u64
+            while hi < hits.len() {
+                let idx = hits[hi]
+                hi = hi + 1u64
+                if all[idx].group != group { continue() }
+                out.push(SettingsMenuItem { heading: false, meta_index: idx, id: all[idx].id.clone(), label: "", section: "", group_index: g })
+            }
+        }
+        return out
+    }
+    let group = settings_menu_group_at(state.group_index)
+    let include_adv = state.show_advanced || group == SettingGroup.Advanced
+    let section_names: Vec<str> = []
+    for i in 0u64..all.len() {
+        let meta = all[i]
+        if meta.group != group || (meta.advanced && !include_adv) { continue() }
+        let sec = settings_menu_section(meta.clone())
+        if !sm_str_vec_has(section_names.view_of(), sec) { section_names.push(sec) }
+    }
+    let with_headings = section_names.len() >= 2u64
+    for sec in section_names {
+        if with_headings {
+            out.push(SettingsMenuItem { heading: true, meta_index: 0u64, id: "__sec-${sec}", label: sec.clone(), section: sec.clone(), group_index: state.group_index })
+        }
+        for i in 0u64..all.len() {
+            let meta = all[i]
+            if meta.group != group || (meta.advanced && !include_adv) { continue() }
+            if settings_menu_section(meta.clone()) == sec {
+                out.push(SettingsMenuItem { heading: false, meta_index: i, id: meta.id.clone(), label: "", section: sec.clone(), group_index: state.group_index })
+            }
+        }
+    }
+    out
+}
+
+priv fn settings_menu_selected_pos_in(state: SettingsMenuState, items: [SettingsMenuItem]) -> u64 {
+    let first = items.len()
+    let idx = 0u64
+    while idx < items.len() {
+        if !items[idx].heading {
+            if first == items.len() { first = idx }
+            if items[idx].id == state.selected_id { return idx }
+        }
+        idx = idx + 1u64
+    }
+    if first < items.len() { first } else { 0u64 }
+}
+
+pub fn settings_menu_current_id(state: SettingsMenuState) -> str {
+    let items = settings_menu_items(state)
+    if items.len() == 0u64 { return "" }
+    let pos = settings_menu_selected_pos_in(state, items.view_of())
+    items[pos].id.clone()
+}
+
+priv fn settings_menu_sync_selection(mut state: SettingsMenuState) {
+    state.selected_id = settings_menu_current_id(state)
+}
+
+priv fn settings_menu_select_item(mut state: SettingsMenuState, items: [SettingsMenuItem], pos: u64) {
+    if pos < items.len() && !items[pos].heading {
+        state.selected_id = items[pos].id.clone()
+        state.note = ""
+    }
+}
+
+/// Moves selection by `steps` selectable rows (wrapping when `wrap`, clamped otherwise).
+priv fn settings_menu_move_rows(mut state: SettingsMenuState, steps: u64, backwards: bool, wrap: bool) {
+    let items = settings_menu_items(state)
+    let positions: Vec<u64> = []
+    let i = 0u64
+    while i < items.len() {
+        if !items[i].heading { positions.push(i) }
+        i = i + 1u64
+    }
+    if positions.len() == 0u64 { return }
+    let cur_item = settings_menu_selected_pos_in(state, items.view_of())
+    let at = 0u64
+    let k = 0u64
+    while k < positions.len() {
+        if positions[k] == cur_item { at = k; break() }
+        k = k + 1u64
+    }
+    let n = positions.len()
+    let next = at
+    if wrap {
+        let step = steps % n
+        if backwards {
+            next = if at >= step { at - step } else { n - (step - at) }
+        } else {
+            next = (at + step) % n
+        }
+    } else {
+        if backwards {
+            next = if at >= steps { at - steps } else { 0u64 }
+        } else {
+            next = if at + steps < n { at + steps } else { n - 1u64 }
+        }
+    }
+    settings_menu_select_item(mut state, items.view_of(), positions[next])
+}
+
+priv fn settings_menu_section_keys(items: [SettingsMenuItem]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !item.heading && !item.section.is_empty() {
+            if !sm_str_vec_has(out.view_of(), item.section) {
+                out.push(item.section.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn settings_menu_item_group_key(item: SettingsMenuItem) -> str {
+    if !item.section.is_empty() { return item.section.clone() }
+    group_label(settings_menu_group_at(item.group_index))
+}
+
+priv fn settings_menu_jump_group(mut state: SettingsMenuState, backwards: bool) {
+    let items = settings_menu_items(state)
+    let keys: Vec<str> = []
+    let i = 0u64
+    while i < items.len() {
+        if !items[i].heading {
+            let key = settings_menu_item_group_key(items[i].clone())
+            if !sm_str_vec_has(keys.view_of(), key) { keys.push(key) }
+        }
+        i = i + 1u64
+    }
+    if keys.len() == 0u64 { return }
+    let cur_id = settings_menu_current_id(state)
+    let cur_key = keys[0].clone()
+    let j = 0u64
+    while j < items.len() {
+        if !items[j].heading && items[j].id == cur_id {
+            cur_key = settings_menu_item_group_key(items[j].clone())
+            break()
+        }
+        j = j + 1u64
+    }
+    let at = 0u64
+    let k = 0u64
+    while k < keys.len() {
+        if keys[k] == cur_key { at = k; break() }
+        k = k + 1u64
+    }
+    let n = keys.len()
+    let next = if backwards { if at == 0u64 { n - 1u64 } else { at - 1u64 } } else { (at + 1u64) % n }
+    let target_key = keys[next].clone()
+    let m = 0u64
+    while m < items.len() {
+        if !items[m].heading && settings_menu_item_group_key(items[m].clone()) == target_key {
+            settings_menu_select_item(mut state, items.view_of(), m)
+            return
+        }
+        m = m + 1u64
+    }
+}
+pub struct SettingsMenuChoice {
+    pub value: str,
+    pub label: str,
+    pub detail: str,
+    pub custom: bool,
+}
+
+priv fn sm_choice(value: str, label: str, detail: str, custom: bool) -> SettingsMenuChoice {
+    SettingsMenuChoice { value: value.clone(), label: label.clone(), detail: detail.clone(), custom: custom }
+}
+
+priv fn settings_menu_custom_choice(id: str) -> SettingsMenuChoice {
+    let is_num = id == "context_window" || id == "max_tokens" || id.starts_with("timeout_") || id == "timeout_ms" || id == "workers" || id == "max_turns" || id == "retry_attempts"
+    let detail = if is_num { "Type a custom number" } else { "Enter any text value" }
+    sm_choice("", "Custom value…", detail, true)
+}
+
+fn sm_model_choices(config: Config, current: str, allow_inherit: bool) -> Vec<SettingsMenuChoice> {
+    let out: Vec<SettingsMenuChoice> = []
+    if allow_inherit {
+        out.push(sm_choice("", "(inherit / unset)", "Falls back to the default model", false))
+    }
+    let has_current = current.is_empty()
+    for m in config.models.view_of() {
+        let local_note = if m.local { " · local" } else { "" }
+        out.push(sm_choice(m.id.clone(), m.id.clone(), "ctx ${m.context_window} · max out ${m.max_output_tokens}${local_note}", false))
+        if m.id == current { has_current = true }
+    }
+    if !has_current {
+        out.push(sm_choice(current.clone(), current.clone(), "current custom model", false))
+    }
+    out
+}
+
+/// Preset choices for menu-backed settings; empty means open the text editor.
+pub fn settings_menu_choice_options(config: Config, meta: SettingMeta, current: str) -> Vec<SettingsMenuChoice> {
+    let out: Vec<SettingsMenuChoice> = []
+    if meta.kind is SettingKind.Bool { return out }
+    if meta.kind is SettingKind.Enum {
+        for opt in meta.options.view_of() {
+            let label = if opt.is_empty() { "(default)" } else { opt.clone() }
+            let detail = if opt == current { "current value" } else { "" }
+            out.push(sm_choice(opt.clone(), label, detail, false))
+        }
+        return out
+    }
+    let id = meta.id
+    if id == "model" {
+        for c in sm_model_choices(config.clone(), current.clone(), false) { out.push(c.clone()) }
+        out.push(settings_menu_custom_choice(id.clone()))
+        return out
+    }
+    if id == "advisor_model" || id == "compaction_model" || id == "subagent_model" {
+        for c in sm_model_choices(config.clone(), current.clone(), true) { out.push(c.clone()) }
+        out.push(settings_menu_custom_choice(id.clone()))
+        return out
+    }
+    if id == "provider" {
+        out.push(sm_choice("openai-compatible", "openai-compatible", "OpenAI-compatible chat completions (local servers & cloud)", false))
+        out.push(sm_choice("ollama", "ollama", "Local Ollama server", false))
+        out.push(sm_choice("llama_cpp", "llama_cpp", "llama.cpp server", false))
+        out.push(sm_choice("lm_studio", "lm_studio", "LM Studio local server", false))
+        out.push(sm_choice("vllm", "vllm", "vLLM OpenAI-compatible server", false))
+        out.push(settings_menu_custom_choice(id.clone()))
+        return out
+    }
+    if id == "active_provider" {
+        out.push(sm_choice("", "(auto / provider kind)", "Use provider kind directly", false))
+        for p in config.providers.view_of() {
+            out.push(sm_choice(p.id.clone(), p.id.clone(), "${ProviderKind.as_str(p.kind)} · ${p.base_url}", false))
+        }
+        out.push(settings_menu_custom_choice(id.clone()))
+        return out
+    }
+    if id == "provider_url" || id == "providers.local_endpoint" {
+        if !current.is_empty() {
+            out.push(sm_choice(current.clone(), current.clone(), "current endpoint", false))
+        }
+        let urls: Vec<(str, str)> = [
+            ("http://127.0.0.1:11434/v1", "Ollama local"),
+            ("http://127.0.0.1:8080/v1", "llama.cpp server"),
+            ("http://127.0.0.1:1234/v1", "LM Studio local"),
+            ("http://127.0.0.1:8000/v1", "vLLM local"),
+        ]
+        for pair in urls {
+            let already = false
+            let i = 0u64
+            while i < out.len() {
+                if out[i].value == pair.0 { already = true }
+                i = i + 1u64
+            }
+            if !already { out.push(sm_choice(pair.0, pair.0, pair.1, false)) }
+        }
+        out.push(settings_menu_custom_choice(id.clone()))
+        return out
+    }
+    if id == "task_profiles.default_profile" {
+        out.push(sm_choice("", "(none)", "Use subagent/model defaults", false))
+        for profile in config.task_profiles.view_of() {
+            let model_text = profile.model ?? "inherit"
+            out.push(sm_choice(profile.name.clone(), profile.name.clone(), "model ${model_text}", false))
+        }
+        out.push(settings_menu_custom_choice(id.clone()))
+        return out
+    }
+    if meta.kind is SettingKind.Number {
+        let presets = settings_number_presets(id.clone())
+        let i = 0u64
+        while i < presets.len() {
+            let n = presets[i]
+            let detail = if n == 0u64 && id == "max_turns" {
+                "unlimited (no turn cap)"
+            } else if n == 0u64 {
+                "0 (disabled / model default)"
+            } else {
+                ""
+            }
+            out.push(sm_choice("${n}", "${n}", detail, false))
+            i = i + 1u64
+        }
+        if out.len() == 0u64 && (id.starts_with("timeout_") || id == "timeout_ms") {
+            let extra: Vec<u64> = [0u64, 1000u64, 30000u64, 60000u64, 300000u64, 900000u64, 3600000u64]
+            for n in extra {
+                out.push(sm_choice("${n}", "${n}", "", false))
+            }
+        }
+        if out.len() > 0u64 {
+            out.push(settings_menu_custom_choice(id.clone()))
+        }
+        return out
+    }
+    out
+}
+
+/// Filters choices by label/value/detail substring. The custom entry stays
+/// reachable even when a typed custom value matches none of the presets.
+pub fn settings_menu_filter_choices(options: [SettingsMenuChoice], filter_text: str) -> Vec<SettingsMenuChoice> {
+    let out: Vec<SettingsMenuChoice> = []
+    let q = std.text.ascii_lower_str(filter_text)
+    let i = 0u64
+    while i < options.len() {
+        let opt = options[i]
+        let keep = q.is_empty() || opt.custom || std.text.ascii_lower_str(opt.label).contains(q) || std.text.ascii_lower_str(opt.value).contains(q) || std.text.ascii_lower_str(opt.detail).contains(q)
+        if keep { out.push(opt.clone()) }
+        i = i + 1u64
+    }
+    out
+}
+
+fn settings_menu_current_choices(state: SettingsMenuState, config: Config) -> Vec<SettingsMenuChoice> {
+    let out: Vec<SettingsMenuChoice> = []
+    let found = find_setting(state.edit_id.clone())
+    if found is .Some(meta) {
+        let current = setting_value_text(config.clone(), meta.id.clone()) ?? ""
+        let all = settings_menu_choice_options(config, meta, current)
+        return settings_menu_filter_choices(all.view_of(), state.choice_filter.text())
+    }
+    out
+}
+
+priv fn sm_open_text_editor(mut state: SettingsMenuState, config: Config, id: str) {
+    let current = setting_value_text(config.clone(), id) ?? ""
+    state.choice_open = false
+    state.choice_filter.clear()
+    state.choice_selected = 0u64
+    state.edit_id = id.clone()
+    state.edit_input = tui.TextInputState.single_line().with_text(current)
+    state.editing = true
+    state.edit_error = ""
+}
+priv fn settings_menu_activate_current(mut state: SettingsMenuState, config: Config) -> SettingsMenuIntent {
+    let id = settings_menu_current_id(state)
+    if id.is_empty() { return .None }
+    state.selected_id = id.clone()
+    let meta = match find_setting(id.clone()) { .Some(m) => m, .None => return .None }
+    let current = setting_value_text(config.clone(), id) ?? ""
+    if meta.kind is SettingKind.Bool {
+        let on = parse_bool_text(current) ?? false
+        return .Apply { id: id, value: if on { "false" } else { "true" } }
+    }
+    let choices = settings_menu_choice_options(config, meta, current)
+    if meta.kind is SettingKind.Enum || choices.len() > 0u64 {
+        state.choice_open = true
+        state.editing = false
+        state.edit_id = id
+        state.edit_error = ""
+        state.choice_filter = tui.TextInputState.single_line()
+        let sel = 0u64
+        let i = 0u64
+        while i < choices.len() {
+            if choices[i].value == current { sel = i; break() }
+            i = i + 1u64
+        }
+        state.choice_selected = sel
+        state.note = ""
+        return .None
+    }
+    sm_open_text_editor(mut state, config, id)
+    .None
+}
+
+priv fn settings_menu_exit_search_jump(mut state: SettingsMenuState) {
+    let id = settings_menu_current_id(state)
+    state.search_active = false
+    state.search_input.clear()
+    if !id.is_empty() {
+        let found = find_setting(id.clone())
+        if found is .Some(meta) {
+            state.group_index = settings_menu_group_index(meta.group)
+            if meta.advanced { state.show_advanced = true }
+            state.selected_id = id
+        }
+    } else {
+        state.group_index = state.pre_search_group
+        state.selected_id = ""
+    }
+    settings_menu_sync_selection(mut state)
+    state.note = ""
+}
+
+priv fn settings_menu_end_search_to_origin(mut state: SettingsMenuState) {
+    state.search_active = false
+    state.search_input.clear()
+    state.group_index = state.pre_search_group
+    state.selected_id = ""
+    settings_menu_sync_selection(mut state)
+    state.note = ""
+}
+
+priv fn settings_menu_search_edited(mut state: SettingsMenuState) {
+    if state.search_input.text().is_empty() {
+        settings_menu_end_search_to_origin(mut state)
+        return
+    }
+    settings_menu_sync_selection(mut state)
+    state.note = ""
+}
+
+priv fn settings_menu_text_key(mut state: SettingsMenuState, config: Config, key: tui.KeyEvent) -> SettingsMenuIntent {
+    let code = key.code
+    let ctrl = (key.mods & terminal.MOD_CTRL) != 0u8
+    if code == terminal.KEY_ESCAPE && !ctrl {
+        state.editing = false
+        state.edit_id = ""
+        state.edit_input.clear()
+        state.edit_error = ""
+        state.note = "edit cancelled"
+        return .None
+    }
+    if ctrl && (code == 'd' || code == 'D') {
+        let id = state.edit_id.clone()
+        let def_text = setting_value_text(Config.default(), id) ?? ""
+        state.editing = false
+        state.edit_id = ""
+        state.edit_input.clear()
+        state.edit_error = ""
+        state.note = "${id} reset to default"
+        return .Apply { id: id, value: def_text }
+    }
+    let action = state.edit_input.handle_key(key)
+    match action {
+        .Submit => {
+            let id = state.edit_id.clone()
+            let value = state.edit_input.text()
+            let applied = apply_setting(config.clone(), id, value)
+            match applied {
+                .Some(_) => {
+                    state.editing = false
+                    state.edit_id = ""
+                    state.edit_input.clear()
+                    state.edit_error = ""
+                    state.note = "${id} = ${value}"
+                    return .Apply { id: id, value: value }
+                },
+                .None => {
+                    state.edit_error = "invalid value for ${id}"
+                    return .None
+                },
+            }
+        },
+        .Cancel => {
+            state.editing = false
+            state.edit_id = ""
+            state.edit_input.clear()
+            state.edit_error = ""
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn settings_menu_choice_key(mut state: SettingsMenuState, config: Config, key: tui.KeyEvent) -> SettingsMenuIntent {
+    let opts = settings_menu_current_choices(state, config)
+    let count = opts.len()
+    if count > 0u64 && state.choice_selected >= count { state.choice_selected = count - 1u64 }
+    let code = key.code
+    let mods = key.mods
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let plain_or_shift = mods == 0u8 || mods == terminal.MOD_SHIFT
+    if code == terminal.KEY_ESCAPE && !ctrl {
+        state.choice_open = false
+        state.edit_id = ""
+        state.choice_filter.clear()
+        state.choice_selected = 0u64
+        state.note = ""
+        return .None
+    }
+    if plain_or_shift {
+        if code == terminal.KEY_UP {
+            if count > 0u64 { state.choice_selected = if state.choice_selected == 0u64 { count - 1u64 } else { state.choice_selected - 1u64 } }
+            return .None
+        }
+        if code == terminal.KEY_DOWN {
+            if count > 0u64 { state.choice_selected = (state.choice_selected + 1u64) % count }
+            return .None
+        }
+        if code == terminal.KEY_PAGE_UP {
+            state.choice_selected = if state.choice_selected > 10u64 { state.choice_selected - 10u64 } else { 0u64 }
+            return .None
+        }
+        if code == terminal.KEY_PAGE_DOWN {
+            state.choice_selected = if count > 0u64 { std.num.min<u64>(count - 1u64, state.choice_selected + 10u64) } else { 0u64 }
+            return .None
+        }
+        if code == terminal.KEY_HOME { state.choice_selected = 0u64; return .None }
+        if code == terminal.KEY_END { state.choice_selected = if count > 0u64 { count - 1u64 } else { 0u64 }; return .None }
+        if code == terminal.KEY_ENTER || code == 10u32 {
+            if count == 0u64 { return .None }
+            let idx = std.num.min<u64>(state.choice_selected, count - 1u64)
+            let chosen = opts[idx].clone()
+            let id = state.edit_id.clone()
+            if chosen.custom {
+                sm_open_text_editor(mut state, config, id)
+                return .None
+            }
+            state.choice_open = false
+            state.edit_id = ""
+            state.choice_filter.clear()
+            state.choice_selected = 0u64
+            state.note = "${id} = ${chosen.value}"
+            return .Apply { id: id, value: chosen.value }
+        }
+    }
+    let action = state.choice_filter.handle_key(key)
+    if action is .Changed { state.choice_selected = 0u64 }
+    .None
+}
+priv fn settings_menu_select_edge(mut state: SettingsMenuState, last: bool) {
+    let items = settings_menu_items(state)
+    let pick = ""
+    let i = 0u64
+    while i < items.len() {
+        if !items[i].heading {
+            pick = items[i].id.clone()
+            if !last { break() }
+        }
+        i = i + 1u64
+    }
+    if !pick.is_empty() {
+        state.selected_id = pick
+        state.note = ""
+    }
+}
+
+fn settings_menu_tab_step(mut state: SettingsMenuState, backwards: bool) {
+    if backwards {
+        state.group_index = if state.group_index == 0u64 { 6u64 } else { state.group_index - 1u64 }
+    } else {
+        state.group_index = (state.group_index + 1u64) % 7u64
+    }
+    state.selected_id = ""
+    state.note = ""
+    settings_menu_sync_selection(mut state)
+}
+
+pub fn settings_menu_key(mut state: SettingsMenuState, config: Config, key: tui.KeyEvent) -> SettingsMenuIntent {
+    if key.kind == terminal.KEY_RELEASE { return .None }
+    if state.editing { return settings_menu_text_key(mut state, config, key) }
+    if state.choice_open { return settings_menu_choice_key(mut state, config, key) }
+
+    let code = key.code
+    let mods = key.mods
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let shift = (mods & terminal.MOD_SHIFT) != 0u8
+    let plain = mods == 0u8
+
+    if ctrl {
+        if code == 'a' || code == 'A' {
+            state.show_advanced = !state.show_advanced
+            settings_menu_sync_selection(mut state)
+            state.note = if state.show_advanced { "advanced settings shown" } else { "advanced settings hidden" }
+            return .None
+        }
+        if code == 'd' || code == 'D' {
+            let id = settings_menu_current_id(state)
+            if id.is_empty() { return .None }
+            let def_text = setting_value_text(Config.default(), id) ?? ""
+            if apply_setting(config.clone(), id, def_text.clone()).is_some() {
+                state.selected_id = id.clone()
+                state.note = "${id} reset to default"
+                return .Apply { id: id, value: def_text }
+            }
+            return .None
+        }
+        if state.search_active {
+            let action = state.search_input.handle_key(key)
+            if action is .Changed { settings_menu_search_edited(mut state) }
+            return .None
+        }
+        return .None
+    }
+
+    if code == terminal.KEY_ESCAPE {
+        if state.search_active {
+            settings_menu_exit_search_jump(mut state)
+            return .None
+        }
+        return .Close
+    }
+
+    if code == terminal.KEY_UP && (plain || shift) {
+        settings_menu_move_rows(mut state, 1u64, true, true)
+        return .None
+    }
+    if code == terminal.KEY_DOWN && (plain || shift) {
+        settings_menu_move_rows(mut state, 1u64, false, true)
+        return .None
+    }
+    if code == terminal.KEY_PAGE_UP {
+        settings_menu_jump_group(mut state, true)
+        return .None
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        settings_menu_jump_group(mut state, false)
+        return .None
+    }
+    if code == terminal.KEY_HOME && plain {
+        settings_menu_select_edge(mut state, false)
+        return .None
+    }
+    if code == terminal.KEY_END && plain {
+        settings_menu_select_edge(mut state, true)
+        return .None
+    }
+    if code == terminal.KEY_TAB {
+        if state.search_active {
+            settings_menu_jump_group(mut state, shift)
+        } else {
+            let items = settings_menu_items(state)
+            let sections = settings_menu_section_keys(items.view_of())
+            if sections.len() >= 2u64 {
+                settings_menu_jump_group(mut state, shift)
+            } else {
+                settings_menu_tab_step(mut state, shift)
+            }
+        }
+        return .None
+    }
+    if code == terminal.KEY_LEFT && plain {
+        if state.search_active {
+            let _ = state.search_input.handle_key(key)
+            return .None
+        }
+        settings_menu_tab_step(mut state, true)
+        return .None
+    }
+    if code == terminal.KEY_RIGHT && plain {
+        if state.search_active {
+            let _ = state.search_input.handle_key(key)
+            return .None
+        }
+        settings_menu_tab_step(mut state, false)
+        return .None
+    }
+    if code == terminal.KEY_ENTER || code == 10u32 {
+        if plain || shift || (mods & terminal.MOD_ALT) != 0u8 {
+            return settings_menu_activate_current(mut state, config)
+        }
+        return .None
+    }
+    if code == 32u32 && plain && !state.search_active {
+        return settings_menu_activate_current(mut state, config)
+    }
+    if code == '/' && plain {
+        if !state.search_active {
+            state.pre_search_group = state.group_index
+            state.search_active = true
+            state.note = ""
+            settings_menu_sync_selection(mut state)
+        }
+        return .None
+    }
+    if !state.search_active && code == 'e' && plain {
+        let id = settings_menu_current_id(state)
+        if !id.is_empty() { sm_open_text_editor(mut state, config, id) }
+        return .None
+    }
+
+    if code >= 32u32 && code < 57300u32 && code != 127u32 {
+        let action = state.search_input.handle_key(key)
+        if action is .Changed {
+            if !state.search_active {
+                state.pre_search_group = state.group_index
+                state.search_active = true
+            }
+            settings_menu_search_edited(mut state)
+        }
+        return .None
+    }
+    if state.search_active && (code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) {
+        let _ = state.search_input.handle_key(key)
+        settings_menu_search_edited(mut state)
+        return .None
+    }
+    .None
+}
+
+/// Sanitizes and pastes text into the active editor, choice filter, or search field.
+pub fn settings_menu_paste(mut state: SettingsMenuState, raw: str) {
+    let clean = std.text.with_capacity(raw.len)
+    for ch in raw.chars() {
+        if ch != 13u32 && ch != 10u32 { clean.push_char(ch) }
+    }
+    if clean.is_empty() { return }
+    if state.editing {
+        let _ = state.edit_input.paste(clean)
+        state.edit_error = ""
+        return
+    }
+    if state.choice_open {
+        let _ = state.choice_filter.paste(clean)
+        state.choice_selected = 0u64
+        return
+    }
+    if !state.search_active {
+        state.pre_search_group = state.group_index
+        state.search_active = true
+    }
+    let _ = state.search_input.paste(clean)
+    settings_menu_search_edited(mut state)
+}
+fn sm_role_fg(role: u64, th: tui.Theme) -> tui.Color {
+    if role == 1u64 { return th.accent.foreground }
+    if role == 2u64 { return th.quiet.foreground }
+    if role == 3u64 { return th.faint.foreground }
+    if role == 4u64 { return th.warn.foreground }
+    if role == 5u64 { return th.danger.foreground }
+    if role == 6u64 { return th.ok.foreground }
+    th.text.foreground
+}
+
+fn sm_repeat(ch: str, n: u64) -> str {
+    if n == 0u64 { return "" }
+    std.text.repeat(ch, n)
+}
+
+fn sm_rule(width: u64, left: str, right: str) -> str {
+    if width < 2u64 { return left.clone() }
+    "${left}${sm_repeat("─", width - 2u64)}${right}"
+}
+
+priv fn sm_wrap_lines(text: str, width: u64, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_lines == 0u64 { return out }
+    let room = if width < 4u64 { 4u64 } else { width }
+    let words = sm_tokens(text)
+    let cur = std.text.with_capacity(32u64)
+    for word in words {
+        let candidate = if cur.is_empty() { word.clone() } else { "${cur} ${word}" }
+        if sm_width(candidate) <= room || cur.is_empty() {
+            cur = candidate
+        } else {
+            out.push(cur)
+            if out.len() >= max_lines { return out }
+            cur = word.clone()
+        }
+    }
+    if !cur.is_empty() && out.len() < max_lines { out.push(cur) }
+    out
+}
+
+pub struct SmCaretParts {
+    pub before: str,
+    pub under: str,
+    pub after: str,
+    pub used: u64,
+}
+
+/// Builds windowed spans around the caret with a solid inverted `under` cell
+/// (OMP `inputLine`), keeping the caret visible within `max_w` display cells.
+fn sm_caret_parts(text: str, caret: u64, max_w: u64) -> SmCaretParts {
+    if max_w == 0u64 {
+        return SmCaretParts { before: "", under: "", after: "", used: 0u64 }
+    }
+    let at = std.text.floor_char_boundary(text, std.num.min<u64>(caret, text.len))
+    let starts: Vec<u64> = []
+    let widths: Vec<u64> = []
+    let p = 0u64
+    while p < text.len {
+        starts.push(p)
+        let ce = std.text.cluster_bounded(text, p, text.len).end
+        widths.push(sm_width(text[p..ce]))
+        p = ce
+    }
+    if starts.len() == 0u64 {
+        return SmCaretParts { before: "", under: " ", after: "", used: 1u64 }
+    }
+    let caret_idx = starts.len()
+    let k = 0u64
+    while k < starts.len() {
+        if starts[k] >= at { caret_idx = k; break() }
+        k = k + 1u64
+    }
+    let budget_before = if max_w > 4u64 { max_w - 4u64 } else { 0u64 }
+    let before_w_total = 0u64
+    let s = 0u64
+    while s < caret_idx {
+        before_w_total = before_w_total + widths[s]
+        s = s + 1u64
+    }
+    let w_start = 0u64
+    while w_start < caret_idx && before_w_total > budget_before {
+        before_w_total = before_w_total - widths[w_start]
+        w_start = w_start + 1u64
+    }
+    let before = text[starts[w_start]..at].clone()
+    let under = if at < text.len {
+        let ce = std.text.cluster_bounded(text, at, text.len).end
+        text[at..ce].clone()
+    } else {
+        " "
+    }
+    let uw = sm_width(under)
+    if before_w_total + uw > max_w {
+        return SmCaretParts { before: "", under: " ", after: "", used: 1u64 }
+    }
+    let after_start = if at < text.len { std.text.cluster_bounded(text, at, text.len).end } else { text.len }
+    let after_room = max_w - before_w_total - uw
+    let cur = after_start
+    let last_end = after_start
+    let after_w = 0u64
+    while cur < text.len && after_w < after_room {
+        let nend = std.text.cluster_bounded(text, cur, text.len).end
+        let cw = sm_width(text[cur..nend])
+        if after_w + cw > after_room { break() }
+        after_w = after_w + cw
+        last_end = nend
+        cur = nend
+    }
+    SmCaretParts { before: before, under: under, after: text[after_start..last_end].clone(), used: before_w_total + uw + after_w }
+}
+pub struct SettingsMenuTab {
+    pub group_index: u64,
+    pub label: str,
+    pub active: bool,
+    pub muted: bool,
+}
+
+/// Tab highlighted by the strip: active page normally, selected result's page in search.
+pub fn settings_menu_active_tab(state: SettingsMenuState) -> u64 {
+    if !state.search_active { return state.group_index }
+    let items = settings_menu_items(state)
+    let cur_id = settings_menu_current_id(state)
+    for item in items {
+        if !item.heading && item.id == cur_id { return item.group_index }
+    }
+    state.group_index
+}
+
+fn sm_group_changed_count(config: Config, group: SettingGroup) -> u64 {
+    let def = Config.default()
+    let count = 0u64
+    for meta in all_settings() {
+        if meta.group != group { continue() }
+        let v = setting_value_text(config.clone(), meta.id.clone()) ?? ""
+        let d = setting_value_text(def.clone(), meta.id.clone()) ?? ""
+        if v != d { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn sm_build_tier_labels(order: [u64], tier: u64, suffixes: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in order {
+        let base = if tier == 0u64 { settings_menu_tab_short(g) } else if tier == 1u64 { settings_menu_tab_short(g) } else { settings_menu_tab_tiny(g) }
+        let label = if tier == 0u64 { "${base}${suffixes[g]}" } else { base }
+        out.push(label)
+    }
+    out
+}
+
+priv fn sm_labels_row_width(labels: [str]) -> u64 {
+    let total = 0u64
+    let count = 0u64
+    for l in labels {
+        total = total + sm_width(l) + 2u64
+        count = count + 1u64
+    }
+    if count > 1u64 { total + 2u64 * (count - 1u64) } else { total }
+}
+
+/// Tab pills for the strip; while searching, matched tabs come first with match
+/// counts and unmatched tabs are dimmed (OMP `stripTabs`). Labels shrink on
+/// narrow terminals via OMP's tabBar shrink ladder.
+pub fn settings_menu_tabs(state: SettingsMenuState, config: Config, inner_w: u64) -> Vec<SettingsMenuTab> {
+    let active_group = settings_menu_active_tab(state)
+    let suffix_by_g: Vec<str> = []
+    let muted_by_g: Vec<bool> = []
+    let order: Vec<u64> = []
+    if state.search_active {
+        let hits = settings_menu_search_indices(state.search_input.text())
+        let all = all_settings()
+        let counts: Vec<u64> = []
+        for _ in 0u64..7u64 { counts.push(0u64) }
+        for h in hits {
+            let gi = settings_menu_group_index(all[h].group)
+            counts[gi] = counts[gi] + 1u64
+        }
+        for g in 0u64..7u64 {
+            let c = counts[g]
+            suffix_by_g.push(if c > 0u64 { " (${c})" } else { "" })
+            muted_by_g.push(c == 0u64)
+        }
+        for pass in 0u64..2u64 {
+            for g in 0u64..7u64 {
+                let c = counts[g]
+                if (pass == 0u64 && c == 0u64) || (pass == 1u64 && c > 0u64) { continue() }
+                order.push(g)
+            }
+        }
+    } else {
+        for g in 0u64..7u64 {
+            let changed = sm_group_changed_count(config.clone(), settings_menu_group_at(g))
+            suffix_by_g.push(if changed > 0u64 { " (${changed})" } else { "" })
+            muted_by_g.push(false)
+            order.push(g)
+        }
+    }
+    let l0 = sm_build_tier_labels(order.view_of(), 0u64, suffix_by_g.view_of())
+    let l1 = sm_build_tier_labels(order.view_of(), 1u64, suffix_by_g.view_of())
+    let l2 = sm_build_tier_labels(order.view_of(), 2u64, suffix_by_g.view_of())
+    let labels = if sm_labels_row_width(l0.view_of()) <= inner_w {
+        l0
+    } else if sm_labels_row_width(l1.view_of()) <= inner_w {
+        l1
+    } else {
+        l2
+    }
+    let out: Vec<SettingsMenuTab> = []
+    let k = 0u64
+    while k < order.len() {
+        let g = order[k]
+        let label_txt = labels[k].clone()
+        out.push(SettingsMenuTab { group_index: g, label: " ${label_txt} ", active: g == active_group, muted: muted_by_g[g] })
+        k = k + 1u64
+    }
+    out
+}
+
+pub struct SettingsMenuLine {
+    pub role: u64,
+    pub value_role: u64,
+    pub bold: bool,
+    pub underline: bool,
+    pub cursor: bool,
+    pub indent: bool,
+    pub left_text: str,
+    pub left_active: bool,
+    pub label: str,
+    pub value: str,
+    pub caret_mode: u64,
+    pub prompt: str,
+    pub trailing: str,
+    pub trailing_role: u64,
+}
+
+pub struct SettingsMenuBody {
+    pub lines: Vec<SettingsMenuLine>,
+    pub split: bool,
+    pub sidebar_w: u64,
+    pub label_w: u64,
+}
+
+priv fn sm_blank_line() -> SettingsMenuLine {
+    SettingsMenuLine {
+        role: 0u64, value_role: 2u64, bold: false, underline: false, cursor: false, indent: false,
+        left_text: "", left_active: false, label: "", value: "",
+        caret_mode: 0u64, prompt: "", trailing: "", trailing_role: 3u64,
+    }
+}
+
+priv fn sm_text_line(label: str, role: u64, bold: bool) -> SettingsMenuLine {
+    let line = sm_blank_line()
+    line.label = label.clone()
+    line.role = role
+    line.bold = bold
+    line
+}
+
+fn sm_origin_for(file_config: Config, config: Config, meta: SettingMeta) -> str {
+    let fv = setting_value_text(file_config.clone(), meta.id.clone()) ?? ""
+    let ev = setting_value_text(config.clone(), meta.id.clone()) ?? ""
+    let dv = setting_value_text(Config.default(), meta.id.clone()) ?? ""
+    origin_code_for_values(fv, ev, dv)
+}
+
+fn settings_menu_nonheading_count(state: SettingsMenuState) -> u64 {
+    let items = settings_menu_items(state)
+    let count = 0u64
+    for item in items {
+        if !item.heading { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn sm_pad_lines(raw: [SettingsMenuLine], content_h: u64) -> Vec<SettingsMenuLine> {
+    let out: Vec<SettingsMenuLine> = []
+    for i in 0u64..content_h {
+        if i < raw.len() {
+            out.push(raw[i].clone())
+        } else {
+            out.push(sm_blank_line())
+        }
+    }
+    out
+}
+
+fn settings_menu_selected_meta(state: SettingsMenuState, items: [SettingsMenuItem]) -> Option<SettingMeta> {
+    if items.len() == 0u64 { return .None }
+    let pos = settings_menu_selected_pos_in(state, items)
+    let idx = items[pos].meta_index
+    let all = all_settings()
+    if idx < all.len() { return .Some(all[idx].clone()) }
+    .None
+}
+
+priv fn settings_menu_kind_label(kind: SettingKind) -> str {
+    match kind {
+        .Bool => "bool (true/false)",
+        .Number => "integer",
+        .Float => "number",
+        .String => "text",
+        .Enum => "choice",
+        .Json => "JSON",
+    }
+}
+
+pub fn settings_menu_body_lines(state: SettingsMenuState, config: Config, file_config: Config, content_h: u64, inner_w: u64) -> SettingsMenuBody {
+    if state.editing {
+        let raw: Vec<SettingsMenuLine> = []
+        let title = ""
+        let desc = ""
+        let found = find_setting(state.edit_id.clone())
+        if found is .Some(meta) {
+            title = meta.label.clone()
+            desc = meta.description.clone()
+        }
+        raw.push(sm_text_line(title, 1u64, true))
+        raw.push(sm_blank_line())
+        let wrapped = sm_wrap_lines(desc, inner_w, 3u64)
+        for w in wrapped { raw.push(sm_text_line(w, 2u64, false)) }
+        raw.push(sm_blank_line())
+        let caret_line = sm_blank_line()
+        caret_line.caret_mode = 2u64
+        caret_line.prompt = "> "
+        raw.push(caret_line)
+        raw.push(sm_blank_line())
+        if !state.edit_error.is_empty() {
+            raw.push(sm_text_line(state.edit_error.clone(), 5u64, false))
+        } else {
+            let meta_info = match find_setting(state.edit_id.clone()) {
+                .Some(m) => {
+                    let def_v = setting_value_text(Config.default(), m.id.clone()) ?? ""
+                    let def_s = if def_v.is_empty() { "(empty)" } else { def_v }
+                    "Type: ${settings_menu_kind_label(m.kind)} · Default: ${def_s} · Ctrl+D saves default".clone()
+                },
+                .None => "Enter to save · Esc to cancel".clone(),
+            }
+            raw.push(sm_text_line(meta_info, 3u64, false))
+        }
+        return SettingsMenuBody { lines: sm_pad_lines(raw.view_of(), content_h), split: false, sidebar_w: 0u64, label_w: 0u64 }
+    }
+
+    if state.choice_open {
+        let raw: Vec<SettingsMenuLine> = []
+        let title = ""
+        let desc = ""
+        let found = find_setting(state.edit_id.clone())
+        if found is .Some(meta) {
+            title = meta.label.clone()
+            desc = meta.description.clone()
+        }
+        raw.push(sm_text_line(title, 1u64, true))
+        raw.push(sm_blank_line())
+        let wrapped = sm_wrap_lines(desc, inner_w, 3u64)
+        for w in wrapped { raw.push(sm_text_line(w, 2u64, false)) }
+        raw.push(sm_blank_line())
+        if !state.choice_filter.text().is_empty() {
+            let fl = sm_blank_line()
+            fl.caret_mode = 3u64
+            fl.prompt = "🔍 "
+            raw.push(fl)
+        }
+        let all_opts = settings_menu_current_choices(state, config)
+        let count = all_opts.len()
+        let reserve = raw.len() + 2u64
+        let avail_rows = if content_h > reserve { content_h - reserve } else { 4u64 }
+        let cap = std.num.min<u64>(10u64, std.num.max<u64>(3u64, avail_rows))
+        let budget = std.num.min<u64>(count, cap)
+        let sel = if count > 0u64 { std.num.min<u64>(state.choice_selected, count - 1u64) } else { 0u64 }
+        let half = budget / 2u64
+        let start = if sel > half { sel - half } else { 0u64 }
+        let max_start = if count > budget { count - budget } else { 0u64 }
+        let win_start = if start > max_start { max_start } else { start }
+        let widest = 0u64
+        for opt in all_opts.view_of() {
+            let ow = sm_width(opt.label)
+            if ow > widest { widest = ow }
+        }
+        let label_w = std.num.min<u64>(30u64, widest)
+        if count == 0u64 {
+            raw.push(sm_text_line("  No matches", 2u64, false))
+        } else {
+            for i in win_start..win_start + budget {
+                let opt = all_opts[i]
+                let row = sm_blank_line()
+                row.cursor = i == sel
+                row.indent = true
+                row.label = opt.label.clone()
+                row.value = opt.detail.clone()
+                let selected = i == sel
+                row.role = if selected { 1u64 } else { 0u64 }
+                row.value_role = if selected { 1u64 } else { 3u64 }
+                raw.push(row)
+            }
+        }
+        if count > budget {
+            raw.push(sm_text_line("  Type to filter choices".clone(), 3u64, false))
+        }
+        return SettingsMenuBody { lines: sm_pad_lines(raw.view_of(), content_h), split: false, sidebar_w: 0u64, label_w: label_w }
+    }
+
+    let items = settings_menu_items(state)
+    let sel_meta = match settings_menu_selected_meta(state, items.view_of()) {
+        .Some(m) => m,
+        .None => {
+            let msg = if state.search_active { "  No matching settings" } else { "  No settings available" }
+            let raw: Vec<SettingsMenuLine> = []
+            raw.push(sm_text_line(msg, 3u64, false))
+            return SettingsMenuBody { lines: sm_pad_lines(raw.view_of(), content_h), split: false, sidebar_w: 0u64, label_w: 0u64 }
+        },
+    }
+    let all = all_settings()
+
+    let widest_label = 0u64
+    for item in items.view_of() {
+        if item.heading { continue() }
+        let lw = sm_width(all[item.meta_index].label)
+        if lw > widest_label { widest_label = lw }
+    }
+    let label_w = std.num.min<u64>(30u64, widest_label)
+
+    let sidebar: Vec<str> = []
+    let widest_sec = 0u64
+    if !state.search_active {
+        for item in items.view_of() {
+            if !item.section.is_empty() && !sm_str_vec_has(sidebar.view_of(), item.section) {
+                sidebar.push(item.section.clone())
+                let sw = sm_width(item.section)
+                if sw > widest_sec { widest_sec = sw }
+            }
+        }
+    }
+    let side_raw_w = std.num.min<u64>(22u64, widest_sec) + 4u64
+    let candidate_pane = if inner_w > side_raw_w + 2u64 { inner_w - side_raw_w - 2u64 } else { 0u64 }
+    let split = !state.search_active && sidebar.len() >= 2u64 && candidate_pane >= 60u64
+    let sidebar_w = if split { side_raw_w } else { 0u64 }
+
+    let sel_pos = settings_menu_selected_pos_in(state, items.view_of())
+    let active_sec = items[sel_pos].section.clone()
+    let active_sidebar = 0u64
+    let si = 0u64
+    while si < sidebar.len() {
+        if sidebar[si] == active_sec { active_sidebar = si; break() }
+        si = si + 1u64
+    }
+
+    let desc_rows = if content_h >= 12u64 { 4u64 } else if content_h >= 7u64 { 2u64 } else { 0u64 }
+    let list_budget = if content_h > desc_rows { content_h - desc_rows } else { content_h }
+    let list_h = std.num.min<u64>(items.len(), list_budget)
+    let half = list_h / 2u64
+    let start_raw = if sel_pos > half { sel_pos - half } else { 0u64 }
+    let max_start = if items.len() > list_h { items.len() - list_h } else { 0u64 }
+    let start = if start_raw > max_start { max_start } else { start_raw }
+
+    let lines: Vec<SettingsMenuLine> = []
+    for k in 0u64..list_budget {
+        let left_txt = if k < sidebar.len() { sidebar[k].clone() } else { "".clone() }
+        let left_on = k < sidebar.len() && k == active_sidebar
+        let idx = start + k
+        if k >= list_h || idx >= items.len() {
+            let blank = sm_blank_line()
+            blank.left_text = left_txt
+            blank.left_active = left_on
+            lines.push(blank)
+            continue()
+        }
+        let item = items[idx]
+        if item.heading {
+            let hline = sm_blank_line()
+            hline.label = item.label.clone()
+            hline.role = 2u64
+            hline.bold = true
+            hline.underline = true
+            hline.indent = true
+            hline.left_text = left_txt
+            hline.left_active = left_on
+            lines.push(hline)
+            continue()
+        }
+        let meta = all[item.meta_index]
+        let val = setting_value_text(config.clone(), meta.id.clone()) ?? ""
+        let def_val = setting_value_text(Config.default(), meta.id.clone()) ?? ""
+        let display_val = if meta.kind is SettingKind.String && val.is_empty() { "(empty)" } else { val }
+        let origin = sm_origin_for(file_config, config, meta.clone())
+        let adv_tag = if state.search_active && meta.advanced { " [adv]" } else { "" }
+        let origin_tag = if origin != "config" && origin != "default" { " [${origin}]" } else { "" }
+        let tag = if origin_tag.is_empty() && adv_tag.is_empty() { "".clone() } else { "  ${origin_tag}${adv_tag}" }
+        let selected = idx == sel_pos
+        let dimmed = split && item.section != active_sec
+        let changed = val != def_val
+        let role = if selected { 1u64 } else if changed { 4u64 } else if dimmed { 3u64 } else { 0u64 }
+        let value_role = if selected { 1u64 } else if changed { 4u64 } else if dimmed { 3u64 } else { 2u64 }
+        let sline = sm_blank_line()
+        sline.cursor = selected
+        sline.indent = true
+        sline.label = meta.label.clone()
+        sline.value = "${display_val}${tag}"
+        sline.role = role
+        sline.value_role = value_role
+        sline.left_text = left_txt
+        sline.left_active = left_on
+        lines.push(sline)
+    }
+
+    let side_pad_w = if split { sidebar_w + 2u64 } else { 0u64 }
+    let desc_wrap_w = if inner_w > side_pad_w + 6u64 { inner_w - side_pad_w - 4u64 } else { inner_w }
+    if desc_rows > 0u64 {
+        let dlines: Vec<SettingsMenuLine> = []
+        let val = setting_value_text(config.clone(), sel_meta.id.clone()) ?? ""
+        let def_val = setting_value_text(Config.default(), sel_meta.id.clone()) ?? ""
+        let def_disp = if def_val.is_empty() { "(empty)" } else { def_val }
+        let origin = sm_origin_for(file_config, config, sel_meta.clone())
+        if desc_rows >= 4u64 {
+            if !state.note.is_empty() {
+                let note_role = if state.note.contains("invalid") || state.note.contains("fail") { 5u64 } else { 6u64 }
+                dlines.push(sm_text_line(state.note.clone(), note_role, false))
+            } else {
+                dlines.push(sm_blank_line())
+            }
+            let wrapped = sm_wrap_lines(sel_meta.description.clone(), desc_wrap_w, 2u64)
+            let wcount = 0u64
+            for w in wrapped {
+                if wcount >= 2u64 { break() }
+                let dl = sm_text_line(w, 2u64, false)
+                dl.indent = true
+                dlines.push(dl)
+                wcount = wcount + 1u64
+            }
+            let env_hint = if origin == "env" && !sel_meta.env.is_empty() { " (${sel_meta.env})" } else { "" }
+            let adv_note = if sel_meta.advanced { " · adv" } else { "" }
+            let mod_note = if val != def_val { " · modified" } else { "" }
+            let prov = "Source: ${origin_label(origin)}${env_hint} · Default: ${def_disp}${mod_note}${adv_note}"
+            let pl = sm_text_line(prov, 3u64, false)
+            pl.indent = true
+            dlines.push(pl)
+        } else {
+            let wrapped = sm_wrap_lines(sel_meta.description.clone(), desc_wrap_w, 2u64)
+            for w in wrapped {
+                let dl = sm_text_line(w, 2u64, false)
+                dl.indent = true
+                dlines.push(dl)
+            }
+        }
+        let padded = sm_pad_lines(dlines.view_of(), desc_rows)
+        for dl in padded { lines.push(dl.clone()) }
+    }
+
+    SettingsMenuBody { lines: lines, split: split, sidebar_w: sidebar_w, label_w: label_w }
+}
+
+pub fn settings_menu_footer_hint(state: SettingsMenuState) -> str {
+    if state.editing { return "Enter to save · Esc to cancel · Ctrl+D default" }
+    if state.choice_open { return "Enter to select · Esc to go back" }
+    if state.search_active { return "Enter to change · Tab to jump tabs · Esc to exit search" }
+    "Enter/Space to change · Tab to jump sections · ←/→ to switch tabs · Type to search · Esc to close"
+}
+
+/// Pads or cuts a string to exactly `w` display cells.
+fn sm_fit_pad(s: str, w: u64) -> str {
+    if w == 0u64 { return "" }
+    let f = ui.tokens.fit(s, w, ui.tokens.Cut.Right)
+    let used = sm_width(f)
+    if used >= w { return f }
+    "${f}${sm_repeat(" ", w - used)}"
+}
+
+fn settings_menu_draw_frame_text<Msg>(text: str, fg: tui.Color, bold: bool, underline: bool, th: tui.Theme, width: u64, mut v: tui.View<Msg>) {
+    let inner_w = if width > 4u64 { width - 4u64 } else { 4u64 }
+    let body = sm_fit_pad(text, inner_w)
+    let border_st = tui.Style { foreground: th.border, background: th.base }
+    v.rich(foreground: fg, background: th.base, width: .fixed(sm_u16(width)), height: .fixed(1), cut: .Right) { mut v =>
+        v.span("│ ", border_st)
+        v.span(body, tui.Style { foreground: fg, background: th.base, bold: bold, underline: underline })
+        v.span(" │", border_st)
+    }
+}
+
+fn settings_menu_draw_caret_row<Msg>(
+    input_text: str,
+    caret: u64,
+    show_caret: bool,
+    placeholder: str,
+    lead: str,
+    prompt: str,
+    trailing: str,
+    trailing_role: u64,
+    text_fg: tui.Color,
+    th: tui.Theme,
+    width: u64,
+    mut v: tui.View<Msg>
+) {
+    let inner_w = if width > 4u64 { width - 4u64 } else { 4u64 }
+    let lead_txt = if lead.is_empty() { "".clone() } else { lead.clone() }
+    let prompt_txt = if prompt.is_empty() { "".clone() } else { prompt.clone() }
+    let left_w = sm_width(lead_txt) + sm_width(prompt_txt)
+    let trail_part = if trailing.is_empty() { "".clone() } else { " ${trailing} " }
+    let trail_w = sm_width(trail_part)
+    let field_w = if inner_w > left_w + trail_w { inner_w - left_w - trail_w } else { 4u64 }
+    let trail_color = sm_role_fg(trailing_role, th)
+    let border_st = tui.Style { foreground: th.border, background: th.base }
+    v.rich(foreground: text_fg, background: th.base, width: .fixed(sm_u16(width)), height: .fixed(1), cut: .Right) { mut v =>
+        v.span("│ ", border_st)
+        if !lead_txt.is_empty() { v.span(lead_txt, tui.Style { foreground: th.accent.foreground, background: th.base }) }
+        if !prompt_txt.is_empty() { v.span(prompt_txt, tui.Style { foreground: th.accent.foreground, background: th.base, bold: true }) }
+        if show_caret {
+            let parts = sm_caret_parts(input_text, caret, field_w)
+            v.span(parts.before, tui.Style { foreground: text_fg, background: th.base, bold: true })
+            v.span(parts.under, tui.Style { foreground: th.base, background: th.text.foreground })
+            if !parts.after.is_empty() { v.span(parts.after, tui.Style { foreground: text_fg, background: th.base, bold: true }) }
+            let pad = if parts.used < field_w { field_w - parts.used } else { 0u64 }
+            v.span(sm_repeat(" ", pad), tui.Style { background: th.base })
+        } else {
+            v.span(sm_fit_pad(placeholder, field_w), tui.Style { foreground: th.faint.foreground, background: th.base })
+        }
+        if !trail_part.is_empty() {
+            v.span(trail_part, tui.Style { foreground: trail_color, background: th.base })
+        }
+        v.span(" │", border_st)
+    }
+}
+
+fn settings_menu_draw_line<Msg>(line: SettingsMenuLine, body: SettingsMenuBody, width: u64, th: tui.Theme, mut v: tui.View<Msg>) {
+    let inner_w = if width > 4u64 { width - 4u64 } else { 4u64 }
+    let side_total = if body.split { body.sidebar_w + 2u64 } else { 0u64 }
+    let pane_w = if inner_w > side_total { inner_w - side_total } else { inner_w }
+    let border_st = tui.Style { foreground: th.border, background: th.base }
+    let has_prefix = line.cursor || line.indent
+    let prefix_txt = if line.cursor { "❯ " } else if line.indent { "  " } else { "" }
+    let prefix_w = if has_prefix { 2u64 } else { 0u64 }
+    v.rich(foreground: th.text.foreground, background: th.base, width: .fixed(sm_u16(width)), height: .fixed(1), cut: .Right) { mut v =>
+        v.span("│ ", border_st)
+        if body.split {
+            let side_cell = sm_fit_pad("  ${line.left_text}", body.sidebar_w)
+            let side_fg = if line.left_active { th.accent.foreground } else { th.quiet.foreground }
+            v.span(side_cell, tui.Style { foreground: side_fg, background: th.base, bold: line.left_active })
+            v.span("│ ", tui.Style { foreground: th.faint.foreground, background: th.base })
+        }
+        if prefix_w > 0u64 {
+            v.span(prefix_txt, tui.Style { foreground: th.accent.foreground, background: th.base, bold: line.cursor })
+        }
+        let rem = if pane_w > prefix_w { pane_w - prefix_w } else { 0u64 }
+        if line.value.is_empty() {
+            v.span(sm_fit_pad(line.label, rem), tui.Style { foreground: sm_role_fg(line.role, th), background: th.base, bold: line.bold, underline: line.underline })
+        } else {
+            let lw = std.num.min<u64>(body.label_w, if rem > 2u64 { rem - 2u64 } else { 0u64 })
+            v.span(sm_fit_pad(line.label, lw), tui.Style { foreground: sm_role_fg(line.role, th), background: th.base, bold: line.bold, underline: line.underline })
+            if rem > lw + 2u64 {
+                let vw = rem - lw - 2u64
+                v.span("  ", tui.Style { background: th.base })
+                v.span(sm_fit_pad(line.value, vw), tui.Style { foreground: sm_role_fg(line.value_role, th), background: th.base })
+            }
+        }
+        v.span(" │", border_st)
+    }
+}
+
+/// Draws the complete OMP-style settings window in exactly `width_budget` columns
+/// and `height_budget` rows, using fixed-height single-leaf rows so blank space
+/// overwrites every underlying cell.
+pub fn settings_menu_draw<Msg>(state: SettingsMenuState, config: Config, file_config: Config, width_budget: u64, height_budget: u64, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let w = width_budget
+    let inner_w = if w > 4u64 { w - 4u64 } else { 4u64 }
+    let content_h = if height_budget > 7u64 { height_budget - 7u64 } else { 1u64 }
+    let border_st = tui.Style { foreground: th.border, background: th.base }
+
+    v.col(tui.Box { width: .fixed(sm_u16(w)), height: .fixed(sm_u16(height_budget)), background: th.base }) { mut v =>
+        let title = "bloodpi settings"
+        let title_w = sm_width(title)
+        let fill = if w > title_w + 5u64 { w - title_w - 5u64 } else { 1u64 }
+        let title_tail = " ${sm_repeat("─", fill)}╮"
+        v.rich(foreground: th.border, background: th.base, width: .fixed(sm_u16(w)), height: .fixed(1), cut: .Right) { mut v =>
+            v.span("╭─ ", border_st)
+            v.span(title, tui.Style { foreground: th.accent.foreground, background: th.base, bold: true })
+            v.span(title_tail, border_st)
+        }
+
+        let tabs = settings_menu_tabs(state, config.clone(), inner_w)
+        v.rich(foreground: th.quiet.foreground, background: th.base, width: .fixed(sm_u16(w)), height: .fixed(1), cut: .Right) { mut v =>
+            v.span("│ ", border_st)
+            let used = 0u64
+            let i = 0u64
+            while i < tabs.len() {
+                let tab = tabs[i]
+                let pill = tab.label
+                used = used + sm_width(pill)
+                let fg = if tab.active { th.text.foreground } else if tab.muted { th.faint.foreground } else { th.quiet.foreground }
+                let bg = if tab.active { th.selected } else { th.base }
+                v.span(pill, tui.Style { foreground: fg, background: bg, bold: tab.active })
+                if i + 1u64 < tabs.len() {
+                    v.span("  ", tui.Style { background: th.base })
+                    used = used + 2u64
+                }
+                i = i + 1u64
+            }
+            let rem = if inner_w > used { inner_w - used } else { 0u64 }
+            v.span(sm_repeat(" ", rem), tui.Style { background: th.base })
+            v.span(" │", border_st)
+        }
+
+        v.text(sm_rule(w, "├", "┤"), foreground: th.border, background: th.base, width: .fixed(sm_u16(w)), height: .fixed(1), cut: .Right)
+
+        if state.search_active {
+            let count = settings_menu_nonheading_count(state)
+            let count_txt = if count == 1u64 { "1 match" } else { "${count} matches" }
+            settings_menu_draw_caret_row(state.search_input.text(), state.search_input.caret(), true, "", "🔍 ", "", count_txt, if count > 0u64 { 3u64 } else { 4u64 }, th.text.foreground, th, w, mut v)
+        } else {
+            settings_menu_draw_caret_row("", 0u64, false, "Search settings  ·  type or press /", "🔍 ", "", "e edit · Ctrl+A adv", 3u64, th.text.foreground, th, w, mut v)
+        }
+
+        let body = settings_menu_body_lines(state, config, file_config, content_h, inner_w)
+        for i in 0u64..content_h {
+            if i >= body.lines.len() { break() }
+            let line = body.lines[i]
+            if line.caret_mode == 2u64 {
+                settings_menu_draw_caret_row(state.edit_input.text(), state.edit_input.caret(), true, "", "", line.prompt, "", 3u64, th.text.foreground, th, w, mut v)
+            } else if line.caret_mode == 3u64 {
+                settings_menu_draw_caret_row(state.choice_filter.text(), state.choice_filter.caret(), true, "", "", line.prompt, "", 3u64, th.text.foreground, th, w, mut v)
+            } else {
+                settings_menu_draw_line(line, body, w, th, mut v)
+            }
+        }
+
+        v.text(sm_rule(w, "├", "┤"), foreground: th.border, background: th.base, width: .fixed(sm_u16(w)), height: .fixed(1), cut: .Right)
+        settings_menu_draw_frame_text(settings_menu_footer_hint(state), th.faint.foreground, false, false, th, w, mut v)
+        v.text(sm_rule(w, "╰", "╯"), foreground: th.border, background: th.base, width: .fixed(sm_u16(w)), height: .fixed(1), cut: .Right)
+    }
+}
+
+priv fn sm_test_key(code: u32, mods: u8) -> tui.KeyEvent {
+    tui.KeyEvent { code: code, mods: mods, kind: terminal.KEY_PRESS }
+}
+
+fn sm_test_type(mut state: SettingsMenuState, config: Config, text: str) {
+    for ch in text.chars() {
+        let _ = settings_menu_key(mut state, config.clone(), sm_test_key(ch, 0u8))
+    }
+}
+
+test "settings menu search finds advanced and multi-word settings and Esc jumps to result page" {
+    let config = Config.default()
+    let state = SettingsMenuState.new()
+    assert settings_menu_key(mut state, config.clone(), sm_test_key('/', 0u8)) is .None
+    assert state.search_active
+    sm_test_type(mut state, config.clone(), "idle timeout")
+    assert state.search_input.text() == "idle timeout"
+    assert settings_menu_current_id(state) == "timeout_idle_ms"
+    assert settings_menu_active_tab(state) == 4u64
+
+    assert settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ESCAPE, 0u8)) is .None
+    assert !state.search_active
+    assert state.group_index == 4u64
+    assert settings_menu_current_id(state) == "timeout_idle_ms"
+    assert settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ESCAPE, 0u8)) is .Close
+
+    let st2 = SettingsMenuState.new()
+    assert !st2.show_advanced
+    sm_test_type(mut st2, config.clone(), "temperature")
+    let found = false
+    let hits = settings_menu_search_indices("temperature")
+    let all = all_settings()
+    for h in hits {
+        if all[h].id == "temperature" { found = true }
+    }
+    assert found
+    assert settings_menu_current_id(st2) == "temperature"
+
+    // Relevance ordering: label/id-relevant matches lead over description-only group hits.
+    let st_t = SettingsMenuState.new()
+    st_t.search_active = true
+    st_t.search_input.set_text("timeout".clone())
+    assert settings_menu_active_tab(st_t) == 4u64
+    assert settings_menu_current_id(st_t).contains("timeout")
+
+    // Backspace to an empty query returns to the page where search started.
+    let st3 = SettingsMenuState.new()
+    st3.group_index = 2u64
+    let _ = settings_menu_key(mut st3, config.clone(), sm_test_key('/', 0u8))
+    sm_test_type(mut st3, config.clone(), "abc")
+    assert st3.search_active
+    for _ in 0u64..3u64 {
+        let _ = settings_menu_key(mut st3, config.clone(), sm_test_key(terminal.KEY_BACKSPACE, 0u8))
+    }
+    assert !st3.search_active
+    assert st3.group_index == 2u64
+}
+
+test "settings menu toggles bool, opens choice submenus, filters and applies choices" {
+    let config = Config.default()
+    let state = SettingsMenuState.new()
+    state.selected_id = "advisor_enabled"
+    let toggle = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8))
+    match toggle {
+        .Apply { id, value } => {
+            assert id == "advisor_enabled"
+            assert value == "true"
+        },
+        _ => assert false,
+    }
+
+    // Enum row opens a choice menu; Down + Enter picks the next option and closes the submenu.
+    state.group_index = 3u64
+    state.selected_id = "edit_mode"
+    assert settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8)) is .None
+    assert state.choice_open
+    assert !state.editing
+    let _ = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_DOWN, 0u8))
+    assert state.choice_selected == 1u64
+    let pick = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8))
+    assert !state.choice_open
+    match pick {
+        .Apply { id, value } => {
+            assert id == "edit_mode"
+            assert value == "hashline"
+        },
+        _ => assert false,
+    }
+
+    // Typing inside an open choice menu filters its options.
+    let _ = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8))
+    assert state.choice_open
+    sm_test_type(mut state, config.clone(), "patch")
+    let opts = settings_menu_current_choices(state, config.clone())
+    assert opts.len() >= 1u64
+    assert opts[0].value == "patch"
+    let filtered_pick = settings_menu_key(mut state, config, sm_test_key(terminal.KEY_ENTER, 0u8))
+    match filtered_pick {
+        .Apply { id, value } => {
+            assert id == "edit_mode"
+            assert value == "patch"
+        },
+        _ => assert false,
+    }
+
+    // Escape from a choice menu returns to the rows without applying.
+    state.group_index = 3u64
+    state.selected_id = "edit_mode"
+    let _ = settings_menu_key(mut state, Config.default(), sm_test_key(terminal.KEY_ENTER, 0u8))
+    assert state.choice_open
+    assert settings_menu_key(mut state, Config.default(), sm_test_key(terminal.KEY_ESCAPE, 0u8)) is .None
+    assert !state.choice_open
+}
+
+test "settings menu text editor keeps invalid input open and Ctrl+D resets defaults" {
+    let config = Config.default()
+    let state = SettingsMenuState.new()
+    state.group_index = 3u64
+    state.selected_id = "read_default_limit"
+    let _ = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8))
+    assert state.editing && !state.choice_open
+
+    state.edit_input.set_text("not-a-number")
+    assert settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8)) is .None
+    assert state.editing
+    assert !state.edit_error.is_empty()
+
+    state.edit_input.set_text("1234")
+    let res = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8))
+    assert !state.editing
+    match res {
+        .Apply { id, value } => {
+            assert id == "read_default_limit"
+            assert value == "1234"
+        },
+        _ => assert false,
+    }
+
+    // Ctrl+D resets the selected row to the built-in default value.
+    state.selected_id = "read_default_limit"
+    let reset = settings_menu_key(mut state, Config { read_default_limit: 9999u64, ..Config.default() }, sm_test_key('d', terminal.MOD_CTRL))
+    let def_text = setting_value_text(Config.default(), "read_default_limit".clone()) ?? ""
+    match reset {
+        .Apply { id, value } => {
+            assert id == "read_default_limit"
+            assert value == def_text
+        },
+        _ => assert false,
+    }
+}
+
+test "settings menu draws OMP frame, tabs, sidebar, search banner and editors" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let config = Config.default()
+        let state = SettingsMenuState.new()
+        let app = tui.TestApp.new<SettingsMsg>(120, 34)
+        app.draw { mut v => settings_menu_draw(state, config.clone(), config.clone(), 120, 34, mut v) }
+        assert app.contains("bloodpi settings")
+        assert app.contains("Models")
+        assert app.contains("Search settings")
+        assert app.contains("❯")
+        assert app.contains("Source:")
+        assert app.contains("Esc to close")
+
+        // Search banner and grouped results render.
+        let s_search = SettingsMenuState.new()
+        sm_test_type(mut s_search, config.clone(), "timeout")
+        let app_search = tui.TestApp.new<SettingsMsg>(120, 34)
+        app_search.draw { mut v => settings_menu_draw(s_search, config.clone(), config.clone(), 120, 34, mut v) }
+        assert app_search.contains("matches")
+        assert app_search.contains("Esc to exit search")
+
+        // Choice submenu replaces rows with a choice list and its own footer.
+        let s_choice = SettingsMenuState.new()
+        s_choice.group_index = 3u64
+        s_choice.selected_id = "edit_mode"
+        let _ = settings_menu_key(mut s_choice, config.clone(), sm_test_key(terminal.KEY_ENTER, 0u8))
+        let app_choice = tui.TestApp.new<SettingsMsg>(100, 30)
+        app_choice.draw { mut v => settings_menu_draw(s_choice, config.clone(), config.clone(), 100, 30, mut v) }
+        assert app_choice.contains("hashline")
+        assert app_choice.contains("Esc to go back")
+    }
+}
+
+test "settings menu browses pages with section jumps and always-visible Advanced page" {
+    let config = Config.default()
+    let state = SettingsMenuState.new()
+    let items0 = settings_menu_items(state)
+    assert items0.len() > 0u64
+    assert settings_menu_current_id(state) == "provider_url"
+
+    let _ = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_LEFT, 0u8))
+    assert state.group_index == 6u64
+    assert !state.show_advanced
+    let adv_items = settings_menu_items(state)
+    assert settings_menu_nonheading_count(state) == 2u64
+    assert adv_items.len() == 2u64
+
+    let _ = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_RIGHT, 0u8))
+    assert state.group_index == 0u64
+
+    let before_id = settings_menu_current_id(state)
+    let _ = settings_menu_key(mut state, config.clone(), sm_test_key(terminal.KEY_TAB, 0u8))
+    assert state.group_index == 0u64
+    assert settings_menu_current_id(state) != before_id
+    for i in 0u64..7u64 {
+        assert !settings_menu_lead(i).is_empty()
+    }
+}

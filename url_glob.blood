@@ -1,0 +1,425 @@
+namespace bloodpi
+
+// Local internal-URL glob parsing and display-path codecs. This module does
+// not perform I/O; the glob tool supplies the artifact directory and walks the
+// decoded host base with its bounded native filesystem walker.
+
+@derive(std.Eq, std.Show)
+pub struct UrlGlob {
+    pub base_url: str,
+    pub base_path: str,
+    pub segs: Vec<str>,
+    pub has_glob: bool,
+    pub directory_only: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum UrlGlobError {
+    InvalidEncoding { input: str },
+    UnsupportedScheme { scheme: str },
+    ArtifactStoreUnavailable,
+    InvalidPath,
+}
+
+priv fn hex_value(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 65u8 + 10u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 97u8 + 10u8
+    } else {
+        255u8
+    }
+}
+
+priv fn url_has_glob(value: str) -> bool {
+    value.contains("*") || value.contains("?") || value.contains("[") || value.contains("{")
+}
+
+priv fn join_url_segments(segments: Vec<str>, from: u64, to: u64) -> str {
+    let out: str = ""
+    let i = from
+    while i < to {
+        if i > from {
+            out.push("/")
+        }
+        out.push(segments[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Normalize the single-slash spelling supported by the local scheme. Other
+/// schemes are left untouched so the caller can reject them explicitly.
+pub fn normalize_local_url(value: str) -> str {
+    if value.starts_with("local:/") && !value.starts_with("local://") {
+        return std.text.concat("local://", value[7u64..])
+    }
+    value.clone()
+}
+
+pub fn is_local_url(value: str) -> bool {
+    normalize_local_url(value).starts_with("local://")
+}
+
+pub fn is_url_exclusion_part(value: str) -> bool {
+    value.len() > 1u64 && value.starts_with("!") && !value.contains("://")
+}
+
+/// Decode one raw URL segment. Percent-decoded glob metacharacters are
+/// bracket-escaped when `escape_glob` is true; decoded path separators and NUL
+/// are rejected rather than allowed to change the host path shape.
+priv fn decode_url_segment(raw: str, escape_glob: bool) -> str fails { UrlGlobError } {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 37u8 {
+            if i + 2u64 >= raw.len() {
+                fail UrlGlobError.InvalidEncoding { input: raw.clone() }
+            }
+            let hi = hex_value(raw.byte(i + 1u64))
+            let lo = hex_value(raw.byte(i + 2u64))
+            if hi == 255u8 || lo == 255u8 {
+                fail UrlGlobError.InvalidEncoding { input: raw.clone() }
+            }
+            let decoded = hi * 16u8 + lo
+            if decoded == 0u8 || decoded == 47u8 || decoded == 92u8 {
+                fail UrlGlobError.InvalidPath
+            }
+            if escape_glob && (decoded == 42u8 || decoded == 63u8 || decoded == 91u8 || decoded == 123u8) {
+                out.push_byte(91u8)
+                out.push_byte(decoded)
+                out.push_byte(93u8)
+            } else {
+                out.push_byte(decoded)
+            }
+            i = i + 3u64
+        } else {
+            if b == 92u8 {
+                fail UrlGlobError.InvalidPath
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => fail UrlGlobError.InvalidEncoding { input: raw.clone() }
+    }
+}
+
+priv fn decode_url_base(raw_base: str, artifact_dir: str) -> str fails { UrlGlobError } {
+    if artifact_dir.is_empty() {
+        fail UrlGlobError.ArtifactStoreUnavailable
+    }
+    let relative: str = ""
+    for segment in raw_base.split("/") {
+        if segment.is_empty() {
+            continue
+        }
+        let decoded = decode_url_segment(segment, false)?
+        if decoded == "." || decoded == ".." || decoded.contains("/") || decoded.contains("\\") {
+            fail UrlGlobError.InvalidPath
+        }
+        if !relative.is_empty() {
+            relative.push("/")
+        }
+        relative.push(decoded)
+    }
+    std.path.join(artifact_dir, relative)
+}
+
+priv fn normalize_url_base(value: str) -> str {
+    if value == "local://" {
+        return value.clone()
+    }
+    let end = value.len()
+    while end > 8u64 && value.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == value.len() {
+        value.clone()
+    } else {
+        value[0u64..end].clone()
+    }
+}
+
+/// Parse a local URL into a decoded artifact-backed host base and URL glob
+/// segments. The first raw glob segment is eligible even when it is the first
+/// path segment after `local://` (local has path authority semantics).
+pub fn parse_local_url_glob(raw: str, artifact_dir: str) -> UrlGlob fails { UrlGlobError } {
+    let normalized = normalize_local_url(raw)
+    if !normalized.starts_with("local://") {
+        let scheme_end: Option<u64> = try { .Some(normalized.find("://")?) } catch { std.NotFound { .. } => .None }
+        let scheme = if scheme_end is .Some(at) { normalized[0u64..at].clone() } else { normalized.clone() }
+        fail UrlGlobError.UnsupportedScheme { scheme }
+    }
+    let rest = normalized[8u64..].clone()
+    let segments: Vec<str> = rest.split("/")
+    let first = segments.len()
+    let found = false
+    let i = 0u64
+    while i < segments.len() && !found {
+        if url_has_glob(segments[i]) {
+            first = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    let base_raw = if found {
+        if first == 0u64 { "" } else { join_url_segments(segments, 0u64, first) }
+    } else {
+        join_url_segments(segments, 0u64, segments.len())
+    }
+    let base_url = if found {
+        if first == 0u64 {
+            "local://"
+        } else {
+            std.text.concat("local://", join_url_segments(segments, 0u64, first))
+        }
+    } else {
+        normalized.clone()
+    }
+    let base_url = normalize_url_base(base_url)
+    let glob_raw = if found {
+        join_url_segments(segments, first, segments.len())
+    } else {
+        "**/*"
+    }
+    let directory_only = glob_raw.ends_with("/")
+    let glob_core = if directory_only {
+        let end = glob_raw.len()
+        while end > 0u64 && glob_raw.byte(end - 1u64) == 47u8 {
+            end = end - 1u64
+        }
+        if end == 0u64 { "**" } else { glob_raw[0u64..end].clone() }
+    } else {
+        glob_raw.clone()
+    }
+    let segs: Vec<str> = []
+    for segment in glob_core.split("/") {
+        segs.push(decode_url_segment(segment, true)?)
+    }
+    UrlGlob {
+        base_url,
+        base_path: decode_url_base(base_raw, artifact_dir)?,
+        segs,
+        has_glob: found,
+        directory_only,
+    }
+}
+
+/// Resolve the complete local URL as a literal host path, without interpreting
+/// glob characters. This is used only for the reference whole-URL probe when a
+/// semicolon occurs in the glob tail.
+pub fn local_url_literal_path(raw: str, artifact_dir: str) -> str fails { UrlGlobError } {
+    let normalized = normalize_local_url(raw)
+    if !normalized.starts_with("local://") {
+        let scheme_end: Option<u64> = try { .Some(normalized.find("://")?) } catch { std.NotFound { .. } => .None }
+        let scheme = if scheme_end is .Some(at) { normalized[0u64..at].clone() } else { normalized.clone() }
+        fail UrlGlobError.UnsupportedScheme { scheme }
+    }
+    let rest = normalized[8u64..].clone()
+    decode_url_base(rest, artifact_dir)?
+}
+
+/// Percent-encode a raw relative filesystem path for display beneath a URL
+/// root. Path separators remain separators; UTF-8 bytes outside the reference
+/// ASCII escape set are preserved.
+pub fn encode_url_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        let escape = b <= 32u8 || b == 127u8 || b == 34u8 || b == 35u8 || b == 37u8 ||
+            b == 60u8 || b == 62u8 || b == 63u8 || b == 91u8 || b == 92u8 ||
+            b == 93u8 || b == 94u8 || b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8
+        if b == 47u8 {
+            out.push_byte(b)
+        } else if escape {
+            out.push_byte(37u8)
+            let hi = (b >> 4u8) + 48u8
+            let lo = (b & 15u8) + 48u8
+            out.push_byte(if hi > 57u8 { hi + 7u8 } else { hi })
+            out.push_byte(if lo > 57u8 { lo + 7u8 } else { lo })
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn join_url_path(base: str, relative: str) -> str {
+    if relative.is_empty() {
+        return base.clone()
+    }
+    let encoded = encode_url_path(relative)
+    if base.ends_with("://") {
+        std.text.concat(base, encoded)
+    } else {
+        std.text.concat(base, std.text.concat("/", encoded))
+    }
+}
+
+pub fn url_glob_error_message(error: UrlGlobError) -> str {
+    match error {
+        .InvalidEncoding { input } => "Invalid URL encoding in glob pattern: ${input}",
+        .UnsupportedScheme { scheme } => "internal URL scheme `${scheme}` is not supported by this harness",
+        .ArtifactStoreUnavailable => "local:// glob requires an artifact directory",
+        .InvalidPath => "local:// path escapes the artifact directory",
+    }
+}
+
+priv fn url_error_label(raw: str) -> str {
+    try {
+        parse_local_url_glob(raw, "/artifacts")?
+        "ok"
+    } catch {
+        error => url_glob_error_message(error),
+    }
+}
+
+// ----- tests -----
+
+test "local URL glob parsing handles roots, scopes, and first-segment globs" {
+    let root = parse_local_url_glob("local://", "/artifacts")?
+    assert root.base_url == "local://" && root.base_path == "/artifacts"
+    assert root.segs == ["**", "*"] && !root.has_glob
+    let scoped = parse_local_url_glob("local://notes/*.md", "/artifacts")?
+    assert scoped.base_url == "local://notes" && scoped.base_path == "/artifacts/notes"
+    assert scoped.segs == ["*.md"] && scoped.has_glob
+    let first = parse_local_url_glob("local://*.md", "/artifacts")?
+    assert first.base_url == "local://" && first.base_path == "/artifacts"
+    assert first.segs == ["*.md"] && first.has_glob
+    let alias = parse_local_url_glob("local:/notes/*.md", "/artifacts")?
+    assert alias.base_url == "local://notes" && alias.base_path == "/artifacts/notes"
+}
+
+test "local URL decoding preserves literal names and escapes decoded glob characters" {
+    let literal = parse_local_url_glob("local://notes/a%20b.md", "/artifacts")?
+    assert literal.base_path == "/artifacts/notes/a b.md"
+    assert literal.base_url == "local://notes/a%20b.md" && !literal.has_glob
+    let decoded = parse_local_url_glob("local://notes/a%2Ab*.md", "/artifacts")?
+    assert decoded.base_path == "/artifacts/notes"
+    assert decoded.segs == ["a[*]b*.md"]
+    assert url_error_label("local://notes/%ZZ.md").starts_with("Invalid URL encoding")
+    assert url_error_label("local://notes/%2E%2E/secret") == "local:// path escapes the artifact directory"
+}
+
+test "URL result paths are percent encoded without encoding separators" {
+    assert encode_url_path("a b/#?.md") == "a%20b/%23%3F.md"
+    assert join_url_path("local://notes", "a b/c#.md") == "local://notes/a%20b/c%23.md"
+    assert join_url_path("local://", "a b.md") == "local://a%20b.md"
+    assert join_url_path("local://notes", "") == "local://notes"
+}
+
+test "unsupported schemes and missing artifact stores fail closed" {
+    assert url_error_label("https://example/a*.md") == "internal URL scheme `https` is not supported by this harness"
+    let missing_store = try {
+        parse_local_url_glob("local://a.md", "")?
+        "ok"
+    } catch {
+        error => url_glob_error_message(error),
+    }
+    assert missing_store == "local:// glob requires an artifact directory"
+}
+
+test "local URL glob walks artifact files and formats encoded display paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/artifacts/notes")?
+        std.sys.Fs.write_atomic("/artifacts/notes/a b.md", "b")?
+        std.sys.Fs.write_atomic("/artifacts/notes/a.ts", "t")?
+        let parsed = std.json.Value.parse(r#"{"path":"local://notes/*.md"}"#)?
+        let result = glob_run_with_artifact_dir("url-glob", parsed, RunConfig {}, "/artifacts")
+        assert result.ok && result.output == "local://notes/a%20b.md"
+    }
+}
+
+test "local URL lists, exclusions, and literal semicolon files work end to end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/artifacts/notes")?
+        std.sys.Fs.write_atomic("/artifacts/notes/a.md", "m")?
+        std.sys.Fs.write_atomic("/artifacts/notes/a.ts", "t")?
+        std.sys.Fs.write_atomic("/artifacts/report;", "r")?
+        let list = std.json.Value.parse(r#"{"path":"local://notes/a.ts;local://notes/a.md"}"#)?
+        let listed = glob_run_with_artifact_dir("url-list", list, RunConfig {}, "/artifacts")
+        assert listed.ok && listed.output == "local://notes/a.ts\nlocal://notes/a.md"
+        let excluded = std.json.Value.parse(r#"{"path":"local://notes;!*.md"}"#)?
+        let filtered = glob_run_with_artifact_dir("url-exclude", excluded, RunConfig {}, "/artifacts")
+        assert filtered.ok && filtered.output == "local://notes/a.ts"
+        let literal = std.json.Value.parse(r#"{"path":"local://report;"}"#)?
+        let preserved = glob_run_with_artifact_dir("url-literal", literal, RunConfig {}, "/artifacts")
+        assert preserved.ok && preserved.output == "local://report;"
+    }
+}
+
+test "mixed local and native path lists split after a missing whole URL probe" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/artifacts/notes")?
+        std.sys.Fs.write_atomic("/artifacts/notes/a.ts", "t")?
+        std.sys.Fs.write_atomic("native.md", "n")?
+        let args = std.json.Value.parse(r#"{"path":"local://notes/a.ts;native.md"}"#)?
+        let result = glob_run_with_artifact_dir("url-mixed", args, RunConfig {}, "/artifacts")
+        assert result.ok && result.output == "local://notes/a.ts\nnative.md"
+    }
+}
+
+test "semicolon in a URL glob tail probes the literal whole URL before splitting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/artifacts/reports")?
+        std.sys.Fs.write_atomic("/artifacts/reports/a.md", "a")?
+        std.sys.Fs.write_atomic("native.md", "n")?
+        let args = std.json.Value.parse(r#"{"path":"local://reports/*.md;native.md"}"#)?
+        let result = glob_run_with_artifact_dir("url-tail-semicolon", args, RunConfig {}, "/artifacts")
+        assert result.ok && result.output == "local://reports/a.md\nnative.md"
+    }
+}
+
+test "URL glob failures are explicit and do not fall through to host paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        let external = std.json.Value.parse(r#"{"path":"https://example/a.md"}"#)?
+        let external_result = glob_run_with_artifact_dir("url-external", external, RunConfig {}, "/artifacts")
+        assert !external_result.ok && external_result.error == "internal URL scheme `https` is not supported by this harness"
+        let no_store = std.json.Value.parse(r#"{"path":"local://a.md"}"#)?
+        let no_store_result = glob_run("url-no-store", no_store, RunConfig {})
+        assert !no_store_result.ok && no_store_result.error == "local:// glob requires an artifact directory"
+    }
+}
+
+test "local URL root walks recursively and honors directory-only globs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/artifacts/notes/nested")?
+        std.sys.Fs.write_atomic("/artifacts/notes/root.md", "r")?
+        std.sys.Fs.write_atomic("/artifacts/notes/nested/deep.md", "d")?
+        let root_args = std.json.Value.parse(r#"{"path":"local://"}"#)?
+        let root = glob_run_with_artifact_dir("url-root", root_args, RunConfig {}, "/artifacts")
+        assert root.ok && root.output.contains("local://notes/root.md") && root.output.contains("local://notes/nested/deep.md")
+        let dirs_args = std.json.Value.parse(r#"{"path":"local://notes/*/"}"#)?
+        let dirs = glob_run_with_artifact_dir("url-dirs", dirs_args, RunConfig {}, "/artifacts")
+        assert dirs.ok && dirs.output.contains("local://notes/nested/") && !dirs.output.contains("root.md")
+    }
+}
+
+test "missing local URL targets retain URL names in partition errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        let args = std.json.Value.parse(r#"{"path":"local://missing;local://also-missing"}"#)?
+        let result = glob_run_with_artifact_dir("url-missing", args, RunConfig {}, "/artifacts")
+        assert !result.ok && result.error == "None of the 2 paths exist:\n- local://missing\n- local://also-missing"
+    }
+}
+test "artifact dispatch routes URL globs through the session artifact directory" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/session.artifacts/notes")?
+        std.sys.Fs.write_atomic("/session.artifacts/notes/a b.md", "b")?
+        let result = execute_tool_with_artifact_dir(
+            ToolCall { id: "dispatch-url", name: "glob", arguments: r#"{"path":"local://notes/*.md"}"# },
+            RunConfig {},
+            "/session.artifacts",
+        )
+        assert result.ok && result.output == "local://notes/a%20b.md"
+    }
+}

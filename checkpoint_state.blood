@@ -1,0 +1,787 @@
+namespace bloodpi
+
+// Checkpoint/rewind state primitives ported from
+// oh-my-pi/packages/coding-agent/src/tools/checkpoint.ts
+// (`CheckpointState`, `CompletedRewindState`, tool details shapes) and
+// src/session/checkpoint-entries.ts (`reportFromRewindReportContent`,
+// `customMessageContentText`, `completedRewindFromEntry`,
+// `isSuccessfulCheckpointEntry`, `checkpointStartedAtFromEntry`) plus the
+// `#rehydrateCheckpointRewindState` scan in src/session/agent-session.ts.
+//
+// Pure layer: bounded state and wire primitives only. No agent-loop
+// integration, no filesystem access, no tool execution, and no branch
+// switching - callers own turning this state into session behaviour.
+//
+// Deliberate omissions versus the reference:
+// - `semanticToolResult`'s `bash` tool-command dispatch path: a checkpoint or
+//   rewind reached through a `bash` run is not recognized here. Only direct
+//   `checkpoint`/`rewind` tool results count.
+// - The reference's `reset_boundary` lookup uses `findLastIndex` over the
+//   branch view; here a `reset_boundary` record simply zeroes the accumulators
+//   during the single scan, which is equivalent for the produced state.
+// - No timestamp generation: `startedAt`/`rewoundAt` always come from records
+//   (or the record timestamp fallback), never from a clock.
+//
+// Wire shape: the two state structs encode with camelCase keys and
+// `omit_empty` optional fields, matching the reference's persisted details
+// (`startedAt`, `rewoundAt`, `report`, `goal`). Opaque payloads (tool
+// `details`, custom-message `content`) ride as `std.json.Value` and are
+// inspected field by field, never decoded into a typed shape.
+
+/// The reference `REWIND_REPORT_MESSAGE_TYPE` (`src/session/messages.ts`).
+pub const REWIND_REPORT_MESSAGE_TYPE: str = "rewind-report"
+
+/// Checkpoint-domain tool names (`SemanticCheckpointToolName`).
+pub const CHECKPOINT_TOOL_NAME: str = "checkpoint"
+pub const REWIND_TOOL_NAME: str = "rewind"
+
+/// The message role the reference matches for tool results.
+const TOOL_RESULT_ROLE: str = "toolResult"
+
+/// Reference `CheckpointState` plus the goal carried in the checkpoint tool's
+/// details (`CheckpointToolDetails.goal`). `goal` is `.None` for entries that
+/// predate goal tracking or whose details lack it.
+@derive(std.Json, std.Show, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CheckpointState {
+    @std.Json(omit_empty: true) pub goal: Option<str> = .None
+    /// Number of message records at the checkpoint, counting the checkpoint
+    /// entry itself (reference: messages AFTER the checkpoint tool result).
+    pub checkpoint_message_count: u64
+    /// `null` on the wire for a state without an entry id; a missing key
+    /// decodes to `.None` too.
+    @std.Json(omit_empty: true) pub checkpoint_entry_id: Option<str> = .None
+    pub started_at: str
+}
+
+/// Reference `CompletedRewindState`: the report retained after a successful
+/// rewind, plus the timestamps of the checkpoint that was rewound and of the
+/// rewind itself.
+@derive(std.Json, std.Show, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CompletedRewindState {
+    pub report: str
+    pub started_at: str
+    pub rewound_at: str
+}
+
+/// One generic message record (reference `AgentMessage`, tool-result flavored)
+/// as consumed by the checkpoint/rewind scans.
+@derive(std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CheckpointMessageRecord {
+    pub role: str
+    @std.Json(omit_empty: true) pub tool_name: Option<str> = .None
+    @std.Json(omit_empty: true) pub is_error: Option<bool> = .None
+    /// Tool `details`, opaque; inspected field by field.
+    @std.Json(omit_empty: true) pub details: Option<std.json.Value> = .None
+    /// The message's text content, pre-joined (the reference joins text parts
+    /// with `"\n"`); empty when the message carries no text.
+    pub text: str = ""
+}
+
+/// One generic journal/session record: the reference `SessionEntry` envelope
+/// (`type`, `id`, `timestamp`) plus the keys the checkpoint/rewind scans read.
+/// Unknown keys are the caller's concern; this shape only carries what the
+/// scans consume.
+@derive(std.Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CheckpointRecord {
+    pub r#type: str
+    pub id: str
+    pub timestamp: str
+    /// Present for `type == "message"` entries.
+    @std.Json(omit_empty: true) pub message: Option<CheckpointMessageRecord> = .None
+    /// Present for `type == "custom_message"` entries.
+    @std.Json(omit_empty: true) pub custom_type: Option<str> = .None
+    /// Tool `details` on a message entry, or details on a custom message;
+    /// opaque `std.json.Value`.
+    @std.Json(omit_empty: true) pub details: Option<std.json.Value> = .None
+    /// Custom-message `content` (string or content-part array); opaque.
+    @std.Json(omit_empty: true) pub content: Option<std.json.Value> = .None
+}
+
+/// What the restore scan produced: at most one of `active`/`completed` is set,
+/// mirroring the reference (a new checkpoint clears a completed rewind and a
+/// completed rewind clears the pending checkpoint).
+@derive(std.Show)
+pub struct CheckpointRewindRestore {
+    /// The restored `#checkpointState` equivalent, when the branch's most
+    /// recent checkpoint has not been rewound.
+    pub active: Option<CheckpointState>
+    /// The restored `#lastCompletedRewind` equivalent, when the most recent
+    /// checkpoint has a retained rewind report.
+    pub completed: Option<CompletedRewindState>
+    /// Message-type records counted since the last reset boundary (the scan's
+    /// running `messageCount`).
+    pub message_count: u64
+}
+
+/// Encodes a checkpoint state as one compact JSON object (camelCase keys).
+pub fn checkpoint_state_encode(state: CheckpointState) -> str {
+    std.json.encode(state)
+}
+
+/// Decodes a checkpoint state; `.None` on malformed JSON or an ill-typed field.
+pub fn checkpoint_state_decode(text: str) -> Option<CheckpointState> {
+    try { .Some(std.json.decode<CheckpointState>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Encodes a completed rewind state as one compact JSON object (camelCase keys).
+pub fn completed_rewind_state_encode(state: CompletedRewindState) -> str {
+    std.json.encode(state)
+}
+
+/// Decodes a completed rewind state; `.None` on malformed JSON or an ill-typed
+/// field.
+pub fn completed_rewind_state_decode(text: str) -> Option<CompletedRewindState> {
+    try { .Some(std.json.decode<CompletedRewindState>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Encodes one generic record as one compact JSON object.
+pub fn checkpoint_record_encode(record: CheckpointRecord) -> str {
+    std.json.encode(record)
+}
+
+/// Decodes one generic record; `.None` on malformed JSON or an ill-typed field.
+pub fn checkpoint_record_decode(text: str) -> Option<CheckpointRecord> {
+    try { .Some(std.json.decode<CheckpointRecord>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The reference `customMessageContentText`: a string content passes through;
+/// an array contributes the `text` of every part whose `type` is `"text"`,
+/// joined with `"\n"`; anything else yields the empty string.
+pub fn custom_message_content_text(content: std.json.Value) -> str {
+    match content {
+        .Str { value: text } => text.clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0
+            while i < items.len() {
+                let item_type: Option<str> = value_str_field(items.get(i), "type")
+                if item_type == .Some("text") {
+                    match value_str_field(items.get(i), "text") {
+                        .Some(text) => parts.push(text),
+                        .None => (),
+                    }
+                }
+                i = i + 1
+            }
+            std.text.join(parts, "\n")
+        },
+        _ => "",
+    }
+}
+
+/// The reference `reportFromRewindReportContent`: the body after the last
+/// `"\nReport:\n"` marker, trimmed; the whole (trimmed) content when the
+/// marker is absent.
+pub fn report_from_rewind_report_content(content: str) -> str {
+    let marker: str = "\nReport:\n"
+    let mlen: u64 = marker.len()
+    let clen: u64 = content.len()
+    if clen < mlen {
+        return content.trim()
+    }
+    let index: Option<u64> = .None
+    let i: u64 = clen - mlen
+    let done: bool = false
+    while !done {
+        if content[i..i + mlen].clone() == marker {
+            index = .Some(i)
+            done = true
+        } else if i == 0 {
+            done = true
+        } else {
+            i = i - 1
+        }
+    }
+    match index {
+        .Some(at) => content[at + mlen..].clone().trim(),
+        .None => content.trim(),
+    }
+}
+
+/// The reference `isSuccessfulCheckpointEntry` (direct-call path only): a
+/// `message` entry whose message is a non-error tool result for `checkpoint`.
+pub fn is_successful_checkpoint_record(record: CheckpointRecord) -> bool {
+    if record.r#type != "message" {
+        return false
+    }
+    match record.message {
+        .Some(message) => {
+            if message.role != TOOL_RESULT_ROLE {
+                return false
+            }
+            if message.is_error == .Some(true) {
+                return false
+            }
+            message.tool_name == .Some(CHECKPOINT_TOOL_NAME)
+        },
+        .None => false,
+    }
+}
+
+/// The reference `checkpointStartedAtFromEntry`: `details.startedAt` when it is
+/// a non-empty string, otherwise the entry's own timestamp.
+pub fn checkpoint_started_at_from_record(record: CheckpointRecord) -> str {
+    match record.details {
+        .Some(details) => {
+            match value_str_field(details, "startedAt") {
+                .Some(text) if !text.is_empty() => text,
+                _ => record.timestamp.clone(),
+            }
+        },
+        .None => record.timestamp.clone(),
+    }
+}
+
+/// The reference `completedRewindFromEntry` (direct path): a
+/// `custom_message` entry of type `rewind-report` whose details carry non-empty
+/// `startedAt`/`rewoundAt`; the report is the trimmed details `report` when
+/// non-empty, else the report parsed out of the message content. `.None` when
+/// no report survives.
+pub fn completed_rewind_from_record(record: CheckpointRecord) -> Option<CompletedRewindState> {
+    if record.r#type != "custom_message" {
+        return .None
+    }
+    if record.custom_type != .Some(REWIND_REPORT_MESSAGE_TYPE) {
+        return .None
+    }
+    let started: str = ""
+    let rewound: str = ""
+    let detail_report: str = ""
+    match record.details {
+        .Some(details) => {
+            match value_str_field(details, "startedAt") {
+                .Some(text) if !text.is_empty() => started = text,
+                _ => return .None,
+            }
+            match value_str_field(details, "rewoundAt") {
+                .Some(text) if !text.is_empty() => rewound = text,
+                _ => return .None,
+            }
+            if value_str_field(details, "report") is .Some(report) {
+                detail_report = report.trim()
+            }
+        },
+        .None => return .None,
+    }
+    let content_text: str = ""
+    match record.content {
+        .Some(content) => content_text = custom_message_content_text(content),
+        .None => (),
+    }
+    let report: str = if detail_report.len() > 0 { detail_report } else { report_from_rewind_report_content(content_text) }
+    if report.len() == 0 {
+        return .None
+    }
+    .Some(CompletedRewindState {
+        report: report,
+        started_at: started,
+        rewound_at: rewound,
+    })
+}
+
+/// The reference `#rehydrateCheckpointRewindState`, as one scan over a sequence
+/// of generic records. A `reset_boundary` record (as `/clear` produces) zeroes
+/// everything counted so far. Message-type records feed the running count
+/// before the checkpoint check, so the checkpoint entry itself is counted
+/// (reference: the count is AFTER the checkpoint tool result is appended). The
+/// most recent successful checkpoint wins over an earlier completed rewind,
+/// and the most recent completed rewind wins over an earlier checkpoint; a
+/// rewind-report record that fails validation is ignored without clearing
+/// either side.
+pub fn rewind_state_from_records(records: Vec<CheckpointRecord>) -> CheckpointRewindRestore {
+    let message_count: u64 = 0
+    let active: Option<CheckpointState> = .None
+    let completed: Option<CompletedRewindState> = .None
+    for record in records {
+        if record.r#type == "reset_boundary" {
+            // /clear cancels checkpoints as well as clearing messages.
+            message_count = 0
+            active = .None
+            completed = .None
+            continue()
+        }
+        if record.r#type == "message" {
+            message_count = message_count + 1
+        }
+        if is_successful_checkpoint_record(record) {
+            let goal: Option<str> = .None
+            match record.details {
+                .Some(details) => goal = value_str_field(details, "goal"),
+                .None => (),
+            }
+            let started_at: str = checkpoint_started_at_from_record(record)
+            let entry_id: str = record.id.clone()
+            active = .Some(CheckpointState {
+                goal: goal,
+                checkpoint_message_count: message_count,
+                checkpoint_entry_id: .Some(entry_id),
+                started_at: started_at,
+            })
+            // A new checkpoint clears any completed rewind (reference:
+            // `completed = undefined`).
+            completed = .None
+            continue()
+        }
+        match completed_rewind_from_record(record) {
+            .Some(restored) => {
+                completed = .Some(restored)
+                // A completed rewind clears the pending checkpoint (reference:
+                // `pending = undefined`).
+                active = .None
+            },
+            .None => (),
+        }
+    }
+    CheckpointRewindRestore {
+        active: active,
+        completed: completed,
+        message_count: message_count,
+    }
+}
+
+/// The string value of `key` in a JSON object value when present and a string;
+/// `.None` for a non-object value, a missing key, or a non-string value.
+priv fn value_str_field(value: view std.json.Value, key: str) -> Option<str> {
+    if !value.is_object() {
+        return .None
+    }
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_str()
+}
+
+test "checkpoint state round-trips camelCase and omits unset fields" {
+    let state = CheckpointState {
+        goal: .Some("map the retry paths"),
+        checkpoint_message_count: 7,
+        checkpoint_entry_id: .Some("entry-9"),
+        started_at: "2026-12-25T00:00:00.000Z",
+    }
+    let line = checkpoint_state_encode(state)
+    assert line.contains(r#""checkpointMessageCount":7"#)
+    assert line.contains(r#""checkpointEntryId":"entry-9""#)
+    assert line.contains(r#""startedAt":"2026-12-25T00:00:00.000Z""#)
+    assert line.contains(r#""goal":"map the retry paths""#)
+    let decoded = checkpoint_state_decode(line)
+    assert decoded == .Some(state)
+    // Unset optionals are omitted on encode and decode back to .None.
+    let bare = CheckpointState {
+        goal: .None,
+        checkpoint_message_count: 0,
+        checkpoint_entry_id: .None,
+        started_at: "t",
+    }
+    let bare_line = checkpoint_state_encode(bare)
+    assert !bare_line.contains("goal")
+    assert !bare_line.contains("checkpointEntryId")
+    let reloaded = checkpoint_state_decode(bare_line)
+    assert reloaded is .Some(value) && value.goal is .None
+    assert reloaded is .Some(value2) && value2.checkpoint_entry_id is .None
+    assert reloaded is .Some(value3) && value3.checkpoint_message_count == 0
+}
+
+test "checkpoint state decode tolerates missing, null, and malformed fields" {
+    // Legacy shape: no goal, no entry id key at all.
+    let legacy = checkpoint_state_decode(r#"{"checkpointMessageCount":3,"startedAt":"t"}"#)
+    assert legacy is .Some(state) && state.goal is .None
+    assert legacy is .Some(state2) && state2.checkpoint_entry_id is .None
+    assert legacy is .Some(state3) && state3.checkpoint_message_count == 3
+    // An explicit null entry id decodes like a missing one.
+    let nulled = checkpoint_state_decode(r#"{"checkpointMessageCount":1,"checkpointEntryId":null,"startedAt":"t"}"#)
+    assert nulled is .Some(state4) && state4.checkpoint_entry_id is .None
+    // Ill-typed and malformed inputs decode to .None.
+    assert checkpoint_state_decode(r#"{"checkpointMessageCount":"many","startedAt":"t"}"#) is .None
+    assert checkpoint_state_decode(r#"{"checkpointMessageCount":1}"#) is .None
+    assert checkpoint_state_decode("not json") is .None
+    assert checkpoint_state_decode("[]") is .None
+}
+
+test "completed rewind state round-trips with camelCase timestamps" {
+    let state = CompletedRewindState {
+        report: "all retry paths converge on retry.blood",
+        started_at: "2026-12-25T00:00:00.000Z",
+        rewound_at: "2026-12-25T00:05:00.000Z",
+    }
+    let line = completed_rewind_state_encode(state)
+    assert line.contains(r#""startedAt":"2026-12-25T00:00:00.000Z""#)
+    assert line.contains(r#""rewoundAt":"2026-12-25T00:05:00.000Z""#)
+    assert completed_rewind_state_decode(line) == .Some(state)
+    assert completed_rewind_state_decode(r#"{"report":"r","startedAt":"a"}"#) is .None
+    assert completed_rewind_state_decode("") is .None
+}
+
+test "report_from_rewind_report_content splits on the last marker and trims" {
+    assert report_from_rewind_report_content("header\nReport:\nfindings\nmore") == "findings\nmore"
+    // Last marker wins.
+    assert report_from_rewind_report_content("a\nReport:\nfirst\nReport:\nsecond") == "second"
+    // No marker: the whole content, trimmed.
+    assert report_from_rewind_report_content("  just text  ") == "just text"
+    // Marker with an empty body yields the empty string.
+    assert report_from_rewind_report_content("header\nReport:\n   ") == ""
+    // Content shorter than the marker behaves like the no-marker case.
+    assert report_from_rewind_report_content("hi") == "hi"
+}
+
+test "custom_message_content_text joins text parts like the reference" {
+    assert custom_message_content_text(std.json.Value.parse(r#""plain""#) catch { std.json.Bad { .. } => std.json.Value.Null }) == "plain"
+    let parts = std.json.Value.parse(r#"[{"type":"text","text":"one"},{"type":"image","text":"ignored"},{"type":"text","text":"two"},"stray",7]"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert custom_message_content_text(parts) == "one\ntwo"
+    assert custom_message_content_text(std.json.Value.Null) == ""
+}
+
+test "record wire shape round-trips opaque payloads" {
+    let record = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-1",
+        timestamp: "t0",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .Some(std.json.Value.parse(r#"{"startedAt":"a","rewoundAt":"b","report":"r"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .Some(std.json.Value.parse(r#""body""#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+    }
+    let line = checkpoint_record_encode(record)
+    assert line.contains(r#""customType":"rewind-report""#)
+    let decoded = checkpoint_record_decode(line)
+    assert decoded is .Some(value) && value.id == "cm-1"
+    assert decoded is .Some(value2) && value2.custom_type == .Some(REWIND_REPORT_MESSAGE_TYPE)
+    assert checkpoint_record_decode("{") is .None
+    // A record missing optional keys decodes with .None defaults.
+    let minimal = checkpoint_record_decode(r#"{"type":"message","id":"m","timestamp":"t"}"#)
+    assert minimal is .Some(value3) && value3.message is .None
+    assert minimal is .Some(value4) && value4.details is .None
+    assert minimal is .Some(value5) && value5.content is .None
+}
+
+test "checkpoint record recognition matches the reference rules" {
+    let good = CheckpointRecord {
+        r#type: "message",
+        id: "e1",
+        timestamp: "t1",
+        message: .Some(CheckpointMessageRecord {
+            role: "toolResult",
+            tool_name: .Some(CHECKPOINT_TOOL_NAME),
+            is_error: .None,
+            details: .None,
+            text: "Checkpoint: goal",
+        }),
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+    assert is_successful_checkpoint_record(good)
+    // Wrong role, error result, wrong tool, and non-message entries are not checkpoints.
+    let wrong_role = CheckpointRecord {
+        r#type: "message",
+        id: "e2",
+        timestamp: "t",
+        message: .Some(CheckpointMessageRecord { role: "user", tool_name: .Some(CHECKPOINT_TOOL_NAME), is_error: .None, details: .None, text: "" }),
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+    assert !is_successful_checkpoint_record(wrong_role)
+    let errored = CheckpointRecord {
+        r#type: "message",
+        id: "e3",
+        timestamp: "t",
+        message: .Some(CheckpointMessageRecord { role: "toolResult", tool_name: .Some(CHECKPOINT_TOOL_NAME), is_error: .Some(true), details: .None, text: "" }),
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+    assert !is_successful_checkpoint_record(errored)
+    let rewinder = CheckpointRecord {
+        r#type: "message",
+        id: "e4",
+        timestamp: "t",
+        message: .Some(CheckpointMessageRecord { role: "toolResult", tool_name: .Some(REWIND_TOOL_NAME), is_error: .None, details: .None, text: "" }),
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+    assert !is_successful_checkpoint_record(rewinder)
+    // startedAt: details win when a non-empty string, else the entry timestamp.
+    let with_details = CheckpointRecord {
+        r#type: "message",
+        id: "e5",
+        timestamp: "entry-time",
+        message: .None,
+        custom_type: .None,
+        details: .Some(std.json.Value.parse(r#"{"startedAt":"detail-time"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .None,
+    }
+    assert checkpoint_started_at_from_record(with_details) == "detail-time"
+    assert checkpoint_started_at_from_record(good) == "t1"
+    let empty_detail = CheckpointRecord {
+        r#type: "message",
+        id: "e6",
+        timestamp: "entry-time",
+        message: .None,
+        custom_type: .None,
+        details: .Some(std.json.Value.parse(r#"{"startedAt":""}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .None,
+    }
+    assert checkpoint_started_at_from_record(empty_detail) == "entry-time"
+}
+
+test "completed rewind extraction prefers details report then content report" {
+    let from_details = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-1",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .Some(std.json.Value.parse(r#"{"startedAt":"a","rewoundAt":"b","report":"details report"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .Some(std.json.Value.parse(r#""x\nReport:\ncontent report""#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+    }
+    let restored = completed_rewind_from_record(from_details)
+    assert restored is .Some(state) && state.report == "details report"
+    assert restored is .Some(state2) && state2.started_at == "a"
+    assert restored is .Some(state3) && state3.rewound_at == "b"
+    // Empty details report falls back to the content marker parse.
+    let from_content = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-2",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .Some(std.json.Value.parse(r#"{"startedAt":"a","rewoundAt":"b","report":"  "}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .Some(std.json.Value.parse(r#""intro\nReport:\ncontent report""#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+    }
+    assert completed_rewind_from_record(from_content) is .Some(fallback) && fallback.report == "content report"
+    // Missing timestamps, wrong custom type, missing details, and an empty
+    // report all yield .None.
+    let no_started = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-3",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .Some(std.json.Value.parse(r#"{"rewoundAt":"b","report":"r"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .None,
+    }
+    assert completed_rewind_from_record(no_started) is .None
+    let wrong_type = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-4",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some("other"),
+        details: .Some(std.json.Value.parse(r#"{"startedAt":"a","rewoundAt":"b","report":"r"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .None,
+    }
+    assert completed_rewind_from_record(wrong_type) is .None
+    let no_details = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-5",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .None,
+        content: .None,
+    }
+    assert completed_rewind_from_record(no_details) is .None
+    let empty_report = CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-6",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .Some(std.json.Value.parse(r#"{"startedAt":"a","rewoundAt":"b","report":""}"#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+        content: .Some(std.json.Value.parse(r#""""#) catch { std.json.Bad { .. } => std.json.Value.Null }),
+    }
+    // Reference behavior: with no marker the whole content is the report, so
+    // only empty content yields .None here.
+    assert completed_rewind_from_record(empty_report) is .None
+    // A message entry is never a rewind report.
+    assert completed_rewind_from_record(good_checkpoint_record()) is .None
+}
+
+priv fn good_checkpoint_record() -> CheckpointRecord {
+    CheckpointRecord {
+        r#type: "message",
+        id: "e1",
+        timestamp: "t1",
+        message: .Some(CheckpointMessageRecord {
+            role: "toolResult",
+            tool_name: .Some(CHECKPOINT_TOOL_NAME),
+            is_error: .None,
+            details: .None,
+            text: "",
+        }),
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+}
+
+test "restore scan counts messages including the checkpoint entry" {
+    let records: Vec<CheckpointRecord> = []
+    records.push(message_record("m1", "user"))
+    records.push(message_record("m2", "assistant"))
+    records.push(checkpoint_record("cp1", .None, "t-cp"))
+    let restore = rewind_state_from_records(records)
+    assert restore.active is .Some(state) && state.checkpoint_message_count == 3
+    assert restore.active is .Some(state2) && state2.checkpoint_entry_id == .Some("cp1")
+    assert restore.active is .Some(state3) && state3.started_at == "t-cp"
+    assert restore.completed is .None
+}
+
+test "restore precedence: newest checkpoint beats an older completed rewind" {
+    let records: Vec<CheckpointRecord> = []
+    records.push(checkpoint_record("cp1", .None, "t1"))
+    records.push(rewind_report_record("cm1", TestRewindTimes { started_at: "a", rewound_at: "b" }, "first report"))
+    records.push(checkpoint_record("cp2", .Some("second goal"), "t2"))
+    let restore = rewind_state_from_records(records)
+    assert restore.active is .Some(state) && state.checkpoint_entry_id == .Some("cp2")
+    assert restore.active is .Some(state2) && state2.goal == .Some("second goal")
+    assert restore.completed is .None
+    // The reverse order keeps the completed rewind and clears the checkpoint.
+    let other: Vec<CheckpointRecord> = []
+    other.push(checkpoint_record("cp1", .None, "t1"))
+    other.push(rewind_report_record("cm1", TestRewindTimes { started_at: "a", rewound_at: "b" }, "kept report"))
+    let restored = rewind_state_from_records(other)
+    assert restored.active is .None
+    assert restored.completed is .Some(completed) && completed.report == "kept report"
+    assert restored.completed is .Some(completed2) && completed2.started_at == "a"
+}
+
+test "reset boundary zeroes prior checkpoint and rewind state" {
+    // The reference scan starts after the last reset boundary, so anything
+    // before it - checkpoint or rewind report - is cancelled.
+    let records: Vec<CheckpointRecord> = []
+    records.push(checkpoint_record("cp1", .None, "t1"))
+    records.push(rewind_report_record("cm1", TestRewindTimes { started_at: "a", rewound_at: "b" }, "early report"))
+    records.push(reset_record("rb1"))
+    let restore = rewind_state_from_records(records)
+    assert restore.active is .None
+    assert restore.completed is .None
+    assert restore.message_count == 0
+    // A reset before a checkpoint cancels the earlier count, not the new state.
+    let other: Vec<CheckpointRecord> = []
+    other.push(message_record("m1", "user"))
+    other.push(reset_record("rb1"))
+    other.push(checkpoint_record("cp1", .None, "t"))
+    let restored = rewind_state_from_records(other)
+    assert restored.active is .Some(state) && state.checkpoint_message_count == 1
+    // A rewind report after the reset still restores, exactly as the
+    // reference's post-reset scan does.
+    let third: Vec<CheckpointRecord> = []
+    third.push(reset_record("rb1"))
+    third.push(rewind_report_record("cm1", TestRewindTimes { started_at: "a", rewound_at: "b" }, "late report"))
+    let after = rewind_state_from_records(third)
+    assert after.active is .None
+    assert after.completed is .Some(completed) && completed.report == "late report"
+}
+
+test "restore scan ignores malformed and irrelevant records" {
+    let records: Vec<CheckpointRecord> = []
+    // An invalid rewind-report (missing timestamps) neither completes nor
+    // clears a pending checkpoint.
+    records.push(checkpoint_record("cp1", .None, "t1"))
+    records.push(CheckpointRecord {
+        r#type: "custom_message",
+        id: "cm-bad",
+        timestamp: "t",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .None,
+        content: .None,
+    })
+    let restore = rewind_state_from_records(records)
+    assert restore.active is .Some(state) && state.checkpoint_entry_id == .Some("cp1")
+    // Unknown record types and non-checkpoint tool results are skipped.
+    let other: Vec<CheckpointRecord> = []
+    other.push(CheckpointRecord { r#type: "other", id: "x", timestamp: "t", message: .None, custom_type: .None, details: .None, content: .None })
+    other.push(message_record("m1", "user"))
+    let skipped = rewind_state_from_records(other)
+    assert skipped.active is .None
+    assert skipped.completed is .None
+    assert skipped.message_count == 1
+    // An empty sequence restores nothing.
+    let empty: Vec<CheckpointRecord> = []
+    let none = rewind_state_from_records(empty)
+    assert none.active is .None
+    assert none.completed is .None
+    assert none.message_count == 0
+}
+
+priv fn message_record(id: str, role: str) -> CheckpointRecord {
+    CheckpointRecord {
+        r#type: "message",
+        id: id.clone(),
+        timestamp: "ts-$id",
+        message: .Some(CheckpointMessageRecord {
+            role: role.clone(),
+            tool_name: .None,
+            is_error: .None,
+            details: .None,
+            text: "",
+        }),
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+}
+
+priv fn checkpoint_record(id: str, goal: Option<str>, timestamp: str) -> CheckpointRecord {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    if goal is .Some(text) {
+        builder.push("goal", .Str { value: text.clone() })
+    }
+    builder.push("startedAt", .Str { value: timestamp.clone() })
+    let details: std.json.Value = std.json.ObjectBuilder.finish(builder)
+    CheckpointRecord {
+        r#type: "message",
+        id: id.clone(),
+        timestamp: timestamp.clone(),
+        message: .Some(CheckpointMessageRecord {
+            role: "toolResult",
+            tool_name: .Some(CHECKPOINT_TOOL_NAME),
+            is_error: .None,
+            details: .None,
+            text: "",
+        }),
+        custom_type: .None,
+        details: .Some(details),
+        content: .None,
+    }
+}
+
+/// The two timestamps a rewind-report details object carries.
+priv struct TestRewindTimes {
+    started_at: str
+    rewound_at: str
+}
+
+priv fn rewind_report_record(id: str, times: TestRewindTimes, report: str) -> CheckpointRecord {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    builder.push("startedAt", .Str { value: times.started_at.clone() })
+    builder.push("rewoundAt", .Str { value: times.rewound_at.clone() })
+    builder.push("report", .Str { value: report.clone() })
+    let details: std.json.Value = std.json.ObjectBuilder.finish(builder)
+    CheckpointRecord {
+        r#type: "custom_message",
+        id: id.clone(),
+        timestamp: "ts-$id",
+        message: .None,
+        custom_type: .Some(REWIND_REPORT_MESSAGE_TYPE),
+        details: .Some(details),
+        content: .None,
+    }
+}
+
+priv fn reset_record(id: str) -> CheckpointRecord {
+    CheckpointRecord {
+        r#type: "reset_boundary",
+        id: id.clone(),
+        timestamp: "ts-$id",
+        message: .None,
+        custom_type: .None,
+        details: .None,
+        content: .None,
+    }
+}

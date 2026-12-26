@@ -1,0 +1,568 @@
+namespace bloodpi
+
+// Validator for the untrusted persisted/native ShellTrace payload from
+// oh-my-pi/packages/wire/src/shell-trace.ts. Values stay as std.json.Value at
+// the boundary; the type guard checks every nested field by name.
+
+priv fn is_record(value: view std.json.Value) -> bool {
+    value.is_object()
+}
+
+priv fn finite(value: view std.json.Value) -> bool {
+    match value.as_f64() {
+        .Some(number) => std.f64.is_finite(number),
+        .None => false,
+    }
+}
+
+priv fn byte_number(value: view std.json.Value) -> bool {
+    match value.as_f64() {
+        .Some(number) => std.f64.is_finite(number)
+            && number >= 0.0
+            && number <= 255.0
+            && number == std.f64.floor(number),
+        .None => false,
+    }
+}
+
+priv fn byte_values(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !byte_number(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bytes(value: view std.json.Value) -> bool {
+    value.is_str() || byte_values(value)
+}
+
+priv fn byte_list(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !bytes(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn numbers(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !finite(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn byte_pair(value: view std.json.Value) -> bool {
+    if !value.is_array() || value.len() != 2u64 {
+        return false
+    }
+    let .Some(first) = value.at_view(0u64) else { return false }
+    let .Some(second) = value.at_view(1u64) else { return false }
+    bytes(first) && bytes(second)
+}
+
+priv fn byte_pairs(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !byte_pair(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn optional_finite(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => finite(item),
+    }
+}
+
+priv fn optional_boolean(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => item.is_bool(),
+    }
+}
+
+priv fn optional_string(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => item.is_str(),
+    }
+}
+
+priv fn optional_bytes(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => bytes(item),
+    }
+}
+
+priv fn optional_byte_list(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => byte_list(item),
+    }
+}
+
+priv fn optional_byte_pairs(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => byte_pairs(item),
+    }
+}
+
+priv fn optional_numbers(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => numbers(item),
+    }
+}
+
+priv fn resolved(value: view std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    text == "function"
+        || text == "intrinsic"
+        || text == "tool"
+        || text == "native"
+        || text == "device"
+        || text == "self_shell"
+        || text == "external"
+        || text == "not_found"
+        || text == "none"
+}
+
+priv fn optional_resolved(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => resolved(item),
+    }
+}
+
+priv fn node_kind(value: view std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    text == "and_or"
+        || text == "pipeline"
+        || text == "simple"
+        || text == "brace"
+        || text == "subshell"
+        || text == "if"
+        || text == "while"
+        || text == "until"
+        || text == "for"
+        || text == "arith_for"
+        || text == "select"
+        || text == "case"
+        || text == "arith"
+        || text == "cond"
+        || text == "func_def"
+        || text == "coproc"
+        || text == "assign"
+        || text == "word"
+}
+
+priv fn trace_state(value: view std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    text == "pending" || text == "running" || text == "ok" || text == "fail" || text == "skipped"
+}
+
+priv fn history_kind(value: view std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    text == "CmdStart"
+        || text == "CmdExpanded"
+        || text == "CmdEnd"
+        || text == "Pipeline"
+        || text == "Branch"
+        || text == "IterStart"
+        || text == "LoopEnd"
+        || text == "Background"
+        || text == "FuncEnter"
+        || text == "FuncExit"
+        || text == "Assign"
+        || text == "RunStart"
+        || text == "RunEnd"
+        || text == "Output"
+        || text == "Diag"
+        || text == "Exit"
+        || text == "ErrExit"
+        || text == "Spawn"
+}
+
+priv fn redirection(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(fd) = value.get_view("fd") else { return false }
+    let .Some(op) = value.get_view("op") else { return false }
+    let .Some(target) = value.get_view("target") else { return false }
+    finite(fd) && op.is_str() && bytes(target)
+}
+
+priv fn redirections(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !redirection(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn optional_redirections(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => redirections(item),
+    }
+}
+
+priv fn command_tag(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(run) = value.get_view("run") else { return false }
+    let .Some(vpid) = value.get_view("vpid") else { return false }
+    let .Some(seq) = value.get_view("seq") else { return false }
+    finite(run) && finite(vpid) && finite(seq)
+}
+
+priv fn optional_command_tag(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => command_tag(item),
+    }
+}
+
+priv fn output_contributor(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(t_ns) = value.get_view("t_ns") else { return false }
+    let .Some(raw_bytes) = value.get_view("bytes") else { return false }
+    finite(t_ns)
+        && byte_values(raw_bytes)
+        && optional_finite(value, "u")
+        && optional_finite(value, "n")
+        && optional_finite(value, "vpid")
+        && optional_command_tag(value, "command")
+}
+
+priv fn output_contributors(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !output_contributor(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn optional_output_contributors(value: view std.json.Value, key: str) -> bool {
+    match value.get_view(key) {
+        .None => true,
+        .Some(item) => output_contributors(item),
+    }
+}
+
+priv fn trace_node(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(k) = value.get_view("k") else { return false }
+    let .Some(lo) = value.get_view("lo") else { return false }
+    let .Some(hi) = value.get_view("hi") else { return false }
+    let .Some(state) = value.get_view("state") else { return false }
+    finite(lo)
+        && finite(hi)
+        && node_kind(k)
+        && trace_state(state)
+        && optional_finite(value, "p")
+        && optional_finite(value, "runs")
+        && optional_finite(value, "live")
+        && optional_finite(value, "st")
+        && optional_finite(value, "fails")
+        && optional_finite(value, "ns")
+        && optional_finite(value, "at")
+        && optional_finite(value, "argc")
+        && optional_finite(value, "iter")
+        && optional_finite(value, "iters")
+        && optional_finite(value, "pid")
+        && optional_byte_list(value, "argv")
+        && optional_byte_pairs(value, "env")
+        && optional_resolved(value, "res")
+        && optional_redirections(value, "redirs")
+        && optional_numbers(value, "pipe")
+        && optional_boolean(value, "taken")
+        && optional_boolean(value, "bg")
+}
+
+priv fn trace_units(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !is_record(item) {
+            return false
+        }
+        let .Some(line) = item.get_view("line") else { return false }
+        let .Some(nodes) = item.get_view("nodes") else { return false }
+        if !finite(line)
+            || !optional_finite(item, "at")
+            || !optional_finite(item, "bytes")
+            || !optional_bytes(item, "source")
+            || !optional_boolean(item, "callout")
+            || !nodes.is_array()
+        {
+            return false
+        }
+        let j = 0u64
+        while j < nodes.len() {
+            let .Some(node) = nodes.at_view(j) else { return false }
+            if !trace_node(node) {
+                return false
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn diag(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(code) = value.get_view("code") else { return false }
+    let .Some(message) = value.get_view("message") else { return false }
+    code.is_str() && bytes(message)
+}
+
+priv fn diags(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !diag(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn history_entry(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(seq) = value.get_view("seq") else { return false }
+    let .Some(t_ns) = value.get_view("t_ns") else { return false }
+    let .Some(kind) = value.get_view("kind") else { return false }
+    if !finite(seq) || !finite(t_ns) || !history_kind(kind) {
+        return false
+    }
+    if !optional_finite(value, "event_seq")
+        || !optional_finite(value, "segment")
+        || !optional_finite(value, "logicalStatus")
+        || !optional_finite(value, "vpid")
+        || !optional_finite(value, "u")
+        || !optional_finite(value, "n")
+        || !optional_finite(value, "status")
+        || !optional_finite(value, "dur_ns")
+        || !optional_finite(value, "full_len")
+        || !optional_finite(value, "iteration")
+        || !optional_finite(value, "iterations")
+        || !optional_finite(value, "fd")
+        || !optional_finite(value, "pid")
+        || !optional_bytes(value, "name")
+        || !optional_bytes(value, "value")
+        || !optional_bytes(value, "text")
+        || !optional_string(value, "scope")
+        || !optional_string(value, "construct")
+        || !optional_byte_list(value, "argv")
+        || !optional_byte_pairs(value, "assigns")
+        || !optional_redirections(value, "redirs")
+        || !optional_resolved(value, "resolved")
+        || !optional_numbers(value, "pipestatus")
+        || !optional_boolean(value, "taken")
+        || !optional_boolean(value, "logicalEnd")
+        || !optional_command_tag(value, "command")
+        || !optional_output_contributors(value, "contributors")
+    {
+        return false
+    }
+    let kind_text = kind.as_str() ?? ""
+    if kind_text == "Output" {
+        let .Some(text) = value.get_view("text") else { return false }
+        let .Some(fd) = value.get_view("fd") else { return false }
+        if !text.is_str() || !finite(fd) {
+            return false
+        }
+    }
+    if kind_text == "Assign" {
+        let .Some(name) = value.get_view("name") else { return false }
+        let .Some(assigned) = value.get_view("value") else { return false }
+        let .Some(full_len) = value.get_view("full_len") else { return false }
+        let .Some(scope) = value.get_view("scope") else { return false }
+        if !bytes(name) || !bytes(assigned) || !finite(full_len) || !scope.is_str() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn history(value: view std.json.Value) -> bool {
+    if !value.is_array() {
+        return false
+    }
+    let i = 0u64
+    while i < value.len() {
+        let .Some(item) = value.at_view(i) else {
+            return false
+        }
+        if !history_entry(item) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn optional_history(value: view std.json.Value) -> bool {
+    match value.get_view("history") {
+        .None => true,
+        .Some(items) => history(items),
+    }
+}
+
+priv fn optional_diags(value: view std.json.Value) -> bool {
+    match value.get_view("diags") {
+        .None => true,
+        .Some(items) => diags(items),
+    }
+}
+
+priv fn required_units(value: view std.json.Value) -> bool {
+    let .Some(units) = value.get_view("units") else { return false }
+    trace_units(units)
+}
+
+priv fn version_one(value: view std.json.Value) -> bool {
+    let .Some(version) = value.get_view("v") else { return false }
+    match version.as_f64() {
+        .Some(number) => std.f64.is_finite(number) && number == 1.0,
+        .None => false,
+    }
+}
+
+/// Validate an untrusted persisted/native trace, including nested nodes and
+/// replay entries. Callers should memoize by input reference; validating a
+/// journal is linear in its retained size.
+priv fn is_shell_trace(value: view std.json.Value) -> bool {
+    if !is_record(value) {
+        return false
+    }
+    let .Some(seq) = value.get_view("seq") else { return false }
+    let .Some(t_ns) = value.get_view("t_ns") else { return false }
+    let .Some(script) = value.get_view("script") else { return false }
+    version_one(value)
+        && finite(seq)
+        && finite(t_ns)
+        && script.is_str()
+        && optional_finite(value, "status")
+        && optional_finite(value, "rootVpid")
+        && required_units(value)
+        && optional_diags(value)
+        && optional_history(value)
+        && optional_boolean(value, "historyTruncated")
+}
+
+test "shell trace validator accepts minimal and nested valid traces" {
+    let trace = std.json.Value.parse(r#"{"v":1,"seq":2,"t_ns":3,"script":"echo hi","status":0,"rootVpid":7,"historyTruncated":false,"units":[{"at":0,"line":1,"bytes":7,"source":"echo hi","callout":false,"nodes":[{"k":"simple","lo":0,"hi":7,"p":1,"state":"ok","runs":1,"live":0,"st":0,"fails":0,"ns":12,"at":4,"argv":["echo","hi"],"argc":2,"env":[],"res":"native","redirs":[{"fd":1,"op":">","target":"x"}],"pipe":[0],"iter":0,"iters":1,"taken":true,"bg":false,"pid":9}]}],"diags":[{"code":"E1","message":"bad"}],"history":[{"seq":1,"t_ns":2,"event_seq":3,"kind":"CmdStart","vpid":7,"status":0,"dur_ns":4,"pipestatus":[0],"argv":["echo"],"assigns":[["x","y"]],"redirs":[{"fd":1,"op":">","target":[1,2]}],"resolved":"native","taken":true,"command":{"run":1,"vpid":2,"seq":3},"contributors":[{"t_ns":1,"bytes":[1,2],"command":{"run":1,"vpid":2,"seq":3}}]}]}"#)?
+    assert is_shell_trace(trace)
+    let output = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"history":[{"seq":1,"t_ns":1,"kind":"Output","text":"hello","fd":1}]}"#)?
+    assert is_shell_trace(output)
+    let assign = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"history":[{"seq":1,"t_ns":1,"kind":"Assign","name":"x","value":"y","full_len":1,"scope":"global"}]}"#)?
+    assert is_shell_trace(assign)
+}
+
+test "shell trace validator rejects malformed roots and nested nodes" {
+    let bad_version = std.json.Value.parse(r#"{"v":2,"seq":1,"t_ns":1,"script":"s","units":[]}"#)?
+    assert !is_shell_trace(bad_version)
+    let missing_units = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s"}"#)?
+    assert !is_shell_trace(missing_units)
+    let bad_node_kind = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[{"line":1,"nodes":[{"k":"nope","lo":0,"hi":1,"state":"ok"}]}]}"#)?
+    assert !is_shell_trace(bad_node_kind)
+    let bad_node_state = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[{"line":1,"nodes":[{"k":"simple","lo":0,"hi":1,"state":"done"}]}]}"#)?
+    assert !is_shell_trace(bad_node_state)
+    let bad_argv = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[{"line":1,"nodes":[{"k":"simple","lo":0,"hi":1,"state":"ok","argv":[1.5]}]}]}"#)?
+    assert !is_shell_trace(bad_argv)
+    let bad_redir = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[{"line":1,"nodes":[{"k":"simple","lo":0,"hi":1,"state":"ok","redirs":[{"fd":1,"op":">","target":true}]}]}]}"#)?
+    assert !is_shell_trace(bad_redir)
+    let bad_history_kind = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"history":[{"seq":1,"t_ns":1,"kind":"Nope"}]}"#)?
+    assert !is_shell_trace(bad_history_kind)
+    let bad_output = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"history":[{"seq":1,"t_ns":1,"kind":"Output","text":"x"}]}"#)?
+    assert !is_shell_trace(bad_output)
+    let bad_assign = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"history":[{"seq":1,"t_ns":1,"kind":"Assign","name":"x","value":"y","full_len":1}]}"#)?
+    assert !is_shell_trace(bad_assign)
+    let bad_diag = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"diags":[{"code":"E","message":1.5}]}"#)?
+    assert !is_shell_trace(bad_diag)
+    let bad_truncated = std.json.Value.parse(r#"{"v":1,"seq":1,"t_ns":1,"script":"s","units":[],"historyTruncated":1}"#)?
+    assert !is_shell_trace(bad_truncated)
+}

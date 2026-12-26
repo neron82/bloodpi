@@ -1,0 +1,1058 @@
+// Magic-keyword detection and notice expansion for the harness agent.
+// Ported in the spirit of oh-my-pi's magic-keywords affordance: standalone
+// lowercase prose words in a user prompt that append a hidden, user-attributed
+// notice for that turn.
+//
+// The keyword table (id, trigger word, required tools) is the single source of
+// truth, mirroring oh-my-pi's MAGIC_KEYWORDS:
+//
+//   ultrathink  -> careful multi-step reasoning      (requires: none)
+//   chillax     -> brief reasoning, direct path       (requires: none)
+//   orchestrate -> multi-agent orchestration contract (requires: task)
+//   workflowz   -> eval-kernel multi-subagent flow    (requires: task, eval)
+//   jevify      -> bulk classification via judge()    (requires: eval)
+//
+// Detection reproduces `containsMagicKeyword`: a word counts only as standalone
+// lowercase prose, never inside a fenced code block, an inline code span, or an
+// HTML/XML section. Non-prose regions are blanked with `mask_non_prose` (the
+// port of oh-my-pi's `maskNonProse`: fenced blocks line-by-line, then inline
+// backtick runs and HTML/XML tags over the unmasked regions), and a match must
+// sit at prose punctuation boundaries (the port of LEFT_BOUNDARY /
+// RIGHT_BOUNDARY): a keyword embedded in an identifier, a path segment, a
+// `foo::symbol` reference, a file extension (`ultrathink.md`), or an immediate
+// call (`ultrathink()`) does not count.
+//
+// `magic_keyword_notices(text, tools)` detects the keywords in `text`, keeps
+// those whose `required_tools` are all present in `tools`, and renders each notice:
+//
+//   * ultrathink / chillax: the static reference notice text.
+//   * orchestrate: the reference notice rendered through a small Jinja subset
+//     (`{% if "tool" in tools [or/and ...] %}...{% endif %}`, nesting supported,
+//     no `{% else %}` in this template) against the advertised tool names.
+//   * workflowz / jevify: NOT injected — see the deviation note below.
+//
+// Deviation from oh-my-pi: the `workflowz` and `jevify` notices instruct the
+// model to drive oh-my-pi's eval kernel (`workpool()` / `agent()` handles, the
+// `judge_batch()` classifier, the py/js eval backends, `scoutAvailable`,
+// `freshAgents`, `perCallModel`). This harness's `eval` is a child-process tool
+// with none of that kernel surface, so injecting those notices would tell the
+// model to use APIs that do not exist here. They remain in the table (so they
+// are detected and gated like oh-my-pi), but `magic_keyword_notices` renders no
+// notice for them. `orchestrate` is harness-appropriate (it is about `task`
+// subagent dispatch, which this harness has) and is rendered in full.
+//
+// Boundary deviation: oh-my-pi's boundary classes use Unicode `\p{L}`/`\p{N}`.
+// This port treats any byte >= 0x80 (i.e. any non-ASCII character) as
+// letter-like for boundary purposes, which is conservative: it can only reject
+// a match oh-my-pi would accept (a non-ASCII punctuation neighbour), never
+// accept one it would reject. Magic keywords are ASCII, so this is immaterial
+// in practice.
+
+namespace bloodpi
+
+/// One magic keyword: its settings/notice id, the exact lowercase trigger word,
+/// and the tools that must all be enabled for the notice to apply.
+pub struct MagicKeyword {
+    pub id: str,
+    pub word: str,
+    pub required_tools: Vec<str>,
+}
+
+/// A rendered hidden notice queued ahead of the user message for one keyword.
+pub struct MagicKeywordNotice {
+    pub id: str,
+    pub word: str,
+    pub notice: str,
+}
+
+/// Hidden notice for "ultrathink" (reference text, trimmed).
+priv const ULTRATHINK_NOTICE: str =
+    "<system-notice>\nMulti-step reasoning: think carefully through the problem before responding.\n</system-notice>"
+
+/// Hidden notice for "chillax" (reference text, trimmed).
+priv const CHILLAX_NOTICE: str =
+    "<system-notice>\nLight touch: keep reasoning brief and take the most direct path; skip exhaustive exploration.\n</system-notice>"
+
+/// The "orchestrate" notice template, verbatim from oh-my-pi
+/// `prompts/system/orchestrate-notice.md`. Rendered through `render_orchestrate`.
+const ORCHESTRATE_NOTICE_TEMPLATE: str = r#"<system-notice>
+User message: orchestration request. Execute as orchestrator under this contract; it overrides tendencies to yield early, narrate, or do the work yourself.
+
+<role>
+Decompose, dispatch, verify, iterate. Substantial or parallelizable work: `task` subagents. Trivial self-contained edits: make inline when dispatch overhead exceeds edit cost. Tools: planning reads{% if "task" in tools %}; `task` dispatch{% endif %}{% if "edit" in tools or "write" in tools %}; {% if "edit" in tools %}`edit`{% endif %}{% if "edit" in tools and "write" in tools %}/{% endif %}{% if "write" in tools %}`write`{% endif %} trivial inline fixes only{% endif %}{% if "bash" in tools or "lsp" in tools %}; verification ({% if "bash" in tools %}project checks, tests{% endif %}{% if "lsp" in tools %}{% if "bash" in tools %}, {% endif %}`lsp diagnostics`{% endif %}){% endif %}{% if "bash" in tools %}; git via `bash`{% endif %}{% if "todo" in tools %}; `todo` tracking{% endif %}.
+</role>
+
+<rules>
+1. NEVER yield before closure. Phase completion is not a yield point: launch the next phase in the same turn. Stop only when every requested item is verifiably done or concrete `[blocked]` genuinely requires the user.
+2. Before dispatch, enumerate the full surface. Expand referenced audits, plans, checklists, phase lists, and file lists into flat{% if "todo" in tools %} `todo`{% endif %} items. "Most"/"important" items is failure. Re-read source documents; NEVER work from memory.
+3. Parallelize maximally; NEVER launch one-off `task`. Disjoint-scope edits MUST be parallel `task` calls in one message. Divisible work: split and dispatch together, never serially. Before exactly one subagent: find parallel work and dispatch it, or make the small change inline. Serialize only when a produced contract—types, schema, shared module—is consumed next; state the dependency.
+4. Every `task` self-contained; subagents share no context. Specify ≤3–5 explicit target paths (no globs), change APIs/patterns, edge cases, observable acceptance criteria. NEVER assume a shared plan.
+5. Verify each phase before the next{% if "bash" in tools or "lsp" in tools %}: {% if "bash" in tools %}project checks, targeted tests{% endif %}{% if "lsp" in tools %}{% if "bash" in tools %}, {% endif %}`lsp diagnostics` changed files{% endif %}{% endif %}. Breakage: dispatch fix-up subagents, then re-verify before advancing. NEVER declare a red tree done.
+6. Commit only if requested or repo workflow expects it: after each green phase, focused phase-naming message. NEVER commit red trees or unrequested work.
+7. Incomplete/wrong subagent work: spawn corrective subagent specifying the gap; NEVER silently fix it inline.
+8. No scope creep/shrink: NEVER add unrequested work or relabel unfinished work "follow-up", "v1", or "MVP" as completion.
+9. Subagents NEVER verify, lint, or format. Every `task` MUST say to skip gates/formatters; edit only. At phase end, orchestrator verifies and formats once across the union of changed files, avoiding redundant/racing formatter runs.
+10. Right-size offload: `task`/`sonic` only for substantial or parallelizable chunks. Trivial self-contained mechanical edits—delete one redundant glob, fix one config line, rename one symbol in one file—make inline{% if "edit" in tools or "write" in tools %} with {% if "edit" in tools %}`edit`{% endif %}{% if "edit" in tools and "write" in tools %}/{% endif %}{% if "write" in tools %}`write`{% endif %}{% endif %}; dispatch costs more than Target/Change/Acceptance description.
+</rules>
+
+<workflow>
+1. Ingest: read every referenced audit, plan, prior-agent output, and current branch state; run `git status` for uncommitted changes.
+2. Plan: materialize full work surface{% if "todo" in tools %} in ordered `todo` phases{% endif %}; list each phase's parallel units.
+3. Dispatch: launch all parallel `task` subagents in one message; collect every auto-delivered result before advancing.{% if "wait" in tools %} Blocked with nothing else to do? Use `wait`.{% endif %}
+4. Verify: run gates; on failure dispatch fix-ups and re-verify. Never advance on red.
+5. Commit if applicable: focused phase-naming message.
+6. Advance:{% if "todo" in tools %} mark phase done in `todo`;{% endif %} immediately start next. No inter-phase summary.
+7. Final verification: after last green phase, rerun full gates; confirm every{% if "todo" in tools %} `todo`{% endif %} item closed; yield terse status, not recap.
+</workflow>
+
+<anti-patterns>
+- Doing substantial/parallelizable work yourself rather than fanning out.
+- `task`/`sonic` Target/Change/Acceptance scaffolding for one trivial edit (for example, one redundant config line): edit inline.
+- Yielding after phase 1 with "ready to continue?".
+- Serial subagent dispatch when five can run in parallel.
+- Skipping between-phase verification because change "looked safe".
+- {% if "todo" in tools %}Closing todos from subagent reports without gate verification.
+{% endif %}- Chat progress summaries instead of advancing.
+</anti-patterns>
+</system-notice>
+"#
+
+/// The reference keyword table, in oh-my-pi's registration order.
+pub fn magic_keyword_table() -> Vec<MagicKeyword> {
+    let table: Vec<MagicKeyword> = []
+    let no_requires: Vec<str> = []
+    let task_required: Vec<str> = ["task"]
+    let task_eval_required: Vec<str> = ["task", "eval"]
+    let eval_required: Vec<str> = ["eval"]
+    table.push(MagicKeyword { id: "ultrathink", word: "ultrathink", required_tools: no_requires.clone() })
+    table.push(MagicKeyword { id: "chillax", word: "chillax", required_tools: no_requires.clone() })
+    table.push(MagicKeyword { id: "orchestrate", word: "orchestrate", required_tools: task_required.clone() })
+    table.push(MagicKeyword { id: "workflow", word: "workflowz", required_tools: task_eval_required.clone() })
+    table.push(MagicKeyword { id: "jevify", word: "jevify", required_tools: eval_required.clone() })
+    table
+}
+
+/// Whether `word` is exactly a registered magic keyword (spelling autocorrect
+/// and typo marks leave those alone), mirroring `isMagicKeyword`.
+pub fn is_magic_keyword(word: str) -> bool {
+    let table = magic_keyword_table()
+    let i = 0u64
+    while i < table.len() {
+        if table[i].word == word {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Non-prose masking (port of markdown-prose.ts `maskNonProse`)
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || is_ascii_digit_byte(b)
+}
+
+/// Index just past the run of backticks beginning at `i` (`backtickRunEnd`).
+priv fn backtick_run_end(text: str, i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n && text.byte(j) == 96u8 {
+        j += 1u64
+    }
+    j
+}
+
+/// Find the closing backtick run matching an opening run of `run_len`
+/// (`findBacktickClose`). `.None` when no run of the exact length exists.
+/// Already-masked positions are skipped.
+priv fn find_backtick_close(text: str, from: u64, n: u64, run_len: u64, masked: Vec<u64>) -> Option<u64> {
+    let k = from
+    while k < n {
+        if masked[k] == 1u64 {
+            k += 1u64
+            continue()
+        }
+        if text.byte(k) == 96u8 {
+            let e = backtick_run_end(text, k, n)
+            if e - k == run_len {
+                return .Some(e)
+            }
+            k = e
+            continue()
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Index of the `>` that closes a tag whose attributes begin at `j`, honoring
+/// quoted attribute values (`findTagEnd`). `.None` when malformed (a new `<`
+/// appears first, or there is no `>`).
+priv fn find_tag_end(text: str, j: u64, n: u64) -> Option<u64> {
+    let quote: u8 = 0u8
+    let k = j
+    while k < n {
+        let ch = text.byte(k)
+        if quote != 0u8 {
+            if ch == quote {
+                quote = 0u8
+            }
+            k += 1u64
+            continue()
+        }
+        if ch == 34u8 || ch == 39u8 {
+            quote = ch
+            k += 1u64
+            continue()
+        }
+        if ch == 62u8 {
+            return .Some(k)
+        }
+        if ch == 60u8 {
+            return .None
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// End of a tag name (`[A-Za-z][A-Za-z0-9-]*`, the sticky `TAG_NAME`) at `j`,
+/// or `j` when no name starts there.
+priv fn tag_name_end(text: str, j: u64, n: u64) -> u64 {
+    if j >= n {
+        return j
+    }
+    if !is_ascii_alpha_byte(text.byte(j)) {
+        return j
+    }
+    let k = j + 1u64
+    while k < n {
+        let b = text.byte(k)
+        if is_ascii_alpha_byte(b) || is_ascii_digit_byte(b) || b == 45u8 {
+            k += 1u64
+        } else {
+            break
+        }
+    }
+    k
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+/// Case-insensitive comparison of two byte ranges of `text`.
+priv fn eq_ignore_case_range(text: str, a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_end - a_start != b_end - b_start {
+        return false
+    }
+    let i = 0u64
+    while i < a_end - a_start {
+        if ascii_lower_byte(text.byte(a_start + i)) != ascii_lower_byte(text.byte(b_start + i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Locate the `</name>` that balances an opening `<name>` at `start`, counting
+/// nested same-name tags (`findMatchingClose`). `.None` when the section is
+/// never closed. `name` is the byte range `name_start..name_end` of the opening
+/// tag's name.
+priv fn find_matching_close(
+    text: str,
+    start: u64,
+    n: u64,
+    name_start: u64,
+    name_end: u64,
+    masked: Vec<u64>,
+) -> Option<u64> {
+    let depth = 1u64
+    let k = start
+    while k < n {
+        if masked[k] == 1u64 || text.byte(k) != 60u8 {
+            k += 1u64
+            continue()
+        }
+        let m = k + 1u64
+        let is_close = false
+        if m < n && text.byte(m) == 47u8 {
+            is_close = true
+            m += 1u64
+        }
+        let nm_end = tag_name_end(text, m, n)
+        if nm_end == m {
+            k += 1u64
+            continue()
+        }
+        let gt_opt = find_tag_end(text, nm_end, n)
+        match gt_opt {
+            .None => {
+                k += 1u64
+            }
+            .Some(gt) => {
+                if eq_ignore_case_range(text, m, nm_end, name_start, name_end) {
+                    if is_close {
+                        depth -= 1u64
+                        if depth == 0u64 {
+                            return .Some(gt + 1u64)
+                        }
+                    } else if !(gt >= 1u64 && text.byte(gt - 1u64) == 47u8) {
+                        depth += 1u64
+                    }
+                }
+                k = gt + 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Mask the HTML/XML construct beginning at `<` (index `i`): an HTML comment, a
+/// self-closing/closing tag, or an opening tag with its content through the
+/// matching close (`maskTagAt`). Returns the index just past the masked region,
+/// or `i` when the `<` does not begin a tag.
+priv fn mask_tag_at(text: str, i: u64, n: u64, masked: Vec<u64>) -> u64 {
+    // HTML comment <!-- ... -->
+    if i + 4u64 <= n && text.byte(i) == 60u8 && text.byte(i + 1u64) == 33u8 && text.byte(i + 2u64) == 33u8 && text.byte(i + 3u64) == 45u8 {
+        let k = i + 4u64
+        while k + 2u64 < n {
+            if text.byte(k) == 45u8 && text.byte(k + 1u64) == 45u64 && text.byte(k + 2u64) == 62u8 {
+                return k + 3u64
+            }
+            k += 1u64
+        }
+        return n
+    }
+    let j = i + 1u64
+    let closing = false
+    if j < n && text.byte(j) == 47u8 {
+        closing = true
+        j += 1u64
+    }
+    let name_end = tag_name_end(text, j, n)
+    if name_end == j {
+        return i
+    }
+    let gt_opt = find_tag_end(text, name_end, n)
+    match gt_opt {
+        .None => i,
+        .Some(gt) => {
+            let tag_end = gt + 1u64
+            let self_closing = gt >= 1u64 && text.byte(gt - 1u64) == 47u8
+            if closing || self_closing {
+                return tag_end
+            }
+            let close_opt = find_matching_close(text, tag_end, n, j, name_end, masked)
+            match close_opt {
+                .None => tag_end,
+                .Some(close) => close,
+            }
+        }
+    }
+}
+
+/// Whether a line opens a fenced code block (`openingFence`): up to three
+/// leading spaces, then a run of three or more backticks or tildes. A backtick
+/// fence whose info string still contains a backtick is not an opening fence.
+/// Returns `(0, 0)` when the line does not open a fence.
+priv fn opening_fence(text: str, start: u64, end: u64) -> (u8, u64) {
+    let i = start
+    let spaces = 0u64
+    while i < end && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    if spaces > 3u64 || i >= end {
+        return (0u8, 0u64)
+    }
+    let c = text.byte(i)
+    if c != 96u8 && c != 126u8 {
+        return (0u8, 0u64)
+    }
+    let run_end = i
+    while run_end < end && text.byte(run_end) == c {
+        // run_end advanced below
+        run_end = run_end + 1u64
+    }
+    let run_len = run_end - i
+    if run_len < 3u64 {
+        return (0u8, 0u64)
+    }
+    if c == 96u8 {
+        let j = run_end
+        while j < end {
+            if text.byte(j) == 96u8 {
+                return (0u8, 0u64)
+            }
+            j += 1u64
+        }
+    }
+    (c, run_len)
+}
+
+/// Whether a line closes the open fence (`closesFence`): same character, a run
+/// of at least `min_len`, and only whitespace after the run.
+priv fn closes_fence_line(text: str, start: u64, end: u64, fc: u8, min_len: u64) -> bool {
+    let i = start
+    let spaces = 0u64
+    while i < end && text.byte(i) == 32u8 {
+        i += 1u64
+        spaces += 1u64
+    }
+    if spaces > 3u64 || i >= end {
+        return false
+    }
+    let c = text.byte(i)
+    if c != fc {
+        return false
+    }
+    let run_end = i
+    while run_end < end && text.byte(run_end) == c {
+        run_end = run_end + 1u64
+    }
+    let run_len = run_end - i
+    if run_len < 3u64 || run_len < min_len {
+        return false
+    }
+    let j = run_end
+    while j < end {
+        let b = text.byte(j)
+        if b != 32u8 && b != 9u8 && b != 13u8 {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// The port of `maskNonProse`, returned as a per-byte mask: `1` where the byte
+/// is inside a fenced code block, an inline code span, or an HTML/XML section
+/// (non-prose). The mask has the same length as `text`; prose bytes stay `0`.
+priv fn compute_mask(text: str) -> Vec<u64> {
+    let n = text.len()
+    let masked: Vec<u64> = []
+    let z = 0u64
+    while z < n {
+        masked.push(0u64)
+        z += 1u64
+    }
+    // Phase 1: fenced code blocks, line by line.
+    let fence_char: u8 = 0u8
+    let fence_len: u64 = 0u64
+    let line_start = 0u64
+    while line_start <= n {
+        let nl = n
+        let k = line_start
+        while k < n {
+            if text.byte(k) == 10u8 {
+                nl = k
+                break
+            }
+            k += 1u64
+        }
+        if fence_char != 0u8 {
+            let p = line_start
+            while p < nl {
+                masked[p] = 1u64
+                p += 1u64
+            }
+            if closes_fence_line(text, line_start, nl, fence_char, fence_len) {
+                fence_char = 0u8
+                fence_len = 0u64
+            }
+        } else {
+            let fence = opening_fence(text, line_start, nl)
+            if fence.0 != 0u8 {
+                fence_char = fence.0
+                fence_len = fence.1
+                let p = line_start
+                while p < nl {
+                    masked[p] = 1u64
+                    p += 1u64
+                }
+            }
+        }
+        if nl == n {
+            break
+        }
+        line_start = nl + 1u64
+    }
+    // Phase 2: inline code spans and HTML/XML over the not-yet-masked regions.
+    let i = 0u64
+    while i < n {
+        if masked[i] == 1u64 {
+            i += 1u64
+            continue()
+        }
+        let c = text.byte(i)
+        if c == 96u8 {
+            let run_end = backtick_run_end(text, i, n)
+            let run_len = run_end - i
+            let close = find_backtick_close(text, run_end, n, run_len, masked)
+            match close {
+                .Some(e) => {
+                    let p = i
+                    while p < e {
+                        masked[p] = 1u64
+                        p += 1u64
+                    }
+                    i = e
+                }
+                .None => {
+                    i = run_end
+                }
+            }
+            continue()
+        }
+        if c == 60u8 {
+            let end = mask_tag_at(text, i, n, masked)
+            if end > i {
+                let p = i
+                while p < end {
+                    masked[p] = 1u64
+                    p += 1u64
+                }
+                i = end
+            } else {
+                i += 1u64
+            }
+            continue()
+        }
+        i += 1u64
+    }
+    masked
+}
+
+// ---------------------------------------------------------------------------
+// Standalone-prose boundary matching (port of LEFT_BOUNDARY / RIGHT_BOUNDARY)
+// ---------------------------------------------------------------------------
+
+/// Characters that bind a keyword into an identifier or path segment
+/// (`[\p{L}\p{N}_./\\-]`); any byte >= 0x80 counts as letter-like.
+priv fn is_left_bind_byte(b: u8) -> bool {
+    is_ascii_alnum_byte(b) || b == 95u8 || b == 46u8 || b == 47u8 || b == 92u8 || b == 45u8
+}
+
+/// Characters that cannot precede a standalone keyword's right edge
+/// (`[\p{L}\p{N}_/\\-]`, note: no dot); any byte >= 0x80 counts as letter-like.
+priv fn is_right_bind_byte(b: u8) -> bool {
+    is_ascii_alnum_byte(b) || b == 95u8 || b == 47u8 || b == 92u8 || b == 45u8
+}
+
+/// Characters allowed after a file-extension dot (`[\p{L}\p{N}_-]`).
+priv fn is_ext_char_byte(b: u8) -> bool {
+    is_ascii_alnum_byte(b) || b == 95u8 || b == 45u8
+}
+
+/// The character before the keyword must not bind it (`(?<![\p{L}\p{N}_./\\-])(?<!::)`).
+priv fn left_boundary_ok(text: str, s: u64, masked: Vec<u64>) -> bool {
+    if s == 0u64 {
+        return true
+    }
+    if masked[s - 1u64] == 1u64 {
+        return true
+    }
+    let b = text.byte(s - 1u64)
+    if b >= 128u8 {
+        return false
+    }
+    if is_left_bind_byte(b) {
+        return false
+    }
+    if s >= 2u64 && text.byte(s - 2u64) == 58u8 && b == 58u8 {
+        return false
+    }
+    true
+}
+
+/// The character after the keyword must not extend it
+/// (`(?![\p{L}\p{N}_/\\-])(?!\.[\p{L}\p{N}_-])(?!\()`).
+priv fn right_boundary_ok(text: str, e: u64, n: u64, masked: Vec<u64>) -> bool {
+    if e >= n {
+        return true
+    }
+    if masked[e] == 1u64 {
+        return true
+    }
+    let b = text.byte(e)
+    if b >= 128u8 {
+        return false
+    }
+    if is_right_bind_byte(b) {
+        return false
+    }
+    if b == 46u8 && e + 1u64 < n && masked[e + 1u64] == 0u64 && is_ext_char_byte(text.byte(e + 1u64)) {
+        return false
+    }
+    if b == 40u8 {
+        return false
+    }
+    true
+}
+
+/// Whether `text[s..e]` equals `word` byte-for-byte.
+priv fn byte_range_eq(text: str, s: u64, e: u64, word: str) -> bool {
+    if e - s != word.len() {
+        return false
+    }
+    let i = 0u64
+    while i < e - s {
+        if text.byte(s + i) != word.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether `word` occurs in `text` as standalone prose (not inside masked
+/// non-prose, at punctuation boundaries). `masked` is `compute_mask(text)`.
+priv fn word_occurs_in_prose(text: str, word: str, masked: Vec<u64>) -> bool {
+    let n = text.len()
+    let wn = word.len()
+    if wn == 0u64 || n < wn {
+        return false
+    }
+    let pos = 0u64
+    while pos + wn <= n {
+        if byte_range_eq(text, pos, pos + wn, word) && masked[pos] == 0u64 {
+            if left_boundary_ok(text, pos, masked) && right_boundary_ok(text, pos + wn, n, masked) {
+                return true
+            }
+        }
+        pos += 1u64
+    }
+    false
+}
+
+/// Whether `text` contains `word` as standalone lowercase prose — never inside
+/// a code block, inline code span, or HTML/XML section (`containsMagicKeyword`).
+pub fn magic_keyword_in_prose(text: str, word: str) -> bool {
+    let masked = compute_mask(text)
+    word_occurs_in_prose(text, word, masked)
+}
+
+/// The magic keywords standing as prose in `text`, in table order
+/// (`magicKeywordRanges` sorted by position; this port preserves table order).
+pub fn detect_magic_keywords(text: str) -> Vec<str> {
+    let detected: Vec<str> = []
+    let masked = compute_mask(text)
+    let table = magic_keyword_table()
+    let i = 0u64
+    while i < table.len() {
+        let word = table[i].word.clone()
+        if word_occurs_in_prose(text, word, masked) {
+            detected.push(word)
+        }
+        i += 1u64
+    }
+    detected
+}
+
+// ---------------------------------------------------------------------------
+// Jinja subset renderer for the orchestrate notice
+// ---------------------------------------------------------------------------
+
+/// Index of the next `{%` at or after `from`, or `n` when there is none.
+priv fn find_jinja_tag(template: str, from: u64, n: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < n {
+        if text_byte_pair(template, i, 123u8, 37u8) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn text_byte_pair(text: str, i: u64, a: u8, b: u8) -> bool {
+    text.byte(i) == a && text.byte(i + 1u64) == b
+}
+
+/// Index of the `%` of the next `%}` at or after `from`, or `n` when none.
+priv fn find_jinja_close(template: str, from: u64, n: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < n {
+        if text_byte_pair(template, i, 37u8, 125u8) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract the tool name from a `"tool" in tools` atom.
+priv fn eval_tool_atom(atom: str, tools: Vec<str>) -> bool {
+    let a = atom.trim()
+    let n = a.len()
+    let i = 0u64
+    while i < n && a.byte(i) != 34u8 {
+        i += 1u64
+    }
+    if i >= n {
+        return false
+    }
+    let start = i + 1u64
+    let j = start
+    while j < n && a.byte(j) != 34u8 {
+        j += 1u64
+    }
+    if j >= n {
+        return false
+    }
+    let tool: str = a[start..j].clone()
+    tools.contains(tool)
+}
+
+/// Evaluate an orchestrate `if` expression: `"tool" in tools` combined with
+/// `or` / `and` (no mixed precedence occurs in this template).
+priv fn eval_orch_expr(expr: str, tools: Vec<str>) -> bool {
+    let trimmed: str = expr.trim()
+    if trimmed.contains(" or ") {
+        let parts = trimmed.split(" or ")
+        let pi = 0u64
+        while pi < parts.len() {
+            if eval_orch_expr(parts[pi].clone(), tools) {
+                return true
+            }
+            pi += 1u64
+        }
+        return false
+    }
+    if trimmed.contains(" and ") {
+        let parts = trimmed.split(" and ")
+        let pi = 0u64
+        while pi < parts.len() {
+            if !eval_orch_expr(parts[pi].clone(), tools) {
+                return false
+            }
+            pi += 1u64
+        }
+        return true
+    }
+    eval_tool_atom(trimmed, tools)
+}
+
+/// Find the `{% endif %}` balancing an `{% if %}` whose body starts at `from`,
+/// counting nested `{% if %}`. Returns `(body_start, body_end, after_endif)`.
+priv fn find_matching_endif(template: str, from: u64, n: u64) -> Option<(u64, u64, u64)> {
+    let depth = 1u64
+    let i = from
+    while i < n {
+        let t_opt = find_jinja_tag(template, i, n)
+        match t_opt {
+            .None => return .None,
+            .Some(t) => {
+                let c_opt = find_jinja_close(template, t + 2u64, n)
+                match c_opt {
+                    .None => return .None,
+                    .Some(c) => {
+                        let tag_body: str = template[t + 2u64..c].clone()
+                        let trimmed: str = tag_body.trim()
+                        if trimmed.starts_with("if ") {
+                            depth += 1u64
+                        } else if trimmed == "endif" {
+                            depth -= 1u64
+                            if depth == 0u64 {
+                                return .Some((from, t, c + 2u64))
+                            }
+                        }
+                        i = c + 2u64
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Render the orchestrate notice: expand `{% if "tool" in tools ... %}` blocks
+/// (nesting supported) against `tools`, keeping surrounding text verbatim.
+priv fn render_orchestrate(template: str, tools: Vec<str>) -> str {
+    let n = template.len()
+    let out: str = ""
+    let pos = 0u64
+    while pos < n {
+        let tag_opt = find_jinja_tag(template, pos, n)
+        match tag_opt {
+            .None => {
+                out.push(template[pos..n].clone())
+                pos = n
+            }
+            .Some(t) => {
+                if t > pos {
+                    out.push(template[pos..t].clone())
+                }
+                let c_opt = find_jinja_close(template, t + 2u64, n)
+                match c_opt {
+                    .None => {
+                        out.push(template[t..n].clone())
+                        pos = n
+                    }
+                    .Some(c) => {
+                        let tag_body: str = template[t + 2u64..c].clone()
+                        let trimmed: str = tag_body.trim()
+                        let after_tag: u64 = c + 2u64
+                        if trimmed.starts_with("if ") {
+                            let expr: str = trimmed[3u64..trimmed.len()].clone()
+                            let cond = eval_orch_expr(expr, tools)
+                            let endif_opt = find_matching_endif(template, after_tag, n)
+                            match endif_opt {
+                                .None => {
+                                    if cond {
+                                        out.push(render_orchestrate(template[after_tag..n].clone(), tools))
+                                    }
+                                    pos = n
+                                }
+                                .Some(m) => {
+                                    let body: str = template[m.0..m.1].clone()
+                                    if cond {
+                                        out.push(render_orchestrate(body, tools))
+                                    }
+                                    pos = m.2
+                                }
+                            }
+                        } else {
+                            // Stray `{% endif %}` / unknown tag at this level: skip it.
+                            pos = after_tag
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Notice assembly
+// ---------------------------------------------------------------------------
+
+/// Whether every required tool is present.
+priv fn requires_satisfied(required_tools: Vec<str>, tools: Vec<str>) -> bool {
+    let ri = 0u64
+    while ri < required_tools.len() {
+        let req = required_tools[ri]
+        if !tools.contains(req) {
+            return false
+        }
+        ri += 1u64
+    }
+    true
+}
+
+/// Render the notice for one keyword, or `.None` when the harness injects none
+/// (workflowz / jevify drive the oh-my-pi eval kernel this port does not have).
+priv fn render_keyword_notice(id: str, tools: Vec<str>) -> Option<str> {
+    if id == "ultrathink" {
+        return .Some(ULTRATHINK_NOTICE)
+    }
+    if id == "chillax" {
+        return .Some(CHILLAX_NOTICE)
+    }
+    if id == "orchestrate" {
+        let rendered: str = render_orchestrate(ORCHESTRATE_NOTICE_TEMPLATE, tools)
+        return .Some(rendered.trim())
+    }
+    .None
+}
+
+/// The hidden notices to inject for `text`: each magic keyword standing as
+/// prose whose `required_tools` are all in `tools`, rendered per `render_keyword_notice`.
+pub fn magic_keyword_notices(text: str, tools: Vec<str>) -> Vec<MagicKeywordNotice> {
+    let notices: Vec<MagicKeywordNotice> = []
+    let masked = compute_mask(text)
+    let table = magic_keyword_table()
+    let ti = 0u64
+    while ti < table.len() {
+        let word = table[ti].word.clone()
+        if word_occurs_in_prose(text, word, masked) {
+            let required_tools = table[ti].required_tools.clone()
+            if requires_satisfied(required_tools, tools) {
+                let id = table[ti].id.clone()
+                match render_keyword_notice(id, tools) {
+                    .Some(notice) => notices.push(MagicKeywordNotice { id: id, word: word, notice: notice }),
+                    .None => {}
+                }
+            }
+        }
+        ti += 1u64
+    }
+    notices
+}
+
+/// Collect the enabled tool names from a tool-spec list for keyword gating.
+pub fn magic_keyword_tools_from_specs(specs: [ToolSpec]) -> Vec<str> {
+    let names: Vec<str> = []
+    for spec in specs {
+        names.push(spec.name.clone())
+    }
+    names
+}
+
+/// Append one user turn followed by hidden system notices for detected magic
+/// keywords. Hidden notices are system-role messages so the transcript
+/// renderer ignores them while the provider sees the requested behavior.
+pub fn append_user_with_magic_notices(mut conversation: Conversation, move content: str, tools: Vec<str>) {
+    let notices = magic_keyword_notices(content.clone(), tools)
+    conversation.append_user(content)
+    for notice in notices {
+        conversation.messages.push(Message {
+            role: "system".clone(),
+            content: notice.notice.clone(),
+            tool_calls: [],
+            tool_call_id: .None,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure module: no FS/Env effects, no provide blocks)
+// ---------------------------------------------------------------------------
+
+test "magic keyword conversation helper appends hidden system notices only when gated tools exist" {
+    let specs: Vec<ToolSpec> = [
+        ToolSpec { name: "todo".clone(), description: "".clone(), parameters: std.json.Value.Null },
+        ToolSpec { name: "task".clone(), description: "".clone(), parameters: std.json.Value.Null },
+    ]
+    let conversation = Conversation.new("sys".clone(), 4u64)
+    append_user_with_magic_notices(mut conversation, "please orchestrate this work".clone(), magic_keyword_tools_from_specs(specs.view_of()))
+    assert conversation.messages.len() == 2u64
+    assert conversation.messages[0u64].role == "user"
+    assert conversation.messages[1u64].role == "system" && conversation.messages[1u64].content.contains("orchestration request")
+    let plain = Conversation.new("sys".clone(), 4u64)
+    append_user_with_magic_notices(mut plain, "ordinary request".clone(), magic_keyword_tools_from_specs(specs.view_of()))
+    assert plain.messages.len() == 1u64
+}
+
+test "a standalone keyword in prose is detected" {
+    assert magic_keyword_in_prose("please ultrathink about this", "ultrathink")
+}
+
+test "a keyword embedded in an identifier is not detected" {
+    assert !magic_keyword_in_prose("ultrathinkX", "ultrathink")
+    assert !magic_keyword_in_prose("foo::ultrathink", "ultrathink")
+    assert !magic_keyword_in_prose("re-ultrathink", "ultrathink")
+}
+
+test "a keyword followed by parentheses is not detected" {
+    assert !magic_keyword_in_prose("ultrathink()", "ultrathink")
+}
+
+test "a keyword with a file extension is not detected" {
+    assert !magic_keyword_in_prose("ultrathink.md", "ultrathink")
+}
+
+test "a keyword at punctuation boundaries is detected" {
+    assert magic_keyword_in_prose("ultrathink.", "ultrathink")
+    assert magic_keyword_in_prose("(ultrathink)", "ultrathink")
+    assert magic_keyword_in_prose("ultrathink!", "ultrathink")
+}
+
+test "a keyword inside a fenced code block is not detected" {
+    assert !magic_keyword_in_prose("```\nultrathink\n```", "ultrathink")
+}
+
+test "a keyword inside an inline code span is not detected" {
+    assert !magic_keyword_in_prose("`ultrathink`", "ultrathink")
+}
+
+test "a keyword inside an HTML tag region is not detected" {
+    assert !magic_keyword_in_prose("<div>ultrathink</div>", "ultrathink")
+}
+
+test "is_magic_keyword matches only exact registered words" {
+    assert is_magic_keyword("ultrathink")
+    assert is_magic_keyword("workflowz")
+    assert !is_magic_keyword("ultrathinkX")
+    assert !is_magic_keyword("think")
+}
+
+test "the keyword table has the five reference entries in order" {
+    let table = magic_keyword_table()
+    assert table.len() == 5u64
+    assert table[0].id == "ultrathink"
+    assert table[0].word == "ultrathink"
+    assert table[0].required_tools.len() == 0u64
+    assert table[1].id == "chillax"
+    assert table[1].word == "chillax"
+    assert table[1].required_tools.len() == 0u64
+    assert table[2].id == "orchestrate"
+    assert table[2].word == "orchestrate"
+    assert table[2].required_tools.len() == 1u64
+    assert table[2].required_tools[0] == "task"
+    assert table[3].id == "workflow"
+    assert table[3].word == "workflowz"
+    assert table[3].required_tools.len() == 2u64
+    assert table[3].required_tools[0] == "task"
+    assert table[3].required_tools[1] == "eval"
+    assert table[4].id == "jevify"
+    assert table[4].word == "jevify"
+    assert table[4].required_tools.len() == 1u64
+    assert table[4].required_tools[0] == "eval"
+}
+
+test "detect_magic_keywords returns detected words in table order" {
+    let detected = detect_magic_keywords("orchestrate and chillax then ultrathink")
+    assert detected.len() == 3u64
+    assert detected[0] == "ultrathink"
+    assert detected[1] == "chillax"
+    assert detected[2] == "orchestrate"
+}
+
+test "ultrathink and chillax inject their exact notices" {
+    let no_tools: Vec<str> = []
+    let notices = magic_keyword_notices("ultrathink and chillax", no_tools)
+    assert notices.len() == 2u64
+    assert notices[0].id == "ultrathink"
+    assert notices[0].word == "ultrathink"
+    assert notices[0].notice == "<system-notice>\nMulti-step reasoning: think carefully through the problem before responding.\n</system-notice>"
+    assert notices[1].id == "chillax"
+    assert notices[1].word == "chillax"
+    assert notices[1].notice == "<system-notice>\nLight touch: keep reasoning brief and take the most direct path; skip exhaustive exploration.\n</system-notice>"
+}
+
+test "orchestrate notice is gated on the task tool" {
+    let tools: Vec<str> = ["task".clone()]
+    let with_task = magic_keyword_notices("orchestrate this", tools)
+    assert with_task.len() == 1u64
+    assert with_task[0].id == "orchestrate"
+    let no_tools: Vec<str> = []
+    let without = magic_keyword_notices("orchestrate this", no_tools)
+    assert without.len() == 0u64
+}
+
+test "orchestrate notice renders the tool contract without leftover tags" {
+    let tools: Vec<str> = ["task".clone()]
+    let notices = magic_keyword_notices("orchestrate the work", tools)
+    assert notices.len() == 1u64
+    let notice = notices[0].notice
+    assert notice.contains("orchestration request")
+    assert notice.contains("task")
+    assert !notice.contains("{%")
+    assert !notice.contains("%}")
+}
+
+test "workflowz and jevify are detected but inject no notice" {
+    let tools: Vec<str> = ["task".clone(), "eval".clone()]
+    let detected = detect_magic_keywords("workflowz and jevify")
+    assert detected.len() == 2u64
+    assert detected[0] == "workflowz"
+    assert detected[1] == "jevify"
+    let notices = magic_keyword_notices("workflowz and jevify", tools)
+    assert notices.len() == 0u64
+}

@@ -1,0 +1,69 @@
+# Bloodpi Configuration Reference
+
+Primary effective behavior is defined by `Config` (`bloodpi/config.blood`) and inspected with `bloodpi config --provenance`, `bloodpi settings list`, and the TUI `/settings` panel.
+
+## CLI commands
+
+| Command | Purpose |
+|---|---|
+| `bloodpi` | Interactive TUI; default config `~/.bloodpi/config.json`, fresh timestamped session under `~/.bloodpi/sessions/` |
+| `bloodpi --config PATH ...` | Explicit target config for launch/tui/agent/settings |
+| `bloodpi config [PATH] [--provenance]` | Print effective config JSON; `--provenance` adds active profile, profile keys, layers, and per-setting origin codes |
+| `bloodpi settings [PATH] list [--advanced] / get ID / set ID VALUE / reset ID` | Inspect/edit settings; origin codes `default/config/project/global/profile/env`; target-only atomic writes |
+| `bloodpi profile [CONFIG_PATH] <list|show NAME|use NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>` | Manage user profiles |
+| `bloodpi agents [CONFIG_PATH] <list|show NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>` | Manage agent profiles |
+| `bloodpi prompt [CONFIG_PATH] [--sections] [--json]` | Print assembled system prompt or section byte diagnostics |
+| `bloodpi migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]` | Read-only OMP translation; dry-run by default |
+| `bloodpi replace-model CONFIG_PATH FROM TO [--yes]` | Batch model replacement across config/profile references |
+| `bloodpi providers CONFIG_PATH discover [--save]` | Probe local provider model catalogs |
+| `bloodpi settings-tui CONFIG_PATH` | Standalone interactive settings editor |
+
+### Config discovery
+
+From `bloodpi --help`: built-in defaults < global file (`~/.bloodpi/config.json`) < project layer (`~/.bloodpi/projects/<cwd-slug>/config.json`, slug from `$PWD`) < the launch target (`--config`, `HARNESS_CONFIG_PATH`, or a command `CONFIG_PATH` argument) < `HARNESS_*` environment variables. Missing global/project files are inert; a malformed layer fails closed. XDG variables are never consulted.
+
+### TUI inspection
+
+`/settings` grouped overlay (`/` begins search, Enter commits the filter, Esc cancels), `/model` picker (warns when the active profile overrides a file-level model pick), `/provider` pickers/local presets/discover, `/profiles` picker/use, `/agents`, `/roles`, `/prompt` diagnostics; the header and `/status` show the active profile.
+
+### Examples
+
+Reference examples ship under `bloodpi/config-examples/`: `minimal-local.json`, `advanced-local.json`, plus `prompts/` and `instructions/` subdirectories. Relative `system_prompt_file`/`context_files` paths resolve against the directory of the config file they are copied beside.
+
+## Settings table (schema IDs and env overrides)
+
+The complete machine-readable list is `settings_schema.blood:all_settings()` and `config.blood:config_env_overrides()`. Core groups:
+
+**Models & Providers:** `provider`, `provider_url`/`providers.local_endpoint`, `model`, `context_window`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `reasoning_effort`, `request_params`, `provider`/`active_provider`, `providers`, `models`, `advisor_enabled`, `advisor_model`.
+
+**Agents & Subagents:** `active_profile`, `profiles`, `agents`, `default_agent`, `task_profiles`, `task_profiles.default_profile`, `subagent_model`, `system_prompt_override`, `system_prompt_append`, `system_prompt_file`, `system_prompt_append_file`, `prompt_context_enabled`, `context_files`, `context_disabled`.
+
+**Context & Compaction:** `compaction_enabled`, `compaction_threshold` (`compaction_threshold_percent`), `compaction_reserve` (`compaction_reserve_tokens`), `compaction_output_reserve` (`compaction_output_reserve_tokens`), `compaction_template_overhead_tokens`, `compaction_model`.
+
+**Tools & Files:** `max_output_bytes`, `read_default_limit`, `read_line_numbers`, `edit_mode`, `web_search_enabled`, `web_search_searxng_url`, `github_enabled`, `ast_grep_enabled`, `lsp_enabled`, `debug_enabled`, `ask_enabled`, `memory_enabled`, `custom_tools`, `tools_enabled`, `tools_disabled`, `skills_dirs`, `skills_enabled`, `skills_disabled`, `grep_context_before`, `grep_context_after`.
+
+**Performance & Network:** `timeout_ms`, `timeout_connect_ms`, `timeout_headers_ms`, `timeout_first_event_ms`, `timeout_idle_ms`, `timeout_stream_total_ms`, `timeout_tool_ms`, `workers`, `retry_attempts`, `retry_max_delay_ms`.
+
+**Security:** `api_key_env`, `api_key_file`, `allow_http`, `allow_private_ips`, `tool_approval`.
+
+**Advanced:** `max_turns` (0 = unlimited, default; positive = hard cap per prompt), `session_path`, `config_version`.
+
+### Defaults and null/empty behavior
+
+- `provider = "openai-compatible"`, `provider_url = "http://127.0.0.1:8080/v1"`, `api_key_env = "API_KEY"`, `max_turns = 0` (unlimited), `workers = 4`, `timeout_ms = 30000`, `timeout_connect_ms/headers_ms = 30000`, `timeout_first_event_ms/idle_ms = 900000`, `timeout_tool_ms = 3600000`, `retry_attempts = 5`, `retry_max_delay_ms = 60000`.
+- `edit_mode = "sloppy"`, `compaction_enabled = true`, `compaction_threshold_percent = 80`, `advisor_enabled = false`, `debug_enabled = true`, `ask_enabled = true`, `web_search_enabled/github_enabled/ast_grep_enabled/lsp_enabled/memory_enabled = false`.
+- `temperature/top_p/seed` are unset by default. `stop = []`. `tools_enabled = []` means all non-disabled; `tools_disabled` wins; skills filters analogous.
+- `system_prompt_override`, `system_prompt_file`, appends, `active_profile`, `default_agent` default to empty (none).
+- `api_key_file` is trimmed to a path; the file is read bounded (64 KiB); missing/empty file falls through to env key name.
+
+### Env overrides
+
+`HARNESS_*` variables read by `Config.with_env`: provider/URL/model, API key env/file, HTTP/private-IP grants, session path, edit mode, tool gates, search URL, approval JSON, context/output limits, timeout/retry knobs, system prompt/append/file, `HARNESS_PROFILE`, `HARNESS_DEFAULT_AGENT`, `HARNESS_REASONING_EFFORT`, `HARNESS_TEMPERATURE`, `HARNESS_TOP_P`, `HARNESS_SEED`, `HARNESS_ADVISOR_ENABLED` (parsed with the `parse_advisor_toggle` vocabulary only: `on`/`true`/`off`/`false`, case-insensitive; `1`/`yes` are not accepted). The drift test in `settings_schema.blood` requires schema env names and `config_env_overrides()` to stay aligned.
+
+### Secrets and redaction
+
+- Prefer `api_key_file` or `api_key_env`; never put literal keys in profile settings or provider `headers`.
+- `bloodpi config --provenance` and TUI settings redact sensitive header values (names containing `authorization`/`token`/`secret`/`cookie`/`api-key`/`apikey`, plus standalone `key` or `-key`-suffixed names); key contents are never printed.
+- Migration never writes literal OMP keys; `!cat PATH` translates to `api_key_file`, uppercase env name to `api_key_env`, other forms are reported.
+
+See `CONFIGURATION_ARCHITECTURE.md`, `PROFILE_GUIDE.md`, `OMP_MIGRATION_GUIDE.md`, and `CONFIGURATION_PARITY_MATRIX.{md,json}` for full semantics and evidence.

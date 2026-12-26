@@ -1,0 +1,427 @@
+namespace bloodpi
+
+// Pure staged timeout policy, ported from the oh-my-pi reference semantics:
+// - `packages/ai/src/utils/idle-iterator.ts`: 900_000 ms stream idle and
+//   first-event defaults, `0` disables a watchdog, and the first-event
+//   fallback never undershoots the steady-state idle timeout.
+// - `transport.blood` `request_timeout`: buffered requests keep a finite
+//   ceiling on every phase while streaming disables the total (`total_ms: 0`)
+//   so a long-lived SSE stream is never cut off mid-completion; connect,
+//   response-header, and inter-read idle gaps stay finite.
+// - `packages/agent/src/compaction/*`: 300_000 ms compaction ceilings inform
+//   the per-attempt budget shape (a single attempt gets one fresh budget).
+// - `packages/coding-agent/src/tools/tool-timeouts.ts` and the harness bash
+//   tool: tool timeouts are requested in seconds, `0` disables, nonzero
+//   values clamp to the 1-3600 second reference bounds before the
+//   seconds-to-milliseconds conversion, then cap at the configured ceiling.
+//
+// This module is deliberately side-effect free: policies are plain data,
+// validation is total, and deadline arithmetic saturates instead of
+// overflowing. No clock reads happen here; callers pass `now_ms` in.
+
+/// Upper bound for every policy field. Values above this are rejected as
+/// overflow-unsafe; `0` is only valid for the explicit disable knobs.
+pub const MAX_TIMEOUT_MS: u64 = 86_400_000
+
+/// Reference stream idle default (`DEFAULT_STREAM_IDLE_TIMEOUT_MS`).
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 900_000
+
+/// Reference first-event default (`DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS`).
+pub const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS: u64 = 900_000
+
+/// Default per-attempt ceiling for one provider request (reference
+/// anthropic client default). `0` disables the per-attempt ceiling.
+pub const DEFAULT_ATTEMPT_TIMEOUT_MS: u64 = 600_000
+
+/// Tool timeout bounds in seconds, mirroring the reference bash tool.
+pub const TOOL_TIMEOUT_MIN_SECONDS: f64 = 1.0
+pub const TOOL_TIMEOUT_MAX_SECONDS: f64 = 3600.0
+
+/// Tool budget used when the requested seconds are not a usable number
+/// (NaN or negative infinity).
+pub const DEFAULT_TOOL_TIMEOUT_SECONDS: f64 = 30.0
+
+/// One logical stage of a provider request or tool run.
+@derive(Copy, std.Eq, std.Show)
+pub enum TimeoutStage {
+    Connect,
+    Queue,
+    Headers,
+    FirstEvent,
+    Idle,
+    StreamTotal,
+}
+
+/// Why `validate_timeout_policy` rejected a policy.
+@derive(std.Eq, std.Show)
+pub enum TimeoutPolicyError {
+    /// A stage that must stay finite was set to `0`.
+    ZeroRequired { field: str },
+    /// A field exceeded `MAX_TIMEOUT_MS` and could overflow deadline math.
+    Overflow { field: str },
+}
+
+/// Staged timeout configuration in milliseconds.
+///
+/// Zero semantics differ per field:
+/// - `connect_ms`, `queue_ms`, `headers_ms` must be finite and positive;
+///   a request that never connects, waits in queue, or receives headers
+///   would hang forever, so `0` is rejected.
+/// - `first_event_ms`, `idle_ms`, `stream_total_ms`, `retry_attempt_ms`,
+///   and `tool_max_ms` accept an explicit `0` meaning "this watchdog is
+///   disabled" (matching the reference `0`-disables convention).
+///
+/// Every field is additionally bounded by `MAX_TIMEOUT_MS`.
+@derive(Copy, std.Eq, std.Show)
+pub struct TimeoutPolicy {
+    pub connect_ms: u64 = 30_000
+    pub queue_ms: u64 = 30_000
+    pub headers_ms: u64 = 30_000
+    pub first_event_ms: u64 = DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS
+    pub idle_ms: u64 = DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    pub stream_total_ms: u64 = 0
+    pub retry_attempt_ms: u64 = DEFAULT_ATTEMPT_TIMEOUT_MS
+    pub tool_max_ms: u64 = 3_600_000
+}
+
+/// Normalized per-stage budgets for exactly one attempt. Every stage keeps
+/// its own budget; nothing is subtracted from a cumulative total, so a retry
+/// starts with the same budgets as the first attempt.
+@derive(Copy, std.Eq, std.Show)
+pub struct StageTimeouts {
+    pub connect_ms: u64
+    pub queue_ms: u64
+    pub headers_ms: u64
+    pub first_event_ms: u64
+    pub idle_ms: u64
+    pub stream_total_ms: u64
+}
+
+/// The complete timeout bundle for one attempt. `attempt` is informational
+/// (0-based); the budgets never decay as it grows.
+@derive(Copy, std.Eq, std.Show)
+pub struct AttemptTimeouts {
+    pub attempt: u64
+    pub stages: StageTimeouts
+    /// Per-attempt wall-clock ceiling; `0` disables it.
+    pub attempt_ceiling_ms: u64
+}
+
+/// A pure stage deadline. `deadline_ms == u64.MAX` means "unbounded": the
+/// stage was disabled (budget `0`) or the sum saturated. Unbounded deadlines
+/// never expire.
+@derive(Copy, std.Eq, std.Show)
+pub struct StageDeadline {
+    pub stage: TimeoutStage
+    pub deadline_ms: u64
+}
+
+/// The default harness policy: finite connect/queue/headers ceilings
+/// (matching `Config.timeout_ms`), reference 900 s stream idle and
+/// first-event watchdogs, an unbounded stream total (streaming requests
+/// disable it, per `transport.blood`), a 600 s per-attempt ceiling, and a
+/// 3600 s tool cap (the reference bash maximum).
+pub fn default_timeout_policy() -> TimeoutPolicy {
+    TimeoutPolicy {}
+}
+
+/// Validate a policy. Required stages must be positive; disable knobs may be
+/// `0`; every field must fit under `MAX_TIMEOUT_MS`. Pure and total.
+pub fn validate_timeout_policy(policy: TimeoutPolicy) -> Result<(), TimeoutPolicyError> {
+    if policy.connect_ms == 0 {
+        return .Err(TimeoutPolicyError.ZeroRequired { field: "connect_ms" })
+    }
+    if policy.queue_ms == 0 {
+        return .Err(TimeoutPolicyError.ZeroRequired { field: "queue_ms" })
+    }
+    if policy.headers_ms == 0 {
+        return .Err(TimeoutPolicyError.ZeroRequired { field: "headers_ms" })
+    }
+    if policy.connect_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "connect_ms" })
+    }
+    if policy.queue_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "queue_ms" })
+    }
+    if policy.headers_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "headers_ms" })
+    }
+    if policy.first_event_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "first_event_ms" })
+    }
+    if policy.idle_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "idle_ms" })
+    }
+    if policy.stream_total_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "stream_total_ms" })
+    }
+    if policy.retry_attempt_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "retry_attempt_ms" })
+    }
+    if policy.tool_max_ms > MAX_TIMEOUT_MS {
+        return .Err(TimeoutPolicyError.Overflow { field: "tool_max_ms" })
+    }
+    .Ok(())
+}
+
+/// Per-stage budgets for one attempt, with the reference normalization:
+/// when both the first-event and idle watchdogs are enabled, the first-event
+/// budget never undershoots the idle budget (`getStreamFirstEventTimeoutMs`
+/// takes `max(fallback, idle)`). A `0` first-event budget stays disabled.
+pub fn stage_timeouts(policy: TimeoutPolicy) -> StageTimeouts {
+    let idle = policy.idle_ms
+    let first = policy.first_event_ms
+    let normalized_first = if first > 0 && idle > 0 && first < idle { idle } else { first }
+    StageTimeouts {
+        connect_ms: policy.connect_ms,
+        queue_ms: policy.queue_ms,
+        headers_ms: policy.headers_ms,
+        first_event_ms: normalized_first,
+        idle_ms: idle,
+        stream_total_ms: policy.stream_total_ms,
+    }
+}
+
+/// Fresh, independent timeouts for one attempt. Retries call this again (or
+/// use `advance_attempt`); budgets are copied from the policy each time and
+/// are never reduced by previous attempts, so there is no cumulative total.
+pub fn attempt_timeouts(policy: TimeoutPolicy) -> AttemptTimeouts {
+    AttemptTimeouts {
+        attempt: 0,
+        stages: stage_timeouts(policy),
+        attempt_ceiling_ms: policy.retry_attempt_ms,
+    }
+}
+
+/// Move to the next attempt keeping the identical stage budgets. The attempt
+/// index is informational only; nothing decays across attempts.
+pub fn advance_attempt(timeouts: AttemptTimeouts) -> AttemptTimeouts {
+    let next = if timeouts.attempt == u64.MAX { u64.MAX } else { timeouts.attempt + 1 }
+    AttemptTimeouts {
+        attempt: next,
+        stages: timeouts.stages,
+        attempt_ceiling_ms: timeouts.attempt_ceiling_ms,
+    }
+}
+
+/// The budget for one stage of a policy; `0` means the stage is disabled.
+pub fn stage_budget(policy: TimeoutPolicy, stage: TimeoutStage) -> u64 {
+    let stages = stage_timeouts(policy)
+    match stage {
+        .Connect => stages.connect_ms,
+        .Queue => stages.queue_ms,
+        .Headers => stages.headers_ms,
+        .FirstEvent => stages.first_event_ms,
+        .Idle => stages.idle_ms,
+        .StreamTotal => stages.stream_total_ms,
+    }
+}
+
+/// Arm a pure deadline for one stage at `now_ms`. A `0` budget disables the
+/// stage (unbounded). The `now_ms + budget_ms` sum saturates at `u64.MAX`
+/// instead of overflowing.
+pub fn arm_stage_deadline(stage: TimeoutStage, budget_ms: u64, now_ms: u64) -> StageDeadline {
+    if budget_ms == 0 {
+        return StageDeadline { stage, deadline_ms: u64.MAX }
+    }
+    let deadline_ms = if budget_ms > u64.MAX - now_ms { u64.MAX } else { now_ms + budget_ms }
+    StageDeadline { stage, deadline_ms }
+}
+
+/// True when the deadline has passed. Unbounded (`u64.MAX`) deadlines never
+/// expire.
+pub fn deadline_expired(deadline: StageDeadline, now_ms: u64) -> bool {
+    deadline.deadline_ms != u64.MAX && now_ms >= deadline.deadline_ms
+}
+
+/// Milliseconds left until the deadline, saturating at `0`; `u64.MAX` for
+/// unbounded deadlines.
+pub fn deadline_remaining_ms(deadline: StageDeadline, now_ms: u64) -> u64 {
+    if deadline.deadline_ms == u64.MAX {
+        return u64.MAX
+    }
+    if now_ms >= deadline.deadline_ms {
+        return 0
+    }
+    deadline.deadline_ms - now_ms
+}
+
+/// Resolve the wall-clock deadline budget, in milliseconds, for one tool run.
+///
+/// A `timeout` of `0` disables the deadline (returns `0`, read downstream as
+/// "no deadline"). Any other value is clamped to the reference tool bounds
+/// (1-3600 seconds) *before* the seconds-to-milliseconds conversion, so a
+/// huge value cannot overflow the integer cast. The result is then capped at
+/// `policy.tool_max_ms` when that ceiling is positive; a `tool_max_ms` of
+/// `0` means no ceiling (the clamped value still applies). Non-finite and
+/// negative requests fall back to `DEFAULT_TOOL_TIMEOUT_SECONDS`; positive
+/// infinity clamps to the maximum bound.
+pub fn tool_timeout_ms(policy: TimeoutPolicy, requested_seconds: f64) -> u64 {
+    if requested_seconds == 0.0 {
+        return 0u64
+    }
+    let bounded = if std.f64.is_finite(requested_seconds) {
+        std.num.clamp(requested_seconds, TOOL_TIMEOUT_MIN_SECONDS, TOOL_TIMEOUT_MAX_SECONDS)
+    } else if requested_seconds > 0.0 {
+        TOOL_TIMEOUT_MAX_SECONDS
+    } else {
+        DEFAULT_TOOL_TIMEOUT_SECONDS
+    }
+    let requested_ms = std.f64.round(bounded * 1000.0).to_u64()
+    let ceiling = policy.tool_max_ms
+    if ceiling > 0 && requested_ms > ceiling {
+        return ceiling
+    }
+    requested_ms
+}
+
+test "default policy keeps every stage separate, finite, and valid" {
+    let policy = default_timeout_policy()
+    assert validate_timeout_policy(policy).is_ok()
+    assert policy.connect_ms == 30_000u64
+    assert policy.queue_ms == 30_000u64
+    assert policy.headers_ms == 30_000u64
+    assert policy.first_event_ms == 900_000u64
+    assert policy.idle_ms == 900_000u64
+    // Streaming disables the total ceiling while the other stages stay finite.
+    assert policy.stream_total_ms == 0u64
+    assert policy.retry_attempt_ms == 600_000u64
+    assert policy.tool_max_ms == 3_600_000u64
+    let stages = stage_timeouts(policy)
+    assert stages.connect_ms == 30_000u64
+    assert stages.queue_ms == 30_000u64
+    assert stages.headers_ms == 30_000u64
+    assert stages.first_event_ms == 900_000u64
+    assert stages.idle_ms == 900_000u64
+    assert stages.stream_total_ms == 0u64
+    assert stage_budget(policy, TimeoutStage.Connect) == 30_000u64
+    assert stage_budget(policy, TimeoutStage.StreamTotal) == 0u64
+}
+
+test "required stages reject zero while disable knobs accept it" {
+    let base = default_timeout_policy()
+    let connect_zero = validate_timeout_policy(TimeoutPolicy { connect_ms: 0, ..base })
+    assert match connect_zero {
+        .Err(TimeoutPolicyError.ZeroRequired { field }) => field == "connect_ms",
+        _ => false,
+    }
+    assert validate_timeout_policy(TimeoutPolicy { queue_ms: 0, ..base }).is_err()
+    assert validate_timeout_policy(TimeoutPolicy { headers_ms: 0, ..base }).is_err()
+    // Explicit zero-disable knobs are valid.
+    let disabled = TimeoutPolicy {
+        first_event_ms: 0,
+        idle_ms: 0,
+        stream_total_ms: 0,
+        retry_attempt_ms: 0,
+        tool_max_ms: 0,
+        ..base
+    }
+    assert validate_timeout_policy(disabled).is_ok()
+    let stages = stage_timeouts(disabled)
+    assert stages.first_event_ms == 0u64
+    assert stages.idle_ms == 0u64
+}
+
+test "overflow beyond MAX_TIMEOUT_MS is rejected on every field" {
+    let base = default_timeout_policy()
+    let too_big = MAX_TIMEOUT_MS + 1
+    let connect_overflow = validate_timeout_policy(TimeoutPolicy { connect_ms: too_big, ..base })
+    assert match connect_overflow {
+        .Err(TimeoutPolicyError.Overflow { field }) => field == "connect_ms",
+        _ => false,
+    }
+    assert validate_timeout_policy(TimeoutPolicy { idle_ms: too_big, ..base }).is_err()
+    assert validate_timeout_policy(TimeoutPolicy { stream_total_ms: too_big, ..base }).is_err()
+    assert validate_timeout_policy(TimeoutPolicy { retry_attempt_ms: too_big, ..base }).is_err()
+    assert validate_timeout_policy(TimeoutPolicy { tool_max_ms: too_big, ..base }).is_err()
+    // The maximum itself is valid.
+    assert validate_timeout_policy(TimeoutPolicy { idle_ms: MAX_TIMEOUT_MS, ..base }).is_ok()
+}
+
+test "retries get fresh independent budgets with no cumulative total" {
+    let policy = default_timeout_policy()
+    let first = attempt_timeouts(policy)
+    assert first.attempt == 0
+    assert first.attempt_ceiling_ms == 600_000u64
+    let second = advance_attempt(first)
+    assert second.attempt == 1
+    assert second.stages == first.stages
+    assert second.attempt_ceiling_ms == first.attempt_ceiling_ms
+    // Walking many attempts never shrinks any budget.
+    let walked = first
+    let i = 0u64
+    while i < 5 {
+        walked = advance_attempt(walked)
+        i += 1
+    }
+    assert walked.attempt == 5
+    assert walked.stages.idle_ms == policy.idle_ms
+    assert walked.stages.connect_ms == policy.connect_ms
+    assert walked.attempt_ceiling_ms == policy.retry_attempt_ms
+    // A fresh attempt_timeouts call is identical to the first attempt.
+    assert attempt_timeouts(policy) == first
+}
+
+test "first event budget never undershoots the idle budget" {
+    let base = default_timeout_policy()
+    let slow_first = TimeoutPolicy { first_event_ms: 1_000, idle_ms: 5_000, ..base }
+    let stages = stage_timeouts(slow_first)
+    assert stages.first_event_ms == 5_000u64
+    assert stages.idle_ms == 5_000u64
+    // A disabled first-event watchdog stays disabled regardless of idle.
+    let disabled_first = TimeoutPolicy { first_event_ms: 0, idle_ms: 5_000, ..base }
+    assert stage_timeouts(disabled_first).first_event_ms == 0u64
+    // A first-event budget above idle is preserved.
+    let wide_first = TimeoutPolicy { first_event_ms: 90_000, idle_ms: 30_000, ..base }
+    assert stage_timeouts(wide_first).first_event_ms == 90_000u64
+}
+
+test "tool timeout disables on zero and clamps to the reference bounds" {
+    let policy = default_timeout_policy()
+    assert tool_timeout_ms(policy, 0.0) == 0u64
+    assert tool_timeout_ms(policy, 30.0) == 30_000u64
+    // Sub-second requests clamp up to the 1 second minimum.
+    assert tool_timeout_ms(policy, 0.5) == 1_000u64
+    // Huge and overflowing values clamp to the 3600 second maximum.
+    assert tool_timeout_ms(policy, 999_999.0) == 3_600_000u64
+    assert tool_timeout_ms(policy, 1e300f64) == 3_600_000u64
+    assert tool_timeout_ms(policy, std.f64.INFINITY) == 3_600_000u64
+    // Negative finite values clamp to the minimum.
+    assert tool_timeout_ms(policy, -5.0) == 1_000u64
+    // NaN and negative infinity fall back to the default tool budget.
+    assert tool_timeout_ms(policy, std.f64.NAN) == 30_000u64
+    assert tool_timeout_ms(policy, std.f64.NEG_INFINITY) == 30_000u64
+}
+
+test "tool timeout caps at the configured ceiling" {
+    let base = default_timeout_policy()
+    let capped = TimeoutPolicy { tool_max_ms: 60_000, ..base }
+    assert tool_timeout_ms(capped, 300.0) == 60_000u64
+    assert tool_timeout_ms(capped, 30.0) == 30_000u64
+    // A zero ceiling means no ceiling; the clamped value still applies.
+    let no_ceiling = TimeoutPolicy { tool_max_ms: 0, ..base }
+    assert tool_timeout_ms(no_ceiling, 999_999.0) == 3_600_000u64
+    // Zero always disables, even under a ceiling.
+    assert tool_timeout_ms(capped, 0.0) == 0u64
+}
+
+test "stage deadlines are pure, saturating, and disable on zero" {
+    let armed = arm_stage_deadline(TimeoutStage.Idle, 1_000, 5_000)
+    assert armed.stage is .Idle
+    assert armed.deadline_ms == 6_000u64
+    assert !deadline_expired(armed, 5_999)
+    assert deadline_expired(armed, 6_000)
+    assert deadline_remaining_ms(armed, 5_000) == 1_000u64
+    assert deadline_remaining_ms(armed, 9_000) == 0u64
+    // A zero budget disables the stage: unbounded, never expires.
+    let disabled = arm_stage_deadline(TimeoutStage.StreamTotal, 0, 0)
+    assert disabled.deadline_ms == u64.MAX
+    assert !deadline_expired(disabled, u64.MAX)
+    assert deadline_remaining_ms(disabled, 0) == u64.MAX
+    // The now+budget sum saturates instead of overflowing.
+    let saturated = arm_stage_deadline(TimeoutStage.Connect, u64.MAX, u64.MAX)
+    assert saturated.deadline_ms == u64.MAX
+    assert !deadline_expired(saturated, u64.MAX - 1)
+    let near_saturation = arm_stage_deadline(TimeoutStage.Headers, 1_000, u64.MAX - 500)
+    assert near_saturation.deadline_ms == u64.MAX
+}

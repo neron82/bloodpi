@@ -1,0 +1,202 @@
+namespace bloodpi
+
+// Conservative URL redaction ported from
+// oh-my-pi/packages/coding-agent/src/utils/redact-url.ts. JavaScript's full
+// WHATWG URL canonicalizer is not available in Blood, so parseable URLs keep
+// their original spelling (aside from userinfo/fragment/query redaction);
+// malformed URLs use the reference's credential-dropping fallback.
+
+priv fn redact_sensitive_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.contains("key") || lower.contains("token") || lower.contains("secret") || lower.contains("auth")
+}
+
+priv fn redact_query(query: str) -> str {
+    if query.is_empty() {
+        return "".clone()
+    }
+    let out = std.text.with_capacity(query.len())
+    let start = 0u64
+    let first = true
+    while start <= query.len() {
+        let end = match std.bytes.find_byte_opt(query[start..], '&') {
+            .Some(at) => start + at,
+            .None => query.len(),
+        }
+        let part = query[start..end]
+        let eq: Option<u64> = match std.bytes.find_byte_opt(part, '=') {
+            .Some(at) => .Some(at),
+            .None => .None,
+        }
+        let name = match eq {
+            .Some(at) => part[0..at],
+            .None => part,
+        }
+        if !first {
+            out.push("&")
+        }
+        first = false
+        if redact_sensitive_name(name) {
+            out.push(name)
+            out.push("=[redacted]")
+        } else {
+            out.push(part)
+        }
+        if end >= query.len() {
+            break()
+        }
+        start = end + 1u64
+    }
+    out
+}
+
+priv fn redact_unparseable(url: str) -> str {
+    let cut = url.len()
+    let question = std.bytes.find_byte_opt(url, '?')
+    let hash = std.bytes.find_byte_opt(url, '#')
+    if question is .Some(at) && at < cut { cut = at }
+    if hash is .Some(at) && at < cut { cut = at }
+    let base = url[0..cut].clone()
+    let scheme_end = match std.text.find_sub_in(base, 0u64, base.len(), "://") {
+        .Some(at) => at + 3u64,
+        .None => return base,
+    }
+    let at_opt = std.bytes.rfind_byte(base, 64u8)
+    if at_opt is .Some(at) && at >= scheme_end {
+        let out = std.text.with_capacity(base.len() - (at + 1u64) + scheme_end)
+        out.push(base[0..scheme_end])
+        out.push(base[at + 1u64..])
+        return out
+    }
+    base
+}
+
+priv fn redact_parseable(url: str, omit: bool) -> Option<str> {
+    let scheme_end = match std.text.find_sub_in(url, 0u64, url.len(), "://") {
+        .Some(at) => at + 3u64,
+        .None => return .None,
+    }
+    let base_cut = match std.bytes.find_byte_opt(url, '?') {
+        .Some(at) => match std.bytes.find_byte_opt(url, '#') {
+            .Some(h) => if h < at { h } else { at },
+            .None => at,
+        },
+        .None => match std.bytes.find_byte_opt(url, '#') {
+            .Some(h) => h,
+            .None => url.len(),
+        },
+    }
+    if std.bytes.find_byte_opt(url[0..base_cut], ' ') is .Some(_) {
+        return .None
+    }
+    let authority_end = url.len()
+    let slash = std.bytes.find_byte_opt(url[scheme_end..], '/')
+    if slash is .Some(at) { authority_end = scheme_end + at }
+    let question = std.bytes.find_byte_opt(url, '?')
+    let hash = std.bytes.find_byte_opt(url, '#')
+    let authority = url[scheme_end..authority_end]
+    if authority.is_empty() || authority.contains(" ") {
+        return .None
+    }
+    let path_end = url.len()
+    if question is .Some(at) && at < path_end { path_end = at }
+    if hash is .Some(at) && at < path_end { path_end = at }
+    let host_start = scheme_end
+    let at_opt = std.bytes.rfind_byte(authority, 64u8)
+    if at_opt is .Some(at) { host_start = scheme_end + at + 1u64 }
+    let out = std.text.with_capacity(url.len())
+    out.push(url[0..scheme_end])
+    out.push(url[host_start..path_end])
+    if !omit {
+        if question is .Some(at) && match hash {
+            .Some(h) => at < h,
+            .None => true,
+        } {
+            let query_end = match hash {
+                .Some(h) => if h > at { h } else { url.len() },
+                .None => url.len(),
+            }
+            out.push("?")
+            out.push(redact_query(url[at + 1u64..query_end]))
+        }
+    }
+    .Some(out)
+}
+
+/// Redacts credentials from a URL for safe logging. Drops userinfo and
+/// fragments; `query_mode` is "redact-sensitive" (default) or "omit".
+pub fn redact_url_for_log(url: str, query_mode: str = "redact-sensitive") -> str {
+    let omit = query_mode == "omit" || query_mode == "OMIT" || query_mode == "Omit"
+    if !url.contains("://") {
+        let colon = std.bytes.find_byte_opt(url, ':')
+        if colon is .Some(at) && at > 0u64 {
+            let scheme = url[0..at].clone()
+            let lower = std.text.ascii_lower_str(scheme)
+            if omit {
+                if lower != "file" && lower != "about" {
+                    let out = std.text.with_capacity(at + 1u64)
+                    out.push(scheme)
+                    out.push(":")
+                    return out
+                }
+            }
+            let hash = std.bytes.find_byte_opt(url, '#')
+            let q = std.bytes.find_byte_opt(url, '?')
+            let cut = match q {
+                .Some(at) => match hash {
+                    .Some(h) => if h < at { h } else { at },
+                    .None => at,
+                },
+                .None => match hash {
+                    .Some(h) => h,
+                    .None => url.len(),
+                },
+            }
+            let base = url[0..cut].clone()
+            if omit {
+                return base
+            }
+            // Host-less URLs (mailto:, data:, tel:) carry opaque payload; keep
+            // only the scheme when it is not file/about to avoid leaking them.
+            if lower != "file" && lower != "about" {
+                let out = std.text.with_capacity(at + 1u64)
+                out.push(scheme)
+                out.push(":")
+                return out
+            }
+            return base
+        }
+        return redact_unparseable(url)
+    }
+    match redact_parseable(url, omit) {
+        .Some(value) => value,
+        .None => redact_unparseable(url),
+    }
+}
+
+test "redact url removes userinfo and fragments" {
+    let out = redact_url_for_log("http://reviewer:topsecret@127.0.0.1:11434/v1?foo=bar#frag")
+    assert out == "http://127.0.0.1:11434/v1?foo=bar"
+    assert !out.contains("topsecret") && !out.contains("reviewer")
+}
+
+test "redact url redacts sensitive query params and keeps others" {
+    let out = redact_url_for_log("https://mcp.exa.ai/mcp?exaApiKey=sk-secret-123&foo=bar&token=x")
+    assert out == "https://mcp.exa.ai/mcp?exaApiKey=[redacted]&foo=bar&token=[redacted]"
+    let omit = redact_url_for_log("https://mcp.exa.ai/mcp?exaApiKey=sk-secret-123&foo=bar", "omit")
+    assert omit == "https://mcp.exa.ai/mcp"
+}
+
+test "redact url handles hostless schemes and malformed fallback" {
+    assert redact_url_for_log("mailto:user@example.com?subject=hi") == "mailto:"
+    assert redact_url_for_log("not a url?apiKey=zzz") == "not a url"
+    assert redact_url_for_log("not a url#t=zzz") == "not a url"
+    assert redact_url_for_log("http://user:pw@exa mple?x=1") == "http://exa mple"
+    assert redact_url_for_log("http://user:p/w@exa mple/a") == "http://exa mple/a"
+    assert redact_url_for_log("http://user:p@w@exa mple/a") == "http://exa mple/a"
+}
+
+test "redact url keeps file and about schemes under omit" {
+    assert redact_url_for_log("file:///tmp/a?q=1#frag", "omit") == "file:///tmp/a"
+    assert redact_url_for_log("about:blank?x=1", "omit") == "about:blank"
+}

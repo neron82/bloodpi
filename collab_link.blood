@@ -1,0 +1,693 @@
+namespace bloodpi
+
+// Dependency-free collab link, envelope, and web deep-link codecs from
+// oh-my-pi/packages/wire/src/index.ts and coding-agent/src/collab/protocol.ts.
+// The relay origin and key material are validated at the boundary; no I/O.
+
+@derive(std.Eq, std.Show)
+pub struct ParsedCollabLink {
+    pub ws_url: str,
+    pub room_id: str,
+    pub key: Vec<u8>,
+    pub write_token: Option<Vec<u8>>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CollabEnvelope {
+    pub peer_id: u32,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show)
+pub enum CollabLinkError {
+    Message { text: str },
+}
+
+priv fn link_error(message: str) -> CollabLinkError {
+    CollabLinkError.Message { text: message.clone() }
+}
+
+priv struct BareLink {
+    room_id: str,
+    key: str,
+}
+
+priv struct RoomPath {
+    room_id: str,
+    inline_key: Option<str>,
+}
+
+pub const ENVELOPE_HEADER_LENGTH: u64 = 4u64
+pub const ROOM_ID_BYTES: u64 = 16u64
+pub const ROOM_KEY_BYTES: u64 = 32u64
+pub const WRITE_TOKEN_BYTES: u64 = 16u64
+pub const MAX_AUTO_REJOINS: u64 = 3u64
+pub const AUTO_REJOIN_WINDOW_MS: u64 = 300000u64
+pub const DEFAULT_RELAY_URL: str = "wss://my.omp.sh"
+pub const DEFAULT_SHARE_URL: str = "https://my.omp.sh/s"
+
+priv fn is_base64url_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+priv fn all_base64url(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        if !is_base64url_byte(text.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn parse_url(text: str) -> Option<std.url.Url> {
+    try { .Some(std.url.parse(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn url_port_suffix(port: Option<u16>) -> str {
+    match port {
+        .Some(value) => ":${value}",
+        .None => "",
+    }
+}
+
+/// Hosts a relay or web URL may target over plain ws:// / http://.
+priv fn is_local_relay_hostname(hostname: str) -> bool {
+    hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" || hostname == "[::1]"
+}
+
+/// Unpadded base64url text through the standard codec.
+priv fn encode_base64_url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// Bytes of unpadded base64url text, or `.None` when it is not base64url.
+priv fn decode_base64_url(text: str) -> Option<Vec<u8>> {
+    if text.len() == 0u64 || !all_base64url(text) {
+        return .None
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_str(text)
+    try { .Some(std.enc.base64_decode_vec_with(input.view_of(), .UrlNoPad, .Strict)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Normalize a relay base URL (ws/wss/http/https) into a ws/wss origin, or an
+/// error message.
+priv fn normalize_relay_origin(relay_url: str) -> Result<str, CollabLinkError> {
+    let parsed = parse_url(relay_url)
+    let url = match parsed {
+        .Some(value) => value,
+        .None => return .Err(link_error("Invalid relay URL: ${relay_url}")),
+    }
+    let scheme = url.scheme.clone()
+    let host = url.host.clone()
+    let port = url.port
+    let normalized = if scheme == "wss" || scheme == "https" {
+        "wss"
+    } else if scheme == "ws" || scheme == "http" {
+        "ws"
+    } else {
+        return .Err(link_error("Unsupported relay URL scheme: ${scheme}:"))
+    }
+    if normalized == "ws" && !is_local_relay_hostname(host) {
+        return .Err(link_error("relay link must be wss:// (plain ws:// is only allowed for localhost)"))
+    }
+    .Ok("${normalized}://${host}${url_port_suffix(port)}")
+}
+
+priv fn bare_link_parts(text: str) -> Option<BareLink> {
+    let i = 0u64
+    let sep = 0u64
+    let found = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 35u8 || b == 46u8 {
+            sep = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return .None
+    }
+    let room_id = text[0..sep].clone()
+    let key = text[sep + 1u64..].clone()
+    if room_id.len() < 10u64 || room_id.len() > 64u64 || !all_base64url(room_id) {
+        return .None
+    }
+    if key.len() == 0u64 || !all_base64url(key) {
+        return .None
+    }
+    .Some(BareLink { room_id, key })
+}
+
+priv fn room_path_parts(path: str) -> Option<RoomPath> {
+    if !path.starts_with("/r/") {
+        return .None
+    }
+    let rest = path[3u64..]
+    let i = 0u64
+    let sep = 0u64
+    let found = false
+    while i < rest.len() {
+        if rest.byte(i) == 46u8 {
+            sep = i
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if found {
+        let room_id = rest[0..sep].clone()
+        let key = rest[sep + 1u64..].clone()
+        if room_id.len() < 10u64 || room_id.len() > 64u64 || !all_base64url(room_id) {
+            return .None
+        }
+        if key.len() == 0u64 || !all_base64url(key) {
+            return .None
+        }
+        return .Some(RoomPath { room_id, inline_key: .Some(key) })
+    }
+    if rest.len() < 10u64 || rest.len() > 64u64 || !all_base64url(rest) {
+        return .None
+    }
+    .Some(RoomPath { room_id: rest.clone(), inline_key: .None })
+}
+
+/// Render the shareable link. Compact forms: the default relay collapses to
+/// `<roomId>.<key>`, other wss relays drop the scheme (`host[:port]/r/…`);
+/// only localhost ws:// links keep their full URL so parsing cannot
+/// mis-infer wss. A write token is appended to the key (`key ∥ token`).
+priv fn format_collab_link(relay_url: str, room_id: str, key: [u8], write_token: Option<Vec<u8>>) -> Result<str, CollabLinkError> {
+    let normalized = normalize_relay_origin(relay_url)
+    let origin = match normalized {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    let secret: Vec<u8> = []
+    let i = 0u64
+    while i < key.len() {
+        secret.push(key[i])
+        i = i + 1u64
+    }
+    match write_token {
+        .Some(token) => {
+            let j = 0u64
+            while j < token.len() {
+                secret.push(token[j])
+                j = j + 1u64
+            }
+        }
+        .None => {}
+    }
+    let key_text = encode_base64_url(secret.view_of())
+    if origin == DEFAULT_RELAY_URL {
+        return .Ok("${room_id}.${key_text}")
+    }
+    let compact = if origin.starts_with("wss://") {
+        origin[6u64..].clone()
+    } else {
+        origin.clone()
+    }
+    .Ok("${compact}/r/${room_id}.${key_text}")
+}
+
+/// Parse any link form format_collab_link produces, plus legacy `#`-joined
+/// and `%23`-mangled forms and http(s) deep links carrying a collab link in
+/// the fragment. Returns the relay URL, room id, key and optional write token,
+/// or an error message describing why the link is not usable.
+priv fn parse_collab_link(link: str) -> Result<ParsedCollabLink, CollabLinkError> {
+    let trimmed = std.text.trim(link)
+    let text = std.text.replace(trimmed, "%23", "#")
+    let bare = bare_link_parts(text)
+    let expanded = match bare {
+        .Some(parts) => "${DEFAULT_RELAY_URL}/r/${parts.room_id}.${parts.key}",
+        .None => if text.contains("://") {
+            text.clone()
+        } else {
+            "wss://${text}"
+        },
+    }
+    let parsed = parse_url(expanded)
+    let url = match parsed {
+        .Some(value) => value,
+        .None => return .Err(link_error("Invalid collab link: ${link}")),
+    }
+    let scheme = url.scheme.clone()
+    let host = url.host.clone()
+    let port = url.port
+    let path = url.path.clone()
+    let fragment = url.fragment.clone()
+    let is_http = scheme == "http" || scheme == "https"
+    if is_http {
+        if fragment is .Some(inner) && !inner.is_empty() {
+            match parse_collab_link(inner) {
+                .Ok(value) => return .Ok(value),
+                .Err(_) => {}
+            }
+        }
+    }
+    let normalized = normalize_relay_origin("${scheme}://${host}${url_port_suffix(port)}")
+    let origin = match normalized {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    let room_path = match room_path_parts(path) {
+        .Some(value) => value,
+        .None => {
+            if !is_http && fragment is .Some(inner) && !inner.is_empty() {
+                return parse_collab_link(inner)
+            }
+            return .Err(link_error("Collab link must contain a /r/<roomId> path"))
+        }
+    }
+    let key_text = match room_path.inline_key.clone() {
+        .Some(value) => value,
+        .None => match fragment {
+            .Some(value) => if value.is_empty() {
+                return .Err(link_error("Collab link is missing the <key> part"))
+            } else {
+                value
+            },
+            .None => return .Err(link_error("Collab link is missing the <key> part")),
+        },
+    }
+    let decoded = decode_base64_url(key_text)
+    let secret = match decoded {
+        .Some(value) => value,
+        .None => return .Err(link_error("Collab link key must be 32 (view) or 48 (full) base64url bytes")),
+    }
+    if secret.len() != ROOM_KEY_BYTES && secret.len() != ROOM_KEY_BYTES + WRITE_TOKEN_BYTES {
+        return .Err(link_error("Collab link key must be 32 (view) or 48 (full) base64url bytes"))
+    }
+    let key: Vec<u8> = []
+    let i = 0u64
+    while i < ROOM_KEY_BYTES {
+        key.push(secret[i])
+        i = i + 1u64
+    }
+    let write_token: Option<Vec<u8>> = if secret.len() > ROOM_KEY_BYTES {
+        let token: Vec<u8> = []
+        let j = ROOM_KEY_BYTES
+        while j < secret.len() {
+            token.push(secret[j])
+            j = j + 1u64
+        }
+        .Some(token)
+    } else {
+        .None
+    }
+    .Ok(ParsedCollabLink {
+        ws_url: "${origin}/r/${room_path.room_id}",
+        room_id: room_path.room_id,
+        key,
+        write_token,
+    })
+}
+
+/// Prefix `sealed` with its big-endian peer-id envelope header.
+priv fn pack_envelope(peer_id: u32, sealed: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((peer_id >> 24u32).to_u8())
+    out.push((peer_id >> 16u32).to_u8())
+    out.push((peer_id >> 8u32).to_u8())
+    out.push(peer_id.to_u8())
+    let i = 0u64
+    while i < sealed.len() {
+        out.push(sealed[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// Split an envelope into its peerId and sealed payload; `.None` when shorter
+/// than the header.
+priv fn unpack_envelope(data: [u8]) -> Option<CollabEnvelope> {
+    if data.len() < ENVELOPE_HEADER_LENGTH {
+        return .None
+    }
+    let peer_id = (data[0].to_u32() << 24u32)
+        | (data[1].to_u32() << 16u32)
+        | (data[2].to_u32() << 8u32)
+        | data[3].to_u32()
+    let payload: Vec<u8> = []
+    let i = ENVELOPE_HEADER_LENGTH
+    while i < data.len() {
+        payload.push(data[i])
+        i = i + 1u64
+    }
+    .Some(CollabEnvelope { peer_id, payload })
+}
+
+/// Rewrite the peerId in place without copying the payload.
+priv fn rewrite_envelope_peer(mut data: Vec<u8>, peer_id: u32) {
+    if data.len() < ENVELOPE_HEADER_LENGTH {
+        return
+    }
+    data[0] = (peer_id >> 24u32).to_u8()
+    data[1] = (peer_id >> 16u32).to_u8()
+    data[2] = (peer_id >> 8u32).to_u8()
+    data[3] = peer_id.to_u8()
+}
+
+/// Records an automatic rejoin in `history` if the window has room for one.
+priv fn take_auto_rejoin(mut history: Vec<u64>, now: u64) -> bool {
+    let expired = 0u64
+    let i = 0u64
+    while i < history.len() {
+        let oldest = history[i]
+        if now >= oldest && now - oldest >= AUTO_REJOIN_WINDOW_MS {
+            expired = expired + 1u64
+        } else {
+            break
+        }
+        i = i + 1u64
+    }
+    if expired > 0u64 {
+        let kept: Vec<u64> = []
+        let j = expired
+        while j < history.len() {
+            kept.push(history[j])
+            j = j + 1u64
+        }
+        history = kept
+    }
+    if history.len() >= MAX_AUTO_REJOINS {
+        return false
+    }
+    history.push(now)
+    true
+}
+
+priv fn trim_trailing_slashes(value: str) -> str {
+    let end = value.len()
+    while end > 0u64 && value.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    value[0..end].clone()
+}
+
+priv fn default_collab_web_base(relay_url: str) -> Result<str, CollabLinkError> {
+    let normalized = normalize_relay_origin(relay_url)
+    let origin = match normalized {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    if origin.starts_with("wss://") {
+        return .Ok("https://${origin[6u64..]}")
+    }
+    .Ok("http://${origin[5u64..]}")
+}
+
+priv fn explicit_collab_web_base(raw: str) -> Result<str, CollabLinkError> {
+    let parsed = parse_url(raw)
+    let url = match parsed {
+        .Some(value) => value,
+        .None => return .Err(link_error("collab.webUrl must start with http:// or https://")),
+    }
+    let scheme = url.scheme.clone()
+    if scheme != "http" && scheme != "https" {
+        return .Err(link_error("collab.webUrl must start with http:// or https://"))
+    }
+    let host = url.host.clone()
+    let port = url.port
+    if scheme == "http" && !is_local_relay_hostname(host) {
+        return .Err(link_error("collab.webUrl must use https:// unless it targets localhost"))
+    }
+    if url.query is .Some(_) || url.fragment is .Some(_) {
+        return .Err(link_error("collab.webUrl must not include a query string or fragment"))
+    }
+    let path = trim_trailing_slashes(url.path)
+    .Ok("${scheme}://${host}${url_port_suffix(port)}${path}")
+}
+
+priv fn normalize_collab_web_base_url(relay_url: str, web_url: Option<str>) -> Result<str, CollabLinkError> {
+    match web_url {
+        .Some(value) => {
+            let trimmed = std.text.trim(value)
+            if trimmed.is_empty() {
+                default_collab_web_base(relay_url)
+            } else {
+                explicit_collab_web_base(trimmed)
+            }
+        }
+        .None => default_collab_web_base(relay_url),
+    }
+}
+
+/// Render the browser deep link. The browser UI may be hosted separately from
+/// the relay; the fragment always carries the relay-specific collab link, so
+/// room secrets stay out of HTTP path and query bytes.
+priv fn format_collab_web_link(
+    relay_url: str,
+    room_id: str,
+    key: [u8],
+    write_token: Option<Vec<u8>>,
+    web_url: Option<str>,
+) -> Result<str, CollabLinkError> {
+    let base_result = normalize_collab_web_base_url(relay_url, web_url)
+    let base = match base_result {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    let link_result = format_collab_link(relay_url, room_id, key, write_token)
+    let link = match link_result {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    .Ok("${base}/#${link}")
+}
+
+priv fn test_key() -> Vec<u8> {
+    let key: Vec<u8> = []
+    let i = 0u64
+    while i < ROOM_KEY_BYTES {
+        key.push((i + 1u64).to_u8())
+        i = i + 1u64
+    }
+    key
+}
+
+priv fn test_token() -> Vec<u8> {
+    let token: Vec<u8> = []
+    let i = 0u64
+    while i < WRITE_TOKEN_BYTES {
+        token.push((i + 101u64).to_u8())
+        i = i + 1u64
+    }
+    token
+}
+
+priv fn test_room_id() -> str {
+    "abcdefghijklmnop"
+}
+
+test "collab links format compactly and parse back with relay variants" {
+    let key = test_key()
+    let key_text = encode_base64_url(key.view_of())
+    let room_id = test_room_id()
+    let relays: [str; 3] = [
+        DEFAULT_RELAY_URL,
+        "wss://relay.example.com:8443",
+        "ws://localhost:7475",
+    ]
+    for relay in relays {
+        let link = format_collab_link(relay, room_id, key.view_of(), .None)?
+        let parsed = parse_collab_link(link)?
+        let ws_url = if relay == DEFAULT_RELAY_URL {
+            "${DEFAULT_RELAY_URL}/r/${room_id}"
+        } else if relay == "wss://relay.example.com:8443" {
+            "wss://relay.example.com:8443/r/${room_id}"
+        } else {
+            "ws://localhost:7475/r/${room_id}"
+        }
+        assert parsed.ws_url == ws_url
+        assert parsed.room_id == room_id
+        assert parsed.key == key
+        assert parsed.write_token is .None
+        if relay == DEFAULT_RELAY_URL {
+            assert link == "${room_id}.${key_text}"
+        } else if relay == "wss://relay.example.com:8443" {
+            assert link == "relay.example.com:8443/r/${room_id}.${key_text}"
+        } else {
+            assert link == "ws://localhost:7475/r/${room_id}.${key_text}"
+        }
+    }
+}
+
+test "collab link parser accepts legacy and deep-link forms" {
+    let key = test_key()
+    let key_text = encode_base64_url(key.view_of())
+    let room_id = test_room_id()
+    let cases: [str; 10] = [
+        "https://relay.example.com/r/${room_id}#${key_text}",
+        "${room_id}#${key_text}",
+        "relay.example.com:8443/r/${room_id}#${key_text}",
+        "https://my.omp.sh/#${room_id}#${key_text}",
+        "https://my.omp.sh/#${room_id}%23${key_text}",
+        "http://web.example/collab/#relay.example.com:8443/r/${room_id}.${key_text}",
+        "https://web.example/collab/#wss://relay.example.com/r/${room_id}.${key_text}",
+        "https://web.example/r/abcdefghij#relay.example.com/r/${room_id}.${key_text}",
+        "my.omp.sh/#${room_id}.${key_text}",
+        "https://relay.example.com/r/${room_id}.${key_text}",
+    ]
+    let ws_urls: [str; 10] = [
+        "wss://relay.example.com/r/${room_id}",
+        "${DEFAULT_RELAY_URL}/r/${room_id}",
+        "wss://relay.example.com:8443/r/${room_id}",
+        "${DEFAULT_RELAY_URL}/r/${room_id}",
+        "${DEFAULT_RELAY_URL}/r/${room_id}",
+        "wss://relay.example.com:8443/r/${room_id}",
+        "wss://relay.example.com/r/${room_id}",
+        "wss://relay.example.com/r/${room_id}",
+        "${DEFAULT_RELAY_URL}/r/${room_id}",
+        "wss://relay.example.com/r/${room_id}",
+    ]
+    assert cases.len() == 10u64
+    let i = 0u64
+    while i < cases.len() {
+        let parsed = parse_collab_link(cases[i])?
+        assert parsed.ws_url == ws_urls[i]
+        assert parsed.room_id == room_id
+        assert parsed.key == key
+        i = i + 1u64
+    }
+}
+
+test "collab link parser rejects insecure relays and malformed secrets" {
+    let key = test_key()
+    let key_text = encode_base64_url(key.view_of())
+    let room_id = test_room_id()
+    let insecure = parse_collab_link("ws://relay.example.com/r/${room_id}#${key_text}")
+    match insecure {
+        .Ok(_) => assert false,
+        .Err(CollabLinkError.Message { text }) => assert text.contains("wss://"),
+    }
+    let short = parse_collab_link("${room_id}.dG9vc2hvcnQ")
+    match short {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let plus = parse_collab_link("${room_id}.not+base64url/")
+    match plus {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let too_long = parse_collab_link("${room_id}.${encode_base64_url(test_token().view_of())}")
+    match too_long {
+        .Ok(_) => assert false,
+        .Err(_) => {}
+    }
+    let wrapper = parse_collab_link("https://web.example/#not-a-collab-link")
+    match wrapper {
+        .Ok(_) => assert false,
+        .Err(CollabLinkError.Message { text }) => assert text == "Collab link must contain a /r/<roomId> path",
+    }
+}
+
+test "collab web links carry the secret in the fragment and round trip" {
+    let key = test_key()
+    let room_id = test_room_id()
+    let relays: [str; 3] = [
+        DEFAULT_RELAY_URL,
+        "wss://relay.example.com:8443",
+        "ws://localhost:7475",
+    ]
+    for relay in relays {
+        let web_link = format_collab_web_link(relay, room_id, key.view_of(), .None, .None)?
+        let expected_prefix = if relay == "ws://localhost:7475" {
+            "http://"
+        } else {
+            "https://"
+        }
+        assert web_link.starts_with(expected_prefix)
+        let via_web = parse_collab_link(web_link)?
+        let via_link = parse_collab_link(format_collab_link(relay, room_id, key.view_of(), .None)?)?
+        assert via_web.ws_url == via_link.ws_url
+        assert via_web.room_id == room_id
+    }
+    let web = format_collab_web_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .None, .None)?
+    assert web == "https://my.omp.sh/#${room_id}.${encode_base64_url(key.view_of())}"
+}
+
+test "collab links carry write tokens only in full links" {
+    let key = test_key()
+    let token = test_token()
+    let room_id = test_room_id()
+    let full = format_collab_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .Some(token.clone()))?
+    let web = format_collab_web_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .Some(token.clone()), .None)?
+    let parsed_full = parse_collab_link(full)?
+    let parsed_web = parse_collab_link(web)?
+    assert parsed_full.key == key
+    assert parsed_full.write_token is .Some(value) && value == token
+    assert parsed_web.key == key
+    assert parsed_web.write_token is .Some(value) && value == token
+    let view = parse_collab_link(format_collab_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .None)?)?
+    assert view.write_token is .None
+}
+
+test "collab web base normalizes explicit origins and rejects invalid ones" {
+    let key = test_key()
+    let room_id = test_room_id()
+    let cases: [str; 4] = [
+        "https://web.example",
+        " https://web.example/ ",
+        "https://web.example:8443/collab///",
+        "http://localhost:5173/app/",
+    ]
+    let prefixes: [str; 4] = [
+        "https://web.example/#relay.example.com:8443/r/",
+        "https://web.example/#",
+        "https://web.example:8443/collab/#",
+        "http://localhost:5173/app/#",
+    ]
+    let i = 0u64
+    while i < cases.len() {
+        let web_link = format_collab_web_link("wss://relay.example.com:8443", room_id, key.view_of(), .None, .Some(cases[i].clone()))?
+        assert web_link.starts_with(prefixes[i])
+        let parsed = parse_collab_link(web_link)?
+        assert parsed.ws_url == "wss://relay.example.com:8443/r/${room_id}"
+        i = i + 1u64
+    }
+    let ftp = format_collab_web_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .None, .Some("ftp://web.example"))
+    match ftp { .Ok(_) => assert false, .Err(CollabLinkError.Message { text }) => assert text == "collab.webUrl must start with http:// or https://" }
+    let insecure = format_collab_web_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .None, .Some("http://web.example"))
+    match insecure { .Ok(_) => assert false, .Err(CollabLinkError.Message { text }) => assert text == "collab.webUrl must use https:// unless it targets localhost" }
+    let query = format_collab_web_link(DEFAULT_RELAY_URL, room_id, key.view_of(), .None, .Some("https://web.example/?x=1"))
+    match query { .Ok(_) => assert false, .Err(CollabLinkError.Message { text }) => assert text == "collab.webUrl must not include a query string or fragment" }
+}
+
+test "collab envelopes round trip and rewrite peer ids" {
+    let payload: Vec<u8> = [1u8, 2u8, 3u8, 250u8]
+    let packed = pack_envelope(0xdeadbeefu32, payload.view_of())
+    if unpack_envelope(packed.view_of()) is .Some(unpacked) {
+        assert unpacked.peer_id == 0xdeadbeefu32
+        assert unpacked.payload == payload
+    } else {
+        assert false
+    }
+    rewrite_envelope_peer(mut packed, 42u32)
+    if unpack_envelope(packed.view_of()) is .Some(rewritten) {
+        assert rewritten.peer_id == 42u32
+        assert rewritten.payload == payload
+    } else {
+        assert false
+    }
+    assert unpack_envelope([0u8, 0u8]) is .None
+}
+
+test "collab auto rejoin caps within the rolling window" {
+    let history: Vec<u64> = []
+    assert take_auto_rejoin(mut history, 1000u64)
+    assert take_auto_rejoin(mut history, 2000u64)
+    assert take_auto_rejoin(mut history, 3000u64)
+    assert !take_auto_rejoin(mut history, 4000u64)
+    assert take_auto_rejoin(mut history, 301001u64)
+    assert history.len() == 3u64
+}

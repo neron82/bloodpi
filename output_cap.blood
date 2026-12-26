@@ -1,0 +1,80 @@
+namespace bloodpi
+
+// Final-defense output cap. The head and tail windows mirror the reference
+// tool-result policy: roughly 60% head and 25% tail, cut at line boundaries,
+// with an explicit byte-elision marker between them. A zero cap means unlimited.
+// The windows are tracked as offsets into `text` and pushed straight into the
+// assembled output, so no intermediate window buffer is ever materialized.
+
+/// End offset of the head window: the budget cut back to the last line
+/// boundary inside it, or to the first scalar boundary when no newline fits.
+priv fn head_window(text: str, budget: u64) -> u64 {
+    let end = std.text.floor_char_boundary(text, budget)
+    let newline = std.bytes.rfind_byte(text[0..end], 10u8)
+    if newline is .Some(at) && at > 0u64 {
+        at
+    } else {
+        end
+    }
+}
+
+/// Start offset of the tail window: the budget measured from the end, advanced
+/// to a scalar boundary and past the partial line the window would open on.
+priv fn tail_window(text: str, budget: u64) -> u64 {
+    let total = text.len()
+    let start = if budget < total { total - budget } else { 0u64 }
+    while start < total && !std.text.is_char_boundary(text, start) {
+        start = start + 1u64
+    }
+    let suffix_len = total - start
+    let newline = std.bytes.find_byte_opt(text[start..], 10u8)
+    if newline is .Some(at) && at + 1u64 < suffix_len {
+        start + at + 1u64
+    } else {
+        start
+    }
+}
+
+pub fn cap_output_text(move text: str, cap: u64) -> str {
+    if cap == 0u64 || text.len() <= cap {
+        return text
+    }
+    // Avoid multiplying cap itself, which could overflow for a hostile config.
+    let head_budget = cap / 10u64 * 6u64 + (cap % 10u64) * 6u64 / 10u64
+    let tail_budget = cap / 4u64
+    let total = text.len()
+    let keep = head_window(text, head_budget)
+    let cut = tail_window(text, tail_budget)
+    let tail_len = total - cut
+    let retained = keep + tail_len
+    let elided = if retained < total { total - retained } else { 0u64 }
+    let marker = "[…${elided}B elided…]".clone()
+    let out = std.bytes.Bytes.new()
+    out.grow(keep + 2u64 + marker.len() + tail_len)
+    out.push_str_range(text, 0u64, keep)
+    out.push_str("\n")
+    out.push_str(marker)
+    out.push_str("\n")
+    out.push_str_range(text, cut, tail_len)
+    out.into_str_lossy()
+}
+
+test "output cap leaves fitting and unlimited text unchanged" {
+    assert cap_output_text("hello".clone(), 5u64) == "hello"
+    assert cap_output_text("hello".clone(), 0u64) == "hello"
+}
+
+test "output cap keeps head and tail with an explicit elision marker" {
+    let capped = cap_output_text("abcdefghijklmnopqrstuvwxyz".clone(), 10u64)
+    assert capped == "abcdef\n[…18B elided…]\nyz"
+}
+
+test "output cap does not split UTF-8 scalars" {
+    let capped = cap_output_text("a€b🙂c".clone(), 4u64)
+    assert capped == "a\n[…8B elided…]\nc"
+}
+
+test "output cap trims partial lines at both window edges" {
+    let capped = cap_output_text("first\nsecond\nthird\nfourth\nfifth".clone(), 28u64)
+    assert capped == "first\nsecond\n[…14B elided…]\nfifth"
+}

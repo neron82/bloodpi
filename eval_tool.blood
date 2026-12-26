@@ -1,0 +1,784 @@
+namespace bloodpi
+
+// Eval tool ported from oh-my-pi/packages/coding-agent/src/tools/eval.ts. The
+// reference runs code through in-process kernels with preludes, views, and
+// background jobs; this harness runs each call as a bounded child process:
+// - language "py" (aliases: python, python3) runs `python3 <script>`;
+//   language "js" (aliases: javascript) runs `bun <script>`. The code is
+//   written to a temporary script file (never through a shell and never as an
+//   argv payload), so no shell interpolation of code is possible and long
+//   programs are not bound by ARG_MAX.
+// - The runtime executable is resolved from the dispatch env snapshot's PATH
+//   before spawning, so a missing bun/python3 reports a specific tool error
+//   instead of a spawn failure.
+// - `stdin` (optional) is piped to the child; `cwd` (optional) must name an
+//   existing directory. `timeout_ms` (optional) is capped at the tool ceiling
+//   (max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms)), mirroring the bash
+//   tool; 0 or absent falls back to RunConfig.timeout_ms.
+// - Execution is cancellation-aware and bounded like `run_process_cancellable`
+//   (own process group, deadline, output cap, abort on every exit path), and
+//   the child environment is filtered through `filter_child_shell_env` so
+//   provider secrets and git repo pins never reach the runtime.
+// - Output is stdout+stderr joined and capped through `cap_output_text`, with
+//   the same exit-status error wording as the bash tool.
+//
+// Wiring notes (tools.blood / wire.blood): register "eval" with the declared
+// fields from `eval_declared_fields` (code: string required; language: string;
+// timeout_ms: integer; stdin: string; cwd: string), validate with
+// `eval_validate_arguments`, and route dispatch to
+// `eval_run(call, parsed, config, artifact_dir, env)`.
+
+priv const EVAL_TEMP_ENV_NAMES: [str; 3] = ["TMPDIR", "TEMP", "TMP"]
+
+/// Extracts a validated string argument; validation guarantees presence and type.
+priv fn eval_arg_str(args: view std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(field) => field.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn eval_opt_arg_str(args: view std.json.Value, key: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(field) => field.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn eval_opt_arg_u64(args: view std.json.Value, key: str) -> Option<u64> {
+    match args.get_view(key) {
+        .Some(field) => field.as_u64(),
+        .None => .None,
+    }
+}
+
+/// Maps a `language` argument to the canonical runtime token ("py" or "js"),
+/// accepting the reference tokens plus their common spellings, case-insensitively
+/// and trimmed. `.None` means the token is not an eval language.
+pub fn eval_language_token(language: view str) -> Option<str> {
+    let lowered = std.text.lower(std.text.trim(language.to_owned()))
+    if lowered == "py" || lowered == "python" || lowered == "python3" {
+        .Some("py")
+    } else if lowered == "js" || lowered == "javascript" {
+        .Some("js")
+    } else {
+        .None
+    }
+}
+
+/// Validates parsed eval tool arguments with the same specific messages the
+/// dispatcher uses: the root must be an object, `code` is required and must be
+/// a non-blank string, `language` must be a known token when present,
+/// `timeout_ms` must be a non-negative integer, and `stdin`/`cwd` must be
+/// strings. `.Some(message)` names the first failure; `.None` means valid.
+pub fn eval_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let code = args.get_view("code")
+    if code is .None {
+        return .Some("missing required argument: code")
+    }
+    if code is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'code' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if std.text.trim_matches(text, " \t\n\r").len() == 0 {
+            return .Some("argument 'code' must not be empty")
+        }
+    }
+    if args.get_view("language") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'language' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if eval_language_token(text) is .None {
+            return .Some("argument 'language' must be one of: py, js")
+        }
+    }
+    if args.get_view("timeout_ms") is .Some(value) {
+        if !value.is_number() {
+            return .Some("argument 'timeout_ms' must be an integer")
+        }
+        if value.as_u64() is .None {
+            match value.as_i64() {
+                .Some(number) if number < 0 => return .Some("argument 'timeout_ms' must not be negative"),
+                _ => return .Some("argument 'timeout_ms' must be a non-negative integer"),
+            }
+        }
+    }
+    if args.get_view("stdin") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'stdin' must be a string")
+        }
+    }
+    if args.get_view("cwd") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'cwd' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if std.text.trim_matches(text, " \t\n\r").len() == 0 {
+            return .Some("argument 'cwd' must not be empty")
+        }
+    }
+    .None
+}
+
+/// Resolves the wall-clock deadline budget, in milliseconds, for an eval call:
+/// `timeout_ms` 0 or absent falls back to `config.timeout_ms`, any other value
+/// is capped at the tool ceiling (`max(RunConfig.timeout_ms,
+/// RunConfig.tool_timeout_ms)`), mirroring the bash tool's legacy path. The
+/// returned `0` is only possible when the config itself carries `0`, which the
+/// runner reads as "no deadline".
+pub fn eval_timeout_ms(args: view std.json.Value, config: RunConfig) -> u64 {
+    let ceiling = std.num.max<u64>(config.timeout_ms, config.tool_timeout_ms)
+    let timeout_ms = match eval_opt_arg_u64(args, "timeout_ms") {
+        .Some(0) => config.timeout_ms,
+        .Some(value) => value,
+        .None => config.timeout_ms,
+    }
+    if timeout_ms > ceiling { ceiling } else { timeout_ms }
+}
+
+/// Locates a runtime executable on the dispatch env snapshot's PATH, returning
+/// the first existing match as an absolute-or-relative candidate path. An
+/// unreadable or missing PATH entry yields `.None` so the caller reports the
+/// runtime as unavailable instead of failing the tool with an I/O error.
+pub fn eval_find_runtime(binary: str, env: view std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    let path_value: str = match env.get("PATH") {
+        .Some(value) => value,
+        .None => "",
+    }
+    for dir in path_value.split(":") {
+        let base = if dir.is_empty() { "." } else { dir }
+        let candidate = std.path.join(base, binary.clone())
+        let found = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if found {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Temporary directory for eval script files, resolved from the dispatch env
+/// snapshot in the conventional order (TMPDIR, TEMP, TMP), falling back to
+/// `/tmp`. Reading the snapshot instead of the env service keeps the tool
+/// deterministic under test envs.
+pub fn eval_temp_dir(env: view std.sys.EnvMap) -> str {
+    for name in EVAL_TEMP_ENV_NAMES {
+        let .Some(value) = env.get(name) else { continue() }
+        if std.text.trim_matches(value, " \t\n\r").len() > 0u64 {
+            return value
+        }
+    }
+    "/tmp"
+}
+
+/// Filesystem-safe script file name for one eval call: the call id sanitized
+/// to `[A-Za-z0-9._-]` (anything else becomes `_`) plus the runtime extension
+/// (with or without its leading dot), so no call id can inject path separators
+/// or escape the script directory.
+pub fn eval_script_name(call_id: view str, extension: str) -> str {
+    let name = std.bytes.Bytes.new()
+    name.push_str("blood-eval-")
+    let i = 0u64
+    let total = call_id.len()
+    while i < total {
+        let byte = call_id.byte(i)
+        let safe = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || byte == 46u8
+            || byte == 95u8
+            || byte == 45u8
+        if safe {
+            name.push_byte(byte)
+        } else {
+            name.push_byte(95u8)
+        }
+        i += 1u64
+    }
+    if !extension.starts_with(".") {
+        name.push_str(".")
+    }
+    name.push_str(extension)
+    name.into_str_lossy()
+}
+
+/// Builds the child command for an eval call: the resolved runtime executes the
+/// temporary script file, optional `cwd` becomes the working directory, the
+/// resolved timeout becomes the command deadline, and the child environment is
+/// the filtered dispatch snapshot (provider secrets, the operator-configured
+/// secret, and git repo-location pins stripped), exactly like the bash tool.
+pub fn eval_build_command(
+    runtime: str,
+    script_path: str,
+    cwd: Option<str>,
+    timeout_ms: u64,
+    env: view std.sys.EnvMap,
+) -> std.sys.Command {
+    let cmd = std.sys.command(runtime)
+    std.sys.arg(mut cmd, script_path)
+    if cwd is .Some(path) {
+        std.sys.in_dir(mut cmd, path)
+    }
+    cmd.timeout_ns = timeout_ms * 1000000u64
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    cmd
+}
+
+/// The declared eval tool arguments (name, JSON type, required), the single
+/// source a registry wiring layer can expand into its field inventory.
+pub fn eval_declared_fields() -> Vec<(str, str, bool)> {
+    [
+        ("code", "string", true),
+        ("language", "string", false),
+        ("timeout_ms", "integer", false),
+        ("stdin", "string", false),
+        ("cwd", "string", false),
+    ]
+}
+
+/// The eval tool's wire schema: `code` is the only required string property,
+/// `language` is restricted to the reference tokens, and the remaining fields
+/// are optional.
+pub fn eval_tool_parameters() -> std.json.Value {
+    let properties = std.json.object()
+    let names: [(str, str); 5] = [
+        ("code", "string"),
+        ("language", "string"),
+        ("timeout_ms", "integer"),
+        ("stdin", "string"),
+        ("cwd", "string"),
+    ]
+    let i = 0u64
+    while i < names.len() {
+        let (name, type_name) = names[i]
+        let property = std.json.object()
+        property.push("type", .Str { value: type_name.clone() })
+        if name == "language" {
+            let languages = std.buf.new<std.json.Value>()
+            languages.push(.Str { value: "py" })
+            languages.push(.Str { value: "js" })
+            property.push("enum", .List { items: languages })
+        }
+        properties.push(name, std.json.ObjectBuilder.finish(property))
+        i += 1u64
+    }
+    let required = std.buf.new<std.json.Value>()
+    required.push(.Str { value: "code" })
+    let root = std.json.object()
+    root.push("type", .Str { value: "object" })
+    root.push("properties", std.json.ObjectBuilder.finish(properties))
+    root.push("required", .List { items: required })
+    std.json.ObjectBuilder.finish(root)
+}
+
+/// Model-facing eval tool description.
+pub fn eval_tool_description() -> str {
+    "Execute JavaScript (bun) or Python (python3) code with bounded output and timeout"
+}
+
+priv fn eval_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id, ok: false, output: "", error: message }
+}
+
+priv fn eval_output_failure(
+    move call_id: str,
+    move message: str,
+    move stdout: std.bytes.Bytes,
+    move stderr: std.bytes.Bytes,
+    cap: u64
+) -> ToolResult {
+    let text = std.text.join([stdout.into_str_lossy(), stderr.into_str_lossy()], "")
+    let capped = cap_output_text(text, cap)
+    ToolResult { call_id, ok: false, output: capped, error: message }
+}
+
+priv fn eval_exit_result(move call_id: str, status: std.sys.Exit, move stdout: str, move stderr: str, cap: u64) -> ToolResult {
+    let (status_ok, status_error) = match status {
+        .Code { code } => {
+            let ok = code == 0u8
+            (ok, if ok { "" } else { "exit $code" })
+        },
+        .Signal { number } => (false, "signal $number"),
+        .Unknown => (false, "unknown exit status"),
+    }
+    let text = std.text.join([stdout, stderr], "")
+    let capped = cap_output_text(text, cap)
+    ToolResult { call_id, ok: status_ok, output: capped, error: status_error }
+}
+
+priv fn eval_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Spawns and runs one eval child process: bounded by `cmd.timeout_ns`,
+/// cancellation-aware, output-capped, with an optional stdin payload piped to
+/// the child. Mirrors `run_process_cancellable` (own process group, abort on
+/// every exit path) with one addition: when stdin data is present, `write_all`
+/// delivers it first — interleaving output drains so bidirectional children
+/// never deadlock — then the read loop below collects the result.
+priv fn eval_run_child(
+    move call_id: str,
+    cmd: std.sys.Command,
+    config: RunConfig,
+    stdin_data: Option<Vec<u8>>,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let stdin_mode = if stdin_data is .Some(_) { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
+    let options = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return eval_failure(call_id.clone(), "could not start eval runtime: ${message}")
+        }
+    }
+    if stdin_data is .Some(data) {
+        let write_error: Option<std.sys.IoError> = try {
+            child.write_all(data.view_of())?
+            .None
+        } catch {
+            error => .Some(error)
+        }
+        if write_error is .Some(error) {
+            if std.tasks.scope_cancelled() {
+                child.abort()
+                return eval_failure(call_id.clone(), "cancelled")
+            }
+            if error.kind is .TimedOut {
+                child.abort()
+                return eval_failure(call_id.clone(), "timed out")
+            }
+            if error.kind is .BrokenPipe {
+                // The child exited before consuming stdin; the loop below
+                // collects its exit status and any buffered output.
+            } else {
+                child.abort()
+                fail error
+            }
+        }
+        child.close_stdin()
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return eval_failure(call_id.clone(), "cancelled")
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return eval_output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 { stdout_eof = true }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 { stderr_eof = true }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return eval_failure(call_id.clone(), "cancelled")
+            }
+            fail error
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return eval_output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return eval_failure(call_id.clone(), "cancelled")
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return eval_failure(call_id.clone(), "cancelled")
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return eval_output_failure(call_id.clone(), "output limit reached", move stdout, move stderr, cap)
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof { break }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return eval_failure(call_id.clone(), "cancelled")
+    }
+    let exit = child.close_exit()?
+    eval_exit_result(move call_id, exit, stdout.into_str_lossy(), stderr.into_str_lossy(), cap)
+}
+
+/// Runs one eval tool call: validates arguments, resolves the runtime from the
+/// dispatch env's PATH, writes the code to a temporary script file (removed on
+/// every structured exit), and runs it as a bounded, cancellation-aware child.
+/// Returns the same ToolResult shape as the bash tool: capped stdout+stderr,
+/// exit-status errors, and timeout/cancellation notices. `artifact_dir` names
+/// the directory for the temporary script when non-empty; otherwise the env
+/// snapshot's temp variable (or `/tmp`) is used.
+pub fn eval_run(
+    call: view ToolCall,
+    args: view std.json.Value,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let call_id = call.id.clone()
+    if std.tasks.scope_cancelled() {
+        return eval_failure(call_id, "cancelled")
+    }
+    if eval_validate_arguments(args) is .Some(message) {
+        return eval_failure(call_id, message)
+    }
+    let code = eval_arg_str(args, "code")
+    let language_token = match eval_opt_arg_str(args, "language") {
+        .Some(requested) => eval_language_token(requested) ?? "js",
+        .None => "js",
+    }
+    let cwd = eval_opt_arg_str(args, "cwd")
+    if cwd is .Some(path) {
+        let inspected: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if inspected is .Some(info) {
+            if !(info.kind is .Dir) {
+                return eval_failure(call_id, "cwd '${path}' is not a directory")
+            }
+        } else {
+            return eval_failure(call_id, "cwd '${path}' does not exist")
+        }
+    }
+    let (runtime_name, runtime_label) = if language_token == "py" {
+        ("python3", "Python")
+    } else {
+        ("bun", "JavaScript")
+    }
+    let .Some(runtime) = eval_find_runtime(runtime_name, env) else {
+        let message = "${runtime_label} backend is unavailable: '${runtime_name}' was not found on PATH"
+        return eval_failure(call_id, message)
+    }
+    let extension = if language_token == "py" { ".py" } else { ".js" }
+    let script_dir = if artifact_dir.len() > 0u64 { artifact_dir.to_owned() } else { eval_temp_dir(env) }
+    let script_path = std.path.join(script_dir, eval_script_name(call_id, extension))
+    defer eval_remove_quiet(script_path.clone())
+    let write_error: Option<std.sys.IoError> = try {
+        std.sys.Fs.write(script_path, std.bytes.of_str(code))?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if write_error is .Some(error) {
+        let message = std.sys.IoKind.message(error.kind)
+        return eval_failure(call_id, "could not write the temporary eval script: ${message}")
+    }
+    let stdin_data: Option<Vec<u8>> = match eval_opt_arg_str(args, "stdin") {
+        .Some(text) => .Some(std.bytes.of_str(text)),
+        .None => .None,
+    }
+    let cmd = eval_build_command(runtime, script_path.clone(), cwd.clone(), eval_timeout_ms(args, config), env)
+    eval_run_child(move call_id, cmd, config, stdin_data)?
+}
+
+test "eval language tokens map aliases case-insensitively" {
+    assert eval_language_token("py") == .Some("py")
+    assert eval_language_token("PYTHON") == .Some("py")
+    assert eval_language_token("python3") == .Some("py")
+    assert eval_language_token(" js ") == .Some("js")
+    assert eval_language_token("JavaScript") == .Some("js")
+    assert eval_language_token("ruby") is .None
+    assert eval_language_token("") is .None
+}
+
+test "eval validation rejects malformed arguments with specific messages" {
+    let .Some(not_object) = parse_tool_arguments("[1]") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(not_object) == .Some("tool arguments must be a JSON object")
+    let .Some(missing) = parse_tool_arguments("{\"language\":\"py\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(missing) == .Some("missing required argument: code")
+    let .Some(bad_code) = parse_tool_arguments("{\"code\":42}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(bad_code) == .Some("argument 'code' must be a string")
+    let .Some(blank) = parse_tool_arguments("{\"code\":\"   \\n \"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(blank) == .Some("argument 'code' must not be empty")
+    let .Some(bad_language) = parse_tool_arguments("{\"code\":\"1\",\"language\":\"ruby\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(bad_language) == .Some("argument 'language' must be one of: py, js")
+    let .Some(bad_timeout) = parse_tool_arguments("{\"code\":\"1\",\"timeout_ms\":-5}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(bad_timeout) == .Some("argument 'timeout_ms' must not be negative")
+    let .Some(timeout_text) = parse_tool_arguments("{\"code\":\"1\",\"timeout_ms\":\"fast\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(timeout_text) == .Some("argument 'timeout_ms' must be an integer")
+    let .Some(stdin_bad) = parse_tool_arguments("{\"code\":\"1\",\"stdin\":7}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(stdin_bad) == .Some("argument 'stdin' must be a string")
+    let .Some(cwd_bad) = parse_tool_arguments("{\"code\":\"1\",\"cwd\":\"  \"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(cwd_bad) == .Some("argument 'cwd' must not be empty")
+    let .Some(valid) = parse_tool_arguments("{\"code\":\"1\",\"language\":\"py\",\"timeout_ms\":100,\"stdin\":\"x\",\"cwd\":\"/tmp\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_validate_arguments(valid) is .None
+}
+
+test "eval timeout is capped at the configured tool ceiling" {
+    let config = RunConfig {}
+    let .Some(requested) = parse_tool_arguments("{\"code\":\"1\",\"timeout_ms\":5000}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_timeout_ms(requested, config) == 5_000u64
+    let .Some(huge) = parse_tool_arguments("{\"code\":\"1\",\"timeout_ms\":999999}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_timeout_ms(huge, config) == 30_000u64
+    let .Some(zero) = parse_tool_arguments("{\"code\":\"1\",\"timeout_ms\":0}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_timeout_ms(zero, config) == 30_000u64
+    let .Some(absent) = parse_tool_arguments("{\"code\":\"1\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert eval_timeout_ms(absent, config) == 30_000u64
+    let raised = RunConfig { timeout_ms: 60_000 }
+    assert eval_timeout_ms(huge, raised) == 60_000u64
+    let tool_ceiling = RunConfig { tool_timeout_ms: 120_000 }
+    assert eval_timeout_ms(huge, tool_ceiling) == 120_000u64
+}
+
+test "eval script names sanitize call ids" {
+    assert eval_script_name("call/1:x y", ".py") == "blood-eval-call_1_x_y.py"
+    assert eval_script_name("a.b-c_d", ".js") == "blood-eval-a.b-c_d.js"
+    assert eval_script_name("", ".py") == "blood-eval-.py"
+    assert eval_script_name("x", "py") == "blood-eval-x.py"
+    assert eval_script_name("x", "") == "blood-eval-x."
+}
+
+test "eval temp dir follows TMPDIR, TEMP, TMP with a /tmp fallback" {
+    let with_tmpdir = std.sys.EnvMap.from([("TMPDIR", "/custom/tmp"), ("TEMP", "/t"), ("TMP", "/u")])?
+    assert eval_temp_dir(with_tmpdir) == "/custom/tmp"
+    let no_tmpdir = std.sys.EnvMap.from([("TEMP", "/t"), ("TMP", "/u")])?
+    assert eval_temp_dir(no_tmpdir) == "/t"
+    let only_tmp = std.sys.EnvMap.from([("TMP", "/u")])?
+    assert eval_temp_dir(only_tmp) == "/u"
+    let blank = std.sys.EnvMap.from([("TMPDIR", "  ")])?
+    assert eval_temp_dir(blank) == "/tmp"
+    let empty = std.sys.EnvMap.empty()
+    assert eval_temp_dir(empty) == "/tmp"
+}
+
+test "eval command planning passes script, cwd, timeout, and filtered env" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "sk-secret"),
+        ("OPENAI_API_KEY", "sk-openai"),
+        ("GIT_DIR", "/repo/.git"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HARNESS_API_KEY_ENV", "MY_TOKEN"),
+        ("MY_TOKEN", "sk-configured"),
+    ])?
+    let cmd = eval_build_command("python3", "/tmp/blood-eval-x.py", .Some("/work"), 5_000u64, env)
+    assert cmd.program == "python3"
+    assert cmd.args == ["/tmp/blood-eval-x.py"]
+    assert cmd.cwd == "/work"
+    assert cmd.timeout_ns == 5_000_000_000u64
+    let .Some(entries) = cmd.env else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert entries == ["PATH=/usr/bin:/bin", "HARNESS_API_KEY_ENV=MY_TOKEN"]
+    let no_cwd = eval_build_command("bun", "/tmp/blood-eval-y.js", .None, 1_000u64, env)
+    assert no_cwd.program == "bun"
+    assert no_cwd.cwd == ""
+}
+
+test "eval tool schema advertises code as required" {
+    let schema = eval_tool_parameters()
+    let encoded = std.json.encode(schema)
+    assert encoded.contains("\"code\"")
+    assert encoded.contains("\"required\":[\"code\"]")
+    assert encoded.contains("\"timeout_ms\"")
+    assert encoded.contains("\"enum\":[\"py\",\"js\"]")
+    let fields = eval_declared_fields()
+    assert fields.len() == 5u64
+    assert fields[0].0 == "code" && fields[0].1 == "string" && fields[0].2 == true
+}
+
+test "eval cwd validation reports missing paths and non-directories" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("work")?
+        std.sys.Fs.write_atomic("afile", "x")?
+        let env = std.sys.EnvMap.from([("PATH", "")])?
+        let .Some(missing_args) = parse_tool_arguments("{\"code\":\"1\",\"cwd\":\"nowhere\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing = eval_run(ToolCall { id: "cwd-missing", name: "eval", arguments: "" }, missing_args, RunConfig {}, "", env)?
+        assert !missing.ok
+        assert missing.error == "cwd 'nowhere' does not exist"
+        let .Some(file_args) = parse_tool_arguments("{\"code\":\"1\",\"cwd\":\"afile\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let file_result = eval_run(ToolCall { id: "cwd-file", name: "eval", arguments: "" }, file_args, RunConfig {}, "", env)?
+        assert !file_result.ok
+        assert file_result.error == "cwd 'afile' is not a directory"
+        let .Some(no_runtime) = parse_tool_arguments("{\"code\":\"1\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let runtime_result = eval_run(ToolCall { id: "cwd-ok", name: "eval", arguments: "" }, no_runtime, RunConfig {}, "", env)?
+        assert !runtime_result.ok
+        assert runtime_result.error.contains("not found on PATH")
+    }
+}
+
+test "eval runs python code through python3 when available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        let .Some(args) = parse_tool_arguments("{\"code\":\"print('py-eval-ok')\",\"language\":\"py\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = eval_run(ToolCall { id: "eval-py", name: "eval", arguments: "" }, args, RunConfig {}, "", env)?
+        if eval_find_runtime("python3", env) is .Some(_) {
+            assert result.ok && result.call_id == "eval-py"
+            assert result.output.contains("py-eval-ok")
+        } else {
+            assert !result.ok && result.error.contains("python3")
+        }
+    }
+}
+
+test "eval runs javascript code through bun when available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        let .Some(args) = parse_tool_arguments("{\"code\":\"console.log('js-eval-ok')\",\"language\":\"js\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = eval_run(ToolCall { id: "eval-js", name: "eval", arguments: "" }, args, RunConfig {}, "", env)?
+        if eval_find_runtime("bun", env) is .Some(_) {
+            assert result.ok && result.call_id == "eval-js"
+            assert result.output.contains("js-eval-ok")
+        } else {
+            assert !result.ok && result.error.contains("bun")
+        }
+    }
+}
+
+test "eval pipes stdin data to the evaluated code" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if eval_find_runtime("python3", env) is .None {
+            return
+        }
+        let .Some(args) = parse_tool_arguments("{\"code\":\"import sys\\nsys.stdout.write(sys.stdin.read())\",\"language\":\"py\",\"stdin\":\"piped-input\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = eval_run(ToolCall { id: "eval-stdin", name: "eval", arguments: "" }, args, RunConfig {}, "", env)?
+        assert result.ok
+        assert result.output.contains("piped-input")
+    }
+}
+
+test "eval enforces the tool deadline and aborts the child" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if eval_find_runtime("python3", env) is .None {
+            return
+        }
+        let .Some(args) = parse_tool_arguments("{\"code\":\"import time\\ntime.sleep(30)\",\"language\":\"py\",\"timeout_ms\":500}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = eval_run(ToolCall { id: "eval-timeout", name: "eval", arguments: "" }, args, RunConfig {}, "", env)?
+        assert !result.ok
+        assert result.error == "timed out"
+    }
+}
+
+test "eval output cap aborts a runaway producer" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if eval_find_runtime("python3", env) is .None {
+            return
+        }
+        let .Some(args) = parse_tool_arguments("{\"code\":\"print('x' * 500000)\",\"language\":\"py\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = eval_run(ToolCall { id: "eval-cap", name: "eval", arguments: "" }, args, RunConfig { max_output_bytes: 4_096 }, "", env)?
+        assert !result.ok
+        assert result.error == "output limit reached"
+    }
+}
+
+test "eval code is never shell-interpolated" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if eval_find_runtime("python3", env) is .None {
+            return
+        }
+        let .Some(args) = parse_tool_arguments("{\"code\":\"print('a;b|c$$d')\",\"language\":\"py\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = eval_run(ToolCall { id: "eval-literal", name: "eval", arguments: "" }, args, RunConfig {}, "", env)?
+        assert result.ok
+        assert result.output.contains("a;b|c$$d")
+    }
+}

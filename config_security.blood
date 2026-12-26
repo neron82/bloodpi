@@ -1,0 +1,417 @@
+namespace bloodpi
+
+// Pure config/security validation helpers ported from
+// oh-my-pi/packages/utils/src/env.ts (isValidEnvName / TRUTHY / parseFlag)
+// plus a conservative provider-URL bearer-token policy.
+//
+// These are string-only checks: no filesystem, environment, or network access.
+
+/// True when `name` is a strict shell identifier: `^[A-Za-z_][A-Za-z0-9_]*$`.
+/// Empty names are rejected. This mirrors the reference `isValidEnvName`, the
+/// shape dotenv keys must have to be referenceable as `$NAME` from POSIX
+/// shells. Non-ASCII bytes never match, since only ASCII ranges are allowed.
+pub fn is_valid_env_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0u64)
+    let first_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !first_ok {
+        return false
+    }
+    let i = 1u64
+    let len = name.len()
+    while i < len {
+        let byte = name.byte(i)
+        let ok = (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || (byte >= 48u8 && byte <= 57u8)
+            || byte == 95u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// The reference truthy set: exactly `{1, Y, y, TRUE, true, YES, yes, ON, on}`.
+/// Matching is byte-exact and case-sensitive: `True`, `tRue`, `Yes`, `0`, and
+/// the empty string are all falsy. This mirrors the reference `TRUTHY` map;
+/// unlike the JS version there is no `Dict` coercion quirk (e.g. inherited
+/// property names), so `"constructor"` is falsy here.
+pub fn is_truthy_env_flag(value: str) -> bool {
+    value == "1" || value == "Y" || value == "y" || value == "TRUE" || value == "true"
+        || value == "YES" || value == "yes" || value == "ON" || value == "on"
+}
+
+/// True when `value` is non-empty and in the truthy set; an empty or
+/// unrecognized value is falsy. The reference `parseFlag(value, def)` returns
+/// `def` for unset/empty values; this module's callers pass a plain `str`, so
+/// empty behaves as falsy (equivalent to `def = false`) and unrecognized
+/// values are falsy regardless of `def`, matching the reference exactly.
+pub fn parse_flag(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    is_truthy_env_flag(value)
+}
+
+/// True when `value` is `Some` and, after treating unset/empty as the
+/// reference `def`, yields `true`. `None` and `Some("")` both return `def`.
+pub fn parse_flag_option(value: Option<str>, def: bool) -> bool {
+    let text = value ?? ""
+    if text.is_empty() {
+        return def
+    }
+    is_truthy_env_flag(text)
+}
+
+// --- provider URL policy -------------------------------------------------
+//
+// Conservative plain-string limits, deliberately NOT full URL parsing:
+// - The scheme is the text before the first ':'; it is accepted only when it
+//   is exactly "http" or "https" (case-insensitive). No other scheme (ftp,
+//   file, data, ...) is ever reported as a scheme.
+// - The host is the text between "://" and the first '/', '?', or '#'. It is
+//   taken verbatim: no userinfo stripping, no percent-decoding, no DNS
+//   resolution. A URL like "http://user:pass@evil.example/" keeps
+//   "user:pass@evil.example" as its host string; since userinfo is never
+//   stripped, it never matches a loopback host and bearer tokens are refused.
+// - The bearer policy removes a well-formed port suffix before the loopback
+//   check: ":digits" for unbracketed hosts, or "]" / "]:digits" for bracketed
+//   IPv6 literals. Empty, non-numeric, or ambiguous ports are refused rather
+//   than guessed at.
+// - Loopback hosts are exactly, case-insensitively: "localhost", "127.0.0.1",
+//   and "[::1]". "127.0.0.2" and other 127.x addresses are NOT treated as
+//   loopback (conservative refusal).
+// - A URL without "://" has no extractable host; bearer tokens are refused.
+
+/// The lowercased scheme ("http" / "https") when the URL carries one of those
+/// schemes, otherwise `.None`. Malformed or unsupported schemes yield `.None`
+/// rather than an error.
+pub fn provider_url_scheme(url: str) -> Option<str> {
+    let colon = index_of_byte(url, 58u8, 0u64)
+    if colon is .Some(pos) {
+        let scheme = url[0..pos].clone()
+        if scheme.len() == 4u64 {
+            if eq_ignore_ascii_case(scheme, "http") {
+                return .Some("http")
+            }
+        } else if scheme.len() == 5u64 {
+            if eq_ignore_ascii_case(scheme, "https") {
+                return .Some("https")
+            }
+        }
+    }
+    .None
+}
+
+/// The host portion of an http(s) URL: text between "://" and the first '/',
+/// '?', or '#'. Returns `.None` when there is no "://" prefix or nothing
+/// follows it. The result is taken verbatim (no userinfo stripping, no
+/// percent-decoding); callers must treat it conservatively.
+pub fn provider_url_host(url: str) -> Option<str> {
+    // Locate "://" by hand: ':' followed by two '/'.
+    let colon = index_of_byte(url, 58u8, 0u64)
+    if colon is .Some(pos) {
+        if pos + 2u64 < url.len() && url.byte(pos + 1u64) == 47u8 && url.byte(pos + 2u64) == 47u8 {
+            let start = pos + 3u64
+            let end = start
+            let len = url.len()
+            while end < len {
+                let byte = url.byte(end)
+                if byte == 47u8 || byte == 63u8 || byte == 35u8 {
+                    break
+                }
+                end = end + 1u64
+            }
+            if end > start {
+                return .Some(url[start..end].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// True when `host` is one of the exact loopback forms, compared
+/// case-insensitively: "localhost", "127.0.0.1", "[::1]".
+pub fn is_loopback_host(host: str) -> bool {
+    eq_ignore_ascii_case(host, "localhost") || eq_ignore_ascii_case(host, "127.0.0.1") || eq_ignore_ascii_case(host, "[::1]")
+}
+
+/// True when a bearer token may be sent to `url` with `has_api_key` set.
+/// Policy: https is always allowed (with or without a token); http is allowed
+/// only when there is no token, or the host (after a conservative port
+/// strip) is a recognized loopback host; every other scheme (including
+/// unparseable URLs) is refused.
+pub fn provider_url_safe_for_bearer(url: str, has_api_key: bool) -> bool {
+    let scheme = provider_url_scheme(url)
+    if scheme is .None {
+        return false
+    }
+    if scheme is .Some(s) && s == "https" {
+        return true
+    }
+    // scheme == "http"
+    if !has_api_key {
+        return true
+    }
+    let host = provider_url_host(url)
+    if host is .Some(h) {
+        if host_name_without_port(h) is .Some(name) {
+            return is_loopback_host(name)
+        }
+    }
+    false
+}
+
+/// Index of the first occurrence of `byte` in `s` at or after `from`, or
+/// `.None` when absent.
+priv fn index_of_byte(s: str, byte: u8, from: u64) -> Option<u64> {
+    let len = s.len()
+    let i = from
+    while i < len {
+        if s.byte(i) == byte {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The hostname portion of an authority string with any port removed.
+/// Bracketed IPv6 literals ("[::1]") must be closed by ']' and may carry a
+/// ":digits" port; unbracketed hosts may carry a ":digits" port. Anything
+/// else — userinfo like "user:pass@host", empty ports, non-numeric ports —
+/// yields `.None` so callers refuse conservatively.
+priv fn host_name_without_port(host: str) -> Option<str> {
+    if host.is_empty() {
+        return .None
+    }
+    if host.byte(0) == 91u8 {
+        let close = index_of_byte(host, 93u8, 1u64)
+        if close is .Some(c) {
+            let rest = host[c + 1u64..]
+            if rest.is_empty() || rest.byte(0) == 58u8 {
+                return .Some(host[0..c + 1u64].clone())
+            }
+        }
+        return .None
+    }
+    let colon = index_of_byte(host, 58u8, 0u64)
+    if colon is .None {
+        return .Some(host.clone())
+    }
+    if colon is .Some(c) {
+        let port = host[c + 1u64..]
+        if port.is_empty() {
+            return .None
+        }
+        let all_digits = true
+        let i = 0u64
+        while i < port.len() {
+            let byte = port.byte(i)
+            if byte < 48u8 || byte > 57u8 {
+                all_digits = false
+                break
+            }
+            i = i + 1u64
+        }
+        if all_digits {
+            return .Some(host[0..c].clone())
+        }
+    }
+    .None
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let len = a.len()
+    let i = 0u64
+    while i < len {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn ascii_lower(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 {
+        return byte + 32u8
+    }
+    byte
+}
+
+// --- tests ---------------------------------------------------------------
+
+test "env name accepts shell identifiers" {
+    assert is_valid_env_name("API_KEY")
+    assert is_valid_env_name("_private")
+    assert is_valid_env_name("a")
+    assert is_valid_env_name("x9_y_z9")
+    assert is_valid_env_name("CamelCase")
+}
+
+test "env name rejects empty, digit-leading, and special characters" {
+    assert !is_valid_env_name("")
+    assert !is_valid_env_name("9LIVES")
+    assert !is_valid_env_name("has space")
+    assert !is_valid_env_name("has-dash")
+    assert !is_valid_env_name("has.dot")
+    assert !is_valid_env_name("trailing ")
+    assert !is_valid_env_name("  leading")
+    assert !is_valid_env_name("nul\u{0}byte")
+    assert !is_valid_env_name("café")
+}
+
+test "truthy set matches the reference exactly" {
+    assert is_truthy_env_flag("1")
+    assert is_truthy_env_flag("Y")
+    assert is_truthy_env_flag("y")
+    assert is_truthy_env_flag("TRUE")
+    assert is_truthy_env_flag("true")
+    assert is_truthy_env_flag("YES")
+    assert is_truthy_env_flag("yes")
+    assert is_truthy_env_flag("ON")
+    assert is_truthy_env_flag("on")
+}
+
+test "falsy values are rejected byte-exactly" {
+    assert !is_truthy_env_flag("")
+    assert !is_truthy_env_flag("0")
+    assert !is_truthy_env_flag("N")
+    assert !is_truthy_env_flag("n")
+    assert !is_truthy_env_flag("FALSE")
+    assert !is_truthy_env_flag("false")
+    assert !is_truthy_env_flag("NO")
+    assert !is_truthy_env_flag("no")
+    assert !is_truthy_env_flag("OFF")
+    assert !is_truthy_env_flag("off")
+    assert !is_truthy_env_flag("True")
+    assert !is_truthy_env_flag("tRue")
+    assert !is_truthy_env_flag("Yes")
+    assert !is_truthy_env_flag("yes ")
+    assert !is_truthy_env_flag(" true")
+    assert !is_truthy_env_flag("constructor")
+    assert !is_truthy_env_flag("2")
+}
+
+test "parse_flag treats empty and unset as falsy" {
+    assert !parse_flag("")
+    assert !parse_flag("garbage")
+    assert parse_flag("1")
+    assert parse_flag("on")
+}
+
+test "parse_flag_option applies the default for None and empty" {
+    assert parse_flag_option(.None, true)
+    assert !parse_flag_option(.None, false)
+    assert parse_flag_option(.Some(""), true)
+    assert !parse_flag_option(.Some(""), false)
+    assert parse_flag_option(.Some("TRUE"), false)
+    assert !parse_flag_option(.Some("0"), true)
+    assert !parse_flag_option(.Some("garbage"), false)
+}
+
+test "host port stripping is conservative" {
+    assert host_name_without_port("localhost") == .Some("localhost")
+    assert host_name_without_port("localhost:8080") == .Some("localhost")
+    assert host_name_without_port("127.0.0.1:80") == .Some("127.0.0.1")
+    assert host_name_without_port("[::1]") == .Some("[::1]")
+    assert host_name_without_port("[::1]:8080") == .Some("[::1]")
+    assert host_name_without_port("[::1") is .None
+    assert host_name_without_port("[::1]junk") is .None
+    assert host_name_without_port("127.0.0.1:") is .None
+    assert host_name_without_port("127.0.0.1:abc") is .None
+    assert host_name_without_port("localhost:80x") is .None
+    assert host_name_without_port("user:pass@localhost") is .None
+    assert host_name_without_port("user:pass@localhost:80") is .None
+    assert host_name_without_port("") is .None
+}
+
+test "scheme extraction recognizes http and https case-insensitively" {
+    assert provider_url_scheme("http://example.com/v1") == .Some("http")
+    assert provider_url_scheme("https://example.com/v1") == .Some("https")
+    assert provider_url_scheme("HTTP://example.com") == .Some("http")
+    assert provider_url_scheme("HtTpS://example.com") == .Some("https")
+}
+
+test "scheme extraction refuses other and malformed schemes" {
+    assert provider_url_scheme("ftp://example.com") is .None
+    assert provider_url_scheme("file:///etc/passwd") is .None
+    assert provider_url_scheme("data:text/plain,hi") is .None
+    assert provider_url_scheme("") is .None
+    assert provider_url_scheme("example.com/v1") is .None
+    assert provider_url_scheme("/just/a/path") is .None
+    assert provider_url_scheme(":8080") is .None
+    assert provider_url_scheme("1http://x") is .None
+}
+
+test "host extraction stops at path, query, and fragment" {
+    assert provider_url_host("http://example.com/v1/chat") == .Some("example.com")
+    assert provider_url_host("https://example.com?q=1") == .Some("example.com")
+    assert provider_url_host("http://example.com#frag") == .Some("example.com")
+    assert provider_url_host("http://127.0.0.1:8080/v1") == .Some("127.0.0.1:8080")
+    assert provider_url_host("http://[::1]:8080/v1") == .Some("[::1]:8080")
+    assert provider_url_host("no-scheme-here") is .None
+    assert provider_url_host("http:///path") is .None
+    assert provider_url_host("http://") is .None
+}
+
+test "loopback host recognition is exact and case-insensitive" {
+    assert is_loopback_host("localhost")
+    assert is_loopback_host("LOCALHOST")
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("[::1]")
+    assert is_loopback_host("LocalHost")
+    assert !is_loopback_host("127.0.0.2")
+    assert !is_loopback_host("127.0.0.1.example.com")
+    assert !is_loopback_host("localhost.evil.com")
+    assert !is_loopback_host("")
+    assert !is_loopback_host("user:pass@localhost")
+    assert !is_loopback_host("localhost:8080")
+}
+
+test "bearer policy allows https with and without a token" {
+    assert provider_url_safe_for_bearer("https://api.example.com/v1", true)
+    assert provider_url_safe_for_bearer("https://api.example.com/v1", false)
+    assert provider_url_safe_for_bearer("HTTPS://api.example.com", true)
+}
+
+test "bearer policy allows cleartext http without a token" {
+    assert provider_url_safe_for_bearer("http://api.example.com/v1", false)
+    assert provider_url_safe_for_bearer("http://127.0.0.1:8080/v1", false)
+}
+
+test "bearer policy allows cleartext http only to loopback hosts" {
+    assert provider_url_safe_for_bearer("http://127.0.0.1:8080/v1", true)
+    assert provider_url_safe_for_bearer("http://127.0.0.1/v1", true)
+    assert provider_url_safe_for_bearer("http://localhost:11434/v1", true)
+    assert provider_url_safe_for_bearer("http://[::1]:8080/v1", true)
+    assert provider_url_safe_for_bearer("http://[::1]/v1", true)
+    assert provider_url_safe_for_bearer("HTTP://LOCALHOST:8080/v1", true)
+}
+
+test "bearer policy refuses cleartext http to non-loopback hosts" {
+    assert !provider_url_safe_for_bearer("http://api.example.com/v1", true)
+    assert !provider_url_safe_for_bearer("http://127.0.0.2/v1", true)
+    assert !provider_url_safe_for_bearer("http://user:pass@localhost/v1", true)
+    assert !provider_url_safe_for_bearer("http://user:pass@localhost:80/v1", true)
+    assert !provider_url_safe_for_bearer("http://example.com", true)
+    assert !provider_url_safe_for_bearer("http://127.0.0.1:abc/v1", true)
+    assert !provider_url_safe_for_bearer("http://127.0.0.1:/v1", true)
+}
+
+test "bearer policy refuses malformed and unknown schemes" {
+    assert !provider_url_safe_for_bearer("", true)
+    assert !provider_url_safe_for_bearer("", false)
+    assert !provider_url_safe_for_bearer("ftp://example.com/v1", true)
+    assert !provider_url_safe_for_bearer("ftp://example.com/v1", false)
+    assert !provider_url_safe_for_bearer("example.com/v1", true)
+    assert !provider_url_safe_for_bearer("garbage", true)
+}

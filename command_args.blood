@@ -1,0 +1,411 @@
+namespace bloodpi
+
+// Command argument splitting ported from
+// oh-my-pi/packages/coding-agent/src/utils/command-args.ts
+// (parseCommandArgs + substituteArgs): a bounded, pure shell-like argument
+// splitter with the reference's two modes.
+//
+// Parity with the reference:
+// - Prose (default) mode: a `'`/`"` only delimits when it starts an argument
+//   or follows an option `=`; a matching quote (same char, next char is
+//   end-of-string, space, or tab) ends the argument and the text between is
+//   literal. Mid-word apostrophes stay literal ("don't" is one argument).
+//   An opening quote with no closer is kept as a literal character.
+// - Strict mode: shell-style quoting. Outside single quotes a backslash
+//   escapes the following character (appended literally, so `\ ` escapes a
+//   space); inside double quotes it escapes only `"`, `\`, `$` and `` ` ``.
+//   A trailing backslash fails with IncompleteEscape; an unterminated quote
+//   fails with UnterminatedQuote. Inside single quotes a backslash is
+//   literal, matching the reference.
+// - Space and tab separate arguments; whitespace runs collapse; empty
+//   unquoted arguments drop, but strict mode keeps explicitly quoted empty
+//   arguments (`""` -> one empty argument).
+// - substitute_args: `$1`..`$N` positional, `$@` and `$ARGUMENTS` (all
+//   args joined with a space), and `$@[start]` / `$@[start:len]` slices
+//   (1-based; absent or empty `len` means "to the end"). One pass only:
+//   placeholder text inside argument values is never re-expanded.
+//
+// Omissions vs the reference: none of its behavior is skipped. The
+// reference has no regex-driven splitting; its only regex is the
+// placeholder pattern, matched here literally in the reference's
+// alternation order ($@[..], $ARGUMENTS, $@, $<digits>). The reference
+// iterates UTF-16 code units; this port iterates code points, which is
+// equivalent because every character compared (quote, backslash, space,
+// tab, `=`, `$`, digits) is ASCII.
+
+/// Failure modes of strict-mode command parsing.
+@derive(Copy)
+pub enum CommandArgsError {
+    UnterminatedQuote,
+    IncompleteEscape,
+}
+
+/// Split a command string into arguments. Prose mode (strict = false) keeps
+/// apostrophes literal and never fails; strict mode applies shell-style
+/// quoting and escapes and fails on an unterminated quote or a trailing
+/// backslash.
+pub fn parse_command_args(args_string: str, strict: bool) -> Vec<str> fails { CommandArgsError } {
+    let args: Vec<str> = []
+    let current: str = ""
+    let in_quote: std.text.Char = std.text.Char(0)
+    let started = false
+    let n = args_string.len()
+    let i = 0u64
+    while i < n {
+        let d = args_string.decode_char(i)
+        let c = d.c
+        if strict && c == 92u32 && in_quote != 39u32 {
+            // Backslash outside single quotes: the next character is
+            // appended literally. Outside a quote anything may be escaped;
+            // inside double quotes only the four shell metacharacters.
+            if i + d.len >= n {
+                fail CommandArgsError.IncompleteEscape
+            }
+            let next = args_string.decode_char(i + d.len)
+            if in_quote == 0u32 || next.c == 34u32 || next.c == 92u32 || next.c == 36u32 || next.c == 96u32 {
+                current.push_char(next.c)
+                started = true
+                i = i + d.len + next.len
+                continue
+            }
+        }
+        if in_quote != 0u32 {
+            if c == in_quote {
+                in_quote = std.text.Char(0)
+            } else {
+                current.push_char(c)
+            }
+            i = i + d.len
+            continue
+        }
+        if strict && (c == 34u32 || c == 39u32) {
+            in_quote = c
+            started = true
+            i = i + d.len
+            continue
+        }
+        if !strict && (c == 34u32 || c == 39u32) && (!started || ends_with_eq(current)) {
+            // Prose mode: a quote at argument start (or after `=`) pairs
+            // with a matching quote that ends the argument; the text
+            // between is literal. With no closer, keep the quote itself.
+            match find_closing_quote(args_string, i) {
+                .Some(close) => {
+                    current.push(args_string[i + d.len..close])
+                    started = true
+                    i = close + 1u64
+                }
+                .None => {
+                    current.push_char(c)
+                    started = true
+                    i = i + d.len
+                }
+            }
+            continue
+        }
+        if c == 32u32 || c == 9u32 {
+            if !current.is_empty() || (strict && started) {
+                args.push(current.clone())
+            }
+            current = ""
+            started = false
+            i = i + d.len
+            continue
+        }
+        current.push_scalar(c)
+        started = true
+        i = i + d.len
+    }
+    if strict && in_quote != 0u32 {
+        fail CommandArgsError.UnterminatedQuote
+    }
+    if !current.is_empty() || (strict && started) {
+        args.push(current.clone())
+    }
+    args
+}
+
+/// Replace argument placeholders in template content: `$1`..`$N` positional,
+/// `$@` and `$ARGUMENTS` (all args joined with a space), and `$@[start]` /
+/// `$@[start:len]` slices. Single pass: placeholders inside argument values
+/// are not re-expanded, matching the reference.
+pub fn substitute_args(content: str, args: [str]) -> str {
+    let out = std.text.with_capacity(content.len())
+    let owned: Vec<str> = []
+    for arg in args {
+        owned.push(arg.clone())
+    }
+    let total = owned.len()
+    let n = content.len()
+    let i = 0u64
+    while i < n {
+        let d = content.decode_char(i)
+        if d.c != 36u32 {
+            out.push_char(d.c)
+            i = i + d.len
+            continue
+        }
+        // Placeholder at `$`, in the reference's alternation order:
+        // $@[start(:len)?], $ARGUMENTS, $@, $<digits>; anything else is a
+        // literal dollar sign.
+        let after_dollar = i + 1u64
+        if after_dollar < n && content.byte(after_dollar) == 64u8 {
+            let emitted = false
+            if after_dollar + 1u64 < n && content.byte(after_dollar + 1u64) == 91u8 {
+                let start_scan = digit_scan(content, after_dollar + 2u64)
+                if start_scan.count > 0u64 {
+                    let j = after_dollar + 2u64 + start_scan.count
+                    let has_len = false
+                    let len_count: u64 = 0
+                    let len_value: u64 = 0
+                    let len_huge = false
+                    if j < n && content.byte(j) == 58u8 {
+                        has_len = true
+                        let len_scan = digit_scan(content, j + 1u64)
+                        len_count = len_scan.count
+                        len_value = len_scan.value
+                        len_huge = len_scan.huge
+                        j = j + 1u64 + len_scan.count
+                    }
+                    if j < n && content.byte(j) == 93u8 {
+                        let start = start_scan.value
+                        if start_scan.huge || start < 1u64 {
+                            // An out-of-range start yields nothing.
+                        } else {
+                            let start_index = start - 1u64
+                            if start_index >= total {
+                                // An out-of-range start yields nothing.
+                            } else if has_len && len_count > 0u64 {
+                                if len_value == 0u64 {
+                                    // A zero length yields nothing.
+                                } else if len_huge || len_value >= total - start_index {
+                                    out.push(std.text.join(owned.slice(start_index, total), " "))
+                                } else {
+                                    out.push(std.text.join(owned.slice(start_index, start_index + len_value), " "))
+                                }
+                            } else {
+                                out.push(std.text.join(owned.slice(start_index, total), " "))
+                            }
+                        }
+                        i = j + 1u64
+                        emitted = true
+                    }
+                }
+            }
+            if !emitted {
+                // Bare $@ (the $@[..] form did not complete).
+                out.push(std.text.join(owned, " "))
+                i = after_dollar + 1u64
+            }
+            continue
+        }
+        if has_word_at(content, i, "$$ARGUMENTS") {
+            out.push(std.text.join(owned, " "))
+            i = i + 10u64
+            continue
+        }
+        let num_scan = digit_scan(content, after_dollar)
+        if num_scan.count > 0u64 {
+            let num = num_scan.value
+            if !num_scan.huge && num > 0u64 && num - 1u64 < total {
+                out.push(owned.get_cloned(num - 1u64).unwrap_or(""))
+            }
+            i = after_dollar + num_scan.count
+            continue
+        }
+        out.push_scalar(36u32)
+        i = after_dollar
+    }
+    out
+}
+
+/// True when the accumulated argument text ends with `=`; prose mode opens
+/// a quoted argument after an option `=`.
+priv fn ends_with_eq(current: str) -> bool {
+    !current.is_empty() && current.byte(current.len() - 1u64) == 61u8
+}
+
+/// Index of the quote matching `args_string[open]` that ends an argument, or
+/// None when none does. The quote ends an argument when the next character
+/// is end-of-string, a space, or a tab.
+priv fn find_closing_quote(args_string: str, open: u64) -> Option<u64> {
+    let quote = args_string.decode_char(open).c
+    let n = args_string.len()
+    let i = open + 1u64
+    while i < n {
+        let d = args_string.decode_char(i)
+        if d.c == quote {
+            let next = i + d.len
+            if next >= n || args_string.byte(next) == 32u8 || args_string.byte(next) == 9u8 {
+                return .Some(i)
+            }
+        }
+        i = i + d.len
+    }
+    .None
+}
+
+/// A run of decimal digits at a scan position. `huge` marks runs whose
+/// significant digits exceed u64; the reference's parseInt yields a float
+/// far past any argument index there, so callers treat those as out of
+/// range (empty result), with leading zeros ignored as parseInt does.
+@derive(Copy)
+priv struct DigitScan {
+    count: u64,
+    value: u64,
+    huge: bool,
+}
+
+priv fn digit_scan(s: str, start: u64) -> DigitScan {
+    let count: u64 = 0
+    let value: u64 = 0
+    let significant: u64 = 0
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        count = count + 1u64
+        if value != 0u64 || b != 48u8 {
+            significant = significant + 1u64
+            if significant <= 19u64 {
+                value = value * 10u64 + (b - 48u8).to_u64()
+            }
+        }
+        i = i + 1u64
+    }
+    DigitScan { count: count, value: value, huge: significant > 19u64 }
+}
+
+/// True when `word` occurs at byte position `at` in `s`.
+priv fn has_word_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() {
+        return false
+    }
+    let k: u64 = 0
+    while k < word.len() {
+        if s.byte(at + k) != word.byte(k) {
+            return false
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+test "command args split plain and quoted arguments in prose mode" {
+    assert parse_command_args("a b c", false)? == ["a", "b", "c"]
+    assert parse_command_args("\"first arg\" second", false)? == ["first arg", "second"]
+    assert parse_command_args("'first arg' second", false)? == ["first arg", "second"]
+    assert parse_command_args("\"double\" 'single' \"double again\"", false)? == ["double", "single", "double again"]
+    assert parse_command_args("\"line1\nline2\" second", false)? == ["line1\nline2", "second"]
+}
+
+test "command args drop empty arguments and collapse whitespace" {
+    assert parse_command_args("", false)?.len() == 0u64
+    assert parse_command_args("   ", false)?.len() == 0u64
+    assert parse_command_args("a  b   c", false)? == ["a", "b", "c"]
+    assert parse_command_args("a\tb\tc", false)? == ["a", "b", "c"]
+    // Prose mode drops empty quoted arguments; strict mode keeps them.
+    // (A prose quote only closes before end/space/tab, so `""` before
+    // another quote stays open until that quote's closer -- and the empty
+    // argument it delimits is dropped either way.)
+    assert parse_command_args("\"\" \"\" ", false)?.len() == 0u64
+    assert parse_command_args("\"\" \"\"", true)? == ["", ""]
+    assert parse_command_args("a \"\" b", true)? == ["a", "", "b"]
+}
+
+test "command args keep prose apostrophes and unmatched quotes literal" {
+    assert parse_command_args("fix the user's login bug", false)? == ["fix", "the", "user's", "login", "bug"]
+    assert parse_command_args("don't break it", false)? == ["don't", "break", "it"]
+    assert parse_command_args("'tis the season", false)? == ["'tis", "the", "season"]
+    assert parse_command_args("say \"hi there", false)? == ["say", "\"hi", "there"]
+    assert parse_command_args("'don't stop' now", false)? == ["don't stop", "now"]
+}
+
+test "command args keep option values quoted in prose mode" {
+    assert parse_command_args("demo -- tool --config=\"path with spaces\"", false)? == ["demo", "--", "tool", "--config=path with spaces"]
+    assert parse_command_args("--model=\"model selector\"", false)? == ["--model=model selector"]
+    assert parse_command_args("--config='path with spaces'", false)? == ["--config=path with spaces"]
+    assert parse_command_args("the user's login bug", false)? == ["the", "user's", "login", "bug"]
+}
+
+test "command args keep special characters and unicode intact in prose mode" {
+    assert parse_command_args("$100 @user #tag", false)? == ["$100", "@user", "#tag"]
+    assert parse_command_args("日本語 🎉 café", false)? == ["日本語", "🎉", "café"]
+    // Inside a prose argument a backslash and inner quotes stay literal.
+    assert parse_command_args(r#""quoted \"text\"""#, false)? == [r#"quoted \"text\""#]
+}
+
+test "command args apply shell escapes and quotes in strict mode" {
+    assert parse_command_args("\"hello world\"", true)? == ["hello world"]
+    assert parse_command_args("'hello world'", true)? == ["hello world"]
+    // Outside a quote any character may be escaped, including a space.
+    assert parse_command_args("a\\ b", true)? == ["a b"]
+    assert parse_command_args("\\$$x", true)? == ["$$x"]
+    assert parse_command_args("\\\\a", true)? == ["\\a"]
+    assert parse_command_args("a\\nb", true)? == ["anb"]
+    // Inside double quotes only the four metacharacters escape; the
+    // backslash otherwise stays literal. Inside single quotes it is always
+    // literal.
+    assert parse_command_args("\"quoted \\\"text\\\"\"", true)? == ["quoted \"text\""]
+    assert parse_command_args("\"a\\nb\"", true)? == ["a\\nb"]
+    assert parse_command_args("'a\\b'", true)? == ["a\\b"]
+    // An escaped quote does not open or close a quote.
+    assert parse_command_args("a\\\"b", true)? == ["a\"b"]
+}
+
+test "command args fail strictly on unterminated quotes and trailing backslash" {
+    // Success yields the argument count; 999 marks the wrong failure
+    // variant, so each assert pins the exact error.
+    let unclosed_double: Option<u64> = try { .Some(parse_command_args("\"abc", true)?.len()) } catch {
+        CommandArgsError.UnterminatedQuote => .None
+        CommandArgsError.IncompleteEscape => .Some(999u64)
+    }
+    assert unclosed_double is .None
+    let unclosed_single: Option<u64> = try { .Some(parse_command_args("'abc", true)?.len()) } catch {
+        CommandArgsError.UnterminatedQuote => .None
+        CommandArgsError.IncompleteEscape => .Some(999u64)
+    }
+    assert unclosed_single is .None
+    let trailing_escape: Option<u64> = try { .Some(parse_command_args("abc\\", true)?.len()) } catch {
+        CommandArgsError.IncompleteEscape => .None
+        CommandArgsError.UnterminatedQuote => .Some(999u64)
+    }
+    assert trailing_escape is .None
+    let escape_in_double: Option<u64> = try { .Some(parse_command_args("\"abc\\", true)?.len()) } catch {
+        CommandArgsError.IncompleteEscape => .None
+        CommandArgsError.UnterminatedQuote => .Some(999u64)
+    }
+    assert escape_in_double is .None
+    // Prose mode never fails on the same input.
+    assert parse_command_args("\"abc", false)?.len() == 1u64
+    assert parse_command_args("abc\\", false)? == ["abc\\"]
+}
+
+test "substitute args replaces positional and all-argument placeholders" {
+    assert substitute_args("Test: $@[2]", ["a", "b", "c"]) == "Test: b c"
+    assert substitute_args("Test: $@[2:2]", ["a", "b", "c", "d"]) == "Test: b c"
+    assert substitute_args("Test: $@[3:]", ["a", "b", "c", "d"]) == "Test: c d"
+    assert substitute_args("Test: $@[5:]", ["a", "b"]) == "Test: "
+    assert substitute_args("Test: $@[0:]", ["a", "b"]) == "Test: "
+    assert substitute_args("Test: $@[2:0]", ["a", "b", "c"]) == "Test: "
+    assert substitute_args("$1 $2 $3", ["a", "b"]) == "a b "
+    assert substitute_args("$0 $4", ["a"]) == " "
+    let all = ["a", "b"]
+    assert substitute_args("T: $@", all) == "T: a b"
+    assert substitute_args("T: $$ARGUMENTS", all) == "T: a b"
+    assert substitute_args("cost $ 5 and $$x", ["ignored"]) == "cost $ 5 and $$x"
+}
+
+test "substitute args never re-expands placeholders inside argument values" {
+    assert substitute_args("$$ARGUMENTS", ["$1", "$$ARGUMENTS"]) == "$1 $$ARGUMENTS"
+    assert substitute_args("Instruction: $1", ["check $@ and $$ARGUMENTS", "extra"]) == "Instruction: check $@ and $$ARGUMENTS"
+    assert substitute_args("Result: $1", ["value with $2", "nested"]) == "Result: value with $2"
+}
+
+test "command args and substitution integrate like the reference" {
+    let parsed = parse_command_args("Button \"onClick handler\" \"disabled support\"", false)?
+    assert parsed == ["Button", "onClick handler", "disabled support"]
+    let result = substitute_args("Create component $1 with features: $$ARGUMENTS", parsed)
+    assert result == "Create component Button with features: Button onClick handler disabled support"
+}

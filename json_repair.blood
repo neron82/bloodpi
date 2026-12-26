@@ -1,0 +1,126 @@
+namespace bloodpi
+
+// String-level JSON repair ported from
+// oh-my-pi/packages/utils/src/json-parse.ts::repairJson. It escapes raw
+// control characters inside strings and doubles backslashes before invalid
+// escapes; it does not implement relaxed parsing (single quotes, unquoted keys,
+// trailing commas, etc.).
+
+priv fn valid_escape_byte(byte: u8) -> bool {
+    if byte == 34u8 || byte == 92u8 || byte == 47u8 {
+        return true
+    }
+    if byte == 98u8 || byte == 102u8 || byte == 110u8 || byte == 114u8 || byte == 116u8 || byte == 117u8 {
+        return true
+    }
+    false
+}
+
+priv fn is_hex_byte(byte: u8) -> bool {
+    (byte >= 48u8 && byte <= 57u8) || (byte >= 65u8 && byte <= 70u8) || (byte >= 97u8 && byte <= 102u8)
+}
+
+priv fn control_escape(byte: u8) -> str {
+    if byte == 8u8 {
+        "\\b".clone()
+    } else if byte == 9u8 {
+        "\\t".clone()
+    } else if byte == 10u8 {
+        "\\n".clone()
+    } else if byte == 12u8 {
+        "\\f".clone()
+    } else if byte == 13u8 {
+        "\\r".clone()
+    } else {
+        "\\u${std.text.fmt_hex_u64(byte.to_u64(), 4u64)}".clone()
+    }
+}
+
+/// Repair raw control characters and invalid escape sequences inside JSON
+/// strings so strict parsing can accept them. Returns an unchanged copy when no
+/// repair is needed.
+pub fn repair_json(json: str) -> str {
+    let out = std.text.with_capacity(json.len())
+    let last_emit = 0u64
+    let in_string = false
+    let i = 0u64
+    while i < json.len() {
+        let byte = json.byte(i)
+        if !in_string {
+            if byte == 34u8 {
+                in_string = true
+            }
+            i = i + 1u64
+            continue()
+        }
+        if byte == 34u8 {
+            in_string = false
+            i = i + 1u64
+            continue()
+        }
+        if byte == 92u8 {
+            if i + 1u64 >= json.len() {
+                out.push(json[last_emit..i])
+                out.push("\\\\")
+                last_emit = i + 1u64
+                i = i + 1u64
+                continue()
+            }
+            let next = json.byte(i + 1u64)
+            if next == 117u8 {
+                if i + 5u64 < json.len()
+                    && is_hex_byte(json.byte(i + 2u64))
+                    && is_hex_byte(json.byte(i + 3u64))
+                    && is_hex_byte(json.byte(i + 4u64))
+                    && is_hex_byte(json.byte(i + 5u64))
+                {
+                    i = i + 6u64
+                    continue()
+                }
+                out.push(json[last_emit..i])
+                out.push("\\\\")
+                last_emit = i + 1u64
+                i = i + 1u64
+                continue()
+            }
+            if next < 128u8 && valid_escape_byte(next) {
+                i = i + 2u64
+                continue()
+            }
+            out.push(json[last_emit..i])
+            out.push("\\\\")
+            last_emit = i + 1u64
+            i = i + 1u64
+            continue()
+        }
+        if byte < 32u8 {
+            out.push(json[last_emit..i])
+            out.push(control_escape(byte))
+            last_emit = i + 1u64
+            i = i + 1u64
+            continue()
+        }
+        i = i + 1u64
+    }
+    out.push(json[last_emit..])
+    out
+}
+
+test "repair json leaves valid strings and unicode escapes untouched" {
+    assert repair_json(r#"{"text":"quote: \" unicode: \u2028 slash: \/ newline: \n"}"#) == r#"{"text":"quote: \" unicode: \u2028 slash: \/ newline: \n"}"#
+}
+
+test "repair json escapes raw controls and invalid escapes inside strings" {
+    assert repair_json("{\"text\":\"a\nb\u{1}c\"}") == r#"{"text":"a\nb\u0001c"}"#
+    assert repair_json(r#"{"text":"a\qb"}"#) == r#"{"text":"a\\qb"}"#
+}
+
+test "repair json repairs truncated unicode escapes and trailing backslashes" {
+    assert repair_json(r#"{"x":"\u12"}"#) == r#"{"x":"\\u12"}"#
+    assert repair_json(r#"{"x":"\"#) == r#"{"x":"\\"#
+}
+
+test "repair json preserves non-ascii text and outside-string content" {
+    let input = "{\"x\":\"café\u{1b}ok\", \"y\": 1}"
+    assert repair_json(input) == "{\"x\":\"café\\u001bok\", \"y\": 1}"
+}

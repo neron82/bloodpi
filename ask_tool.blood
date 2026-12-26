@@ -1,0 +1,286 @@
+namespace bloodpi
+
+// The `ask` tool: the model asks the user a question and waits for the answer.
+//
+// Ported from the oh-my-pi reference (`packages/coding-agent/src/tools/ask.ts`)
+// with two documented deviations:
+//
+// 1. Schema. OMP advertises a single `html` string holding a `<form>` because
+//    its hosts render an HTML form dialog. This harness has no form surface, so
+//    `ask` carries `{prompt: string (required, non-empty), options?: [string]}`
+//    — one plain-text question plus optional suggested answers. The wire schema
+//    is hand-built in {@link ask_tool_parameters} for the same reason the todo
+//    and web_search schemas are: `options` is an array-of-strings field that
+//    {@link ToolField} cannot express.
+//
+// 2. Headless behavior. OMP gates the tool on `hasUI`/`canPromptUser` and
+//    throws a `ToolAbortError` in headless forks. Here the interactive TUI is
+//    the only UI; it marks its producer with the `HARNESS_INTERACTIVE` env flag
+//    (see interactive_channel.blood). A run without that flag gets an honest
+//    model-facing error immediately instead of writing a request nobody watches
+//    — the same fail-closed shape as `prompt_unavailable_error` for approvals.
+//
+// The wait itself is bounded by `RunConfig.tool_timeout_ms` (0 disables the
+// deadline, OMP `askTimeoutMs = 0` parity) and checks scope cancellation each
+// poll, so a cancelled turn never hangs on an unanswered question.
+
+/// Honest disabled-gate error: the name stays known to dispatch (it is in
+/// {@link IMPLEMENTED_TOOL_NAMES}), so a stray call learns which knob to flip.
+pub const ASK_DISABLED_MESSAGE: str = "ask is disabled in this run; enable ask_enabled (or HARNESS_ASK_ENABLED=1) to use it"
+
+/// The honest model-facing error for a run without an interactive channel
+/// (headless `agent`/`--print`, worker fibers outside the TUI producer). The
+/// model is told to put the question in its final response instead.
+pub const ASK_HEADLESS_MESSAGE: str = "The ask tool requires an interactive session; this run has no interactive answer channel. Put the question in your final response instead."
+
+pub fn ask_tool_description() -> str {
+    "Ask the user a question and wait for their answer (interactive runs only)"
+}
+
+/// The ask wire schema: `prompt` (required string) and `options` (optional
+/// array of strings). Hand-built like the todo/web_search schemas because the
+/// array-of-strings `options` is not expressible as {@link ToolField}s.
+pub fn ask_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"prompt":{"type":"string","description":"The question to show the user"},"options":{"type":"array","items":{"type":"string"},"description":"Optional suggested answers"}},"required":["prompt"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Validates parsed ask arguments: `prompt` must be a present, non-blank
+/// string; `options`, when present, must be an array of strings. .Some(message)
+/// names the specific failure; .None means valid.
+pub fn ask_validate_arguments(arguments: view std.json.Value) -> Option<str> {
+    if !arguments.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(prompt) = arguments.get_view("prompt") else {
+        return .Some("missing required argument: prompt")
+    }
+    if !prompt.is_str() {
+        return .Some("argument 'prompt' must be a string")
+    }
+    let text = prompt.as_str() ?? ""
+    if std.text.trim_matches(text, " \t\n\r").len() == 0u64 {
+        return .Some("argument 'prompt' must not be empty")
+    }
+    match arguments.get_view("options") {
+        .Some(options) => {
+            if !options.is_array() {
+                return .Some("argument 'options' must be an array of strings")
+            }
+            let i = 0u64
+            while i < options.len() {
+                match options.at_view(i) {
+                    .Some(item) => {
+                        if !item.is_str() {
+                            return .Some("argument 'options' items must be strings")
+                        }
+                    },
+                    .None => return .Some("argument 'options' items must be strings"),
+                }
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    .None
+}
+
+priv fn ask_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id, ok: false, output: "", error: message, details: .None, useless: .None }
+}
+
+/// Runs one ask call against the interactive broker. Validation already ran in
+/// dispatch ({@link ask_validate_arguments}); this re-extracts defensively so
+/// a malformed view can never panic. A run without the `HARNESS_INTERACTIVE`
+/// flag fails immediately with {@link ASK_HEADLESS_MESSAGE}; an interactive run
+/// writes the request, waits for the answer (bounded by
+/// `config.tool_timeout_ms`, cancellation-aware), and returns the user's text
+/// capped by `config.max_output_bytes`.
+pub fn ask_run(move call_id: str, arguments: view std.json.Value, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let prompt: str = match arguments.get_view("prompt") {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+    if prompt.is_empty() {
+        return ask_failure(call_id, "missing required argument: prompt")
+    }
+    let options: Vec<str> = []
+    match arguments.get_view("options") {
+        .Some(list) => {
+            if list.is_array() {
+                let i = 0u64
+                while i < list.len() {
+                    match list.at_view(i) {
+                        .Some(item) if item.is_str() => options.push(item.as_str() ?? ""),
+                        .Some(_) => {},
+                        .None => {},
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    if !interactive_enabled(env) {
+        return ask_failure(call_id, ASK_HEADLESS_MESSAGE.clone())
+    }
+    let .Some(dir) = interactive_broker_dir(artifact_dir, env) else {
+        return ask_failure(call_id, "ask requires an interactive session, but no broker directory is available in this run")
+    }
+    let id = new_interactive_request_id(call_id, std.sys.Clock.now())
+    let request = InteractiveRequestFile { id: id.clone(), kind: interactive_kind_name(.Ask), prompt, options }
+    let written = try {
+        write_interactive_request(dir, request)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        return ask_failure(call_id, "ask could not write its request to the interactive broker directory")
+    }
+    let outcome = wait_interactive_answer(dir, id, config.tool_timeout_ms, INTERACTIVE_POLL_MS)
+    match outcome {
+        .Ok(answer) => {
+            if answer == INTERACTIVE_CANCEL_ANSWER {
+                ask_failure(call_id, "ask was cancelled by the user")
+            } else {
+                let capped = cap_output_text(answer.clone(), config.max_output_bytes)
+                ToolResult { call_id, ok: true, output: capped, error: "", details: .None, useless: .None }
+            }
+        },
+        .Err(.TimedOut) => ask_failure(call_id, "ask timed out waiting for the user's answer"),
+        .Err(.Cancelled) => ask_failure(call_id, "cancelled"),
+        .Err(.Malformed) => ask_failure(call_id, "the interactive answer is malformed"),
+    }
+}
+
+test "ask validates prompt and options arguments" {
+    let valid = std.json.Value.parse(r#"{"prompt":"Which color?"}"#)?
+    assert ask_validate_arguments(valid) is .None
+    let with_options = std.json.Value.parse(r#"{"prompt":"Pick one","options":["red","blue"]}"#)?
+    assert ask_validate_arguments(with_options) is .None
+    let missing = std.json.Value.parse(r#"{}"#)?
+    let missing_error = ask_validate_arguments(missing)
+    if missing_error is .Some(message) {
+        assert message == "missing required argument: prompt"
+    } else {
+        assert false
+    }
+    let blank = std.json.Value.parse(r#"{"prompt":"   "}"#)?
+    let blank_error = ask_validate_arguments(blank)
+    if blank_error is .Some(message) {
+        assert message == "argument 'prompt' must not be empty"
+    } else {
+        assert false
+    }
+    let wrong_type = std.json.Value.parse(r#"{"prompt":42}"#)?
+    let type_error = ask_validate_arguments(wrong_type)
+    if type_error is .Some(message) {
+        assert message == "argument 'prompt' must be a string"
+    } else {
+        assert false
+    }
+    let bad_options = std.json.Value.parse(r#"{"prompt":"p","options":"red"}"#)?
+    let options_error = ask_validate_arguments(bad_options)
+    if options_error is .Some(message) {
+        assert message == "argument 'options' must be an array of strings"
+    } else {
+        assert false
+    }
+    let bad_items = std.json.Value.parse(r#"{"prompt":"p","options":[1,2]}"#)?
+    let items_error = ask_validate_arguments(bad_items)
+    if items_error is .Some(message) {
+        assert message == "argument 'options' items must be strings"
+    } else {
+        assert false
+    }
+    let not_object = std.json.Value.parse(r#"[1,2]"#)?
+    let object_error = ask_validate_arguments(not_object)
+    if object_error is .Some(message) {
+        assert message == "tool arguments must be a JSON object"
+    } else {
+        assert false
+    }
+}
+
+test "ask wire schema advertises prompt as required" {
+    let schema = ask_tool_parameters()
+    assert schema.is_object()
+    let required = schema.get_view("required")
+    if required is .Some(list) {
+        assert list.is_array()
+        assert list.len() == 1u64
+        let first = list.at_view(0u64)
+        if first is .Some(item) {
+            assert (item.as_str() ?? "") == "prompt"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    let properties = schema.get_view("properties")
+    if properties is .Some(map) {
+        let prompt_property = map.get_view("prompt")
+        if prompt_property is .Some(property) {
+            let kind = property.get_view("type")
+            if kind is .Some(value) {
+                assert (value.as_str() ?? "") == "string"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        let options_property = map.get_view("options")
+        assert options_property.is_some()
+    } else {
+        assert false
+    }
+}
+
+test "ask dispatch fails honestly without an interactive channel" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // Env.Empty carries no HARNESS_INTERACTIVE flag: the headless run must
+        // fail immediately with the honest model-facing message, not hang.
+        let result = execute_tool(ToolCall { id: "ask-h", name: "ask", arguments: r#"{"prompt":"Which color?"}"# }, RunConfig {})
+        assert !result.ok
+        assert result.error == ASK_HEADLESS_MESSAGE
+        assert result.call_id == "ask-h"
+    }
+}
+
+test "ask dispatch honors the ask_enabled gate" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let disabled = execute_tool(ToolCall { id: "ask-d", name: "ask", arguments: r#"{"prompt":"x"}"# }, RunConfig { ask_enabled: false })
+        assert !disabled.ok && disabled.error == ASK_DISABLED_MESSAGE
+        // Validation still runs through ask_validate_arguments before execution.
+        let invalid = execute_tool(ToolCall { id: "ask-v", name: "ask", arguments: r#"{"options":["a"]}"# }, RunConfig {})
+        assert !invalid.ok && invalid.error == "missing required argument: prompt"
+    }
+}
+
+test "ask spec is advertised only while the gate is on" {
+    let enabled = default_tool_specs_for(Config.default())?
+    let mut_enabled = false
+    for spec in enabled {
+        if spec.name == "ask" {
+            mut_enabled = true
+        }
+    }
+    assert mut_enabled
+    let mut_config = Config.default()
+    mut_config.ask_enabled = false
+    let disabled = default_tool_specs_for(mut_config)?
+    let mut_found = false
+    for spec in disabled {
+        if spec.name == "ask" {
+            mut_found = true
+        }
+    }
+    assert !mut_found
+}

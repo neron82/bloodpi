@@ -1,0 +1,132 @@
+namespace bloodpi
+
+pub fn bench_sse_parser(mut b: std.perf.Bencher) -> u64 {
+    let input = r#"data: {"choices":[{"delta":{"content":"hello"}}]}
+
+data: {"choices":[{"delta":{"content":"world"}}]}
+
+data: [DONE]
+
+"#
+    let bytes = std.bytes.of_str(input)
+    let acc = 0u64
+    while b.step() {
+        let iteration_acc = 0u64
+        let parser = SseParser.new(4096)
+        let i = 0u64
+        while i < input.len() {
+            let end = if i + 7u64 < input.len() { i + 7u64 } else { input.len() }
+            let decoded: Vec<StreamEvent> = parser.feed(bytes[i..end]) ?? []
+            iteration_acc = iteration_acc.wrapping_add(decoded.len())
+            i = end
+        }
+        let final_events: Vec<StreamEvent> = parser.finish() ?? []
+        acc = iteration_acc.wrapping_add(final_events.len())
+    }
+    acc
+}
+
+pub fn bench_transcript_window(mut b: std.perf.Bencher) -> u64 {
+    let window = transcript_window_new(4000u64, 80u64)
+    let acc = 0u64
+    let counter = 0u64
+    while b.step() {
+        let i = 0u64
+        while i < 16u64 {
+            counter = counter + 1u64
+            let _ = transcript_append(mut window, "row-${counter} ${counter}")
+            i = i + 1u64
+        }
+        acc = 16u64
+    }
+    let snap = transcript_snapshot(window, 24u64, 4u64, .None, true)
+    acc.wrapping_add(snap.rows.len())
+}
+
+pub fn bench_prefix_guard(mut b: std.perf.Bencher) -> u64 {
+    let body1 = r#"{"model":"m","system":"s","tools":[{"name":"read"}],"messages":[{"role":"user","content":"hello"}]}"#
+    let body2 = r#"{"model":"m","system":"s","tools":[{"name":"read"}],"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"world"}]}"#
+    let acc = 0u64
+    while b.step() {
+        let guard = PrefixGuard.new()
+        let _ = guard.observe(body1.clone(), false)
+        let _ = guard.observe(body2.clone(), false)
+        let _ = prefix_view(body2.clone())
+        acc = guard.epoch
+    }
+    acc
+}
+
+/// Format one plain-text CLI bench row: workload name, median ns/op, total
+/// iterations, total elapsed milliseconds, and the workload's deterministic
+/// checksum from its final timed iteration (timings and iteration counts vary,
+/// the final-iteration checksum does not).
+priv fn format_bench_row(name: str, report: std.perf.BenchReport, checksum: u64) -> str {
+    let stats = report.stats
+    let total_ms = std.u64.to_f64(stats.total_ns) / 1_000_000.0
+    "${name}: ${std.text.fmt_f64_fixed(stats.median_ns_per_iter, 1u64)} ns/op · ${stats.total_iters} iters · total ${std.text.fmt_f64_fixed(total_ms, 1u64)} ms · checksum ${checksum}"
+}
+
+/// Run every built-in workload with `samples` timed batches and return one
+/// plain-text row per workload (see `format_bench_row`). `samples` is clamped
+/// to 1..=BENCH_MAX_SAMPLES.
+///
+/// Intentional deviation from OMP's `bench` command, which measures a live
+/// provider's chat/prefill/generation throughput: this is a local microbench
+/// of the harness's own pure hot paths — no model, no network, and no invented
+/// model-throughput numbers.
+pub fn bench_cli_run(samples: u64) -> Vec<str> {
+    let bounded = std.num.clamp<u64>(samples, 1u64, std.perf.BENCH_MAX_SAMPLES)
+    let cfg = std.perf.BenchConfig { samples: bounded, ..std.perf.BenchConfig.default() }
+    let out: Vec<str> = []
+    let sse = std.perf.Bencher.with_config("sse-parser".clone(), cfg)
+    let sse_checksum = bench_sse_parser(mut sse)
+    out.push(format_bench_row("sse-parser", sse.finish(), sse_checksum))
+    let window = std.perf.Bencher.with_config("transcript-window".clone(), cfg)
+    let window_checksum = bench_transcript_window(mut window)
+    out.push(format_bench_row("transcript-window", window.finish(), window_checksum))
+    let guard = std.perf.Bencher.with_config("prefix-guard".clone(), cfg)
+    let guard_checksum = bench_prefix_guard(mut guard)
+    out.push(format_bench_row("prefix-guard", guard.finish(), guard_checksum))
+    out
+}
+
+test "bench cli rows render one row per workload" {
+    let rows = bench_cli_run(1u64)
+    assert rows.len() == 3u64
+    assert rows[0].starts_with("sse-parser:")
+    assert rows[1].starts_with("transcript-window:")
+    assert rows[2].starts_with("prefix-guard:")
+    let i = 0u64
+    while i < rows.len() {
+        assert rows[i].contains("ns/op")
+        assert rows[i].contains("iters")
+        assert rows[i].contains("total ")
+        assert rows[i].contains("checksum ")
+        i = i + 1u64
+    }
+}
+
+test "bench cli checksums are deterministic across runs" {
+    let first = bench_cli_run(1u64)
+    let second = bench_cli_run(1u64)
+    let i = 0u64
+    while i < first.len() {
+        let first_parts = std.text.split(first[i].clone(), "checksum ")
+        let second_parts = std.text.split(second[i].clone(), "checksum ")
+        assert first_parts.len() == 2u64
+        assert first_parts[1] == second_parts[1]
+        i = i + 1u64
+    }
+}
+
+test "bench cli samples clamp into the bounded range" {
+    // A zero sample count clamps to 1 instead of failing or allocating bogus
+    // vectors; the rows stay well-formed. (The upper bound is enforced twice:
+    // the CLI parser rejects >BENCH_MAX_SAMPLES with a usage error, and
+    // std.perf sanitizes the config.)
+    let zero = bench_cli_run(0u64)
+    assert zero.len() == 3u64
+    assert zero[0].contains("ns/op")
+    assert zero[0].contains("checksum ")
+}

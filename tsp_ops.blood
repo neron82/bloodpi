@@ -1,0 +1,578 @@
+namespace bloodpi
+
+// TSP operation wire formats from oh-my-pi/packages/wire/src/tsp.ts (lines 1644-1715):
+// the twelve tuple ops of a `f` frame, the scroll distances a `scroll` op accepts, and
+// the frame itself. Ops encode as a JSON array with the op tag first through a manual
+// codec; the node inside `add` uses the typed TspNode codec from tsp_wire.blood, while
+// only `set`'s props stay an opaque std.json.Value. Unrestricted reference `number`
+// fields (the frame's `s`, `splice`'s `at`/`del`) are f64, as elsewhere in the TSP
+// slices.
+
+// ----- enums -----
+
+/// How far a `scroll` op moves the scroller holding a node: a line, a viewport less
+/// a line, or to an end (`end` makes a following `ansi` block follow again). Sent
+/// only when `hello.features` lists `scroll`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspScrollBy {
+    @std.Json(rename: "line-up") LineUp
+    @std.Json(rename: "line-down") LineDown
+    @std.Json(rename: "page-up") PageUp
+    @std.Json(rename: "page-down") PageDown
+    Start
+    End
+}
+
+/// How a `text` op applies its text to a node's primary text.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTextMode {
+    Append
+    Replace
+}
+
+/// Where a `reveal` op scrolls a node into view.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspRevealWhere {
+    Start
+    End
+    Nearest
+}
+
+// ----- op union -----
+
+/// One op of a `f` frame. The wire form is a JSON array with the op tag first:
+/// `["add", id, parent, before, node]`, `["set", id, props]`, and so on. `before`
+/// and `focus` ids are nullable; `add` carries a typed node; `set`'s props are the
+/// one opaque prop bag.
+@derive(std.Eq, std.Show)
+pub enum TspOp {
+    Add { id: str, parent: str, before: Option<str>, node: TspNode }
+    Set { id: str, props: std.json.Value }
+    Text { id: str, mode: TspTextMode, text: str }
+    Splice { id: str, at: f64, del: f64, text: str }
+    Move { id: str, parent: str, before: Option<str> }
+    Del { id: str }
+    Settle { id: str }
+    Focus { id: Option<str> }
+    Reveal { id: str, location: TspRevealWhere }
+    Scroll { id: str, by: TspScrollBy }
+    Suspend
+    Resume
+}
+
+/// Encodes one op as its JSON tuple array with the op tag first.
+pub fn encode_tsp_op(op: TspOp) -> str {
+    let out: str = "[".clone()
+    match op {
+        .Add { id, parent, before, node } => {
+            out.push(std.json.encode("add"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.encode(parent))
+            out.push(",")
+            match before {
+                .None => out.push("null"),
+                .Some(value) => out.push(std.json.encode(value)),
+            }
+            out.push(",")
+            out.push(std.json.encode(node))
+        }
+        .Set { id, props } => {
+            out.push(std.json.encode("set"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.Value.encode(props))
+        }
+        .Text { id, mode, text } => {
+            out.push(std.json.encode("text"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.encode(mode))
+            out.push(",")
+            out.push(std.json.encode(text))
+        }
+        .Splice { id, at, del, text } => {
+            out.push(std.json.encode("splice"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.encode(at))
+            out.push(",")
+            out.push(std.json.encode(del))
+            out.push(",")
+            out.push(std.json.encode(text))
+        }
+        .Move { id, parent, before } => {
+            out.push(std.json.encode("move"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.encode(parent))
+            out.push(",")
+            match before {
+                .None => out.push("null"),
+                .Some(value) => out.push(std.json.encode(value)),
+            }
+        }
+        .Del { id } => {
+            out.push(std.json.encode("del"))
+            out.push(",")
+            out.push(std.json.encode(id))
+        }
+        .Settle { id } => {
+            out.push(std.json.encode("settle"))
+            out.push(",")
+            out.push(std.json.encode(id))
+        }
+        .Focus { id } => {
+            out.push(std.json.encode("focus"))
+            out.push(",")
+            match id {
+                .None => out.push("null"),
+                .Some(value) => out.push(std.json.encode(value)),
+            }
+        }
+        .Reveal { id, location } => {
+            out.push(std.json.encode("reveal"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.encode(location))
+        }
+        .Scroll { id, by } => {
+            out.push(std.json.encode("scroll"))
+            out.push(",")
+            out.push(std.json.encode(id))
+            out.push(",")
+            out.push(std.json.encode(by))
+        }
+        .Suspend => out.push(std.json.encode("suspend")),
+        .Resume => out.push(std.json.encode("resume")),
+    }
+    out.push("]")
+    out
+}
+
+/// One tuple element as a JSON string.
+priv fn tsp_op_str(value: std.json.Value, what: str) -> str fails { std.json.Bad } {
+    match value.as_str() {
+        .Some(text) => text,
+        .None => fail std.json.Bad { at: 0, field: .None, expected: "a $what string", found: std.json.Token.Other },
+    }
+}
+
+/// One tuple element as an unrestricted JSON number.
+priv fn tsp_op_f64(value: std.json.Value, what: str) -> f64 fails { std.json.Bad } {
+    match value.as_f64() {
+        .Some(number) => number,
+        .None => fail std.json.Bad { at: 0, field: .None, expected: "a $what number", found: std.json.Token.Other },
+    }
+}
+
+/// A nullable id: `null` or a string.
+priv fn tsp_op_nullable_id(value: std.json.Value, what: str) -> Option<str> fails { std.json.Bad } {
+    if value.is_null() {
+        return .None
+    }
+    match value.as_str() {
+        .Some(text) => .Some(text),
+        .None => fail std.json.Bad { at: 0, field: .None, expected: "a $what id string or null", found: std.json.Token.Other },
+    }
+}
+
+/// One tuple element, bounded by the caller's arity check.
+priv fn tsp_op_item(value: std.json.Value, i: u64) -> std.json.Value fails { std.json.Bad } {
+    value.at(i) catch {
+        std.NotFound { .. } => fail std.json.Bad { at: 0, field: .None, expected: "a TSP op tuple element", found: std.json.Token.Missing }
+    }
+}
+
+/// Decodes one parsed op array into its tuple variant.
+priv fn decode_tsp_op_value(value: std.json.Value) -> TspOp fails { std.json.Bad } {
+    if !value.is_array() {
+        fail std.json.Bad { at: 0, field: .None, expected: "a TSP op tuple array", found: std.json.Token.Other }
+    }
+    let count: u64 = value.len()
+    if count < 1 {
+        fail std.json.Bad { at: 0, field: .None, expected: "a TSP op tag", found: std.json.Token.Missing }
+    }
+    let tag: str = tsp_op_str(tsp_op_item(value, 0)?, "op tag")?
+    match tag {
+        "add" => {
+            if count != 5 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["add", id, parent, before, node]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let parent: str = tsp_op_str(tsp_op_item(value, 2)?, "parent id")?
+            let before: Option<str> = tsp_op_nullable_id(tsp_op_item(value, 3)?, "before")?
+            let node: TspNode = std.json.decode(std.json.Value.encode(tsp_op_item(value, 4)?))?
+            TspOp.Add { id, parent, before, node }
+        }
+        "set" => {
+            if count != 3 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["set", id, props]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let props: std.json.Value = tsp_op_item(value, 2)?
+            if !props.is_object() {
+                fail std.json.Bad { at: 0, field: .None, expected: "a props object", found: std.json.Token.Other }
+            }
+            TspOp.Set { id, props }
+        }
+        "text" => {
+            if count != 4 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["text", id, mode, text]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let mode: TspTextMode = std.json.decode(std.json.Value.encode(tsp_op_item(value, 2)?))?
+            let text: str = tsp_op_str(tsp_op_item(value, 3)?, "text")?
+            TspOp.Text { id, mode, text }
+        }
+        "splice" => {
+            if count != 5 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["splice", id, at, del, text]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let at: f64 = tsp_op_f64(tsp_op_item(value, 2)?, "splice at")?
+            let del: f64 = tsp_op_f64(tsp_op_item(value, 3)?, "splice del")?
+            let text: str = tsp_op_str(tsp_op_item(value, 4)?, "text")?
+            TspOp.Splice { id, at, del, text }
+        }
+        "move" => {
+            if count != 4 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["move", id, parent, before]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let parent: str = tsp_op_str(tsp_op_item(value, 2)?, "parent id")?
+            let before: Option<str> = tsp_op_nullable_id(tsp_op_item(value, 3)?, "before")?
+            TspOp.Move { id, parent, before }
+        }
+        "del" => {
+            if count != 2 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["del", id]"#, found: std.json.Token.Other }
+            }
+            TspOp.Del { id: tsp_op_str(tsp_op_item(value, 1)?, "node id")? }
+        }
+        "settle" => {
+            if count != 2 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["settle", id]"#, found: std.json.Token.Other }
+            }
+            TspOp.Settle { id: tsp_op_str(tsp_op_item(value, 1)?, "node id")? }
+        }
+        "focus" => {
+            if count != 2 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["focus", id]"#, found: std.json.Token.Other }
+            }
+            TspOp.Focus { id: tsp_op_nullable_id(tsp_op_item(value, 1)?, "focus")? }
+        }
+        "reveal" => {
+            if count != 3 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["reveal", id, where]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let location: TspRevealWhere = std.json.decode(std.json.Value.encode(tsp_op_item(value, 2)?))?
+            TspOp.Reveal { id, location }
+        }
+        "scroll" => {
+            if count != 3 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["scroll", id, by]"#, found: std.json.Token.Other }
+            }
+            let id: str = tsp_op_str(tsp_op_item(value, 1)?, "node id")?
+            let by: TspScrollBy = std.json.decode(std.json.Value.encode(tsp_op_item(value, 2)?))?
+            TspOp.Scroll { id, by }
+        }
+        "suspend" => {
+            if count != 1 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["suspend"]"#, found: std.json.Token.Other }
+            }
+            TspOp.Suspend
+        }
+        "resume" => {
+            if count != 1 {
+                fail std.json.Bad { at: 0, field: .None, expected: r#"["resume"]"#, found: std.json.Token.Other }
+            }
+            TspOp.Resume
+        }
+        _ => fail std.json.Bad { at: 0, field: .None, expected: "a known TSP op tag", found: std.json.Token.Other },
+    }
+}
+
+/// Decodes one op from its JSON tuple text.
+pub fn decode_tsp_op(raw: str) -> TspOp fails { std.json.Bad } {
+    let value: std.json.Value = std.json.Value.parse(raw)?
+    decode_tsp_op_value(value)?
+}
+
+impl std.Json for TspOp {
+    fn absent() -> TspOp fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a TSP op tuple array", found: std.json.Token.Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TspOp fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TspOp fails { std.json.Bad } {
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        decode_tsp_op_value(value)?
+    }
+    fn to_json(x: TspOp, mut out: [u8], mut at: u64) {
+        std.json.put_raw_or_null(mut out, mut at, encode_tsp_op(x))
+    }
+}
+
+// ----- frame -----
+
+/// Verb `f`: an atomic batch of ops for one surface.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TspFrame {
+    // Surface id.
+    pub sf: str
+    // Monotonic per-surface sequence number.
+    pub s: f64
+    pub ops: Vec<TspOp>
+}
+
+// ----- tests -----
+
+test "TSP scroll distances keep exact wire strings" {
+    assert std.json.encode(TspScrollBy.LineUp) == r#""line-up""#
+    assert std.json.encode(TspScrollBy.LineDown) == r#""line-down""#
+    assert std.json.encode(TspScrollBy.PageUp) == r#""page-up""#
+    assert std.json.encode(TspScrollBy.PageDown) == r#""page-down""#
+    assert std.json.encode(TspScrollBy.Start) == r#""start""#
+    assert std.json.encode(TspScrollBy.End) == r#""end""#
+    let by: TspScrollBy = std.json.decode(r#""page-up""#)?
+    assert by == TspScrollBy.PageUp
+    let bad: Option<TspScrollBy> = try { .Some(std.json.decode(r#""LINE-UP""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad is .None
+}
+
+test "TSP text modes and reveal locations keep exact wire strings" {
+    assert std.json.encode(TspTextMode.Append) == r#""append""#
+    assert std.json.encode(TspTextMode.Replace) == r#""replace""#
+    assert std.json.encode(TspRevealWhere.Start) == r#""start""#
+    assert std.json.encode(TspRevealWhere.End) == r#""end""#
+    assert std.json.encode(TspRevealWhere.Nearest) == r#""nearest""#
+    let mode: TspTextMode = std.json.decode(r#""append""#)?
+    assert mode == TspTextMode.Append
+    let where_: TspRevealWhere = std.json.decode(r#""nearest""#)?
+    assert where_ == TspRevealWhere.Nearest
+    let bad: Option<TspTextMode> = try { .Some(std.json.decode(r#""prepend""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad is .None
+}
+
+test "TSP add op encodes a tag-first array with a typed node and nullable before" {
+    let op = TspOp.Add {
+        id: "row-1".clone(),
+        parent: "main".clone(),
+        before: .Some("row-0".clone()),
+        node: TspNode {
+            id: "row-1".clone(),
+            k: TspKind.Col,
+            c: .Some([TspNode { id: "row-1a".clone(), k: TspKind.Text }]),
+        },
+    }
+    let encoded = encode_tsp_op(op.clone())
+    assert encoded == r#"["add","row-1","main","row-0",{"id":"row-1","k":"col","c":[{"id":"row-1a","k":"text"}]}]"#
+    let decoded = decode_tsp_op(encoded)?
+    assert decoded == op
+    let appended = TspOp.Add {
+        id: "row-2".clone(),
+        parent: "main".clone(),
+        before: .None,
+        node: TspNode { id: "row-2".clone(), k: TspKind.Row },
+    }
+    let appended_json = encode_tsp_op(appended.clone())
+    assert appended_json == r#"["add","row-2","main",null,{"id":"row-2","k":"row"}]"#
+    assert decode_tsp_op(appended_json)? == appended
+}
+
+test "TSP set op keeps its props bag opaque" {
+    let op = TspOp.Set {
+        id: "card-1".clone(),
+        props: std.json.Value.parse(r#"{"title":"Details","collapsed":false,"tags":["a","b"]}"#)?,
+    }
+    let encoded = encode_tsp_op(op.clone())
+    assert encoded == r#"["set","card-1",{"title":"Details","collapsed":false,"tags":["a","b"]}]"#
+    assert decode_tsp_op(encoded)? == op
+    let empty = TspOp.Set { id: "card-2".clone(), props: std.json.Value.parse("{}")? }
+    assert encode_tsp_op(empty.clone()) == r#"["set","card-2",{}]"#
+    assert decode_tsp_op(encode_tsp_op(empty))? == empty
+}
+
+test "TSP text and splice ops encode modes and numeric offsets" {
+    let text = TspOp.Text { id: "note".clone(), mode: TspTextMode.Append, text: "more".clone() }
+    assert encode_tsp_op(text.clone()) == r#"["text","note","append","more"]"#
+    assert decode_tsp_op(encode_tsp_op(text))? == text
+    let replace = TspOp.Text { id: "note".clone(), mode: TspTextMode.Replace, text: "".clone() }
+    assert encode_tsp_op(replace.clone()) == r#"["text","note","replace",""]"#
+    assert decode_tsp_op(encode_tsp_op(replace))? == replace
+    let splice = TspOp.Splice { id: "doc".clone(), at: 1.5, del: 2.0, text: "x".clone() }
+    assert encode_tsp_op(splice.clone()) == r#"["splice","doc",1.5,2.0,"x"]"#
+    assert decode_tsp_op(encode_tsp_op(splice))? == splice
+    let negative = TspOp.Splice { id: "doc".clone(), at: -3.0, del: 0.5, text: "".clone() }
+    assert encode_tsp_op(negative.clone()) == r#"["splice","doc",-3.0,0.5,""]"#
+    assert decode_tsp_op(encode_tsp_op(negative))? == negative
+}
+
+test "TSP move and delete ops round-trip nullable before" {
+    let to_end = TspOp.Move { id: "row-3".clone(), parent: "main".clone(), before: .None }
+    assert encode_tsp_op(to_end.clone()) == r#"["move","row-3","main",null]"#
+    assert decode_tsp_op(encode_tsp_op(to_end))? == to_end
+    let before = TspOp.Move { id: "row-3".clone(), parent: "dock".clone(), before: .Some("row-4".clone()) }
+    assert encode_tsp_op(before.clone()) == r#"["move","row-3","dock","row-4"]"#
+    assert decode_tsp_op(encode_tsp_op(before))? == before
+    let del = TspOp.Del { id: "row-5".clone() }
+    assert encode_tsp_op(del.clone()) == r#"["del","row-5"]"#
+    assert decode_tsp_op(encode_tsp_op(del))? == del
+}
+
+test "TSP settle, focus, reveal, and scroll ops round-trip" {
+    let settle = TspOp.Settle { id: "main".clone() }
+    assert encode_tsp_op(settle.clone()) == r#"["settle","main"]"#
+    assert decode_tsp_op(encode_tsp_op(settle))? == settle
+    let unfocus = TspOp.Focus { id: .None }
+    assert encode_tsp_op(unfocus.clone()) == r#"["focus",null]"#
+    assert decode_tsp_op(encode_tsp_op(unfocus))? == unfocus
+    let focus = TspOp.Focus { id: .Some("editor".clone()) }
+    assert encode_tsp_op(focus.clone()) == r#"["focus","editor"]"#
+    assert decode_tsp_op(encode_tsp_op(focus))? == focus
+    let reveal = TspOp.Reveal { id: "row-9".clone(), location: TspRevealWhere.Nearest }
+    assert encode_tsp_op(reveal.clone()) == r#"["reveal","row-9","nearest"]"#
+    assert decode_tsp_op(encode_tsp_op(reveal))? == reveal
+    let scroll = TspOp.Scroll { id: "pane".clone(), by: TspScrollBy.PageDown }
+    assert encode_tsp_op(scroll.clone()) == r#"["scroll","pane","page-down"]"#
+    assert decode_tsp_op(encode_tsp_op(scroll))? == scroll
+}
+
+test "TSP suspend and resume ops encode as bare tags" {
+    assert encode_tsp_op(TspOp.Suspend) == r#"["suspend"]"#
+    assert decode_tsp_op(r#"["suspend"]"#)? == TspOp.Suspend
+    assert encode_tsp_op(TspOp.Resume) == r#"["resume"]"#
+    assert decode_tsp_op(r#"["resume"]"#)? == TspOp.Resume
+}
+
+test "TSP frames round-trip as surface batches" {
+    let frame = TspFrame {
+        sf: "main".clone(),
+        s: 2.0,
+        ops: [
+            TspOp.Add {
+                id: "row-1".clone(),
+                parent: "main".clone(),
+                before: .None,
+                node: TspNode { id: "row-1".clone(), k: TspKind.Text },
+            },
+            TspOp.Del { id: "row-0".clone() },
+            TspOp.Scroll { id: "main".clone(), by: TspScrollBy.LineDown },
+        ],
+    }
+    let encoded = std.json.encode(frame.clone())
+    assert encoded == r#"{"sf":"main","s":2.0,"ops":[["add","row-1","main",null,{"id":"row-1","k":"text"}],["del","row-0"],["scroll","main","line-down"]]}"#
+    let decoded: TspFrame = std.json.decode(encoded)?
+    assert decoded == frame
+    // An integral sequence number decodes to the same f64 as its decimal form.
+    let integral: TspFrame = std.json.decode(r#"{"sf":"dock","s":3,"ops":[]}"#)?
+    assert integral.sf == "dock" && integral.s == 3.0 && integral.ops.len() == 0
+    let empty = TspFrame { sf: "dock".clone(), s: 0.0, ops: [] }
+    let empty_json = std.json.encode(empty.clone())
+    assert empty_json == r#"{"sf":"dock","s":0.0,"ops":[]}"#
+    let decoded_empty: TspFrame = std.json.decode(empty_json)?
+    assert decoded_empty == empty
+}
+
+test "TSP op codec integrates with std.json encode and decode" {
+    let op = TspOp.Scroll { id: "pane".clone(), by: TspScrollBy.Start }
+    assert std.json.encode(op) == r#"["scroll","pane","start"]"#
+    let decoded: TspOp = std.json.decode(r#"["scroll","pane","start"]"#)?
+    assert decoded == op
+    let batch: Vec<TspOp> = [op]
+    assert std.json.encode(batch) == r#"[["scroll","pane","start"]]"#
+    let decoded_batch: Vec<TspOp> = std.json.decode(r#"[["scroll","pane","start"]]"#)?
+    assert decoded_batch == batch
+}
+
+test "TSP op decoder rejects malformed tuples" {
+    let rejects: [str] = [
+        r#""add""#,
+        "42",
+        "{}",
+        "[]",
+        "[42]",
+        r#"["nope"]"#,
+        r#"["add","a"]"#,
+        r#"["add","a","b"]"#,
+        r#"["add","a","b","c"]"#,
+        r#"["add",1,"b",null,{"id":"n","k":"col"}]"#,
+        r#"["add","a",2,null,{"id":"n","k":"col"}]"#,
+        r#"["add","a","b",3,{"id":"n","k":"col"}]"#,
+        r#"["add","a","b",null,42]"#,
+        r#"["add","a","b",null,{"id":1,"k":"col"}]"#,
+        r#"["set","a"]"#,
+        r#"["set","a",42]"#,
+        r#"["text","a","append"]"#,
+        r#"["text","a","prepend","t"]"#,
+        r#"["text","a","append","t","u"]"#,
+        r#"["splice","a","1",0,"t"]"#,
+        r#"["splice","a",1,"0","t"]"#,
+        r#"["splice","a",1,0]"#,
+        r#"["move","a","b"]"#,
+        r#"["move","a","b",null,"x"]"#,
+        r#"["move","a","b",1]"#,
+        r#"["del"]"#,
+        r#"["del","a","b"]"#,
+        r#"["settle"]"#,
+        r#"["settle","a","b"]"#,
+        r#"["focus",42]"#,
+        r#"["focus","a","b"]"#,
+        r#"["reveal","a"]"#,
+        r#"["reveal","a","middle"]"#,
+        r#"["reveal","a","nearest","extra"]"#,
+        r#"["scroll","a"]"#,
+        r#"["scroll","a","up"]"#,
+        r#"["suspend","extra"]"#,
+        r#"["resume",null]"#,
+        r#"["del","a"] trailing"#,
+    ]
+    for raw in rejects {
+        let failed: bool = try {
+            decode_tsp_op(raw)?
+            false
+        } catch {
+            std.json.Bad { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "TSP frame decoder rejects bad op batches" {
+    let bad_tag: Option<TspFrame> = try { .Some(std.json.decode(r#"{"sf":"main","s":1,"ops":[["nope"]]}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_tag is .None
+    let missing_ops: Option<TspFrame> = try { .Some(std.json.decode(r#"{"sf":"main","s":1}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert missing_ops is .None
+    let string_seq: Option<TspFrame> = try { .Some(std.json.decode(r#"{"sf":"main","s":"1","ops":[]}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert string_seq is .None
+    let missing_sf: Option<TspFrame> = try { .Some(std.json.decode(r#"{"s":1,"ops":[]}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert missing_sf is .None
+    let object_ops: Option<TspFrame> = try { .Some(std.json.decode(r#"{"sf":"main","s":1,"ops":{"a":1}}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert object_ops is .None
+}

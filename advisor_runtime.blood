@@ -1,0 +1,347 @@
+namespace bloodpi
+
+// Advisor runtime: the live half of the advisor master switch. advisor_policy
+// resolves WHETHER an advisor may run (off by default, explicit precedence);
+// this module runs it. After an assistant final response (a completed turn
+// with no pending tool calls) the loop hands the conversation here; this layer
+// builds a bounded review request, sends it through the caller's provider
+// stream path with the resolved advisor model/config, parses concise advice,
+// and reports the outcome. The loop injects the advice as one bounded user
+// message and persists it; every provider error or cancellation degrades to a
+// clear status, never failing or corrupting the primary turn.
+//
+// Loop bounds, enforced structurally:
+// - disabled (or no resolved model) means the stream closure is never called;
+// - the review request is a fresh conversation under the advisor system
+//   prompt, so advisor output never re-enters the primary loop (no
+//   advisor-on-advisor recursion);
+// - the review runs at most once per completed run, only on the final
+//   response, after the turn has been persisted;
+// - the transcript window and the advice length are byte/char-bounded.
+
+/// System prompt of the advisor review request: self-contained, so the
+/// reviewing model needs nothing beyond the transcript it is given.
+pub const ADVISOR_REVIEW_SYSTEM_PROMPT: str = "You are a review advisor. You examine a transcript of a coding assistant's work and give concise, actionable advice about correctness, missed requirements, risky changes, and a clear next step. Do not answer the task yourself; review it."
+
+/// Instruction appended below the transcript in the review request.
+pub const ADVISOR_REVIEW_INSTRUCTION: str = "Review the transcript above and reply with concise advice for the assistant's next step. Reply with plain advice text only."
+
+/// Prefix of the message the loop injects when advisor advice is accepted. It
+/// marks advisor steering in the conversation and journal, and lets any
+/// consumer tell advisor output apart from real user input.
+pub const ADVISOR_INJECT_MARKER: str = "[advisor]"
+
+/// Default bound on the rendered transcript carried in one review request.
+pub const ADVISOR_MAX_TRANSCRIPT_BYTES: u64 = 24000
+
+/// Default bound on one accepted advice string.
+pub const ADVISOR_MAX_ADVICE_CHARS: u64 = 2000
+
+/// Bound on provider wording echoed into a bounded advisor status.
+pub const ADVISOR_MAX_STATUS_MESSAGE_CHARS: u64 = 160
+
+/// Status emitted when advice was injected into the conversation.
+pub const ADVISOR_STATUS_INJECTED: str = "advisor review injected"
+
+/// Status emitted when advice was accepted but the session write failed.
+pub const ADVISOR_STATUS_NOT_PERSISTED: str = "advisor advice not persisted"
+
+/// Runtime configuration for one advisor review: the resolved advisor model
+/// plus the bounds. `enabled` is the resolved master switch outcome; a config
+/// that is not enabled, or carries no model, issues zero provider requests.
+@derive(std.Eq, std.Show)
+pub struct AdvisorRuntimeConfig {
+    pub enabled: bool
+    pub model: str
+    pub max_transcript_bytes: u64
+    pub max_advice_chars: u64
+}
+
+/// A config that issues no review requests: the disabled default.
+pub fn AdvisorRuntimeConfig.disabled() -> AdvisorRuntimeConfig {
+    AdvisorRuntimeConfig {
+        enabled: false,
+        model: "",
+        max_transcript_bytes: ADVISOR_MAX_TRANSCRIPT_BYTES,
+        max_advice_chars: ADVISOR_MAX_ADVICE_CHARS,
+    }
+}
+
+/// Outcome of one advisor review attempt.
+@derive(std.Eq, std.Show)
+pub enum AdvisorReviewOutcome {
+    /// Nothing ran: the advisor is disabled or carries no model.
+    Skipped,
+    /// The review ran and produced bounded advice for injection.
+    Reviewed { advice: str },
+    /// The review ran but failed: `status` is the bounded, user-visible
+    /// reason. The primary turn is unaffected.
+    Failed { status: str },
+}
+
+/// The content of the message the loop injects when advice is accepted.
+pub fn advisor_advice_content(advice: str) -> str {
+    "${ADVISOR_INJECT_MARKER} ${advice}"
+}
+
+/// Render the conversation as bounded `role: content` lines, newest first up
+/// to `max_bytes`, returned in chronological order. The system prompt rides as
+/// the first line when it fits. A single over-budget line is cut at a UTF-8
+/// scalar boundary rather than dropped, so the newest context always survives.
+pub fn advisor_render_transcript(conversation: view Conversation, max_bytes: u64) -> str {
+    let system_line: Option<str> = .None
+    let used: u64 = 0
+    if !conversation.system_prompt.is_empty() {
+        let candidate = "system: ${conversation.system_prompt}"
+        let candidate_len = candidate.len()
+        if candidate_len <= max_bytes {
+            system_line = .Some(candidate)
+            used = candidate_len + 1u64
+        }
+    }
+    // Message lines are collected newest-first under the remaining budget.
+    let collected: Vec<str> = []
+    let total: u64 = conversation.messages.len()
+    let index = total
+    while index > 0u64 {
+        index = index - 1u64
+        let line = "${conversation.messages[index].role}: ${conversation.messages[index].content}"
+        if used + line.len() + 1u64 > max_bytes {
+            if used == 0u64 {
+                let cut = std.text.floor_char_boundary(line, max_bytes)
+                if cut > 0u64 {
+                    collected.push(line[0..cut].clone())
+                }
+            }
+            break
+        }
+        let line_len = line.len()
+        collected.push(line)
+        used = used + line_len + 1u64
+    }
+    // Reverse the newest-first collection into chronological order.
+    let ordered: Vec<str> = []
+    let count: u64 = collected.len()
+    let position = count
+    while position > 0u64 {
+        position = position - 1u64
+        ordered.push(collected[position].clone())
+    }
+    // The system prompt leads the transcript when it fits the budget.
+    match system_line {
+        .Some(line) => {
+            let parts: Vec<str> = []
+            parts.push(line)
+            let ordered_count: u64 = ordered.len()
+            let part_index: u64 = 0
+            while part_index < ordered_count {
+                parts.push(ordered[part_index].clone())
+                part_index += 1u64
+            }
+            std.text.join(parts, "\n")
+        },
+        .None => std.text.join(ordered, "\n"),
+    }
+}
+
+/// Build the advisor review request: the advisor system prompt plus one user
+/// message carrying the bounded transcript and the review instruction. The
+/// request is a fresh conversation, so it never carries primary tool calls and
+/// its response can never re-enter the primary loop.
+pub fn advisor_review_request(conversation: view Conversation, config: AdvisorRuntimeConfig) -> Conversation {
+    let transcript = advisor_render_transcript(conversation, config.max_transcript_bytes)
+    let request = Conversation.new(ADVISOR_REVIEW_SYSTEM_PROMPT.clone(), 1u64)
+    request.append_user("${transcript}\n\n${ADVISOR_REVIEW_INSTRUCTION}")
+    request
+}
+
+/// Parse the advisor response into concise advice: trimmed, bounded to a
+/// `max_chars` byte budget cut at a UTF-8 scalar boundary, and empty (or
+/// whitespace-only) responses yield no advice.
+pub fn advisor_parse_advice(text: str, max_chars: u64) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.len() <= max_chars {
+        return .Some(trimmed)
+    }
+    let cut = std.text.floor_char_boundary(trimmed, max_chars)
+    .Some(trimmed[0..cut].clone())
+}
+
+/// Bounded status wording for a failed advisor review. Provider wording is
+/// truncated; cancellation is stated plainly.
+pub fn advisor_error_status(error: AgentError) -> str {
+    match error {
+        .Provider { message } => {
+            if message.len() > ADVISOR_MAX_STATUS_MESSAGE_CHARS {
+                let cut = std.text.floor_char_boundary(message, ADVISOR_MAX_STATUS_MESSAGE_CHARS)
+                "provider error: ${message[0..cut]}".clone()
+            } else {
+                "provider error: $message".clone()
+            }
+        },
+        .Cancelled => "cancelled".clone(),
+    }
+}
+
+/// Run one bounded advisor review. With a disabled config (or no resolved
+/// model) the stream is never called and the outcome is `.Skipped`; otherwise
+/// the review request goes through the caller's provider stream path exactly
+/// once. Provider errors, cancellations, and malformed responses degrade to
+/// `.Failed` with a bounded status; an empty advice response is `.Skipped`.
+/// This function never fails and never mutates the primary conversation.
+pub fn run_advisor_review(
+    conversation: view Conversation,
+    config: AdvisorRuntimeConfig,
+    stream: (view Conversation) -> StreamBatch from {}
+) -> AdvisorReviewOutcome {
+    if !config.enabled || config.model.is_empty() {
+        return .Skipped
+    }
+    let request = advisor_review_request(conversation, config)
+    let batch = stream(request)
+    match batch.error {
+        .Some(error) => return .Failed { status: advisor_error_status(error) },
+        .None => {},
+    }
+    let assembly = assemble_stream(move batch.events)
+    if assembly.errors > 0u64 || assembly.error is .Some(_) {
+        return .Failed { status: "malformed advisor response".clone() }
+    }
+    match advisor_parse_advice(assembly.content, config.max_advice_chars) {
+        .Some(advice) => .Reviewed { advice },
+        .None => .Skipped,
+    }
+}
+
+// --- tests ---------------------------------------------------------------
+
+test "advisor review request carries the bounded transcript and instruction" {
+    let conversation = Conversation.new("sys-prompt", 4)
+    conversation.append_user("hello")
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "working on it",
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+    let config = AdvisorRuntimeConfig { enabled: true, model: "advisor-model", ..AdvisorRuntimeConfig.disabled() }
+    let request = advisor_review_request(conversation, config)
+    assert request.system_prompt == ADVISOR_REVIEW_SYSTEM_PROMPT
+    assert request.messages.len() == 1u64
+    let body = request.messages[0].content
+    assert request.messages[0].role == "user"
+    assert body.contains("system: sys-prompt")
+    assert body.contains("user: hello")
+    assert body.contains("assistant: working on it")
+    assert body.contains(ADVISOR_REVIEW_INSTRUCTION)
+}
+
+test "advisor transcript window is byte-bounded and keeps the newest lines" {
+    let conversation = Conversation.new("s", 4)
+    let big = std.text.repeat("a", 500)
+    let index: u64 = 0
+    while index < 20u64 {
+        conversation.append_user(big.clone())
+        index += 1u64
+    }
+    let config = AdvisorRuntimeConfig { enabled: true, model: "m", max_transcript_bytes: 1200, ..AdvisorRuntimeConfig.disabled() }
+    let transcript = advisor_render_transcript(conversation, config.max_transcript_bytes)
+    // The rendered window stays within the bound plus the system line and
+    // newline separators.
+    assert transcript.len() <= 1200u64 + ADVISOR_REVIEW_SYSTEM_PROMPT.len() + 64u64
+    // Newest lines survive: the oldest were dropped first.
+    let lines: Vec<str> = transcript.split("\n")
+    assert lines.len() < 21u64
+    assert lines[lines.len() - 1u64].contains("aaaa")
+}
+
+test "advisor parse advice trims, bounds, and rejects empty" {
+    assert advisor_parse_advice("  be careful  ", 100) == .Some("be careful".clone())
+    assert advisor_parse_advice("", 100) is .None
+    assert advisor_parse_advice("   \n ", 100) is .None
+    let long = std.text.repeat("x", 3000)
+    let bounded = advisor_parse_advice(long, 500)
+    let expected_bounded: str = std.text.repeat("x", 500)
+    assert bounded == .Some(expected_bounded)
+    // A 100-byte budget on 2-byte scalars keeps 50 of them, cut at a scalar
+    // boundary rather than mid-scalar.
+    let multi = std.text.repeat("é", 400)
+    let expected_multi: str = std.text.repeat("é", 50)
+    assert advisor_parse_advice(multi, 100) == .Some(expected_multi)
+}
+
+test "disabled advisor issues zero stream requests" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let conversation = Conversation.new("s", 4)
+    conversation.append_user("go")
+    let outcome = run_advisor_review(conversation, AdvisorRuntimeConfig.disabled(), { (_: view Conversation) -> StreamBatch =>
+        let _ = calls.fetch_add(1u64, .SeqCst)
+        StreamBatch { events: [StreamEvent.Text { delta: "should not happen" }, StreamEvent.Done], error: .None }
+    })
+    assert outcome is .Skipped
+    assert calls.load(.SeqCst) == 0u64
+}
+
+test "enabled advisor issues exactly one bounded review call" {
+    let calls = std.sync.Atomic.new<u64>(0)
+    let conversation = Conversation.new("s", 4)
+    conversation.append_user("check the parser")
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "the parser looks fine",
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+    let config = AdvisorRuntimeConfig { enabled: true, model: "advisor-model", ..AdvisorRuntimeConfig.disabled() }
+    let outcome = run_advisor_review(conversation, config, { (request: view Conversation) -> StreamBatch =>
+        let _ = calls.fetch_add(1u64, .SeqCst)
+        // The request must carry the transcript and the review instruction,
+        // under the advisor system prompt, with no tool calls.
+        let body = request.messages[0].content
+        if request.system_prompt == ADVISOR_REVIEW_SYSTEM_PROMPT && body.contains("user: check the parser") && body.contains(ADVISOR_REVIEW_INSTRUCTION) && request.messages[0].tool_calls.len() == 0u64 {
+            StreamBatch { events: [StreamEvent.Text { delta: "verify the edge cases" }, StreamEvent.Done], error: .None }
+        } else {
+            StreamBatch { events: [StreamEvent.Text { delta: "" }, StreamEvent.Done], error: .None }
+        }
+    })
+    assert calls.load(.SeqCst) == 1u64
+    assert outcome == .Reviewed { advice: "verify the edge cases".clone() }
+}
+
+test "advisor provider errors and cancellations degrade to bounded failures" {
+    let conversation = Conversation.new("s", 4)
+    conversation.append_user("go")
+    let config = AdvisorRuntimeConfig { enabled: true, model: "m", ..AdvisorRuntimeConfig.disabled() }
+    let offline = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
+        StreamBatch { events: [], error: .Some(AgentError.Provider { message: "provider offline" }) }
+    })
+    assert offline == .Failed { status: "provider error: provider offline".clone() }
+    let cancelled = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
+        StreamBatch { events: [], error: .Some(AgentError.Cancelled) }
+    })
+    assert cancelled == .Failed { status: "cancelled".clone() }
+    let malformed = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
+        StreamBatch { events: [StreamEvent.Error { message: "boom" }, StreamEvent.Done], error: .None }
+    })
+    assert malformed == .Failed { status: "malformed advisor response".clone() }
+    let huge = std.text.repeat("y", 400)
+    let status = advisor_error_status(AgentError.Provider { message: huge })
+    assert status.len() <= ADVISOR_MAX_STATUS_MESSAGE_CHARS + 32u64
+}
+
+test "advisor empty response yields skipped without injection" {
+    let conversation = Conversation.new("s", 4)
+    conversation.append_user("go")
+    let config = AdvisorRuntimeConfig { enabled: true, model: "m", ..AdvisorRuntimeConfig.disabled() }
+    let outcome = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
+        StreamBatch { events: [StreamEvent.Text { delta: "   " }, StreamEvent.Done], error: .None }
+    })
+    assert outcome is .Skipped
+}
+
+test "advisor advice content carries the inject marker" {
+    assert advisor_advice_content("look closer") == "[advisor] look closer"
+}

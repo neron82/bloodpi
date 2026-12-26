@@ -1,0 +1,236 @@
+namespace bloodpi
+
+// Markdown checklist parser ported from
+// oh-my-pi/packages/coding-agent/src/tools/todo.ts (markdownToPhases).
+// Continuation lines keep two-space indentation and unescape one leading
+// backslash before Markdown markers.
+
+priv fn todo_md_heading(trimmed: str) -> Option<str> {
+    let hashes = 0u64
+    while hashes < trimmed.len() && trimmed.byte(hashes) == 35u8 && hashes < 7u64 {
+        hashes = hashes + 1u64
+    }
+    if hashes == 0u64 || hashes > 6u64 || hashes >= trimmed.len() {
+        return .None
+    }
+    let b = trimmed.byte(hashes)
+    if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+        return .None
+    }
+    let name = std.text.trim(trimmed[hashes..])
+    if name.is_empty() {
+        return .None
+    }
+    .Some(name.clone())
+}
+
+priv fn todo_md_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+// Mirrors `^[-*+]\s*\\?\[(.?)\\?\](?:\s(.*))?$` on one line.
+priv fn todo_md_checkbox(raw: str) -> Option<(str, str)> {
+    let line = std.text.trim_start(raw)
+    if line.len() < 3u64 {
+        return .None
+    }
+    let bullet = line.byte(0u64)
+    if bullet != 45u8 && bullet != 42u8 && bullet != 43u8 {
+        return .None
+    }
+    let i = 1u64
+    while i < line.len() && todo_md_is_space(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i < line.len() && line.byte(i) == 92u8 {
+        i = i + 1u64
+    }
+    if i >= line.len() || line.byte(i) != 91u8 {
+        return .None
+    }
+    i = i + 1u64
+    let marker = ""
+    if i < line.len() && line.byte(i) != 93u8 && line.byte(i) != 92u8 {
+        // (.?) captures one character; a backslash before ] is handled below.
+        let len = std.text.decode_char(line, i).len
+        marker = line[i..i + len].clone()
+        i = i + len
+    } else if i < line.len() && line.byte(i) == 92u8 && i + 1u64 < line.len() && line.byte(i + 1u64) != 93u8 {
+        let len = std.text.decode_char(line, i).len
+        marker = line[i..i + len].clone()
+        i = i + len
+    } else if i < line.len() && line.byte(i) == 92u8 && i + 1u64 < line.len() && line.byte(i + 1u64) == 93u8 {
+        // Optional escaped ] after empty marker? Pattern's `\\?` only applies
+        // after the capture; a lone backslash can be the capture character.
+        marker = "\\".clone()
+        i = i + 1u64
+    }
+    if i < line.len() && line.byte(i) == 92u8 {
+        i = i + 1u64
+    }
+    if i >= line.len() || line.byte(i) != 93u8 {
+        return .None
+    }
+    i = i + 1u64
+    if i == line.len() {
+        return .Some((marker, "".clone()))
+    }
+    if !todo_md_is_space(line.byte(i)) {
+        return .None
+    }
+    i = i + 1u64
+    .Some((marker, line[i..].clone()))
+}
+
+priv fn todo_md_marker_status(marker: str) -> Option<TodoStatus> {
+    if marker == " " {
+        .Some(TodoStatus.Pending)
+    } else if marker == "x" || marker == "X" {
+        .Some(TodoStatus.Completed)
+    } else if marker == "/" || marker == ">" {
+        .Some(TodoStatus.InProgress)
+    } else if marker == "-" || marker == "~" {
+        .Some(TodoStatus.Abandoned)
+    } else {
+        .None
+    }
+}
+
+priv fn todo_md_unescape_indent(line: str) -> str {
+    let i = 0u64
+    while i < line.len() && todo_md_is_space(line.byte(i)) {
+        i = i + 1u64
+    }
+    if i >= line.len() || line.byte(i) != 92u8 {
+        return line.clone()
+    }
+    let next = if i + 1u64 < line.len() { line.byte(i + 1u64) } else { 0u8 }
+    if next == 35u8 || next == 42u8 || next == 43u8 || next == 92u8 || next == 45u8 || i + 1u64 == line.len() {
+        let out = std.text.with_capacity(line.len() - 1u64)
+        out.push(line[0..i])
+        out.push(line[i + 1u64..])
+        return out
+    }
+    line.clone()
+}
+
+/// Parses a Markdown checklist into todo phases; returns syntax errors
+/// separately so callers can choose to reject or display them.
+pub fn markdown_to_phases(md: str) -> (Vec<TodoPhase>, Vec<str>) {
+    let errors: Vec<str> = []
+    let phases: Vec<TodoPhase> = []
+    let raw_lines = md.split("\n")
+    let lines: Vec<str> = []
+    for raw in raw_lines {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1u64].clone() } else { raw.clone() }
+        lines.push(line)
+    }
+    let line_count = lines.len()
+    let line_num = 0u64
+    let current_phase: Option<u64> = .None
+    while line_num < line_count {
+        let raw = lines[line_num].clone()
+        let trimmed = std.text.trim(raw.clone())
+        if trimmed.is_empty() {
+            line_num = line_num + 1u64
+            continue()
+        }
+        if todo_md_heading(trimmed.clone()) is .Some(name) {
+            phases.push(TodoPhase { name: name, tasks: [] })
+            current_phase = .Some(phases.len() - 1u64)
+            line_num = line_num + 1u64
+            continue()
+        }
+        let task_line = line_num + 1u64
+        let match_box = todo_md_checkbox(raw.clone())
+        if match_box is .None {
+            errors.push("Line ${task_line}: unrecognized syntax \"${trimmed}\"")
+            line_num = line_num + 1u64
+            continue()
+        }
+        let (marker, first_content) = match match_box {
+            .Some(pair) => pair,
+            .None => ("".clone(), "".clone()),
+        }
+        let content_lines: Vec<str> = []
+        content_lines.push(first_content)
+        while line_num + 1u64 < line_count && lines[line_num + 1u64].starts_with("  ") {
+            let next_line = lines[line_num + 1u64]
+            let line = next_line[2u64..].clone()
+            let trimmed_line = std.text.trim(line.clone())
+            if trimmed_line.is_empty() || todo_md_heading(trimmed_line.clone()) is .Some(_) || todo_md_checkbox(trimmed_line.clone()) is .Some(_) {
+                break()
+            }
+            content_lines.push(todo_md_unescape_indent(line))
+            line_num = line_num + 1u64
+        }
+        let content = if content_lines.len() == 1u64 {
+            std.text.trim(content_lines[0].clone())
+        } else {
+            let joined = std.text.with_capacity(0u64)
+            let first = true
+            for part in content_lines {
+                if !first {
+                    joined.push("\n")
+                }
+                joined.push(part)
+                first = false
+            }
+            joined
+        }
+        if content.is_empty() {
+            errors.push("Line ${task_line}: unrecognized syntax \"${trimmed}\"")
+            line_num = line_num + 1u64
+            continue()
+        }
+        if current_phase is .None {
+            phases.push(TodoPhase { name: "Todos".clone(), tasks: [] })
+            current_phase = .Some(phases.len() - 1u64)
+        }
+        let status_opt = todo_md_marker_status(marker.clone())
+        if status_opt is .None {
+            errors.push("Line ${task_line}: unknown status marker \"[${marker}]\" (use [ ], [x], [/], [-])")
+            line_num = line_num + 1u64
+            continue()
+        }
+        let status = match status_opt {
+            .Some(value) => value,
+            .None => TodoStatus.Pending,
+        }
+        if current_phase is .Some(index) {
+            phases[index].tasks.push(TodoItem { content, status, details: .None, notes: .None })
+        }
+        line_num = line_num + 1u64
+    }
+    normalize_in_progress_task(mut phases)
+    (phases, errors)
+}
+
+test "markdown todo parses phases, statuses, and errors" {
+    let (phases, errors) = markdown_to_phases("# Work\n- [!] bad\n- [x] done\n- [/] active\n- [-] dropped\n- [ ] later\n")
+    assert errors.len() == 1 && errors[0].contains("unknown status marker") && errors[0].contains("[!]")
+    assert phases.len() == 1 && phases[0].name == "Work"
+    assert phases[0].tasks.len() == 4
+    assert phases[0].tasks[0].content == "done" && phases[0].tasks[0].status is TodoStatus.Completed
+    assert phases[0].tasks[1].content == "active" && phases[0].tasks[1].status is TodoStatus.InProgress
+    assert phases[0].tasks[2].content == "dropped" && phases[0].tasks[2].status is TodoStatus.Abandoned
+    assert phases[0].tasks[3].content == "later" && phases[0].tasks[3].status is TodoStatus.Pending
+}
+
+test "markdown todo supports escaped checkboxes and continuation lines" {
+    let (phases, errors) = markdown_to_phases("# Todos\n* \\[x] first\n- \\[ \\] second\n  more detail\n  + \\[/\\] third\n")
+    assert errors.len() == 0
+    assert phases.len() == 1 && phases[0].tasks.len() == 3
+    assert phases[0].tasks[0].status is TodoStatus.Completed
+    assert phases[0].tasks[1].content == "second\nmore detail"
+    assert phases[0].tasks[2].status is TodoStatus.InProgress
+}
+
+test "markdown todo defaults to Todos and ignores blank lines" {
+    let (phases, errors) = markdown_to_phases("- [ ] one\n\n- [x] two\n")
+    assert errors.len() == 0
+    assert phases.len() == 1 && phases[0].name == "Todos"
+    assert phases[0].tasks.len() == 2
+    assert phases[0].tasks[0].status is TodoStatus.InProgress
+    assert phases[0].tasks[1].status is TodoStatus.Completed
+}

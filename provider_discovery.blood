@@ -1,0 +1,572 @@
+namespace bloodpi
+
+// Live HTTP local-provider model discovery: the transport half of the
+// registry layer. `provider_registry.blood` owns the pure JSON parsers and
+// roster types; this file turns `local_probe_candidates()` into real probes
+// against loopback engines (ported from oh-my-pi's
+// packages/coding-agent/src/config/model-discovery.ts):
+//
+// - OpenAI-compatible engines (llama.cpp, LM Studio, vLLM) are probed with
+//   `GET <base>/v1/models` and parsed with `parse_openai_models`; base URLs
+//   that already carry the `/v1` path never get a doubled segment.
+// - Ollama is probed with `GET <root>/api/tags` and parsed with
+//   `parse_ollama_tags`. When that endpoint fails, the OpenAI-compatible
+//   `GET <base>/v1/models` listing is tried as a fallback (fronted or older
+//   Ollama deployments sometimes only expose the /v1 shape); if both fail,
+//   the /api/tags error is reported, since it is the native endpoint.
+//   Cancellation propagates instead of triggering a fallback.
+// - Every probe is bounded: at most DISCOVERY_MAX_RESPONSE_BYTES of body,
+//   and the per-phase timeouts come from the Config timeout policy using the
+//   same buffered-request mapping the transport layer uses.
+// - `merge_discovered_models` folds a discovered roster into `Config.models`
+//   idempotently: rows whose id is already configured are left untouched (the
+//   configured entry wins), new ids are appended in discovery order, rows
+//   that fail `validate_model_profile` are skipped, and merging the same
+//   roster twice yields the same Config.
+
+/// Hard cap on one discovery response body. A listing endpoint returning
+/// more than this is a failure (`DiscoveryError.BodyTooLarge`) rather than an
+/// unbounded buffer.
+pub const DISCOVERY_MAX_RESPONSE_BYTES: u64 = 1048576
+
+/// Failure classification for a discovery probe:
+/// - `HttpStatus`: the endpoint answered outside the 2xx success range.
+/// - `BodyTooLarge`: the response body exceeded DISCOVERY_MAX_RESPONSE_BYTES.
+/// - `Transport`: the request never completed (connect, DNS, transport,
+///   timeout, or body-read failure); `detail` carries the client's message.
+/// - `Cancelled`: the task scope was cancelled while the request was in
+///   flight.
+/// - `MalformedBody`: the body arrived but is not valid UTF-8 JSON for the
+///   endpoint.
+@derive(std.Eq, std.Show)
+pub enum DiscoveryError {
+    HttpStatus { url: str, status: u16 }
+    BodyTooLarge { url: str }
+    Transport { url: str, detail: str }
+    Cancelled { url: str }
+    MalformedBody { url: str }
+}
+
+/// Per-phase discovery timeouts from the Config timeout policy. Mirrors the
+/// transport layer's buffered-request mapping: connect/headers/idle budgets
+/// come from the normalized stage timeouts, and the per-attempt wall clock
+/// (`retry_attempt_ms`) becomes the total ceiling.
+pub fn discovery_request_timeout(config: Config) -> http.ClientTimeout {
+    let policy = config.timeout_policy()
+    let stages = stage_timeouts(policy)
+    http.ClientTimeout {
+        connect_ms: stages.connect_ms
+        headers_ms: stages.headers_ms
+        total_ms: policy.retry_attempt_ms
+        idle_ms: stages.idle_ms
+    }
+}
+
+/// Strip trailing "/" characters from a base URL. URLs here are ASCII path
+/// material, so byte-wise trimming cannot split a UTF-8 code point.
+priv fn trim_base(base: str) -> str {
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == '/' {
+        end -= 1
+    }
+    base[0..end]
+}
+
+/// OpenAI-compatible models listing URL: `GET <base>/v1/models`. A base URL
+/// that already ends with the `/v1` path (the harness provider-URL convention,
+/// e.g. `http://127.0.0.1:8080/v1`) gets `/models` appended instead, so the
+/// segment is never doubled.
+pub fn openai_models_url(base_url: str) -> str {
+    let base = trim_base(base_url)
+    if base.ends_with("/v1") {
+        return "${base}/models"
+    }
+    "${base}/v1/models"
+}
+
+/// Ollama native listing URL: `GET <root>/api/tags`, where `<root>` is the
+/// base URL without its `/v1` path (Ollama serves /api/tags on the server
+/// root). The `/v1/models` fallback reuses `openai_models_url`.
+pub fn ollama_tags_url(base_url: str) -> str {
+    let base = trim_base(base_url)
+    let root = if base.ends_with("/v1") {
+        base[0..(base.len() - 3)]
+    } else {
+        base
+    }
+    "${root}/api/tags"
+}
+
+/// Map a pre-response client failure to the discovery classification.
+priv fn classify_request_error(url: str, kind: http.RequestError) -> DiscoveryError {
+    match kind {
+        http.RequestError.Cancelled => DiscoveryError.Cancelled { url: url.clone() },
+        http.RequestError.Timeout { .. } => DiscoveryError.Transport { url: url.clone(), detail: "request timed out" },
+        http.RequestError.Connect { detail } => DiscoveryError.Transport { url: url.clone(), detail: "connect error: ${detail}" },
+        http.RequestError.Dns { host, .. } => DiscoveryError.Transport { url: url.clone(), detail: "dns error for ${host}" },
+        http.RequestError.Transport { detail } => DiscoveryError.Transport { url: url.clone(), detail: "transport error: ${detail}" },
+        http.RequestError.BodyRead { detail } => DiscoveryError.Transport { url: url.clone(), detail: "body read error: ${detail}" },
+        _ => DiscoveryError.Transport { url: url.clone(), detail: "request failed" },
+    }
+}
+
+/// GET `url` as a fully buffered body, bounded by DISCOVERY_MAX_RESPONSE_BYTES
+/// and timed by the Config timeout policy. Non-2xx responses fail with
+/// `HttpStatus`; an over-cap body fails with `BodyTooLarge`.
+priv fn discovery_get_bytes(config: Config, url: str) -> Vec<u8> needs { http.Client } fails { DiscoveryError } {
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(DISCOVERY_MAX_RESPONSE_BYTES)
+        .with_timeout(discovery_request_timeout(config))
+    let response = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => {
+            let classified = classify_request_error(url, kind)
+            fail classified
+        },
+        http.ClientError.Response { status, kind, .. } => {
+            match kind {
+                http.ResponseError.BodyTooLarge { .. } => fail DiscoveryError.BodyTooLarge { url: url.clone() },
+                _ => fail DiscoveryError.HttpStatus { url: url.clone(), status },
+            }
+        },
+    }
+    if response.status < 200 || response.status >= 300 {
+        fail DiscoveryError.HttpStatus { url: url.clone(), status: response.status }
+    }
+    response.body
+}
+
+/// Decode a discovery body as UTF-8 text.
+priv fn discovery_body_text(url: str, body: Vec<u8>) -> std.Result<str, DiscoveryError> {
+    try {
+        .Ok(std.text.from_utf8_slice(body.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err(DiscoveryError.MalformedBody { url: url.clone() })
+    }
+}
+
+/// Probe one OpenAI-compatible `/v1/models` endpoint. `base_url` may or may
+/// not carry the `/v1` path; `openai_models_url` normalizes it. `local`
+/// stamps the discovered rows. Rows that fail JSON parsing classify as
+/// `MalformedBody`.
+pub fn probe_openai_models(config: Config, base_url: str, local: bool) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { http.Client } {
+    let url = openai_models_url(base_url)
+    let body = try {
+        discovery_get_bytes(config, url)?
+    } catch {
+        err => return .Err(err),
+    }
+    let text = match discovery_body_text(url, body) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    let roster = try {
+        parse_openai_models(text, local)?
+    } catch {
+        std.json.Bad { .. } => return .Err(DiscoveryError.MalformedBody { url: url.clone() })
+    }
+    .Ok(roster)
+}
+
+/// Probe one Ollama `/api/tags` endpoint.
+priv fn probe_ollama_tags(config: Config, url: str) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { http.Client } {
+    let body = try {
+        discovery_get_bytes(config, url)?
+    } catch {
+        err => return .Err(err),
+    }
+    let text = match discovery_body_text(url, body) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    let roster = try {
+        parse_ollama_tags(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(DiscoveryError.MalformedBody { url: url.clone() })
+    }
+    .Ok(roster)
+}
+
+/// Probe one Ollama engine: native `/api/tags` first, OpenAI-compatible
+/// `/v1/models` as a fallback. Cancellation propagates without a fallback.
+/// When both endpoints fail, the native `/api/tags` error is reported.
+pub fn probe_ollama_models(config: Config, base_url: str) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { http.Client } {
+    let tags_url = ollama_tags_url(base_url)
+    let primary = probe_ollama_tags(config, tags_url)
+    match primary {
+        .Ok(models) => .Ok(models),
+        .Err(error) => {
+            if error is .Cancelled {
+                return .Err(error)
+            }
+            match probe_openai_models(config, base_url, true) {
+                .Ok(models) => .Ok(models),
+                .Err(_) => .Err(error),
+            }
+        },
+    }
+}
+
+/// Resolve a probe candidate's base URL: the `url_env` override wins when it
+/// is set to a non-empty value, otherwise the candidate's default base URL is
+/// used. vLLM declares no override env and always uses its default.
+priv fn candidate_base_url(candidate: LocalProbeCandidate) -> str needs { std.sys.Env } {
+    if candidate.url_env.is_empty() {
+        return candidate.base_url.clone()
+    }
+    match std.sys.Env.var(candidate.url_env) {
+        .Some(value) => {
+            if value.is_empty() {
+                candidate.base_url.clone()
+            } else {
+                value
+            }
+        },
+        .None => candidate.base_url.clone(),
+    }
+}
+
+/// Best-effort sweep of the implicit local-engine roster, in candidate order.
+/// Each candidate is probed independently; unreachable or failing engines are
+/// skipped (a failure of one engine does not abort the sweep, and failures
+/// are not aggregated — callers that care re-probe a single engine). The
+/// result concatenates the per-engine rosters; duplicate ids across engines
+/// are removed by `merge_discovered_models`.
+pub fn probe_local_models(config: Config) -> Vec<ModelProfile> needs { http.Client, std.sys.Env } {
+    let candidates = local_probe_candidates()
+    let roster: Vec<ModelProfile> = []
+    for candidate in candidates {
+        let base_url = candidate_base_url(candidate)
+        let probed = match candidate.kind {
+            .Ollama => probe_ollama_models(config, base_url),
+            _ => probe_openai_models(config, base_url, true),
+        }
+        if probed is .Ok(models) {
+            for model in models {
+                roster.push(model.clone())
+            }
+        }
+    }
+    roster
+}
+
+/// Idempotently fold a discovered roster into `config.models`.
+///
+/// - Rows whose id is already present are left untouched: a configured entry
+///   always wins over a discovered one.
+/// - New ids are appended in discovery order; rows failing
+///   `validate_model_profile` (empty id, zero or inverted budgets) are
+///   skipped.
+/// - Merging the same roster twice yields the same Config: the second merge
+///   finds every id already present and appends nothing.
+pub fn merge_discovered_models(move config: Config, discovered: Vec<ModelProfile>) -> Config {
+    let i = 0u64
+    while i < discovered.len() {
+        let model = discovered[i].clone()
+        if validate_model_profile(model) is .Ok(()) {
+            if find_model(config.models, model.id) is .None {
+                config.models.push(model)
+            }
+        }
+        i += 1
+    }
+    config
+}
+
+/// One-shot local discovery: sweep the candidate roster and merge the result
+/// into `config.models`. Takes and returns ownership of the Config, matching
+/// the `Config.with_env` convention.
+pub fn discover_local_models(move config: Config) -> Config needs { http.Client, std.sys.Env } {
+    let roster = probe_local_models(config)
+    merge_discovered_models(move config, roster)
+}
+
+test "openai models url tolerates v1 base and trailing slash" {
+    assert openai_models_url("http://127.0.0.1:8080/v1") == "http://127.0.0.1:8080/v1/models"
+    assert openai_models_url("http://127.0.0.1:8080/v1/") == "http://127.0.0.1:8080/v1/models"
+    assert openai_models_url("http://127.0.0.1:8080") == "http://127.0.0.1:8080/v1/models"
+    assert openai_models_url("http://127.0.0.1:8080/") == "http://127.0.0.1:8080/v1/models"
+    assert openai_models_url("https://proxy.example/v1") == "https://proxy.example/v1/models"
+}
+
+test "ollama tags url strips v1 path" {
+    assert ollama_tags_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/api/tags"
+    assert ollama_tags_url("http://127.0.0.1:11434/v1/") == "http://127.0.0.1:11434/api/tags"
+    assert ollama_tags_url("http://127.0.0.1:11434") == "http://127.0.0.1:11434/api/tags"
+    assert ollama_tags_url("http://127.0.0.1:11434/") == "http://127.0.0.1:11434/api/tags"
+}
+
+test "discovery timeout mirrors config timeout policy" {
+    let config = Config {
+        timeout_connect_ms: 1111
+        timeout_headers_ms: 2222
+        timeout_idle_ms: 3333
+        timeout_ms: 4444
+    }
+    let timeout = discovery_request_timeout(config)
+    assert timeout.connect_ms == 1111
+    assert timeout.headers_ms == 2222
+    assert timeout.idle_ms == 3333
+    assert timeout.total_ms == 4444
+}
+
+test "openai probe parses stubbed models roster and records bounded request" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"data":[{"id":"llama3:8b","context_length":8192,"max_tokens":2048},{"id":"qwen2.5:7b"}]}"#) }
+        })
+        let config = Config {
+            timeout_connect_ms: 1500
+            timeout_headers_ms: 2500
+            timeout_idle_ms: 3500
+            timeout_ms: 4500
+        }
+        let probed = probe_openai_models(config, "http://127.0.0.1:8080/v1", true)
+        let models = match probed {
+            .Ok(value) => value,
+            .Err(_) => assert false,
+        }
+        assert models.len() == 2
+        assert models[0].id == "llama3:8b"
+        assert models[0].context_window == 8192
+        assert models[0].max_output_tokens == 2048
+        assert models[0].local
+        assert models[1].id == "qwen2.5:7b"
+        assert models[1].context_window == DISCOVERY_DEFAULT_CONTEXT_WINDOW
+        assert models[1].max_output_tokens == DISCOVERY_DEFAULT_MAX_TOKENS
+        assert http.ClientStubCtrl.request_count() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].method == http.Method.Get
+        assert sent[0].url == "http://127.0.0.1:8080/v1/models"
+        assert sent[0].max_response_bytes == DISCOVERY_MAX_RESPONSE_BYTES
+        assert sent[0].timeout.connect_ms == 1500
+        assert sent[0].timeout.headers_ms == 2500
+        assert sent[0].timeout.total_ms == 4500
+        assert sent[0].timeout.idle_ms == 3500
+    }
+}
+
+test "ollama probe parses stubbed tags roster" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/api/tags" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"models":[{"name":"llama3.1:8b","context_length":4096,"max_tokens":512},{"model":"qwen3:4b"}]}"#) }
+        })
+        let probed = probe_ollama_models(Config {}, "http://127.0.0.1:11434/v1")
+        let models = match probed {
+            .Ok(value) => value,
+            .Err(_) => assert false,
+        }
+        assert models.len() == 2
+        assert models[0].id == "llama3.1:8b"
+        assert models[0].context_window == 4096
+        assert models[0].max_output_tokens == 512
+        assert models[0].local
+        assert models[1].id == "qwen3:4b"
+        assert models[1].context_window == OLLAMA_FALLBACK_CONTEXT_WINDOW
+        assert models[1].max_output_tokens == OLLAMA_FALLBACK_MAX_TOKENS
+        // The native tags endpoint answered, so no fallback request was made.
+        assert http.ClientStubCtrl.request_count() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://127.0.0.1:11434/api/tags"
+    }
+}
+
+test "ollama probe falls back to v1 models when tags endpoint fails" {
+    provide { http.Client.Stub(.empty()) } {
+        // No /api/tags route: the stub fails the request pre-response ("no
+        // stub route matched"), which must trigger the /v1/models fallback.
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"data":[{"id":"llama3:8b"}]}"#) }
+        })
+        let probed = probe_ollama_models(Config {}, "http://127.0.0.1:11434/v1")
+        let models = match probed {
+            .Ok(value) => value,
+            .Err(_) => assert false,
+        }
+        assert models.len() == 1
+        assert models[0].id == "llama3:8b"
+        assert models[0].local
+        // Both endpoints were attempted: tags first, then the fallback.
+        assert http.ClientStubCtrl.request_count() == 2
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://127.0.0.1:11434/api/tags"
+        assert sent[1].url == "http://127.0.0.1:11434/v1/models"
+    }
+}
+
+test "ollama probe reports primary tags error when fallback also fails" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/api/tags" }
+            reply: .Ok { status: 503u16, body: std.bytes.of_str("unavailable") }
+        })
+        // No /v1/models route: the fallback fails pre-response, so the native
+        // /api/tags status error must be reported.
+        let probed = probe_ollama_models(Config {}, "http://127.0.0.1:11434/v1")
+        assert probed == .Err(DiscoveryError.HttpStatus { url: "http://127.0.0.1:11434/api/tags", status: 503u16 })
+    }
+}
+
+test "discovery probe classifies non-success http status" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 404u16, body: std.bytes.of_str("not found") }
+        })
+        let probed = probe_openai_models(Config {}, "http://127.0.0.1:8080/v1", true)
+        assert probed == .Err(DiscoveryError.HttpStatus { url: "http://127.0.0.1:8080/v1/models", status: 404u16 })
+    }
+}
+
+test "discovery probe bounds response body size" {
+    provide { http.Client.Stub(.empty()) } {
+        let filler = "x".repeat(DISCOVERY_MAX_RESPONSE_BYTES + 1u64)
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(filler) }
+        })
+        let probed = probe_openai_models(Config {}, "http://127.0.0.1:8080/v1", true)
+        assert probed == .Err(DiscoveryError.BodyTooLarge { url: "http://127.0.0.1:8080/v1/models" })
+    }
+}
+
+test "discovery probe rejects malformed bodies" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("not json at all") }
+        })
+        let probed = probe_openai_models(Config {}, "http://127.0.0.1:8080/v1", true)
+        assert probed == .Err(DiscoveryError.MalformedBody { url: "http://127.0.0.1:8080/v1/models" })
+    }
+    provide { http.Client.Stub(.empty()) } {
+        // Invalid UTF-8 bytes: the body cannot be decoded even before JSON
+        // parsing is attempted.
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: [255u8, 254u8, 32u8] }
+        })
+        let probed = probe_openai_models(Config {}, "http://127.0.0.1:8080/v1", true)
+        assert probed == .Err(DiscoveryError.MalformedBody { url: "http://127.0.0.1:8080/v1/models" })
+    }
+}
+
+test "local probe sweep concatenates reachable rosters" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/api/tags" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"models":[{"model":"qwen3:8b"}]}"#) }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"data":[{"id":"llama-3.2"}]}"#) }
+        })
+        let roster = probe_local_models(Config {})
+        // ollama via /api/tags; llama.cpp, lm-studio, and vllm all answer on
+        // /v1/models (the stub matches by path, not host).
+        assert roster.len() == 4
+        assert roster[0].id == "qwen3:8b"
+        assert roster[1].id == "llama-3.2"
+        assert roster[2].id == "llama-3.2"
+        assert roster[3].id == "llama-3.2"
+    }
+}
+
+test "local probe sweep skips unreachable engines" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        // No routes: every candidate fails pre-response and is skipped.
+        let roster = probe_local_models(Config {})
+        assert roster.is_empty()
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        // Only ollama is reachable; the OpenAI-compatible engines are skipped.
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/api/tags" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"models":[{"model":"qwen3:8b"}]}"#) }
+        })
+        let roster = probe_local_models(Config {})
+        assert roster.len() == 1
+        assert roster[0].id == "qwen3:8b"
+    }
+}
+
+test "local probe honors base URL env overrides" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        std.sys.Env.Test.set("OLLAMA_BASE_URL", "http://127.0.0.1:19999/v1")
+        std.sys.Env.Test.set("LLAMA_CPP_BASE_URL", "http://127.0.0.1:19998/v1")
+        std.sys.Env.Test.set("LM_STUDIO_BASE_URL", "http://127.0.0.1:19997")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/api/tags" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"models":[{"model":"qwen3:8b"}]}"#) }
+        })
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"data":[{"id":"llama-3.2"}]}"#) }
+        })
+        let roster = probe_local_models(Config {})
+        assert roster.len() == 4u64
+        let sent = http.ClientStubCtrl.requests()
+        // The stub matches by path, so the recorded URLs are the proof that
+        // each override moved its engine off the default base URL.
+        assert sent[0].url == "http://127.0.0.1:19999/api/tags"
+        assert sent[1].url == "http://127.0.0.1:19998/v1/models"
+        assert sent[2].url == "http://127.0.0.1:19997/v1/models"
+        // vLLM declares no override env: the conventional default is used.
+        assert sent[3].url == "http://127.0.0.1:8000/v1/models"
+    }
+}
+
+test "empty base URL env override falls back to the candidate default" {
+    provide { http.Client.Stub(.empty()), std.sys.Env.Test } {
+        std.sys.Env.Test.set("OLLAMA_BASE_URL", "")
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/api/tags" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"models":[{"model":"qwen3:8b"}]}"#) }
+        })
+        let roster = probe_local_models(Config {})
+        assert roster.len() == 1u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://127.0.0.1:11434/api/tags"
+    }
+}
+
+test "merge keeps configured rows, appends new ids, and is idempotent" {
+    let configured = ModelProfile { id: "llama3:8b", context_window: 4096, max_output_tokens: 512, local: true }
+    let fresh = ModelProfile { id: "qwen3:8b", context_window: 8192, max_output_tokens: 1024, local: true }
+    let invalid = ModelProfile { id: "broken", context_window: 100, max_output_tokens: 200, local: true }
+    let discovered: Vec<ModelProfile> = [configured.clone(), fresh, invalid]
+    let base = Config { models: [configured] }
+    let merged = merge_discovered_models(move base, discovered)
+    assert merged.models.len() == 2
+    // The configured row wins over the discovered row with the same id.
+    assert merged.models[0].id == "llama3:8b"
+    assert merged.models[0].context_window == 4096
+    assert merged.models[0].max_output_tokens == 512
+    assert merged.models[1].id == "qwen3:8b"
+    // Merging the same roster again changes nothing.
+    let again = merge_discovered_models(move merged, discovered)
+    assert again.models.len() == 2
+    assert again.models[0].id == "llama3:8b"
+    assert again.models[1].id == "qwen3:8b"
+    // An empty roster is a no-op.
+    let untouched = merge_discovered_models(move again, [])
+    assert untouched.models.len() == 2
+}

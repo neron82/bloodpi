@@ -1,0 +1,326 @@
+namespace bloodpi
+
+// Pure JSON string/container helpers ported from
+// oh-my-pi/packages/utils/src/json.ts: tryParseJson, parseJsonStringArray,
+// jsonContainerEnd and escapeJsonLineBreakers.
+//
+// The reference's serializers (stringifyJson, stringifyJsonLine and
+// stableStringifyJson, plus the private stableJsonClone) are intentionally NOT
+// ported: they depend on the JavaScript runtime's JSON.stringify, BigInt
+// handling, toJSON hooks and circular-reference detection, which have no pure
+// Blood equivalent here. Only the string/container helpers are portable.
+//
+// Blood strings are valid UTF-8. The reference's jsonContainerEnd walks UTF-16
+// code units, but every character it inspects (`"`, `\`, `{`, `}`, `[`, `]`) is
+// ASCII and UTF-8 continuation bytes are all >= 0x80, so a byte-wise scan makes
+// the same delimiter decisions. The index it returns is therefore a byte offset
+// into the UTF-8 string rather than a UTF-16 code-unit index; for the ASCII
+// delimiters that locate a container the two agree on the scan, and a Blood
+// caller needs byte offsets to slice the string.
+
+// ---------------------------------------------------------------------------
+// JavaScript-compatible whitespace trim
+// ---------------------------------------------------------------------------
+
+// Whether `cp` is whitespace that JavaScript's String.prototype.trim strips.
+// That is the ECMA-262 WhiteSpace + LineTerminator production: TAB, VT, FF, LF,
+// CR, SPACE, NBSP (U+00A0), OGHAM SPACE MARK (U+1680), the U+2000..U+200A
+// space separator block, LINE SEPARATOR (U+2028), PARAGRAPH SEPARATOR (U+2029),
+// NARROW NO-BREAK SPACE (U+202F), MEDIUM MATHEMATICAL SPACE (U+205F),
+// IDEOGRAPHIC SPACE (U+3000) and ZERO WIDTH NO-BREAK SPACE / BOM (U+FEFF).
+// Note U+0085 (NEL), U+200B (ZWSP), U+180E and U+2060 are NOT trimmed by JS.
+priv fn is_json_trim_space(cp: u64) -> bool {
+    if cp <= 0x20u64 {
+        return cp == 0x09u64 || cp == 0x0Au64 || cp == 0x0Bu64 || cp == 0x0Cu64 || cp == 0x0Du64 || cp == 0x20u64
+    }
+    cp == 0xA0u64 || cp == 0x1680u64 ||
+        (cp >= 0x2000u64 && cp <= 0x200Au64) ||
+        cp == 0x2028u64 || cp == 0x2029u64 || cp == 0x202Fu64 || cp == 0x205Fu64 ||
+        cp == 0x3000u64 || cp == 0xFEFFu64
+}
+
+// Strip leading and trailing JavaScript-whitespace, matching
+// String.prototype.trim. Blood's built-in .trim() only removes ASCII whitespace,
+// so this walks code points and compares against is_json_trim_space.
+priv fn json_trim_ws(text: str) -> str {
+    let n = text.len()
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    let pos: u64 = 0u64
+    let seen = false
+    while pos < n {
+        let decoded: std.text.Decoded = text.decode_char(pos)
+        if is_json_trim_space(decoded.c.to_u64()) {
+            pos = pos + decoded.len
+            continue()
+        }
+        if !seen {
+            start = pos
+            seen = true
+        }
+        end = pos + decoded.len
+        pos = pos + decoded.len
+    }
+    if !seen {
+        return ""
+    }
+    text[start..end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// jsonContainerEnd
+// ---------------------------------------------------------------------------
+
+/// Return the byte index just past the JSON object or array that opens at
+/// `text[start]`, or -1 when none closes. String literals are skipped with
+/// backslash-escape awareness (a `\` consumes the next byte unconditionally),
+/// matching the reference. Mirrors json.ts::jsonContainerEnd; the returned index
+/// is a UTF-8 byte offset (see the module header).
+pub fn json_container_end(text: str, start: u64) -> i64 {
+    let n = text.len()
+    let depth: i64 = 0
+    let index = start
+    while index < n {
+        let code = text.byte(index)
+        if code == 0x22u8 {
+            // String literal: advance past the opening quote, then scan to the
+            // closing quote, letting a backslash swallow the next byte.
+            index = index + 1u64
+            while index < n {
+                let inner = text.byte(index)
+                if inner == 0x5Cu8 {
+                    index = index + 1u64
+                } else if inner == 0x22u8 {
+                    break()
+                }
+                index = index + 1u64
+            }
+        } else if code == 0x7Bu8 || code == 0x5Bu8 {
+            depth = depth + 1
+        } else if code == 0x7Du8 || code == 0x5Du8 {
+            depth = depth - 1
+            if depth == 0 {
+                return (index + 1u64).to_i64()
+            }
+        }
+        index = index + 1u64
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// tryParseJson
+// ---------------------------------------------------------------------------
+
+/// Parse `text` as JSON, returning the decoded value or None on any syntax
+/// error. Mirrors json.ts::tryParseJson (which returns null on failure). Blood's
+/// std.json parser accepts the same JSON grammar as JSON.parse, including
+/// leading/trailing whitespace and top-level scalars.
+pub fn try_parse_json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+// ---------------------------------------------------------------------------
+// parseJsonStringArray
+// ---------------------------------------------------------------------------
+
+/// Trim `text` with JavaScript trim semantics, require it to be bracketed by
+/// `[` and `]`, parse it, and return the elements when every element is a
+/// string. Returns None otherwise (not bracketed, invalid JSON, not an array, or
+/// a non-string element). Mirrors json.ts::parseJsonStringArray.
+pub fn parse_json_string_array(text: str) -> Option<Vec<str>> {
+    let trimmed = json_trim_ws(text)
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return .None
+    }
+    let parsed = try_parse_json(trimmed)
+    let value = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let items = match value {
+        .List { items } => items,
+        _ => return .None,
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    let count = items.len()
+    let i: u64 = 0u64
+    while i < count {
+        match items.get(i) {
+            .Str { value } => { out.push(value.clone()) },
+            _ => return .None,
+        }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// escapeJsonLineBreakers
+// ---------------------------------------------------------------------------
+
+/// Escape the three JavaScript line-break characters that are invalid unescaped
+/// inside a JSON string: U+0085 (NEL) -> `\u0085`, U+2028 (LINE SEPARATOR) ->
+/// `\u2028`, U+2029 (PARAGRAPH SEPARATOR) -> `\u2029`. Returns `json` itself
+/// when none are present. Mirrors json.ts::escapeJsonLineBreakers.
+pub fn escape_json_line_breakers(json: str) -> str {
+    let n = json.len()
+    let pos: u64 = 0u64
+    let found = false
+    while pos < n {
+        let decoded: std.text.Decoded = json.decode_char(pos)
+        let cp = decoded.c.to_u64()
+        if cp == 0x85u64 || cp == 0x2028u64 || cp == 0x2029u64 {
+            found = true
+            break()
+        }
+        pos = pos + decoded.len
+    }
+    if !found {
+        return json.clone()
+    }
+    let out = std.text.with_capacity(n)
+    pos = 0u64
+    while pos < n {
+        let decoded: std.text.Decoded = json.decode_char(pos)
+        let cp = decoded.c.to_u64()
+        if cp == 0x85u64 {
+            out.push("\\u0085")
+        } else if cp == 0x2028u64 {
+            out.push("\\u2028")
+        } else if cp == 0x2029u64 {
+            out.push("\\u2029")
+        } else {
+            std.text.push_char(mut out, decoded.c)
+        }
+        pos = pos + decoded.len
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "json container end finds matching close for objects and arrays" {
+    assert json_container_end("{\"a\":1}", 0u64) == 7
+    assert json_container_end("[1,2,3]", 0u64) == 7
+    assert json_container_end("{\"a\":{\"b\":2}}", 0u64) == 13
+    assert json_container_end("[1,[2,[3]]]", 0u64) == 11
+    assert json_container_end("prefix {\"a\":1} suffix", 7u64) == 14
+}
+
+test "json container end skips strings containing brackets and escapes" {
+    // Brackets inside a string must not affect depth.
+    assert json_container_end("[\"[\", \"}\"]", 0u64) == 10
+    assert json_container_end("{\"k\":\"}\"}", 0u64) == 9
+    // An escaped quote does not close the string.
+    assert json_container_end("[\"a\\\"b\"]", 0u64) == 8
+    // An escaped backslash consumes the next backslash, so the quote after the
+    // pair is a real closing quote.
+    assert json_container_end("[\"a\\\\\"]", 0u64) == 7
+}
+
+test "json container end returns -1 when never closed" {
+    assert json_container_end("{\"a\":1", 0u64) == -1
+    assert json_container_end("[1,2", 0u64) == -1
+    assert json_container_end("no container here", 0u64) == -1
+    assert json_container_end("", 0u64) == -1
+    // start past the end yields -1.
+    assert json_container_end("{}", 5u64) == -1
+}
+
+test "try parse json accepts valid documents and scalars" {
+    assert try_parse_json("42").is_some()
+    assert try_parse_json("-3.5").is_some()
+    assert try_parse_json("1e3").is_some()
+    assert try_parse_json("\"hi\"").is_some()
+    assert try_parse_json("true").is_some()
+    assert try_parse_json("false").is_some()
+    assert try_parse_json("null").is_some()
+    assert try_parse_json("{\"a\":1}").is_some()
+    assert try_parse_json("[1,2,3]").is_some()
+    assert try_parse_json("  {\"a\": [1]}  ").is_some()
+    assert try_parse_json("[]").is_some()
+    assert try_parse_json("{}").is_some()
+}
+
+test "try parse json rejects invalid syntax" {
+    assert try_parse_json("").is_none()
+    assert try_parse_json("{a:1}").is_none()
+    assert try_parse_json("{'a':1}").is_none()
+    assert try_parse_json("[1,]").is_none()
+    assert try_parse_json("[1,2] x").is_none()
+    assert try_parse_json("nul").is_none()
+    assert try_parse_json("01").is_none()
+    assert try_parse_json("+1").is_none()
+    assert try_parse_json("{").is_none()
+    assert try_parse_json("[1,2").is_none()
+}
+
+test "parse json string array extracts string elements" {
+    let r = parse_json_string_array("[\"a\",\"b\"]")
+    assert r.is_some()
+    let v: Vec<str> = std.Option.get(r)?
+    assert v.len() == 2u64
+    assert v[0] == "a"
+    assert v[1] == "b"
+}
+
+test "parse json string array trims javascript whitespace first" {
+    // Leading/trailing JS whitespace (incl. NBSP, U+2028) is stripped before the
+    // bracket check.
+    let r = parse_json_string_array("\u{00a0} [\"x\"] \u{2028}")
+    assert r.is_some()
+    let v: Vec<str> = std.Option.get(r)?
+    assert v.len() == 1u64
+    assert v[0] == "x"
+    // Plain ASCII whitespace too.
+    let r2 = parse_json_string_array("  \t [\"y\"] \n ")
+    assert r2.is_some()
+    let v2: Vec<str> = std.Option.get(r2)?
+    assert v2.len() == 1u64
+    assert v2[0] == "y"
+}
+
+test "parse json string array returns empty vec for empty array" {
+    let r = parse_json_string_array("[]")
+    assert r.is_some()
+    let v: Vec<str> = std.Option.get(r)?
+    assert v.len() == 0u64
+}
+
+test "parse json string array rejects non-string and non-array and malformed" {
+    // Numbers are not strings.
+    assert parse_json_string_array("[1,2]").is_none()
+    assert parse_json_string_array("[\"a\",1]").is_none()
+    // Objects are not arrays.
+    assert parse_json_string_array("{\"a\":\"b\"}").is_none()
+    // Not bracketed.
+    assert parse_json_string_array("\"a\"").is_none()
+    assert parse_json_string_array("42").is_none()
+    assert parse_json_string_array("").is_none()
+    assert parse_json_string_array("   ").is_none()
+    // Malformed JSON.
+    assert parse_json_string_array("[a]").is_none()
+    assert parse_json_string_array("[\"a\"").is_none()
+    assert parse_json_string_array("[] extra").is_none()
+}
+
+test "escape json line breakers escapes NEL line and paragraph separators" {
+    assert escape_json_line_breakers("a\u{0085}b") == "a\\u0085b"
+    assert escape_json_line_breakers("a\u{2028}b") == "a\\u2028b"
+    assert escape_json_line_breakers("a\u{2029}b") == "a\\u2029b"
+    assert escape_json_line_breakers("\u{0085}\u{2028}\u{2029}") == "\\u0085\\u2028\\u2029"
+    assert escape_json_line_breakers("{\"k\":\"v\u{2028}\"}") == "{\"k\":\"v\\u2028\"}"
+}
+
+test "escape json line breakers leaves clean json unchanged" {
+    assert escape_json_line_breakers("{\"a\":1}") == "{\"a\":1}"
+    assert escape_json_line_breakers("") == ""
+    assert escape_json_line_breakers("plain") == "plain"
+    // Characters that are NOT line breakers must survive untouched, including
+    // multi-byte text and the near-miss NEL-adjacent code points.
+    assert escape_json_line_breakers("caf\u{00e9} \u{4e2d}\u{6587}") == "caf\u{00e9} \u{4e2d}\u{6587}"
+    assert escape_json_line_breakers("\u{200b}\u{00ad}") == "\u{200b}\u{00ad}"
+}

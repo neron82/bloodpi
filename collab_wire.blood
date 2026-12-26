@@ -1,0 +1,853 @@
+namespace bloodpi
+
+// Dependency-free collab wire shapes from oh-my-pi/packages/wire/src/index.ts.
+// This slice covers content blocks, usage, rendered session state, messages,
+// agent events, and session entries. TSP payloads remain a separate slice.
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "type", rename_all: "camelCase")
+pub enum WireAssistantContent {
+    Text { text: str }
+    Image { data: str, @std.Json(rename: "mimeType") mime_type: str }
+    Thinking { thinking: str }
+    RedactedThinking { data: str }
+    ToolCall {
+        id: str,
+        name: str,
+        arguments: std.json.Value,
+        @std.Json(omit_empty: true) intent: Option<str> = .None
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum WireStopReason {
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireCost {
+    pub total: f64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireUsage {
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    pub total_tokens: u64
+    pub cost: WireCost
+}
+
+// The reference permits unknown JSON at this boundary. Value preserves the
+// string-or-array content union, rich-text parts, and opaque details without
+// inventing a second untagged-enum representation.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "role", rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum WireMessage {
+    User {
+        content: std.json.Value,
+        @std.Json(omit_empty: true) rich_text: Option<Vec<std.json.Value>> = .None,
+        @std.Json(omit_empty: true) synthetic: Option<bool> = .None,
+        timestamp: u64
+    },
+    Developer {
+        content: std.json.Value,
+        timestamp: u64
+    },
+    Assistant {
+        content: Vec<WireAssistantContent>,
+        model: str,
+        usage: WireUsage,
+        stop_reason: WireStopReason,
+        @std.Json(omit_empty: true) error_message: Option<str> = .None,
+        timestamp: u64
+    },
+    ToolResult {
+        tool_call_id: str,
+        tool_name: str,
+        content: std.json.Value,
+        @std.Json(omit_empty: true) details: Option<std.json.Value> = .None,
+        is_error: bool,
+        timestamp: u64
+    },
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum WireNoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireCompactionResult {
+    pub summary: str
+    pub first_kept_entry_id: str
+    pub tokens_before: u64
+    @std.Json(omit_empty: true) pub details: Option<std.json.Value> = .None
+}
+
+// Handled AgentEvent variants from wire/src/index.ts. Unknown tool payloads
+// stay as JSON values; message and compaction payloads use their wire types.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum WireAgentEvent {
+    AgentStart,
+    AgentEnd,
+    TurnStart,
+    TurnEnd,
+    MessageStart { message: WireMessage },
+    MessageUpdate { message: WireMessage },
+    MessageEnd { message: WireMessage },
+    ToolExecutionStart {
+        tool_call_id: str,
+        tool_name: str,
+        args: std.json.Value,
+        @std.Json(omit_empty: true) intent: Option<str> = .None
+    },
+    ToolExecutionUpdate {
+        tool_call_id: str,
+        tool_name: str,
+        args: std.json.Value,
+        partial_result: std.json.Value
+    },
+    ToolExecutionEnd {
+        tool_call_id: str,
+        tool_name: str,
+        result: std.json.Value,
+        @std.Json(omit_empty: true) is_error: Option<bool> = .None
+    },
+    Notice {
+        level: WireNoticeLevel,
+        message: str,
+        @std.Json(omit_empty: true) source: Option<str> = .None
+    },
+    AutoCompactionStart { reason: str, action: str },
+    AutoCompactionEnd {
+        @std.Json(omit_empty: true) action: Option<str> = .None,
+        @std.Json(omit_empty: true) result: Option<WireCompactionResult> = .None,
+        aborted: bool,
+        will_retry: bool,
+        @std.Json(omit_empty: true) error_message: Option<str> = .None,
+        @std.Json(omit_empty: true) skipped: Option<bool> = .None
+    },
+    AutoRetryStart {
+        attempt: u64,
+        max_attempts: u64,
+        delay_ms: u64,
+        error_message: str
+    },
+    AutoRetryEnd {
+        success: bool,
+        attempt: u64,
+        @std.Json(omit_empty: true) final_error: Option<str> = .None
+    },
+    ThinkingLevelChanged {
+        @std.Json(omit_empty: true) thinking_level: Option<str> = .None
+    },
+}
+
+pub const COLLAB_PROTO: u64 = 3
+pub const INTENT_FIELD: str = "i"
+pub const COLLAB_PROMPT_MESSAGE_TYPE: str = "collab-prompt"
+
+// ECMAScript \s whitespace, used by the reference intent-label regexp.
+priv fn js_whitespace(c: std.text.Char) -> bool {
+    c == std.text.Char(0x09) || c == std.text.Char(0x0a) || c == std.text.Char(0x0b) ||
+    c == std.text.Char(0x0c) || c == std.text.Char(0x0d) || c == std.text.Char(0x20) ||
+    c == std.text.Char(0xa0) || c == std.text.Char(0x1680) ||
+    (c >= std.text.Char(0x2000) && c <= std.text.Char(0x200a)) ||
+    c == std.text.Char(0x2028) || c == std.text.Char(0x2029) || c == std.text.Char(0x202f) ||
+    c == std.text.Char(0x205f) || c == std.text.Char(0x3000) || c == std.text.Char(0xfeff)
+}
+
+priv fn js_trim(value: str) -> str {
+    let start = 0u64
+    while start < value.len() {
+        let decoded = value.decode_char(start)
+        if !js_whitespace(decoded.c) { break }
+        start = start + decoded.len
+    }
+    let i = start
+    let last_non_whitespace = start
+    while i < value.len() {
+        let decoded = value.decode_char(i)
+        i = i + decoded.len
+        if !js_whitespace(decoded.c) { last_non_whitespace = i }
+    }
+    value[start..last_non_whitespace].clone()
+}
+
+// Port of toolIntentLabel: only the first colon followed by JavaScript
+// whitespace or end-of-input is a separator, and a separator at byte zero
+// deliberately leaves the original intent unchanged.
+pub fn tool_intent_label(intent: str) -> str {
+    let i = 0u64
+    while i < intent.len() {
+        if intent.byte(i) == 58u8 {
+            let next = i + 1u64
+            let separator = next == intent.len() || js_whitespace(intent.decode_char(next).c)
+            if separator {
+                if i == 0u64 { return intent.clone() }
+                let label = js_trim(intent[0..i])
+                if label.is_empty() { return intent.clone() }
+                return label
+            }
+        }
+        i = i + 1u64
+    }
+    intent.clone()
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireCollabPromptDetails {
+    @std.Json(omit_empty: true) pub from: Option<str> = .None
+}
+
+// Handled SessionEntry variants. parentId is required and nullable; optional
+// fields are omitted only when absent. Unknown JSON remains a Value at the
+// protocol boundary, matching the reference's tolerant consumer contract.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum WireSessionEntry {
+    Message {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        message: WireMessage
+    },
+    CustomMessage {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        custom_type: str,
+        content: std.json.Value,
+        @std.Json(omit_empty: true) details: Option<std.json.Value> = .None,
+        display: bool
+    },
+    Custom {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        custom_type: str,
+        @std.Json(omit_empty: true) data: Option<std.json.Value> = .None
+    },
+    Compaction {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        summary: str,
+        @std.Json(omit_empty: true) short_summary: Option<str> = .None,
+        first_kept_entry_id: str,
+        tokens_before: u64,
+        @std.Json(omit_empty: true) tokens_after: Option<u64> = .None,
+        @std.Json(omit_empty: true) method: Option<str> = .None,
+        @std.Json(omit_empty: true) warning: Option<str> = .None
+    },
+    BranchSummary {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        from_id: str,
+        summary: str
+    },
+    ModelChange {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        model: str,
+        @std.Json(omit_empty: true) role: Option<str> = .None
+    },
+    ThinkingLevelChange {
+        id: str,
+        parent_id: Option<str>,
+        timestamp: str,
+        // Raw JSON with an empty default distinguishes absence from null.
+        @std.Json(raw: true, omit_empty: true) thinking_level: str = ""
+    },
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WireSessionHeader {
+    pub r#type: str = "session"
+    pub id: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    pub timestamp: str
+    pub cwd: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireModel {
+    pub id: str
+    pub name: str
+    pub provider: str
+    // Required nullable number in the reference wire shape.
+    pub context_window: Option<u64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireContextUsage {
+    pub tokens: Option<u64>
+    pub context_window: Option<u64>
+    pub percent: Option<f64>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum WireParticipantRole {
+    Host,
+    Guest,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireParticipant {
+    pub name: str
+    pub role: WireParticipantRole
+    @std.Json(omit_empty: true) pub read_only: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireSessionState {
+    pub is_streaming: bool
+    pub queued_message_count: u64
+    @std.Json(omit_empty: true) pub session_name: Option<str> = .None
+    pub cwd: str
+    @std.Json(omit_empty: true) pub model: Option<WireModel> = .None
+    @std.Json(omit_empty: true) pub thinking_level: Option<str> = .None
+    @std.Json(omit_empty: true) pub context_usage: Option<WireContextUsage> = .None
+    pub participants: Vec<WireParticipant>
+    @std.Json(omit_empty: true) pub is_aborting: Option<bool> = .None
+    @std.Json(omit_empty: true) pub continue_shortcuts: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub is_compacting: Option<bool> = .None
+    @std.Json(omit_empty: true) pub is_retrying: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum WireAgentStatus {
+    Running,
+    Idle,
+    Parked,
+    Aborted,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireAgentSnapshot {
+    pub id: str
+    pub display_name: str
+    pub kind: str
+    @std.Json(omit_empty: true) pub parent_id: Option<str> = .None
+    pub status: WireAgentStatus
+    pub has_session_file: bool
+    pub created_at: u64
+    pub last_activity: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum WireAgentProgressStatus { Pending, Running, Completed, Failed, Aborted }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireRecentTool {
+    pub tool: str
+    pub args: str
+    @std.Json(omit_empty: true) pub args_key: Option<str> = .None
+    @std.Json(omit_empty: true) pub intent: Option<str> = .None
+    @std.Json(omit_empty: true) pub is_error: Option<bool> = .None
+    @std.Json(omit_empty: true) pub added: Option<u64> = .None
+    @std.Json(omit_empty: true) pub removed: Option<u64> = .None
+    @std.Json(omit_empty: true) pub commands: Option<Vec<TspTapeCommand>> = .None
+    pub end_ms: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireAgentProgress {
+    pub index: u64
+    pub id: str
+    pub agent: str
+    pub status: WireAgentProgressStatus
+    pub task: str
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub last_intent: Option<str> = .None
+    @std.Json(omit_empty: true) pub current_tool: Option<str> = .None
+    @std.Json(omit_empty: true) pub current_tool_args: Option<str> = .None
+    @std.Json(omit_empty: true) pub current_tool_args_key: Option<str> = .None
+    @std.Json(omit_empty: true) pub current_tool_intent: Option<str> = .None
+    @std.Json(omit_empty: true) pub current_tool_start_ms: Option<u64> = .None
+    @std.Json(omit_empty: true) pub current_tool_commands: Option<Vec<TspTapeCommand>> = .None
+    pub recent_tools: Vec<WireRecentTool>
+    pub recent_output: Vec<str>
+    pub tool_count: u64
+    pub requests: u64
+    pub tokens: u64
+    @std.Json(omit_empty: true) pub context_tokens: Option<u64> = .None
+    @std.Json(omit_empty: true) pub context_window: Option<u64> = .None
+    pub cost: f64
+    pub duration_ms: u64
+    @std.Json(omit_empty: true) pub resolved_model: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireSubagentProgressPayload {
+    pub index: u64
+    pub agent: str
+    pub task: str
+    @std.Json(omit_empty: true) pub parent_tool_call_id: Option<str> = .None
+    @std.Json(omit_empty: true) pub assignment: Option<str> = .None
+    pub progress: WireAgentProgress
+    @std.Json(omit_empty: true) pub session_file: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum WireSubagentLifecycleStatus { Started, Completed, Failed, Aborted }
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireSubagentLifecyclePayload {
+    pub id: str
+    pub agent: str
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    pub status: WireSubagentLifecycleStatus
+    @std.Json(omit_empty: true) pub session_file: Option<str> = .None
+    @std.Json(omit_empty: true) pub parent_tool_call_id: Option<str> = .None
+    pub index: u64
+}
+
+test "collab progress and subagent payloads preserve exact shapes" {
+    let command = TspTapeCommand { t0: 10, state: TspTapeState.Ok, label: "pwd".clone() }
+    let progress = WireAgentProgress {
+        index: 1,
+        id: "a1".clone(),
+        agent: "agent".clone(),
+        status: WireAgentProgressStatus.Running,
+        task: "task".clone(),
+        recent_tools: [WireRecentTool { tool: "bash".clone(), args: "pwd".clone(), end_ms: 20, commands: .Some([command]) }],
+        recent_output: ["ok".clone()],
+        tool_count: 1,
+        requests: 2,
+        tokens: 30,
+        cost: 0.5,
+        duration_ms: 20,
+    }
+    let encoded = std.json.encode(progress.clone())
+    assert encoded.contains(r#""status":"running""#)
+    assert encoded.contains(r#""currentTool""#) == false
+    assert encoded.contains(r#""commands":[{"t0":10,"state":"ok","label":"pwd"}]"#)
+    let decoded: WireAgentProgress = std.json.decode(encoded)?
+    assert decoded == progress
+    let lifecycle = WireSubagentLifecyclePayload {
+        id: "a1".clone(),
+        agent: "agent".clone(),
+        status: WireSubagentLifecycleStatus.Started,
+        index: 1,
+    }
+    assert std.json.encode(lifecycle.clone()) == r#"{"id":"a1","agent":"agent","status":"started","index":1}"#
+    let decoded_lifecycle: WireSubagentLifecyclePayload = std.json.decode(std.json.encode(lifecycle))?
+    assert decoded_lifecycle.status == WireSubagentLifecycleStatus.Started
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum WireCollabUiSelectionMarker { Radio, Checkbox }
+
+// Select items are either strings or { label, description? } objects. Value
+// retains that reference union without inventing an untagged-enum encoding.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "kind", rename_all: "lowercase", rename_all_fields: "camelCase")
+pub enum WireCollabUiRequestDraft {
+    Select {
+        title: str,
+        options: Vec<std.json.Value>,
+        @std.Json(omit_empty: true) initial_index: Option<u64> = .None,
+        @std.Json(omit_empty: true) selection_marker: Option<WireCollabUiSelectionMarker> = .None,
+        @std.Json(omit_empty: true) checked_indices: Option<Vec<u64>> = .None,
+        @std.Json(omit_empty: true) markable_count: Option<u64> = .None,
+        @std.Json(omit_empty: true) help_text: Option<str> = .None,
+        @std.Json(omit_empty: true) approval: Option<bool> = .None
+    },
+    Editor {
+        title: str,
+        @std.Json(omit_empty: true) prefill: Option<str> = .None
+    },
+}
+
+// The request adds reqId to either draft variant. Blood enums cannot compose,
+// so the two request variants repeat the draft fields explicitly.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(tag: "kind", rename_all: "lowercase", rename_all_fields: "camelCase")
+pub enum WireCollabUiRequest {
+    Select {
+        req_id: u64,
+        title: str,
+        options: Vec<std.json.Value>,
+        @std.Json(omit_empty: true) initial_index: Option<u64> = .None,
+        @std.Json(omit_empty: true) selection_marker: Option<WireCollabUiSelectionMarker> = .None,
+        @std.Json(omit_empty: true) checked_indices: Option<Vec<u64>> = .None,
+        @std.Json(omit_empty: true) markable_count: Option<u64> = .None,
+        @std.Json(omit_empty: true) help_text: Option<str> = .None,
+        @std.Json(omit_empty: true) approval: Option<bool> = .None
+    },
+    Editor {
+        req_id: u64,
+        title: str,
+        @std.Json(omit_empty: true) prefill: Option<str> = .None
+    },
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct WireTranscriptFileIdentity {
+    @std.Json(omit_empty: true) pub dev: Option<str> = .None
+    @std.Json(omit_empty: true) pub ino: Option<str> = .None
+    @std.Json(rename: "birthtimeNs", omit_empty: true) pub birthtime_ns: Option<str> = .None
+}
+
+test "collab UI requests and transcript identity preserve wire shapes" {
+    let options: Vec<std.json.Value> = [
+        std.json.Value.parse(r#""one""#)?,
+        std.json.Value.parse(r#"{"label":"Two","description":"second"}"#)?,
+    ]
+    let draft = WireCollabUiRequestDraft.Select {
+        title: "Choose".clone(),
+        options,
+        selection_marker: .Some(WireCollabUiSelectionMarker.Checkbox),
+        checked_indices: .Some([1]),
+        approval: .Some(true),
+    }
+    let encoded = std.json.encode(draft.clone())
+    assert encoded.contains(r#""kind":"select""#)
+    assert encoded.contains(r#""selectionMarker":"checkbox""#)
+    assert encoded.contains(r#""checkedIndices":[1]"#)
+    assert encoded.contains(r#""approval":true"#)
+    assert !encoded.contains("reqId")
+    let decoded: WireCollabUiRequestDraft = std.json.decode(encoded)?
+    assert decoded == draft
+    let request = WireCollabUiRequest.Editor { req_id: 7, title: "Edit".clone(), prefill: .Some("draft".clone()) }
+    assert std.json.encode(request.clone()) == r#"{"kind":"editor","reqId":7,"title":"Edit","prefill":"draft"}"#
+    let identity = WireTranscriptFileIdentity { dev: .Some("8".clone()), birthtime_ns: .Some("123".clone()) }
+    assert std.json.encode(identity.clone()) == r#"{"dev":"8","birthtimeNs":"123"}"#
+    let decoded_identity: WireTranscriptFileIdentity = std.json.decode(std.json.encode(identity))?
+    assert decoded_identity == identity
+}
+
+test "collab content variants preserve exact tags and optional fields" {
+    let text = WireAssistantContent.Text { text: "hello".clone() }
+    assert std.json.encode(text.clone()) == r#"{"type":"text","text":"hello"}"#
+    let decoded: WireAssistantContent = std.json.decode(std.json.encode(text))?
+    assert decoded == WireAssistantContent.Text { text: "hello".clone() }
+    let image = WireAssistantContent.Image { data: "aGVsbG8=".clone(), mime_type: "image/png".clone() }
+    assert std.json.encode(image) == r#"{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}"#
+    let redacted = WireAssistantContent.RedactedThinking { data: "opaque".clone() }
+    assert std.json.encode(redacted) == r#"{"type":"redactedThinking","data":"opaque"}"#
+    let call = WireAssistantContent.ToolCall {
+        id: "c1".clone(),
+        name: "read".clone(),
+        arguments: std.json.Value.parse(r#"{"path":"README.md"}"#)?,
+    }
+    let encoded = std.json.encode(call.clone())
+    assert encoded.contains(r#""type":"toolCall""#)
+    assert encoded.contains(r#""mimeType""#) == false
+    assert !encoded.contains("intent")
+    let decoded_call: WireAssistantContent = std.json.decode(encoded)?
+    assert decoded_call == call
+}
+
+test "collab stop reasons and participant roles use camel-case wire values" {
+    assert std.json.encode(WireStopReason.ToolUse) == r#""toolUse""#
+    let reason: WireStopReason = std.json.decode(r#""toolUse""#)?
+    assert reason == WireStopReason.ToolUse
+    assert std.json.encode(WireParticipantRole.Host) == r#""host""#
+    let role: WireParticipantRole = std.json.decode(r#""guest""#)?
+    assert role == WireParticipantRole.Guest
+}
+
+test "collab usage and cost round trip with numeric values" {
+    let usage = WireUsage {
+        input: 10,
+        output: 4,
+        cache_read: 2,
+        cache_write: 1,
+        total_tokens: 17,
+        cost: WireCost { total: 0.25 },
+    }
+    let encoded = std.json.encode(usage.clone())
+    assert encoded == r#"{"input":10,"output":4,"cacheRead":2,"cacheWrite":1,"totalTokens":17,"cost":{"total":0.25}}"#
+    let decoded: WireUsage = std.json.decode(encoded)?
+    assert decoded == usage
+}
+
+test "collab session state preserves required nulls and omits absent optional state" {
+    let model = WireModel {
+        id: "m1".clone(),
+        name: "Model".clone(),
+        provider: "p".clone(),
+        context_window: .None,
+    }
+    assert std.json.encode(model.clone()).contains(r#""contextWindow":null"#)
+    let state = WireSessionState {
+        is_streaming: true,
+        queued_message_count: 2,
+        cwd: "/work".clone(),
+        model: .Some(model),
+        participants: [WireParticipant { name: "host".clone(), role: WireParticipantRole.Host }],
+    }
+    let encoded = std.json.encode(state.clone())
+    assert encoded.contains(r#""isStreaming":true"#)
+    assert encoded.contains(r#""queuedMessageCount":2"#)
+    assert encoded.contains(r#""readOnly""#) == false
+    assert !encoded.contains("sessionName")
+    let decoded: WireSessionState = std.json.decode(encoded)?
+    assert decoded == state
+}
+
+test "collab agent snapshot uses lowercase status and camel-case fields" {
+    let snapshot = WireAgentSnapshot {
+        id: "a1".clone(),
+        display_name: "Agent".clone(),
+        kind: "main".clone(),
+        status: WireAgentStatus.Parked,
+        has_session_file: true,
+        created_at: 10,
+        last_activity: 20,
+    }
+    let encoded = std.json.encode(snapshot.clone())
+    assert encoded.contains(r#""displayName":"Agent""#)
+    assert encoded.contains(r#""hasSessionFile":true"#)
+    assert encoded.contains(r#""status":"parked""#)
+    assert !encoded.contains("parentId")
+    let decoded: WireAgentSnapshot = std.json.decode(encoded)?
+    assert decoded == snapshot
+}
+
+test "collab user messages preserve rich text and optional flags" {
+    let parts = flatten_rich_text(std.json.Value.parse(r#"["hello",[" world",{"type":"md","data":"x"}]]"#)?)
+    let user = WireMessage.User {
+        content: std.json.Value.parse(r#""hello""#)?,
+        rich_text: .Some(parts),
+        synthetic: .Some(false),
+        timestamp: 123,
+    }
+    let encoded = std.json.encode(user.clone())
+    assert encoded.contains(r#""role":"user""#)
+    assert encoded.contains(r#""richText":["hello world",{"type":"md","data":"x"}]"#)
+    assert encoded.contains(r#""synthetic":false"#)
+    let decoded: WireMessage = std.json.decode(encoded)?
+    assert decoded == user
+}
+
+test "collab message union preserves assistant developer and tool result tags" {
+    let usage = WireUsage {
+        input: 1,
+        output: 2,
+        cache_read: 0,
+        cache_write: 0,
+        total_tokens: 3,
+        cost: WireCost { total: 0.0 },
+    }
+    let assistant = WireMessage.Assistant {
+        content: [WireAssistantContent.Text { text: "done".clone() }],
+        model: "model".clone(),
+        usage,
+        stop_reason: WireStopReason.Stop,
+        timestamp: 10,
+    }
+    let assistant_json = std.json.encode(assistant.clone())
+    assert assistant_json.contains(r#""role":"assistant""#)
+    assert assistant_json.contains(r#""stopReason":"stop""#)
+    assert !assistant_json.contains("errorMessage")
+    let decoded_assistant: WireMessage = std.json.decode(assistant_json)?
+    assert decoded_assistant == assistant
+    let developer = WireMessage.Developer {
+        content: std.json.Value.parse(r#"[{"type":"text","text":"context"}]"#)?,
+        timestamp: 11,
+    }
+    let developer_json = std.json.encode(developer.clone())
+    assert developer_json.contains(r#""role":"developer""#)
+    let decoded_developer: WireMessage = std.json.decode(developer_json)?
+    assert decoded_developer == developer
+    let tool = WireMessage.ToolResult {
+        tool_call_id: "c1".clone(),
+        tool_name: "read".clone(),
+        content: std.json.Value.parse(r#"[{"type":"text","text":"ok"}]"#)?,
+        is_error: true,
+        timestamp: 12,
+    }
+    let tool_json = std.json.encode(tool.clone())
+    assert tool_json.contains(r#""role":"toolResult""#)
+    assert tool_json.contains(r#""toolCallId":"c1""#)
+    assert tool_json.contains(r#""isError":true"#)
+    assert !tool_json.contains("details")
+    let decoded_tool: WireMessage = std.json.decode(tool_json)?
+    assert decoded_tool == tool
+}
+
+test "collab agent events preserve snake-case tags and message payloads" {
+    let start = WireAgentEvent.AgentStart
+    assert std.json.encode(start) == r#"{"type":"agent_start"}"#
+    let message = WireMessage.User {
+        content: std.json.Value.parse(r#""hello""#)?,
+        timestamp: 1,
+    }
+    let update = WireAgentEvent.MessageUpdate { message }
+    let encoded = std.json.encode(update.clone())
+    assert encoded.contains(r#""type":"message_update""#)
+    assert encoded.contains(r#""role":"user""#)
+    let decoded: WireAgentEvent = std.json.decode(encoded)?
+    assert decoded == update
+}
+
+test "collab tool and notice events preserve optional fields" {
+    let started = WireAgentEvent.ToolExecutionStart {
+        tool_call_id: "c1".clone(),
+        tool_name: "bash".clone(),
+        args: std.json.Value.parse(r#"{"command":"pwd"}"#)?,
+    }
+    let encoded = std.json.encode(started.clone())
+    assert encoded.contains(r#""type":"tool_execution_start""#)
+    assert encoded.contains(r#""toolCallId":"c1""#)
+    assert !encoded.contains("intent")
+    let decoded: WireAgentEvent = std.json.decode(encoded)?
+    assert decoded == started
+    let notice = WireAgentEvent.Notice {
+        level: WireNoticeLevel.Warning,
+        message: "careful".clone(),
+        source: .Some("tool".clone()),
+    }
+    let notice_json = std.json.encode(notice.clone())
+    assert notice_json.contains(r#""level":"warning""#)
+    assert notice_json.contains(r#""source":"tool""#)
+    let decoded_notice: WireAgentEvent = std.json.decode(notice_json)?
+    assert decoded_notice == notice
+}
+
+test "collab compaction and retry events use typed camel-case payloads" {
+    let compaction = WireAgentEvent.AutoCompactionEnd {
+        result: .Some(WireCompactionResult {
+            summary: "summary".clone(),
+            first_kept_entry_id: "e1".clone(),
+            tokens_before: 100,
+        }),
+        aborted: false,
+        will_retry: true,
+        skipped: .Some(false),
+    }
+    let encoded = std.json.encode(compaction.clone())
+    assert encoded.contains(r#""type":"auto_compaction_end""#)
+    assert encoded.contains(r#""firstKeptEntryId":"e1""#)
+    assert encoded.contains(r#""willRetry":true"#)
+    assert encoded.contains(r#""skipped":false"#)
+    assert !encoded.contains("errorMessage")
+    let decoded: WireAgentEvent = std.json.decode(encoded)?
+    assert decoded == compaction
+    let retry = WireAgentEvent.AutoRetryStart {
+        attempt: 2,
+        max_attempts: 3,
+        delay_ms: 50,
+        error_message: "offline".clone(),
+    }
+    let retry_json = std.json.encode(retry.clone())
+    assert retry_json == r#"{"type":"auto_retry_start","attempt":2,"maxAttempts":3,"delayMs":50,"errorMessage":"offline"}"#
+    let decoded_retry: WireAgentEvent = std.json.decode(retry_json)?
+    assert decoded_retry == retry
+}
+
+test "collab session entries preserve message and custom message shapes" {
+    let entry = WireSessionEntry.Message {
+        id: "e1".clone(),
+        parent_id: .None,
+        timestamp: "2026-01-01T00:00:00Z".clone(),
+        message: WireMessage.User {
+            content: std.json.Value.parse(r#""hello""#)?,
+            timestamp: 1,
+        },
+    }
+    let encoded = std.json.encode(entry.clone())
+    assert encoded.contains(r#""type":"message""#)
+    assert encoded.contains(r#""parentId":null"#)
+    assert encoded.contains(r#""message""#)
+    let decoded: WireSessionEntry = std.json.decode(encoded)?
+    assert decoded == entry
+    let custom = WireSessionEntry.CustomMessage {
+        id: "e2".clone(),
+        parent_id: .Some("e1".clone()),
+        timestamp: "2026-01-01T00:00:01Z".clone(),
+        custom_type: COLLAB_PROMPT_MESSAGE_TYPE.clone(),
+        content: std.json.Value.parse(r#"[{"type":"text","text":"prompt"}]"#)?,
+        details: .Some(std.json.Value.parse(r#"{"from":"guest"}"#)?),
+        display: false,
+    }
+    let custom_json = std.json.encode(custom.clone())
+    assert custom_json.contains(r#""type":"custom_message""#)
+    assert custom_json.contains(r#""customType":"collab-prompt""#)
+    assert custom_json.contains(r#""display":false"#)
+    let decoded_custom: WireSessionEntry = std.json.decode(custom_json)?
+    assert decoded_custom == custom
+}
+
+test "collab session entries preserve optional and explicit null fields" {
+    let compaction = WireSessionEntry.Compaction {
+        id: "e3".clone(),
+        parent_id: .None,
+        timestamp: "2026-01-01T00:00:02Z".clone(),
+        summary: "summary".clone(),
+        first_kept_entry_id: "e1".clone(),
+        tokens_before: 100,
+    }
+    let encoded = std.json.encode(compaction.clone())
+    assert encoded.contains(r#""type":"compaction""#)
+    assert encoded.contains(r#""firstKeptEntryId":"e1""#)
+    assert !encoded.contains("shortSummary")
+    assert !encoded.contains("tokensAfter")
+    let decoded: WireSessionEntry = std.json.decode(encoded)?
+    assert decoded == compaction
+    let thinking = WireSessionEntry.ThinkingLevelChange {
+        id: "e4".clone(),
+        parent_id: .None,
+        timestamp: "2026-01-01T00:00:03Z".clone(),
+        thinking_level: "null".clone(),
+    }
+    let thinking_json = std.json.encode(thinking.clone())
+    assert thinking_json.contains(r#""type":"thinking_level_change""#)
+    assert thinking_json.contains(r#""thinkingLevel":null"#)
+    let decoded_thinking: WireSessionEntry = std.json.decode(thinking_json)?
+    assert decoded_thinking == thinking
+    let absent = WireSessionEntry.ThinkingLevelChange {
+        id: "e5".clone(),
+        parent_id: .None,
+        timestamp: "2026-01-01T00:00:04Z".clone(),
+    }
+    assert !std.json.encode(absent).contains("thinkingLevel")
+}
+
+test "collaboration intent labels use the first JavaScript-whitespace separator" {
+    assert COLLAB_PROTO == 3
+    assert INTENT_FIELD == "i"
+    assert tool_intent_label("deploy: now") == "deploy"
+    assert tool_intent_label("deploy:") == "deploy"
+    assert tool_intent_label("deploy:now") == "deploy:now"
+    assert tool_intent_label("a:b: c") == "a:b"
+    assert tool_intent_label(": deploy") == ": deploy"
+    assert tool_intent_label("  : deploy") == "  : deploy"
+    assert tool_intent_label("deploy:\nnow") == "deploy"
+    assert tool_intent_label("deploy: now") == "deploy"
+    assert tool_intent_label("plain") == "plain"
+}

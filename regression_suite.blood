@@ -1,0 +1,196 @@
+namespace bloodpi
+
+// Cross-cutting regression tests for the UX/performance requirements:
+// stable provider request prefixes, compaction budget validation, staged
+// timeout policy, settings coverage, and long-transcript windowing.
+
+priv fn request_prefix_view(body: str) -> Option<PrefixView> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let root = match parsed { .Some(value) => value, .None => return .None }
+    if !root.is_object() {
+        return .None
+    }
+    let model = match root.get_view("model") {
+        .Some(field) => match field.as_str() { .Some(value) => value.clone(), .None => return .None },
+        .None => return .None,
+    }
+    let messages: Vec<str> = []
+    if root.get_view("messages") is .Some(list) && list.is_array() {
+        let i = 0u64
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                messages.push(std.json.Value.encode(item.clone()))
+            }
+            i = i + 1u64
+        }
+    }
+    let tools: Vec<str> = []
+    if root.get_view("tools") is .Some(list) && list.is_array() {
+        let i = 0u64
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) {
+                tools.push(std.json.Value.encode(item.clone()))
+            }
+            i = i + 1u64
+        }
+    }
+    .Some(PrefixView { model, system: "".clone(), tools, messages })
+}
+
+test "provider request body keeps an append-only message prefix across turns" {
+    let config: Config = Config { model: "local-model", ..Config.default() }
+    let spec: ToolSpec = ToolSpec {
+        name: "read",
+        description: "read a file",
+        parameters: std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?,
+    }
+    let conversation = Conversation.new("stable system prompt", 8)
+    conversation.append_user("first")
+    let body1: str = std.json.encode(build_request(conversation, config, [spec.clone()], true)?)
+    conversation.append_assistant(Message { role: "assistant", content: "answer", tool_calls: [], tool_call_id: .None })
+    conversation.append_user("second")
+    let body2: str = std.json.encode(build_request(conversation, config, [spec.clone()], true)?)
+    let empty = PrefixView { model: "".clone(), system: "".clone(), tools: [], messages: [] }
+    let prev = match request_prefix_view(body1) { .Some(value) => value, .None => empty.clone() }
+    let next = match request_prefix_view(body2) { .Some(value) => value, .None => empty }
+    assert prefix_is_stable(prev, next)
+    assert prefix_common_messages(prev, next) == prev.messages.len()
+    let guard = PrefixGuard.new()
+    assert guard.observe(body1, false).is_none()
+    assert guard.observe(body2, false).is_none()
+}
+
+test "prefix guard detects unsanctioned drift and accepts sanctioned invalidation" {
+    let base = r#"{"model":"m","system":"s","tools":["t"],"messages":["a"]}"#
+    let drifted = r#"{"model":"m","system":"changed","tools":["t"],"messages":["a"]}"#
+    let guard = PrefixGuard.new()
+    assert guard.observe(base.clone(), false).is_none()
+    let drift = guard.observe(drifted.clone(), false)
+    assert match drift { .Some(value) => value.kind == "system", .None => false }
+    assert guard.observe(drifted.clone(), true).is_none()
+    // Model/content invalidation is reported too.
+    let model_drift = guard.observe(r#"{"model":"other","system":"changed","tools":["t"],"messages":["a"]}"#, false)
+    assert match model_drift { .Some(value) => value.kind == "model", .None => false }
+}
+
+test "compaction validation uses the actual request budget and accepts the same local model" {
+    // Same model: window 8192, output reserve 1024, template overhead 512 -> 6656 budget.
+    assert effective_compaction_limit(8192u64, 1024u64, 512u64) == 6656u64
+    let fits = validate_compaction_request(6000u64, 8192u64, 1024u64, 512u64)
+    assert fits.fits && fits.excess == 0u64 && fits.effective_limit == 6656u64
+    let exact = validate_compaction_request(6656u64, 8192u64, 1024u64, 512u64)
+    assert exact.fits && exact.excess == 0u64
+    let over = validate_compaction_request(6657u64, 8192u64, 1024u64, 512u64)
+    assert !over.fits && over.excess == 1u64
+    // Exceeding the window or disable-indicator zero never traps.
+    let impossible = validate_compaction_request(10u64, 100u64, 100u64, 10u64)
+    assert !impossible.fits && impossible.effective_limit == 0u64
+    // Config plumbing and threshold policy remain independent of the source model.
+    let config = Config {
+        context_window: 8192u64,
+        compaction_output_reserve_tokens: 1024u64,
+        compaction_template_overhead_tokens: 512u64,
+        ..Config.default()
+    }
+    assert config.compaction_policy().enabled
+    assert compaction_threshold_tokens(8192u64, config.compaction_policy()) == 6553u64
+}
+
+test "staged timeout policy maps Config values without cumulative attempt budgets" {
+    let config = Config {
+        timeout_ms: 4000u64,
+        timeout_connect_ms: 1000u64,
+        timeout_headers_ms: 2000u64,
+        timeout_first_event_ms: 15000u64,
+        timeout_idle_ms: 10000u64,
+        timeout_stream_total_ms: 0u64,
+        timeout_tool_ms: 60000u64,
+        ..Config.default()
+    }
+    let policy = config.timeout_policy()
+    assert validate_timeout_policy(policy) is .Ok
+    let attempt0 = attempt_timeouts(policy)
+    assert attempt0.stages.connect_ms == 1000u64 && attempt0.stages.headers_ms == 2000u64
+    assert attempt0.stages.first_event_ms >= attempt0.stages.idle_ms
+    assert attempt0.stages.stream_total_ms == 0u64
+    let attempt3 = advance_attempt(advance_attempt(advance_attempt(attempt0)))
+    assert attempt3.attempt == 3u64 && attempt3.stages.connect_ms == attempt0.stages.connect_ms
+    assert attempt3.stages.headers_ms == attempt0.stages.headers_ms && attempt3.attempt_ceiling_ms == 4000u64
+    assert validate_timeout_policy(TimeoutPolicy { connect_ms: 0u64, ..policy }) is .Err
+}
+
+test "settings schema covers all configurable settings and groups" {
+    let required: Vec<str> = [
+        "provider_url", "model", "context_window", "max_tokens", "providers", "models",
+        "active_provider", "advisor_enabled", "advisor_model", "subagent_model",
+        "compaction_enabled", "compaction_threshold", "compaction_reserve",
+        "compaction_output_reserve", "compaction_template_overhead_tokens", "compaction_model",
+        "max_output_bytes", "read_default_limit", "edit_mode", "timeout_ms",
+        "timeout_connect_ms", "timeout_headers_ms", "timeout_first_event_ms", "timeout_idle_ms",
+        "timeout_stream_total_ms", "timeout_tool_ms", "workers", "retry_attempts",
+        "retry_max_delay_ms", "max_turns", "api_key_env", "task_profiles.default_profile",
+        "task_profiles", "read_line_numbers", "grep_context_before", "grep_context_after", "session_path",
+    ]
+    for id in required {
+        assert find_setting(id.clone()).is_some()
+    }
+    let all = all_settings()
+    let seen: Set<str> = []
+    for meta in all.view_of() {
+        assert seen.insert(meta.id.clone())
+    }
+    assert search_settings("compaction").len() >= 4u64
+    assert settings_for_group(SettingGroup.AgentsSubagents, true).len() == 14u64
+}
+
+test "long transcript window keeps rendering bounded and metrics numeric" {
+    let window = transcript_window_new(0u64, 80u64)
+    for i in 0u64..2000u64 {
+        let _ = transcript_append(mut window, "row ${i}")
+    }
+    let snap = transcript_snapshot(window, 24u64, 4u64, .None, true)
+    assert snap.rows.len() <= 32u64
+    assert snap.total_rows == 2000u64
+    assert snap.rows[0].text.len() > 0u64
+    let samples = latency_buffer_new(64u64)
+    for i in 1u64..65u64 {
+        latency_record(mut samples, i * 10u64)
+    }
+    assert latency_count(samples) == 64u64
+    assert latency_percentile(samples, 50u64) == 320u64
+    let counters = perf_counters_new()
+    perf_add_latency(mut counters, .InputToRedraw, 1200u64)
+    perf_add_latency(mut counters, .ToolResultToFeedback, 800u64)
+    assert perf_snapshot_summary(counters).contains("input_to_redraw_ns=1200")
+    assert perf_within_budget(10u64, 10u64) is .WithinBudget
+    assert perf_within_budget(11u64, 10u64) is .OverBudget
+}
+
+test "provider/model replacement and settings roundtrip preserve new config fields" {
+    let config: Config = Config {
+        model: "old-model",
+        advisor_enabled: false,
+        context_window: 32768u64,
+        max_tokens: 2048u64,
+        task_profiles: [TaskProfile { name: "fast", model: .Some("old-model") }],
+        timeout_idle_ms: 45000u64,
+        ..Config.default()
+    }
+    let encoded = std.json.encode(config)
+    let decoded: Config = std.json.decode(encoded)?
+    assert decoded.context_window == 32768u64 && decoded.max_tokens == 2048u64
+    assert decoded.timeout_idle_ms == 45000u64
+    assert decoded.task_profiles.len() == 1u64
+    let plan = preview_model_replacement_text(encoded.clone(), [ModelReplacement { old: "old-model", new: "new-model" }])
+    assert plan is .Ok
+    let applied = apply_model_replacement_text(encoded, [ModelReplacement { old: "old-model", new: "new-model" }])
+    match applied {
+        .Ok(pair) => {
+            let updated: Config = std.json.decode(pair.0)?
+            assert updated.model == "new-model"
+            assert match updated.task_profiles[0].model { .Some(value) => value == "new-model", .None => false }
+            assert updated.context_window == 32768u64
+        },
+        .Err(_) => assert false,
+    }
+}

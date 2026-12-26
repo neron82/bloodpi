@@ -1,0 +1,67 @@
+namespace bloodpi
+
+// Surface lifecycle wire shapes from oh-my-pi/packages/wire/src/tsp.ts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TspRegionIds {
+    pub main: str
+    pub dock: str
+    pub layer: str
+}
+
+pub fn TspRegionIds.default() -> TspRegionIds {
+    TspRegionIds {
+        main: "main".clone(),
+        dock: "dock".clone(),
+        layer: "layer".clone(),
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspOpenMode {
+    Inline,
+    Screen,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspOpen {
+    pub id: str
+    pub mode: TspOpenMode
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub role: Option<str> = .None
+    @std.Json(omit_empty: true) pub adopt: Option<bool> = .None
+    @std.Json(omit_empty: true) pub inline: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspClose {
+    pub id: str
+    pub keep: bool
+}
+
+test "TSP region ids and surface lifecycle shapes preserve exact wire fields" {
+    assert std.json.encode(TspRegionIds.default()) == r#"{"main":"main","dock":"dock","layer":"layer"}"#
+    let opened = TspOpen {
+        id: "surface".clone(),
+        mode: TspOpenMode.Screen,
+        title: .Some("Details".clone()),
+        role: .Some("main".clone()),
+        adopt: .Some(true),
+        inline: .Some(false),
+    }
+    let encoded = std.json.encode(opened.clone())
+    assert encoded == r#"{"id":"surface","mode":"screen","title":"Details","role":"main","adopt":true,"inline":false}"#
+    let decoded: TspOpen = std.json.decode(encoded)?
+    assert decoded == opened
+    let closed = TspClose { id: "surface".clone(), keep: false }
+    assert std.json.encode(closed.clone()) == r#"{"id":"surface","keep":false}"#
+    let decoded_close: TspClose = std.json.decode(std.json.encode(closed))?
+    assert decoded_close == closed
+    let bad_mode: Option<TspOpenMode> = try { .Some(std.json.decode(r#""overlay""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_mode is .None
+}

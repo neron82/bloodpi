@@ -1,0 +1,635 @@
+namespace bloodpi
+
+// Minimal Markdown slash-command loader/expander for OMP-style `/command` files.
+//
+// Discovery scans `<root>/.omp/commands/**/*.md` and then
+// `<root>/.blood/commands/**/*.md` under a given root, recursively. Entries
+// that are hidden (`.prefix`), not regular `.md` files, symlinks (a link is
+// never followed, so it can never escape the root), or deeper than
+// CUSTOM_COMMAND_MAX_DEPTH are skipped; a directory listing that fails (a
+// missing root, a permission error) simply contributes nothing. Per root at
+// most CUSTOM_COMMAND_MAX_FILES files are processed and each file is read with
+// at most CUSTOM_COMMAND_MAX_BYTES bytes; oversized, unreadable, non-UTF-8,
+// or malformed (unclosed frontmatter) files are skipped without failing the
+// run. An optional absolute user root is scanned with the same rules and its
+// records are appended after the project records; the first record for a name
+// wins, so project commands take precedence over user commands, and within one
+// root `.omp/commands` takes precedence over `.blood/commands`.
+//
+// Each file may open with a simple YAML-ish frontmatter block:
+//
+//     ---
+//     name: ship-it
+//     description: Commit staged work
+//     argument-hint: [message]
+//     aliases: ci, c
+//     ---
+//
+// `name`, `description`, `argument-hint` (or its camelCase spelling
+// `argumentHint`, which wins), and comma-separated `aliases` are recognised
+// (values may be quoted); unknown keys and `#` comments are ignored.
+// A file without frontmatter is a valid command named after its file stem. An
+// opening `---` that is never closed makes the file malformed: it is skipped.
+//
+// `expand_custom_command` splits `args` with the prose-mode shell-like
+// splitter (command_args.blood: quotes delimit arguments, mid-word
+// apostrophes stay literal), fills `$1`..`$N`, `$@`, `$ARGUMENTS` and
+// `$@[start:len]` slices in one left-to-right pass, so text inserted by a
+// substitution is never expanded again. When the argument text is non-empty
+// and the template names none of those placeholders, it is appended after
+// the rendered body separated by a blank line (the reference's
+// inline-args fallback).
+//
+// A missing frontmatter description falls back to the first non-empty body
+// line, clipped past 60 bytes with `...` (the reference clips by UTF-16
+// length; this port counts bytes).
+
+/// Maximum number of command files processed per discovered root.
+pub const CUSTOM_COMMAND_MAX_FILES: u64 = 128
+/// Maximum bytes read from a single command file.
+pub const CUSTOM_COMMAND_MAX_BYTES: u64 = 64 * 1024
+/// Maximum directory recursion depth below a `commands/` directory.
+pub const CUSTOM_COMMAND_MAX_DEPTH: u64 = 16
+/// Command directories scanned under a root, in precedence order.
+priv const CUSTOM_COMMAND_DIRS: [str; 2] = [".omp/commands", ".blood/commands"]
+
+/// Where a discovered command came from; project records precede user records.
+@derive(std.Eq, std.Show, Copy)
+pub enum CustomCommandSource {
+    Project,
+    User,
+}
+
+/// One discovered slash command: frontmatter metadata (or the file stem for
+/// the name), the raw template body, and the path/source it was loaded from.
+@derive(std.Eq, std.Show)
+pub struct CustomCommand {
+    pub name: str
+    pub description: str
+    pub argument_hint: str
+    pub aliases: Vec<str>
+    pub body: str
+    pub path: str
+    pub source: CustomCommandSource
+}
+
+priv struct CommandFrontmatter {
+    name: str
+    description: str
+    argument_hint: str
+    aliases: Vec<str>
+}
+
+priv struct CommandDoc {
+    meta: CommandFrontmatter
+    body: str
+}
+
+priv fn empty_command_frontmatter() -> CommandFrontmatter {
+    CommandFrontmatter { name: "", description: "", argument_hint: "", aliases: [] }
+}
+
+/// Strip one layer of matching `"` or `'` quotes from a frontmatter value.
+priv fn strip_matching_quotes(value: str) -> str {
+    if value.len() >= 2u64 {
+        let first = value.byte(0)
+        let last = value.byte(value.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return value[1..value.len() - 1u64].clone()
+        }
+    }
+    value.clone()
+}
+
+/// Parse the `key: value` lines of a frontmatter block (simple YAML-ish:
+/// trimmed keys, optionally quoted values, comma-separated aliases).
+priv fn parse_frontmatter_lines(lines: Vec<str>) -> CommandFrontmatter {
+    let meta = empty_command_frontmatter()
+    let camel_hint = false
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue()
+        }
+        if !trimmed.contains(":") {
+            continue()
+        }
+        let parts: Vec<str> = trimmed.split(":")
+        if parts.len() < 2u64 {
+            continue()
+        }
+        let key = parts[0].trim()
+        let value_parts: Vec<str> = parts.slice(1u64, parts.len())
+        let value = strip_matching_quotes(std.text.join(value_parts, ":").trim())
+        if key == "name" {
+            if !value.is_empty() {
+                meta.name = value.clone()
+            }
+        } else if key == "description" {
+            meta.description = value.clone()
+        } else if key == "argumentHint" {
+            if !value.is_empty() {
+                meta.argument_hint = value.clone()
+                camel_hint = true
+            }
+        } else if key == "argument-hint" && !camel_hint {
+            if !value.is_empty() {
+                meta.argument_hint = value.clone()
+            }
+        } else if key == "aliases" {
+            for alias in value.split(",") {
+                let trimmed_alias = alias.trim()
+                if !trimmed_alias.is_empty() {
+                    meta.aliases.push(trimmed_alias)
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// Split a command file into frontmatter metadata and body. A file that does
+/// not open with `---` is all body; an opening `---` that is never closed is
+/// malformed (`.None`).
+priv fn parse_command_doc(text: str) -> Option<CommandDoc> {
+    if !text.starts_with("---") {
+        return .Some(CommandDoc { meta: empty_command_frontmatter(), body: text.clone() })
+    }
+    let lines: Vec<str> = text.lines()
+    if lines.len() == 0u64 || lines[0].trim() != "---" {
+        return .Some(CommandDoc { meta: empty_command_frontmatter(), body: text.clone() })
+    }
+    let fm_lines: Vec<str> = []
+    let index = 1u64
+    while index < lines.len() {
+        let trimmed = lines[index].trim()
+        if trimmed == "---" {
+            let body_lines: Vec<str> = lines.slice(index + 1u64, lines.len())
+            let body = std.text.join(body_lines, "\n")
+            return .Some(CommandDoc { meta: parse_frontmatter_lines(fm_lines), body })
+        }
+        fm_lines.push(lines[index].clone())
+        index += 1u64
+    }
+    .None
+}
+
+/// File stem of a command path (leaf without the `.md` suffix).
+priv fn command_file_stem(path: str) -> str {
+    let segments: Vec<str> = path.split("/")
+    let last: str = segments[segments.len() - 1u64].clone()
+    if last.len() > 3u64 && last.ends_with(".md") {
+        return last[0..last.len() - 3u64].clone()
+    }
+    last
+}
+
+/// `templateDescription`: the frontmatter description when non-empty, else
+/// the first body line with non-whitespace content (the raw line,
+/// untrimmed), clipped past 60 bytes with "..."; "" with no such line.
+priv fn template_description(frontmatter_description: str, body: str) -> str {
+    if !frontmatter_description.is_empty() {
+        return frontmatter_description.clone()
+    }
+    let lines: Vec<str> = body.split("\n")
+    for line in lines {
+        if line.trim().is_empty() {
+            continue()
+        }
+        if line.len() > 60u64 {
+            let out: str = line[0..60u64].clone()
+            out.push("...")
+            return out
+        }
+        return line.clone()
+    }
+    ""
+}
+
+/// Read one command file bounded and UTF-8-safe: `.None` when the file is
+/// missing, unreadable, not a regular file, larger than
+/// CUSTOM_COMMAND_MAX_BYTES, or not valid UTF-8.
+priv fn read_command_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, CUSTOM_COMMAND_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let raw: std.bytes.Bytes = match bytes {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    try { .Some(raw.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Collect `.md` file paths under `dir` recursively (depth-bounded), skipping
+/// hidden entries and every symlink entry, at most CUSTOM_COMMAND_MAX_FILES
+/// paths, appended to `acc`. Per-directory order is sorted by name; the
+/// commands directory itself contributes its files before recursing.
+priv fn collect_markdown_files(dir: str, depth: u64, move acc: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let listing: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let entries: Vec<std.sys.DirEntry> = match listing {
+        .Some(value) => value,
+        .None => return acc,
+    }
+    let file_names: Vec<str> = []
+    let dir_names: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue()
+        }
+        if entry.kind is std.sys.FileKind.File {
+            if entry.name.ends_with(".md") {
+                file_names.push(entry.name.clone())
+            }
+        } else if entry.kind is std.sys.FileKind.Dir {
+            if depth < CUSTOM_COMMAND_MAX_DEPTH {
+                dir_names.push(entry.name.clone())
+            }
+        }
+    }
+    file_names.sort()
+    dir_names.sort()
+    let out: Vec<str> = acc
+    for name in file_names {
+        if out.len() >= CUSTOM_COMMAND_MAX_FILES {
+            break
+        }
+        out.push(std.path.join(dir.clone(), name.clone()))
+    }
+    if out.len() >= CUSTOM_COMMAND_MAX_FILES {
+        return out
+    }
+    for name in dir_names {
+        out = collect_markdown_files(std.path.join(dir.clone(), name.clone()), depth + 1u64, out)
+        if out.len() >= CUSTOM_COMMAND_MAX_FILES {
+            break
+        }
+    }
+    out
+}
+
+/// Build one command record from a file; `.None` when the file is unreadable,
+/// oversized, non-UTF-8, malformed, or yields no usable name.
+priv fn command_from_file(path: str, source: CustomCommandSource) -> Option<CustomCommand> needs { std.sys.Fs } {
+    let text: Option<str> = read_command_text(path)
+    let content: str = match text {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let doc: CommandDoc = match parse_command_doc(content) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let file_stem = command_file_stem(path)
+    let name = if doc.meta.name.is_empty() {
+        file_stem
+    } else {
+        doc.meta.name.clone()
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let description = template_description(doc.meta.description, doc.body)
+    .Some(CustomCommand {
+        name: name,
+        description: description,
+        argument_hint: doc.meta.argument_hint.clone(),
+        aliases: doc.meta.aliases.clone(),
+        body: doc.body,
+        path: path.clone(),
+        source,
+    })
+}
+
+/// Scan `root/.omp/commands` and `root/.blood/commands` (in that order) and
+/// return the usable command records, deduplicated by name (first wins).
+priv fn scan_root(root: str, source: CustomCommandSource, exclude: Set<str>) -> Vec<CustomCommand> needs { std.sys.Fs } {
+    let cmds: Vec<CustomCommand> = []
+    let seen: Set<str> = []
+    let processed = 0u64
+    for i in 0u64..CUSTOM_COMMAND_DIRS.len() {
+        let dir = std.path.join(root, CUSTOM_COMMAND_DIRS[i])
+        let files: Vec<str> = collect_markdown_files(dir, 0u64, Vec.new())
+        for path in files {
+            if processed >= CUSTOM_COMMAND_MAX_FILES {
+                break
+            }
+            processed += 1u64
+            let record: Option<CustomCommand> = command_from_file(path, source)
+            if record is .None {
+                continue()
+            }
+            if record is .Some(cmd) {
+                if seen.contains(cmd.name.clone()) || exclude.contains(cmd.name.clone()) {
+                    continue()
+                }
+                seen.insert(cmd.name.clone())
+                cmds.push(cmd)
+            }
+        }
+        if processed >= CUSTOM_COMMAND_MAX_FILES {
+            break
+        }
+    }
+    cmds
+}
+
+/// Discover the custom slash commands under `root`: `<root>/.omp/commands`
+/// first, then `<root>/.blood/commands`, project source, deduplicated by name.
+pub fn discover_custom_commands(root: str) -> Vec<CustomCommand> needs { std.sys.Fs } {
+    let exclude: Set<str> = []
+    scan_root(root, CustomCommandSource.Project, exclude)
+}
+
+/// Discover custom slash commands under `root` plus an optional absolute user
+/// root (e.g. `~/.omp` style), scanned with the same rules. Project records
+/// come first and win name collisions; `user_root` is ignored when empty or
+/// not absolute.
+pub fn discover_custom_commands_with_user(root: str, user_root: str) -> Vec<CustomCommand> needs { std.sys.Fs } {
+    let cmds: Vec<CustomCommand> = discover_custom_commands(root)
+    if user_root.is_empty() || !user_root.starts_with("/") {
+        return cmds
+    }
+    let exclude: Set<str> = []
+    for cmd in cmds {
+        exclude.insert(cmd.name.clone())
+    }
+    let user_cmds: Vec<CustomCommand> = scan_root(user_root, CustomCommandSource.User, exclude)
+    for cmd in user_cmds {
+        cmds.push(cmd.clone())
+    }
+    cmds
+}
+
+/// Look up a command by primary name first (project before user, since
+/// discovery orders them so), then by alias. `.None` when nothing matches.
+pub fn lookup_custom_command(commands: Vec<CustomCommand>, name: str) -> Option<CustomCommand> {
+    let i = 0u64
+    while i < commands.len() {
+        if commands[i].name == name {
+            return .Some(commands[i].clone())
+        }
+        i += 1u64
+    }
+    let j = 0u64
+    while j < commands.len() {
+        let aliases: Vec<str> = commands[j].aliases.clone()
+        let k = 0u64
+        while k < aliases.len() {
+            if aliases[k] == name {
+                return .Some(commands[j].clone())
+            }
+            k += 1u64
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Whether `word` occurs at byte position `at` in `s`.
+priv fn word_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() {
+        return false
+    }
+    let k: u64 = 0
+    while k < word.len() {
+        if s.byte(at + k) != word.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Whether the template source names any inline-arg placeholder syntax
+/// (`$ARGUMENTS`, `$@`, `$@[start:len]`, `$<digits>`) — the source-level
+/// check behind the reference's `templateUsesInlineArgPlaceholders` (its
+/// jinja-variable half does not apply: bodies are not template-rendered).
+priv fn template_uses_arg_placeholders(text: str) -> bool {
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 36u8 && i + 1u64 < n {
+            let b = text.byte(i + 1u64)
+            if b == 64u8 || (b >= 48u8 && b <= 57u8) || word_at(text, i + 1u64, "ARGUMENTS") {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Expand `text` with `args`: prose-mode shell-like splitting
+/// (`parse_command_args`), one-pass placeholder substitution (`substitute_args`:
+/// `$1`..`$N`, `$@`, `$ARGUMENTS`, `$@[start:len]`), and the reference's
+/// `appendInlineArgsFallback`: when the argument text is non-empty and the
+/// template names none of those placeholders, it is appended after the
+/// rendered body separated by a blank line.
+pub fn expand_custom_command_text(text: str, args: str) -> str {
+    let tokens: Vec<str> = parse_command_args(args, false) ?? []
+    let rendered = substitute_args(text, tokens.view_of())
+    let args_text = std.text.join(tokens, " ")
+    if args_text.is_empty() || template_uses_arg_placeholders(text) {
+        return rendered
+    }
+    if rendered.is_empty() {
+        return args_text
+    }
+    let out: str = ""
+    out.push(rendered)
+    out.push("\n\n")
+    out.push(args_text)
+    out
+}
+
+/// Expand a discovered command's body with `args`.
+pub fn expand_custom_command(cmd: CustomCommand, args: str) -> str {
+    expand_custom_command_text(cmd.body, args)
+}
+
+test "custom command discovery scans both command directories with precedence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        std.sys.Fs.make_dir_all("/proj/.blood/commands")?
+        std.sys.Fs.make_dir_all("/user/.omp/commands")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/fix.md", "project omp fix")?
+        std.sys.Fs.write_atomic("/proj/.blood/commands/fix.md", "project blood fix")?
+        std.sys.Fs.write_atomic("/proj/.blood/commands/review.md", "review body")?
+        std.sys.Fs.write_atomic("/user/.omp/commands/fix.md", "user fix")?
+        std.sys.Fs.write_atomic("/user/.omp/commands/deploy.md", "user deploy")?
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == 2u64
+        assert cmds[0].name == "fix"
+        assert cmds[0].body == "project omp fix"
+        assert cmds[0].source is CustomCommandSource.Project
+        assert cmds[1].name == "review"
+        assert cmds[1].path == "/proj/.blood/commands/review.md"
+        let with_user = discover_custom_commands_with_user("/proj", "/user")
+        assert with_user.len() == 3u64
+        assert with_user[0].name == "fix"
+        assert with_user[0].body == "project omp fix"
+        assert with_user[1].name == "review"
+        assert with_user[2].name == "deploy"
+        assert with_user[2].source is CustomCommandSource.User
+        // A non-absolute user root is ignored.
+        let relative_user = discover_custom_commands_with_user("/proj", "user")
+        assert relative_user.len() == 2u64
+    }
+}
+
+test "custom command frontmatter supplies metadata and filename fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/commit.md", "---\nname: ship-it\ndescription: \"Commit staged work\"\nargument-hint: [message]\naliases: ci, c\n---\nStage and commit: $$ARGUMENTS")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/plain.md", "Just a body")?
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == 2u64
+        assert cmds[0].name == "ship-it"
+        assert cmds[0].description == "Commit staged work"
+        assert cmds[0].argument_hint == "[message]"
+        assert cmds[0].aliases.len() == 2u64
+        assert cmds[0].aliases[0] == "ci"
+        assert cmds[0].aliases[1] == "c"
+        assert cmds[0].body == "Stage and commit: $$ARGUMENTS"
+        assert cmds[1].name == "plain"
+        assert cmds[1].description == "Just a body"
+        assert cmds[1].argument_hint == ""
+        assert cmds[1].aliases.len() == 0u64
+        assert cmds[1].body == "Just a body"
+    }
+}
+
+test "custom command expansion fills arguments and positionals once" {
+    let cmd = CustomCommand {
+        name: "run",
+        description: "Run $$1 with $$ARGUMENTS",
+        argument_hint: "",
+        aliases: [],
+        body: "Run $$1 and $$@ ($$ARGUMENTS); third: $$3",
+        path: "/x",
+        source: CustomCommandSource.Project,
+    }
+    assert expand_custom_command(cmd, "alpha beta") == "Run alpha and alpha beta (alpha beta); third: "
+    assert expand_custom_command_text("Run $$1 with $$ARGUMENTS", "alpha beta") == "Run alpha with alpha beta"
+    // Single pass: `$1` becomes the literal text `$2`, which is NOT expanded
+    // again (a second pass would turn it into `$3`).
+    assert expand_custom_command_text("run $$1", "$$2 $$3") == "run $$2"
+    assert expand_custom_command_text("no placeholders", "ignored") == "no placeholders\n\nignored"
+    assert expand_custom_command_text("$$1 $$2 $$3 $$4 $$5 $$6 $$7 $$8 $$9", "1 2 3 4 5 6 7 8 9") == "1 2 3 4 5 6 7 8 9"
+    assert expand_custom_command_text("$$@", "") == ""
+    assert expand_custom_command_text("$$ARGUMENTS tail", "x y") == "x y tail"
+}
+
+test "custom command expansion appends args when the template names none" {
+    assert expand_custom_command_text("plain body", "some args") == "plain body\n\nsome args"
+    assert expand_custom_command_text("", "some args") == "some args"
+    assert expand_custom_command_text("uses $$@", "x") == "uses x"
+    assert expand_custom_command_text("no append without args", "") == "no append without args"
+}
+
+test "custom command expansion slices positionals, multi-digit args and quotes" {
+    assert expand_custom_command_text("$$@[1:2]", "a b c d") == "a b"
+    assert expand_custom_command_text("$$@[2]", "a b c d") == "b c d"
+    assert expand_custom_command_text("$$10", "1 2 3 4 5 6 7 8 9 10") == "10"
+    assert expand_custom_command_text("$$1", "\"first arg\" second") == "first arg"
+}
+
+test "command description falls back to the first non-empty body line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/blank.md", "---\n---\n\n   \nfirst real line\nsecond")?
+        let long: str = ""
+        let i = 0u64
+        while i < 70u64 {
+            long.push("a")
+            i += 1u64
+        }
+        std.sys.Fs.write_atomic("/proj/.omp/commands/long.md", long.clone())?
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == 2u64
+        assert cmds[0].description == "first real line"
+        let expected: str = long[0..60u64].clone()
+        expected.push("...")
+        assert cmds[1].description == expected
+    }
+}
+
+test "argument hint accepts camelCase and kebab-case frontmatter keys" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/both.md", "---\nname: both\nargument-hint: kebab\nargumentHint: camel\n---\nbody")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/camel.md", "---\nargumentHint: camelonly\n---\nbody")?
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == 2u64
+        assert cmds[0].argument_hint == "camel"
+        assert cmds[1].argument_hint == "camelonly"
+    }
+}
+
+test "custom command discovery skips malformed, oversized, invalid and symlinked files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands/nested")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/unclosed.md", "---\nname: broken\nnever closed")?
+        let big: Vec<u8> = []
+        let i = 0u64
+        while i < CUSTOM_COMMAND_MAX_BYTES + 1u64 {
+            big.push(97u8)
+            i += 1u64
+        }
+        std.sys.Fs.write("/proj/.omp/commands/big.md", big)?
+        std.sys.Fs.write("/proj/.omp/commands/binary.md", [255u8, 254u8, 253u8])?
+        std.sys.Fs.write_atomic("/outside/secret.md", "secret body")?
+        std.sys.Fs.symlink("/outside/secret.md", "/proj/.omp/commands/escape.md")?
+        std.sys.Fs.symlink("/outside", "/proj/.omp/commands/nested/link")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/good.md", "fine body")?
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == 1u64
+        assert cmds[0].name == "good"
+        assert cmds[0].body == "fine body"
+    }
+}
+
+test "custom command lookup prefers project records and resolves aliases" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        std.sys.Fs.make_dir_all("/user/.omp/commands")?
+        std.sys.Fs.write_atomic("/proj/.omp/commands/fix.md", "---\nname: fix\naliases: hotfix\n---\nproject fix $$ARGUMENTS")?
+        std.sys.Fs.write_atomic("/user/.omp/commands/fix.md", "user fix")?
+        std.sys.Fs.write_atomic("/user/.omp/commands/deploy.md", "user deploy")?
+        let cmds = discover_custom_commands_with_user("/proj", "/user")
+        assert cmds.len() == 2u64
+        if lookup_custom_command(cmds, "fix") is .Some(record) {
+            assert record.name == "fix"
+            assert record.body == "project fix $$ARGUMENTS"
+            assert record.source is CustomCommandSource.Project
+        } else {
+            assert false
+        }
+        if lookup_custom_command(cmds, "hotfix") is .Some(record) {
+            assert record.name == "fix"
+        } else {
+            assert false
+        }
+        assert lookup_custom_command(cmds, "missing").is_none()
+    }
+}
+
+test "custom command discovery bounds the processed file count" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        let i = 0u64
+        while i < CUSTOM_COMMAND_MAX_FILES + 2u64 {
+            std.sys.Fs.write_atomic("/proj/.omp/commands/cmd-${i}.md", "body ${i}")?
+            i += 1u64
+        }
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == CUSTOM_COMMAND_MAX_FILES
+    }
+}

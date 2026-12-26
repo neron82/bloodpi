@@ -1,0 +1,485 @@
+namespace bloodpi
+
+// Read-only header recognition for edit previews and saved transcripts. This
+// port never validates operations; it mirrors the reference dialect markers,
+// JSON-quoted path decoding, and apply-patch update/header indentation rules.
+
+@derive(std.Eq, std.Show)
+pub enum PatchInputDialect {
+    Sloppy,
+    HistoricalSloppy,
+    ApplyPatch,
+}
+
+const EDIT_OPEN_MARKER: str = "@@:open"
+const EDIT_OPEN_PREFIX: str = "@@:open "
+
+priv fn edit_is_space_tab(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn edit_is_js_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn edit_ci_at(text: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > text.len() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(text[pos..pos + needle.len()].clone(), needle)
+}
+
+priv fn edit_ci_suffix(text: str, needle: str) -> bool {
+    if text.len() < needle.len() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(text[text.len() - needle.len()..text.len()].clone(), needle)
+}
+
+priv fn edit_at(text: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > text.len() {
+        return false
+    }
+    text[pos..pos + needle.len()].clone() == needle
+}
+
+priv fn edit_skip_spaces_tabs(text: str, start: u64) -> u64 {
+    let pos = start
+    while pos < text.len() && edit_is_space_tab(text.byte(pos)) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+priv fn edit_skip_js_whitespace(text: str, start: u64) -> u64 {
+    let pos = start
+    while pos < text.len() && edit_is_js_space(text.byte(pos)) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+priv fn edit_skip_blank_lines(text: str, start: u64) -> u64 {
+    let pos = start
+    while pos < text.len() {
+        let line_start = pos
+        let i = edit_skip_spaces_tabs(text, pos)
+        if i + 1u64 < text.len() && text.byte(i) == 13u8 && text.byte(i + 1u64) == 10u8 {
+            pos = i + 2u64
+            continue
+        }
+        if i < text.len() && text.byte(i) == 10u8 {
+            pos = i + 1u64
+            continue
+        }
+        return line_start
+    }
+    pos
+}
+
+priv fn edit_skip_newline(text: str, pos: u64) -> u64 {
+    if pos + 1u64 < text.len() && text.byte(pos) == 13u8 && text.byte(pos + 1u64) == 10u8 {
+        return pos + 2u64
+    }
+    if pos < text.len() && text.byte(pos) == 10u8 {
+        return pos + 1u64
+    }
+    pos
+}
+
+priv fn edit_colon_start(input: str) -> bool {
+    let pos = edit_skip_blank_lines(input, 0u64)
+    if !edit_at(input, pos, EDIT_OPEN_MARKER) {
+        return false
+    }
+    let after = pos + EDIT_OPEN_MARKER.len()
+    if after == input.len() {
+        return true
+    }
+    let b = input.byte(after)
+    if b == 32u8 || b == 10u8 {
+        return true
+    }
+    if b == 13u8 && after + 1u64 < input.len() && input.byte(after + 1u64) == 10u8 {
+        return true
+    }
+    false
+}
+
+priv fn edit_match_heredoc(text: str, pos: u64) -> u64 {
+    if !edit_at(text, pos, "<<") {
+        return pos
+    }
+    let after = pos + 2u64
+    if edit_at(text, after, "EOF") {
+        let token_end = after + 3u64
+        let next = edit_skip_newline(text, token_end)
+        if next > token_end {
+            return edit_skip_spaces_tabs(text, next)
+        }
+    }
+    if edit_at(text, after, "'EOF'") || edit_at(text, after, "\"EOF\"") {
+        let token_end = after + 5u64
+        let next = edit_skip_newline(text, token_end)
+        if next > token_end {
+            return edit_skip_spaces_tabs(text, next)
+        }
+    }
+    pos
+}
+
+priv fn edit_apply_patch_start(input: str) -> bool {
+    let pos = edit_skip_js_whitespace(input, 0u64)
+    pos = edit_match_heredoc(input, pos)
+    if !edit_at(input, pos, "*** Begin Patch") {
+        return false
+    }
+    pos = pos + 15u64
+    pos = edit_skip_spaces_tabs(input, pos)
+    let after_line = edit_skip_newline(input, pos)
+    if after_line == pos {
+        return false
+    }
+    pos = edit_skip_blank_lines(input, after_line)
+    pos = edit_skip_spaces_tabs(input, pos)
+    if !edit_at(input, pos, "*** ") {
+        return false
+    }
+    pos = pos + 4u64
+    if edit_at(input, pos, "Add File:") || edit_at(input, pos, "Update File:") || edit_at(input, pos, "Delete File:") {
+        return true
+    }
+    false
+}
+
+priv fn edit_parse_begin_block(input: str, start: u64) -> Option<u64> {
+    let pos = start
+    if !edit_at(input, pos, "***") {
+        return .None
+    }
+    pos = pos + 3u64
+    let after = edit_skip_spaces_tabs(input, pos)
+    if after == pos {
+        return .None
+    }
+    pos = after
+    if !edit_ci_at(input, pos, "Begin Patch") {
+        return .None
+    }
+    pos = pos + 11u64
+    pos = edit_skip_spaces_tabs(input, pos)
+    let next = edit_skip_newline(input, pos)
+    if next == pos {
+        return .None
+    }
+    .Some(edit_skip_blank_lines(input, next))
+}
+
+priv fn edit_starred_header(input: str, start: u64) -> Option<(str, u64)> {
+    let pos = start
+    if !edit_at(input, pos, "***") {
+        return .None
+    }
+    pos = pos + 3u64
+    let after = edit_skip_spaces_tabs(input, pos)
+    if after == pos {
+        return .None
+    }
+    pos = after
+    let kind = if edit_ci_at(input, pos, "Edit") {
+        pos = pos + 4u64
+        "edit".clone()
+    } else if edit_ci_at(input, pos, "Add") {
+        pos = pos + 3u64
+        "add".clone()
+    } else if edit_ci_at(input, pos, "Update") {
+        pos = pos + 6u64
+        "update".clone()
+    } else if edit_ci_at(input, pos, "Delete") {
+        pos = pos + 6u64
+        "delete".clone()
+    } else {
+        return .None
+    }
+    let after_kind = edit_skip_spaces_tabs(input, pos)
+    if after_kind == pos {
+        return .None
+    }
+    pos = after_kind
+    if !edit_ci_at(input, pos, "File:") {
+        return .None
+    }
+    .Some((kind, pos + 5u64))
+}
+
+priv fn edit_starred_start(input: str) -> Option<str> {
+    let pos = edit_skip_blank_lines(input, 0u64)
+    let block = edit_parse_begin_block(input, pos)
+    let next = match block {
+        .Some(value) => value,
+        .None => pos,
+    }
+    let header = edit_starred_header(input, next)
+    let .Some((kind, _)) = header else {
+        return .None
+    }
+    .Some(kind)
+}
+
+/// Dialect selected by the first section marker in an edit payload.
+pub fn patch_input_dialect(input: str) -> Option<PatchInputDialect> {
+    if edit_colon_start(input) {
+        return .Some(PatchInputDialect.Sloppy)
+    }
+    if edit_apply_patch_start(input) {
+        return .Some(PatchInputDialect.ApplyPatch)
+    }
+    let starred = edit_starred_start(input)
+    if starred is .Some(kind) {
+        if std.text.eq_ignore_ascii_case(kind.clone(), "edit") {
+            return .Some(PatchInputDialect.HistoricalSloppy)
+        }
+        return .Some(PatchInputDialect.ApplyPatch)
+    }
+    .None
+}
+
+priv fn edit_ends_with_all(raw: str) -> bool {
+    if raw.len() == 3u64 && std.text.eq_ignore_ascii_case(raw.clone(), "all") {
+        return true
+    }
+    if raw.len() > 3u64 && edit_ci_suffix(raw.clone(), "all") {
+        let before = raw.byte(raw.len() - 4u64)
+        if edit_is_js_space(before) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn edit_decode_path(raw: str) -> Option<str> {
+    if !raw.starts_with("\"") {
+        if raw.is_empty() {
+            return .None
+        }
+        return .Some(raw.clone())
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = parsed else {
+        return .None
+    }
+    if !value.is_str() {
+        return .None
+    }
+    let text = value.as_str() ?? ""
+    if text.is_empty() {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+/// An unescaped column-zero @@:open header, including JSON-quoted paths.
+pub fn sloppy_open_path(line: str) -> Option<str> {
+    if !line.starts_with(EDIT_OPEN_PREFIX) {
+        return .None
+    }
+    let raw = std.text.trim(line[EDIT_OPEN_PREFIX.len()..line.len()].clone())
+    if raw.is_empty() || edit_ends_with_all(raw.clone()) {
+        return .None
+    }
+    edit_decode_path(raw)
+}
+
+priv fn edit_strip_historical_all(raw: str) -> str {
+    if raw.len() < 4u64 || !edit_ci_suffix(raw.clone(), "all") {
+        return raw.clone()
+    }
+    let cursor = raw.len() - 3u64
+    let saw_space = false
+    while cursor > 0u64 && edit_is_js_space(raw.byte(cursor - 1u64)) {
+        saw_space = true
+        cursor = cursor - 1u64
+    }
+    if saw_space {
+        return raw[0u64..cursor].clone()
+    }
+    raw.clone()
+}
+
+priv fn edit_parse_historical_open(line: str) -> Option<str> {
+    if !line.starts_with("***") {
+        return .None
+    }
+    let pos = 3u64
+    let after = edit_skip_spaces_tabs(line, pos)
+    if after == pos {
+        return .None
+    }
+    pos = after
+    if !edit_ci_at(line, pos, "Edit") {
+        return .None
+    }
+    pos = pos + 4u64
+    let after_kind = edit_skip_spaces_tabs(line, pos)
+    if after_kind == pos {
+        return .None
+    }
+    pos = after_kind
+    if !edit_ci_at(line, pos, "File:") {
+        return .None
+    }
+    pos = pos + 5u64
+    pos = edit_skip_spaces_tabs(line, pos)
+    let raw = std.text.trim(line[pos..line.len()].clone())
+    let cleaned = edit_strip_historical_all(raw)
+    edit_decode_path(cleaned)
+}
+
+priv fn edit_parse_apply_header(line: str) -> Option<(str, bool, str)> {
+    let pos = edit_skip_spaces_tabs(line, 0u64)
+    let indented = pos > 0u64
+    if !edit_at(line, pos, "*** ") {
+        return .None
+    }
+    pos = pos + 4u64
+    let kind = if edit_at(line, pos, "Add File:") {
+        pos = pos + 9u64
+        "add".clone()
+    } else if edit_at(line, pos, "Update File:") {
+        pos = pos + 12u64
+        "update".clone()
+    } else if edit_at(line, pos, "Delete File:") {
+        pos = pos + 12u64
+        "delete".clone()
+    } else if edit_at(line, pos, "Move to:") {
+        pos = pos + 8u64
+        "move".clone()
+    } else {
+        return .None
+    };
+    if pos >= line.len() || line.byte(pos) != 32u8 {
+        return .None
+    }
+    pos = pos + 1u64
+    if pos >= line.len() {
+        return .None
+    }
+    let path = std.text.trim(line[pos..line.len()].clone())
+    .Some((kind, indented, path))
+}
+
+/// File references only, not similarly spelled payload rows from another dialect.
+pub fn patch_input_paths(input: str) -> Vec<str> {
+    patch_input_paths_with_dialect(input, patch_input_dialect(input))
+}
+
+pub fn patch_input_paths_with_dialect(input: str, dialect: Option<PatchInputDialect>) -> Vec<str> {
+    let paths: Vec<str> = []
+    match dialect {
+        .Some(.Sloppy) => {
+            for line in input.split("\n") {
+                let path = sloppy_open_path(line.clone())
+                if path is .Some(value) {
+                    paths.push(value)
+                }
+            }
+        }
+        .Some(.HistoricalSloppy) => {
+            for line in input.split("\n") {
+                let path = edit_parse_historical_open(line.clone())
+                if path is .Some(value) {
+                    paths.push(value)
+                }
+            }
+        }
+        .Some(.ApplyPatch) => {
+            let in_update = false
+            for line in input.split("\n") {
+                let header = edit_parse_apply_header(line.clone())
+                let .Some((kind, indented, path)) = header else {
+                    continue
+                }
+                if indented && (in_update || kind == "move") {
+                    continue
+                }
+                if kind != "move" {
+                    in_update = kind == "update"
+                }
+                if !path.is_empty() {
+                    paths.push(path)
+                }
+            }
+        }
+        .None => {}
+    }
+    paths
+}
+
+test "edit input dialect selects the first section marker" {
+    assert patch_input_dialect("@@:open a.txt\n@@:find\nx\n") is .Some(.Sloppy)
+    assert patch_input_dialect("\n  \n@@:open a.txt") is .Some(.Sloppy)
+    assert patch_input_dialect("*** Begin Patch\n*** Update File: a.txt\n") is .Some(.ApplyPatch)
+    assert patch_input_dialect("<<'EOF'\n*** Begin Patch\n*** Add File: b.txt\n") is .Some(.ApplyPatch)
+    assert patch_input_dialect("*** Begin Patch\n*** Edit File: c.txt\n") is .Some(.HistoricalSloppy)
+    assert patch_input_dialect("*** Edit File: c.txt\n") is .Some(.HistoricalSloppy)
+    assert patch_input_dialect("*** Add File: c.txt\n") is .Some(.ApplyPatch)
+    assert patch_input_dialect("*** Begin Patch\n*** Delete File: c.txt\n") is .Some(.ApplyPatch)
+    assert patch_input_dialect("*** Begin Patch\n*** Move to: c.txt\n") is .None
+    assert patch_input_dialect("plain text") is .None
+}
+
+test "sloppy open headers decode quoted paths and ignore all payload rows" {
+    assert sloppy_open_path("@@:open src/a.ts") is .Some("src/a.ts")
+    assert sloppy_open_path("@@:open \"src/a.ts\"") is .Some("src/a.ts")
+    assert sloppy_open_path("@@:open all") is .None
+    assert sloppy_open_path("@@:open src/all") is .Some("src/all")
+    assert sloppy_open_path("@@:open src/a.ts all") is .None
+    assert sloppy_open_path(" @@:open src/a.ts") is .None
+    assert sloppy_open_path("@@:open \"\"") is .None
+}
+
+test "patch input paths collect each dialect's file references" {
+    let sloppy = "@@:open a.ts\n@@:find\n@@:open b.ts\n"
+    assert patch_input_paths(sloppy) == ["a.ts".clone(), "b.ts".clone()]
+    let historical = "*** Begin Patch\n*** Edit File: \"c.ts\"\n*** Edit File: d.ts all\n"
+    assert patch_input_paths(historical) == ["c.ts".clone(), "d.ts".clone()]
+    let apply = "*** Begin Patch\n*** Add File: e.ts\n*** Update File: f.ts\n*** Move to: g.ts\n*** Update File: h.ts\n *** Update File: ignored.ts\n*** Move to: ignored2.ts\n"
+    let paths = patch_input_paths(apply)
+    assert paths.len() == 5u64
+    assert paths[0] == "e.ts" && paths[1] == "f.ts" && paths[2] == "g.ts" && paths[3] == "h.ts" && paths[4] == "ignored2.ts"
+    let indented = "*** Begin Patch\n*** Update File: f.ts\n *** Move to: nested.ts\n *** Update File: ignored.ts\n*** Move to: after.ts\n"
+    assert patch_input_paths(indented) == ["f.ts".clone(), "after.ts".clone()]
+    let move_only = "*** Begin Patch\n*** Add File: a.ts\n*** Move to: b.ts\n"
+    assert patch_input_paths(move_only) == ["a.ts".clone(), "b.ts".clone()]
+    assert patch_input_paths("plain").is_empty()
+}
+
+test "edit input paths handle heredoc apply patches and context rows" {
+    let body = "*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** Add File: b.ts\n+hello\n*** End Patch"
+    let heredoc = "<<EOF\n${body}\nEOF"
+    assert patch_input_dialect(heredoc) is .Some(.ApplyPatch)
+    assert patch_input_paths(heredoc) == ["a.ts".clone(), "b.ts".clone()]
+    let single = "<<'EOF'\n${body}\nEOF"
+    let double = "<<\"EOF\"\n${body}\nEOF"
+    assert patch_input_paths(single) == ["a.ts".clone(), "b.ts".clone()]
+    assert patch_input_paths(double) == ["a.ts".clone(), "b.ts".clone()]
+    let indented = "*** Begin Patch\n  *** Add File: a.ts\n+hello\n*** End Patch"
+    assert patch_input_dialect(indented) is .Some(.ApplyPatch)
+    assert patch_input_paths(indented) == ["a.ts".clone()]
+    let context = "*** Begin Patch\n*** Update File: a.ts\n@@\n *** Add File: phantom.ts\n-old\n+new\n*** End Patch"
+    assert patch_input_paths(context) == ["a.ts".clone()]
+    assert patch_input_paths("<<EOF\n${context}\nEOF") == ["a.ts".clone()]
+    assert patch_input_paths("<<EOF\n@@:open a.ts\n@@:find\nold\n@@:rep\nnew\nEOF").is_empty()
+    assert patch_input_paths("<<EOF\n*** Begin Patch\n*** Edit File: a.ts\n*** Find\nold\n*** Replace\nnew\n*** End Patch\nEOF").is_empty()
+    assert patch_input_paths("<<EOF\n*** Update File: a.ts\n@@\n-old\n+new\nEOF").is_empty()
+}
+
+test "historical edit headers strip trailing all and decode quoted paths" {
+    let input = "*** Begin Patch\n*** Edit File: \"src/legacy all\" all\n*** Find\nold\n*** Replace\n@@:open phantom.ts\n *** Edit File: indented.ts\n*** End Patch"
+    assert patch_input_paths(input) == ["src/legacy all".clone()]
+    assert patch_input_paths_with_dialect(input, .Some(.HistoricalSloppy)) == ["src/legacy all".clone()]
+}

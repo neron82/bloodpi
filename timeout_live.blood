@@ -1,0 +1,700 @@
+namespace bloodpi
+
+// Live deadline driver on top of `timeout_policy.blood`: the staged,
+// side-effect-free policies become a phase state machine a transport can
+// drive with an injected clock. Ported from the oh-my-pi reference:
+// - `packages/ai/src/utils/idle-iterator.ts` `armPreResponseTimeout`: the
+//   attempt-level guard covers the pre-response phases (queue, connect,
+//   headers, first event) and is cleared as soon as the body starts
+//   streaming, leaving the body to the iterator idle watchdog. Retries arm a
+//   fresh guard per attempt, and the caller's cancellation signal stays
+//   separate from the guard so a timeout is never reported as a cancellation.
+// - The first-event normalization (never undershoots the idle budget) already
+//   lives in `stage_timeouts`; this module only arms and re-arms those budgets.
+// - Queue vs prefill: the queue guard governs from request start until the
+//   connect starts; the first-event guard governs the prefill window (headers
+//   received until the first decoded event) and is floored by the idle budget
+//   but never replaced by it. Inter-event idle re-arms per decoded chunk.
+//
+// Like `timeout_policy.blood`, this module reads no clock: every function
+// takes `now_ms` from the caller, all state is `Copy` data, transitions are
+// pure, and cancellation is a first-class terminal phase that outranks every
+// deadline. Deadline arithmetic saturates instead of overflowing, and each
+// retry re-arms fresh budgets from the policy, so no cumulative total
+// accumulates across attempts by accident.
+//
+// Assumption: `retry_attempt_ms` is the pre-response guard budget here (the
+// reference arms it per transport attempt and clears it at first byte). A
+// streaming body is governed by the idle watchdog plus `stream_total_ms` when
+// that ceiling is finite.
+
+/// One phase of a live request. `Queued` through `Streaming` are the live
+/// phases a deadline can fire in; `Completed` and `Cancelled` are terminal.
+@derive(Copy, std.Eq, std.Show)
+pub enum LivePhase {
+    /// Enqueued, waiting for the provider to accept the request.
+    Queued,
+    /// Connect in flight.
+    Connecting,
+    /// Connected, waiting for response headers.
+    Headers,
+    /// Headers received, waiting for the first decoded event (prompt prefill).
+    Prefill,
+    /// Body streaming; the idle watchdog re-arms per decoded chunk.
+    Streaming,
+    /// Stream finished normally. Terminal.
+    Completed,
+    /// Caller cancelled. Terminal; no deadline fires afterwards.
+    Cancelled,
+}
+
+/// The outcome of one `live_request_tick` or tool-deadline check.
+@derive(Copy, std.Eq, std.Show)
+pub enum LiveVerdict {
+    /// No deadline has passed.
+    Ok,
+    /// A stage deadline passed; `stage` names the guard that fired.
+    StageExpired { stage: TimeoutStage },
+    /// The pre-response attempt ceiling passed before the first event arrived.
+    AttemptExpired,
+    /// The request was cancelled; deadlines never fire after this.
+    Cancelled,
+}
+
+/// The live deadline state for one request attempt. Deadlines not yet armed
+/// (stages the request has not reached) carry `u64.MAX`, which never expires.
+/// `attempt_deadline_ms` is the pre-response ceiling; `u64.MAX` disables it.
+@derive(Copy, std.Eq, std.Show)
+pub struct LiveRequest {
+    pub attempt: u64
+    pub phase: LivePhase
+    /// When the current attempt started, in caller-clock milliseconds.
+    pub started_ms: u64
+    /// Normalized stage budgets the armed deadlines were derived from.
+    pub stages: StageTimeouts
+    pub queue_deadline: StageDeadline
+    pub connect_deadline: StageDeadline
+    pub headers_deadline: StageDeadline
+    pub first_event_deadline: StageDeadline
+    pub idle_deadline: StageDeadline
+    pub stream_total_deadline: StageDeadline
+    pub attempt_deadline_ms: u64
+}
+
+/// A tool-run deadline. `deadline_ms == u64.MAX` means disabled (a `0`
+/// request); `cancelled` marks a run the caller abandoned, after which the
+/// deadline never expires and rearming refuses to resurrect it.
+@derive(Copy, std.Eq, std.Show)
+pub struct ToolDeadline {
+    pub deadline_ms: u64
+    pub cancelled: bool
+}
+
+/// Start one live attempt at `now_ms`. Arms the queue guard and the
+/// pre-response attempt ceiling; the connect/headers/first-event/idle guards
+/// arm as their phases are entered. `stream_total_ms == 0` disables the
+/// whole-request ceiling (the streaming default).
+pub fn live_begin(policy: TimeoutPolicy, now_ms: u64) -> LiveRequest {
+    let stages = stage_timeouts(policy)
+    LiveRequest {
+        attempt: 0,
+        phase: .Queued,
+        started_ms: now_ms,
+        stages,
+        queue_deadline: arm_stage_deadline(TimeoutStage.Queue, stages.queue_ms, now_ms),
+        connect_deadline: live_disarmed(TimeoutStage.Connect),
+        headers_deadline: live_disarmed(TimeoutStage.Headers),
+        first_event_deadline: live_disarmed(TimeoutStage.FirstEvent),
+        idle_deadline: live_disarmed(TimeoutStage.Idle),
+        stream_total_deadline: arm_stage_deadline(TimeoutStage.StreamTotal, stages.stream_total_ms, now_ms),
+        attempt_deadline_ms: live_budget_deadline(policy.retry_attempt_ms, now_ms),
+    }
+}
+
+/// The connect started: the queue guard stops governing and the connect
+/// budget arms. A no-op on terminal phases.
+pub fn live_request_connect_started(request: LiveRequest, now_ms: u64) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    LiveRequest {
+        phase: .Connecting,
+        connect_deadline: arm_stage_deadline(TimeoutStage.Connect, request.stages.connect_ms, now_ms),
+        ..request
+    }
+}
+
+/// The transport connected: the headers budget arms. A no-op on terminal phases.
+pub fn live_request_connected(request: LiveRequest, now_ms: u64) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    LiveRequest {
+        phase: .Headers,
+        headers_deadline: arm_stage_deadline(TimeoutStage.Headers, request.stages.headers_ms, now_ms),
+        ..request
+    }
+}
+
+/// Response headers arrived: the request enters prefill and the first-event
+/// budget arms (never undershooting the idle budget, per `stage_timeouts`).
+/// A no-op on terminal phases.
+pub fn live_request_headers(request: LiveRequest, now_ms: u64) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    LiveRequest {
+        phase: .Prefill,
+        first_event_deadline: arm_stage_deadline(TimeoutStage.FirstEvent, request.stages.first_event_ms, now_ms),
+        ..request
+    }
+}
+
+/// The first event was decoded: the pre-response guard is cleared and the
+/// inter-event idle watchdog arms. A no-op on terminal phases.
+pub fn live_request_first_event(request: LiveRequest, now_ms: u64) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    LiveRequest {
+        phase: .Streaming,
+        idle_deadline: arm_stage_deadline(TimeoutStage.Idle, request.stages.idle_ms, now_ms),
+        ..request
+    }
+}
+
+/// One decoded stream chunk re-arms the idle watchdog from the chunk time.
+/// The stream-total ceiling, once armed, is never re-armed by chunks. A
+/// no-op outside the streaming phase.
+pub fn live_request_chunk(request: LiveRequest, now_ms: u64) -> LiveRequest {
+    if !live_phase_is_streaming(request.phase) {
+        return request
+    }
+    LiveRequest {
+        idle_deadline: arm_stage_deadline(TimeoutStage.Idle, request.stages.idle_ms, now_ms),
+        ..request
+    }
+}
+
+/// The stream finished normally. A no-op on terminal phases.
+pub fn live_request_complete(request: LiveRequest) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    LiveRequest { phase: .Completed, ..request }
+}
+
+/// The caller cancelled the request. Terminal: later ticks report `.Cancelled`
+/// instead of any deadline, and retime/retry/complete cannot resurrect it.
+pub fn live_request_cancel(request: LiveRequest) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    LiveRequest { phase: .Cancelled, ..request }
+}
+
+/// Start the next attempt with fresh budgets from `policy` at `now_ms`. The
+/// attempt index advances; every stage budget and the attempt ceiling are
+/// re-armed from scratch, so budgets never decay and no cumulative total
+/// accumulates across attempts. A no-op on terminal phases.
+pub fn live_request_retry(request: LiveRequest, policy: TimeoutPolicy, now_ms: u64) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    let next_attempt = if request.attempt == u64.MAX { u64.MAX } else { request.attempt + 1 }
+    let stages = stage_timeouts(policy)
+    LiveRequest {
+        attempt: next_attempt,
+        phase: .Queued,
+        started_ms: now_ms,
+        stages,
+        queue_deadline: arm_stage_deadline(TimeoutStage.Queue, stages.queue_ms, now_ms),
+        connect_deadline: live_disarmed(TimeoutStage.Connect),
+        headers_deadline: live_disarmed(TimeoutStage.Headers),
+        first_event_deadline: live_disarmed(TimeoutStage.FirstEvent),
+        idle_deadline: live_disarmed(TimeoutStage.Idle),
+        stream_total_deadline: arm_stage_deadline(TimeoutStage.StreamTotal, stages.stream_total_ms, now_ms),
+        attempt_deadline_ms: live_budget_deadline(policy.retry_attempt_ms, now_ms),
+    }
+}
+
+/// Clean deadline update: re-arm the active phase guard, the stream-total
+/// ceiling, and the attempt ceiling from `policy` at `now_ms`, keeping the
+/// phase, attempt index, and start time. Stages the request has not reached
+/// stay disarmed. A no-op on terminal phases, so a cancelled request can
+/// never be revived by a policy change.
+pub fn live_request_retime(request: LiveRequest, policy: TimeoutPolicy, now_ms: u64) -> LiveRequest {
+    if live_is_terminal(request.phase) {
+        return request
+    }
+    let stages = stage_timeouts(policy)
+    LiveRequest {
+        stages,
+        queue_deadline: if request.phase is .Queued { arm_stage_deadline(TimeoutStage.Queue, stages.queue_ms, now_ms) } else { request.queue_deadline },
+        connect_deadline: if request.phase is .Connecting { arm_stage_deadline(TimeoutStage.Connect, stages.connect_ms, now_ms) } else { request.connect_deadline },
+        headers_deadline: if request.phase is .Headers { arm_stage_deadline(TimeoutStage.Headers, stages.headers_ms, now_ms) } else { request.headers_deadline },
+        first_event_deadline: if request.phase is .Prefill { arm_stage_deadline(TimeoutStage.FirstEvent, stages.first_event_ms, now_ms) } else { request.first_event_deadline },
+        idle_deadline: if request.phase is .Streaming { arm_stage_deadline(TimeoutStage.Idle, stages.idle_ms, now_ms) } else { request.idle_deadline },
+        stream_total_deadline: arm_stage_deadline(TimeoutStage.StreamTotal, stages.stream_total_ms, now_ms),
+        attempt_deadline_ms: live_budget_deadline(policy.retry_attempt_ms, now_ms),
+        ..request
+    }
+}
+
+/// Check every deadline governing the current phase at `now_ms`. Priority is
+/// most-specific first: the phase guard, then the whole-request stream-total
+/// ceiling, then the pre-response attempt ceiling (which only governs the
+/// pre-response phases; once streaming starts it is cleared, mirroring
+/// `armPreResponseTimeout`'s `clear()` at first byte). Cancelled and
+/// Completed requests never report a timeout.
+pub fn live_request_tick(request: LiveRequest, now_ms: u64) -> LiveVerdict {
+    if request.phase is .Cancelled {
+        return .Cancelled
+    }
+    if request.phase is .Completed {
+        return .Ok
+    }
+    let active = live_active_deadline(request)
+    if deadline_expired(active, now_ms) {
+        return .StageExpired { stage: active.stage }
+    }
+    if deadline_expired(request.stream_total_deadline, now_ms) {
+        return .StageExpired { stage: TimeoutStage.StreamTotal }
+    }
+    if live_phase_is_pre_response(request.phase) && live_budget_expired(request.attempt_deadline_ms, now_ms) {
+        return .AttemptExpired
+    }
+    .Ok
+}
+
+/// Milliseconds until the nearest governing deadline, saturating at `0`;
+/// `u64.MAX` when nothing governs (terminal phase, or every governing
+/// deadline disabled). Mirrors `live_request_tick`'s deadline set.
+pub fn live_request_remaining_ms(request: LiveRequest, now_ms: u64) -> u64 {
+    if live_is_terminal(request.phase) {
+        return u64.MAX
+    }
+    let active = live_active_deadline(request)
+    let remaining = deadline_remaining_ms(active, now_ms)
+    remaining = std.num.min(remaining, deadline_remaining_ms(request.stream_total_deadline, now_ms))
+    if live_phase_is_pre_response(request.phase) {
+        remaining = std.num.min(remaining, live_budget_remaining(request.attempt_deadline_ms, now_ms))
+    }
+    remaining
+}
+
+/// True when the request reached a terminal phase.
+pub fn live_request_is_terminal(request: LiveRequest) -> bool {
+    live_is_terminal(request.phase)
+}
+
+/// Arm one tool-run deadline from the reference clamp in `tool_timeout_ms`:
+/// `0` disables (the deadline never expires), any other value is clamped to
+/// the tool bounds and capped at `policy.tool_max_ms` before arming.
+pub fn tool_deadline_arm(policy: TimeoutPolicy, requested_seconds: f64, now_ms: u64) -> ToolDeadline {
+    ToolDeadline {
+        deadline_ms: live_budget_deadline(tool_timeout_ms(policy, requested_seconds), now_ms),
+        cancelled: false,
+    }
+}
+
+/// Mark a tool run cancelled: the deadline never expires and rearming cannot
+/// resurrect it. Idempotent.
+pub fn tool_deadline_cancel(deadline: ToolDeadline) -> ToolDeadline {
+    ToolDeadline { cancelled: true, ..deadline }
+}
+
+/// Clean cancellation-safe update: recompute the deadline from a fresh
+/// request value at `now_ms`. A cancelled deadline is left untouched.
+pub fn tool_deadline_rearm(deadline: ToolDeadline, policy: TimeoutPolicy, requested_seconds: f64, now_ms: u64) -> ToolDeadline {
+    if deadline.cancelled {
+        return deadline
+    }
+    ToolDeadline {
+        deadline_ms: live_budget_deadline(tool_timeout_ms(policy, requested_seconds), now_ms),
+        cancelled: false,
+    }
+}
+
+/// True when the tool deadline has passed. A cancelled or disabled deadline
+/// never expires.
+pub fn tool_deadline_expired(deadline: ToolDeadline, now_ms: u64) -> bool {
+    !deadline.cancelled && live_budget_expired(deadline.deadline_ms, now_ms)
+}
+
+/// Milliseconds left on the tool deadline, saturating at `0`; `u64.MAX` when
+/// cancelled or disabled.
+pub fn tool_deadline_remaining_ms(deadline: ToolDeadline, now_ms: u64) -> u64 {
+    if deadline.cancelled {
+        return u64.MAX
+    }
+    live_budget_remaining(deadline.deadline_ms, now_ms)
+}
+
+priv fn live_disarmed(stage: TimeoutStage) -> StageDeadline {
+    StageDeadline { stage, deadline_ms: u64.MAX }
+}
+
+priv fn live_is_terminal(phase: LivePhase) -> bool {
+    phase is .Completed || phase is .Cancelled
+}
+
+priv fn live_phase_is_streaming(phase: LivePhase) -> bool {
+    phase is .Streaming
+}
+
+/// The pre-response phases the attempt ceiling governs; once streaming
+/// starts the guard is cleared (reference `armPreResponseTimeout` `clear()`).
+priv fn live_phase_is_pre_response(phase: LivePhase) -> bool {
+    match phase {
+        .Queued => true,
+        .Connecting => true,
+        .Headers => true,
+        .Prefill => true,
+        .Streaming => false,
+        .Completed => false,
+        .Cancelled => false,
+    }
+}
+
+/// The deadline of the current phase; disarmed on terminal phases.
+priv fn live_active_deadline(request: LiveRequest) -> StageDeadline {
+    match request.phase {
+        .Queued => request.queue_deadline,
+        .Connecting => request.connect_deadline,
+        .Headers => request.headers_deadline,
+        .Prefill => request.first_event_deadline,
+        .Streaming => request.idle_deadline,
+        .Completed => live_disarmed(TimeoutStage.StreamTotal),
+        .Cancelled => live_disarmed(TimeoutStage.StreamTotal),
+    }
+}
+
+/// Arm a raw millisecond budget at `now_ms`; `0` disables (returns
+/// `u64.MAX`), and the sum saturates instead of overflowing.
+priv fn live_budget_deadline(budget_ms: u64, now_ms: u64) -> u64 {
+    if budget_ms == 0 {
+        return u64.MAX
+    }
+    if budget_ms > u64.MAX - now_ms {
+        return u64.MAX
+    }
+    now_ms + budget_ms
+}
+
+priv fn live_budget_expired(deadline_ms: u64, now_ms: u64) -> bool {
+    deadline_ms != u64.MAX && now_ms >= deadline_ms
+}
+
+priv fn live_budget_remaining(deadline_ms: u64, now_ms: u64) -> u64 {
+    if deadline_ms == u64.MAX {
+        return u64.MAX
+    }
+    if now_ms >= deadline_ms {
+        return 0
+    }
+    deadline_ms - now_ms
+}
+
+priv fn live_test_policy(connect: u64, queue: u64, headers: u64, first_event: u64, idle: u64, total: u64, attempt: u64) -> TimeoutPolicy {
+    let base = default_timeout_policy()
+    TimeoutPolicy {
+        connect_ms: connect,
+        queue_ms: queue,
+        headers_ms: headers,
+        first_event_ms: first_event,
+        idle_ms: idle,
+        stream_total_ms: total,
+        retry_attempt_ms: attempt,
+        ..base
+    }
+}
+
+test "begin arms the queue guard and the pre-response ceiling together" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 5_000, 5_000, 0, 8_000)
+    let request = live_begin(policy, 10_000)
+    assert request.phase is .Queued
+    assert request.started_ms == 10_000u64
+    assert request.attempt == 0u64
+    assert request.queue_deadline.deadline_ms == 12_000u64
+    assert request.attempt_deadline_ms == 18_000u64
+    // Stages the request has not reached stay disarmed.
+    assert request.connect_deadline.deadline_ms == u64.MAX
+    assert live_request_tick(request, 11_000) is .Ok
+    assert match live_request_tick(request, 12_000) {
+        .StageExpired { stage } => stage is .Queue,
+        _ => false,
+    }
+    assert !live_request_is_terminal(request)
+}
+
+test "the queue guard stops governing once the connect starts" {
+    let policy = live_test_policy(20_000, 1_000, 1_500, 5_000, 5_000, 0, 30_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 500)
+    assert connecting.phase is .Connecting
+    assert connecting.connect_deadline.deadline_ms == 20_500u64
+    // The queue budget passed at 1_000, but the queue guard no longer governs.
+    assert live_request_tick(connecting, 1_000) is .Ok
+    assert live_request_tick(connecting, 19_999) is .Ok
+    assert match live_request_tick(connecting, 20_500) {
+        .StageExpired { stage } => stage is .Connect,
+        _ => false,
+    }
+}
+
+test "connect, headers, and first event arm their own budgets on transition" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 5_000, 5_000, 0, 8_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let connected = live_request_connected(connecting, 200)
+    assert connected.phase is .Headers
+    assert connected.headers_deadline.deadline_ms == 1_700u64
+    assert match live_request_tick(connected, 1_700) {
+        .StageExpired { stage } => stage is .Headers,
+        _ => false,
+    }
+    let prefill = live_request_headers(connected, 300)
+    assert prefill.phase is .Prefill
+    assert prefill.first_event_deadline.deadline_ms == 5_300u64
+    assert match live_request_tick(prefill, 5_300) {
+        .StageExpired { stage } => stage is .FirstEvent,
+        _ => false,
+    }
+}
+
+test "prefill is bounded by the first event budget, never by the idle budget" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 5_000, 1_000, 0, 8_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let connected = live_request_connected(connecting, 200)
+    let prefill = live_request_headers(connected, 300)
+    // Idle is 1_000 but prefill uses the 5_000 first-event budget.
+    assert live_request_tick(prefill, 1_300) is .Ok
+    assert match live_request_tick(prefill, 5_300) {
+        .StageExpired { stage } => stage is .FirstEvent,
+        _ => false,
+    }
+    let streaming = live_request_first_event(prefill, 400)
+    assert streaming.phase is .Streaming
+    assert streaming.idle_deadline.deadline_ms == 1_400u64
+}
+
+test "stream chunks re-arm the idle watchdog from the chunk time" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 5_000, 1_000, 0, 8_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let connected = live_request_connected(connecting, 200)
+    let prefill = live_request_headers(connected, 300)
+    let streaming = live_request_first_event(prefill, 400)
+    // Idle armed at 400 would expire at 1_400; a chunk at 2_000 re-arms it.
+    let decoded = live_request_chunk(streaming, 2_000)
+    assert decoded.idle_deadline.deadline_ms == 3_000u64
+    assert live_request_tick(decoded, 2_999) is .Ok
+    assert match live_request_tick(decoded, 3_000) {
+        .StageExpired { stage } => stage is .Idle,
+        _ => false,
+    }
+    // Chunks outside the streaming phase are a no-op.
+    let queued_chunk = live_request_chunk(live_begin(policy, 0), 5_000)
+    assert queued_chunk.idle_deadline.deadline_ms == u64.MAX
+}
+
+test "stream total caps the whole request while zero disables it" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 5_000, 900_000, 4_000, 0)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let connected = live_request_connected(connecting, 200)
+    let prefill = live_request_headers(connected, 300)
+    let streaming = live_request_first_event(prefill, 400)
+    let decoded = live_request_chunk(streaming, 1_000)
+    // The total cap is armed at begin and chunks never re-arm it.
+    assert match live_request_tick(decoded, 4_000) {
+        .StageExpired { stage } => stage is .StreamTotal,
+        _ => false,
+    }
+}
+
+test "disabled watchdogs stay unbounded across every phase" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 0, 0, 0, 0)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let connected = live_request_connected(connecting, 200)
+    let prefill = live_request_headers(connected, 300)
+    assert prefill.first_event_deadline.deadline_ms == u64.MAX
+    assert live_request_tick(prefill, 1_000_000_000) is .Ok
+    let streaming = live_request_first_event(prefill, 400)
+    assert streaming.idle_deadline.deadline_ms == u64.MAX
+    assert live_request_tick(streaming, 1_000_000_000) is .Ok
+    assert live_request_remaining_ms(streaming, 0) == u64.MAX
+}
+
+test "the attempt ceiling guards pre-response and clears once streaming starts" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 900_000, 900_000, 0, 3_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let connected = live_request_connected(connecting, 200)
+    let prefill = live_request_headers(connected, 300)
+    // The pre-response guard fires at 3_000 even though first event is still owed.
+    assert match live_request_tick(prefill, 3_000) {
+        .AttemptExpired => true,
+        _ => false,
+    }
+    // Once the first event arrives the guard is cleared; the body lives on idle.
+    let streaming = live_request_first_event(prefill, 2_900)
+    assert live_request_tick(streaming, 3_000) is .Ok
+    assert live_request_tick(streaming, 900_000) is .Ok
+}
+
+test "cancel is terminal and outranks every deadline" {
+    let policy = live_test_policy(30_000, 2_000, 1_500, 5_000, 5_000, 0, 8_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    let cancelled = live_request_cancel(connecting)
+    assert cancelled.phase is .Cancelled
+    assert live_request_is_terminal(cancelled)
+    // Every deadline has passed, but cancel wins and never reports a timeout.
+    assert live_request_tick(cancelled, 1_000_000) is .Cancelled
+    // Retime, retry, and complete cannot resurrect a cancelled request.
+    let retimed = live_request_retime(cancelled, policy, 1_000_000)
+    assert retimed.phase is .Cancelled
+    assert live_request_tick(retimed, 2_000_000) is .Cancelled
+    let retried = live_request_retry(cancelled, policy, 0)
+    assert retried.phase is .Cancelled
+    let completed = live_request_complete(cancelled)
+    assert completed.phase is .Cancelled
+    // Completion before cancel stays completed and never reports a timeout.
+    let done = live_request_complete(request)
+    let done_cancel = live_request_cancel(done)
+    assert done_cancel.phase is .Completed
+    assert live_request_tick(done, 1_000_000) is .Ok
+}
+
+test "retime re-arms the active stage and the attempt ceiling cleanly" {
+    let policy = live_test_policy(1_000, 2_000, 1_500, 5_000, 5_000, 0, 8_000)
+    let request = live_begin(policy, 0)
+    let connecting = live_request_connect_started(request, 100)
+    assert connecting.connect_deadline.deadline_ms == 1_100u64
+    let wider = live_test_policy(5_000, 2_000, 1_500, 5_000, 5_000, 0, 20_000)
+    let retimed = live_request_retime(connecting, wider, 500)
+    // The active stage restarts from the new budget at the update time.
+    assert retimed.connect_deadline.deadline_ms == 5_500u64
+    assert retimed.attempt_deadline_ms == 20_500u64
+    assert retimed.phase is .Connecting
+    assert retimed.attempt == 0u64
+    assert live_request_tick(retimed, 2_000) is .Ok
+    assert match live_request_tick(retimed, 5_500) {
+        .StageExpired { stage } => stage is .Connect,
+        _ => false,
+    }
+}
+
+test "retry arms fresh budgets with no cumulative total timeout" {
+    let policy = live_test_policy(30_000, 500, 1_500, 5_000, 5_000, 0, 10_000)
+    let first = live_begin(policy, 0)
+    // The first attempt dies on its queue guard at 500.
+    assert match live_request_tick(first, 500) {
+        .StageExpired { stage } => stage is .Queue,
+        _ => false,
+    }
+    let second = live_request_retry(first, policy, 500)
+    assert second.attempt == 1u64
+    assert second.phase is .Queued
+    assert second.started_ms == 500u64
+    // Fresh queue guard at 1_000; the elapsed total (500) plus the new
+    // budget never trips a cumulative ceiling.
+    assert second.queue_deadline.deadline_ms == 1_000u64
+    assert live_request_tick(second, 900) is .Ok
+    assert match live_request_tick(second, 1_000) {
+        .StageExpired { stage } => stage is .Queue,
+        _ => false,
+    }
+    // Walking many retries keeps identical budgets and only the index grows.
+    let walked = second
+    let i = 0u64
+    while i < 3 {
+        walked = live_request_retry(walked, policy, 1_000u64 + i * 1_000u64)
+        i += 1
+    }
+    assert walked.attempt == 4u64
+    assert walked.stages == second.stages
+    assert walked.queue_deadline.deadline_ms == 3_500u64
+    assert walked.attempt_deadline_ms == 13_000u64
+}
+
+test "tool deadlines arm, disable on zero, and cancel safely" {
+    let policy = default_timeout_policy()
+    let armed = tool_deadline_arm(policy, 30.0, 1_000)
+    assert armed.deadline_ms == 31_000u64
+    assert !armed.cancelled
+    assert !tool_deadline_expired(armed, 30_999)
+    assert tool_deadline_expired(armed, 31_000)
+    assert tool_deadline_remaining_ms(armed, 1_000) == 30_000u64
+    // Zero disables the deadline.
+    let disabled = tool_deadline_arm(policy, 0.0, 0)
+    assert disabled.deadline_ms == u64.MAX
+    assert !tool_deadline_expired(disabled, u64.MAX)
+    // Cancellation wins and rearm cannot resurrect a cancelled deadline.
+    let cancelled = tool_deadline_cancel(armed)
+    assert cancelled.cancelled
+    assert !tool_deadline_expired(cancelled, u64.MAX)
+    assert tool_deadline_remaining_ms(cancelled, 0) == u64.MAX
+    let rearmed = tool_deadline_rearm(cancelled, policy, 30.0, 2_000)
+    assert rearmed.cancelled
+    assert rearmed.deadline_ms == armed.deadline_ms
+    // A live deadline rearms to a fresh budget.
+    let extended = tool_deadline_rearm(armed, policy, 60.0, 2_000)
+    assert extended.deadline_ms == 62_000u64
+    assert !extended.cancelled
+    // The reference clamp still applies: huge requests cap at the ceiling.
+    let huge = tool_deadline_arm(policy, 999_999.0, 0)
+    assert huge.deadline_ms == 3_600_000u64
+}
+
+test "remaining ms reports the nearest governing deadline" {
+    let policy = live_test_policy(30_000, 1_000, 1_500, 5_000, 5_000, 0, 4_000)
+    let request = live_begin(policy, 0)
+    // Queue (1_000) is nearer than the attempt ceiling (4_000).
+    assert live_request_remaining_ms(request, 0) == 1_000u64
+    assert live_request_remaining_ms(request, 500) == 500u64
+    let connecting = live_request_connect_started(request, 600)
+    // Connect (30_000) and the attempt ceiling (4_000) both govern; nearest wins.
+    assert live_request_remaining_ms(connecting, 600) == 3_400u64
+    let connected = live_request_connected(connecting, 700)
+    let prefill = live_request_headers(connected, 800)
+    let streaming = live_request_first_event(prefill, 900)
+    // In Streaming the attempt guard is cleared; idle (900+5_000) governs.
+    assert live_request_remaining_ms(streaming, 900) == 5_000u64
+    // Terminal requests report no deadline.
+    assert live_request_remaining_ms(live_request_cancel(request), 0) == u64.MAX
+}
+
+test "transport prefill wiring bounds first event without an attempt ceiling" {
+    // The streaming wiring mirrors the preserved request-timeout mapping: the
+    // attempt ceiling does not bound streaming prefill; the first-event budget
+    // alone does.
+    let wiring = TimeoutPolicy { retry_attempt_ms: 0u64, ..default_timeout_policy() }
+    let live = live_begin(wiring, 1000u64)
+    live = live_request_headers(live, 1000u64)
+    assert live.phase is .Prefill
+    let first_event = stage_timeouts(wiring).first_event_ms
+    assert live_request_tick(live, 1000u64 + first_event - 1u64) is .Ok
+    assert match live_request_tick(live, 1000u64 + first_event) {
+        .StageExpired { stage } => stage is .FirstEvent,
+        _ => false,
+    }
+    // The first meaningful event clears the guard and moves the machine into
+    // streaming; the ceiling stays disabled either way.
+    let streaming = live_request_first_event(live, 1000u64 + first_event)
+    assert streaming.phase is .Streaming
+    // With the ceiling enabled, the same pre-response tick past the attempt
+    // budget expires; the wiring policy never yields .AttemptExpired.
+    let enabled = TimeoutPolicy { retry_attempt_ms: 1000u64, first_event_ms: 900_000u64, ..default_timeout_policy() }
+    let ceiling = live_begin(enabled, 1000u64)
+    ceiling = live_request_headers(ceiling, 1000u64)
+    assert match live_request_tick(ceiling, 2000u64) {
+        .AttemptExpired => true,
+        _ => false,
+    }
+    assert live_request_tick(live, 2000u64) is .Ok
+}

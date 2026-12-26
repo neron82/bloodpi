@@ -1,0 +1,3604 @@
+namespace bloodpi
+
+// Bounded glob tool over `std.sys.Fs`, mirroring the oh-my-pi coding-agent `glob` tool
+// (tools/glob.ts + parseFindPattern in tools/path-utils.ts).
+//
+// `path` carries the glob. The pattern splits into a search base directory plus a glob:
+//   *.ts        -> base ".", glob "**/*.ts"   (a bare glob recurses)
+//   src/*.ts    -> base "src", glob "*.ts"    (stays scoped to direct children)
+//   **/*.ts     -> base ".", glob "**/*.ts"
+//   src/app     -> base "src/app", glob "**/*" (no glob chars: everything below)
+//   src/*/      -> base "src", glob "*", directories only
+//
+// Matching: `**` spans zero or more path segments, `*` and `?` stay inside one segment,
+// `[abc]` / `[a-z]` / `[!a]` character classes match one scalar. Dotfiles are included
+// by default; `hidden: false` excludes them and hidden directories. Symlinks are listed
+// but never followed; results sort newest first by millisecond mtime, ties by path,
+// and directories end in "/".
+//
+// Backslashes normalize to "/" as in the reference path parser; they are path
+// separators, not escape characters. Gitignore rules use their own escaping rules.
+// A wall-clock deadline (the reference DEFAULT_GLOB_TIMEOUT_MS, 5000 ms) stops the
+// traversal at expiry and reports the partial matches with the reference timeout
+// wording; a zero-match timeout never emits the definitive "No files found" claim.
+// Traversal is additionally bounded by directory/entry counts.
+//
+// Deliberate limitations versus the reference: brace expansion is capped at 64
+// alternatives per segment, and the ignore chain currently covers per-directory/repository-ancestor
+// .ignore/.gitignore, ordinary .git/info/exclude files, and git's global
+// excludes file rather than linked worktree excludes.
+
+priv const GLOB_DEFAULT_LIMIT: u64 = 200u64
+/// Most paths one call returns; a larger `limit` is clamped to it.
+priv const GLOB_MAX_LIMIT: u64 = 200u64
+/// Most directories one call lists; a walk that reaches it stops and says so.
+priv const GLOB_MAX_DIRS: u64 = 4096u64
+/// Most directory entries one call examines; a scan that reaches it stops and says so.
+priv const GLOB_MAX_ENTRIES: u64 = 131072u64
+/// Maximum alternatives produced from one brace expression; larger expressions
+/// remain literal instead of causing exponential matcher expansion.
+priv const GLOB_MAX_BRACE_ALTERNATIVES: u64 = 64u64
+/// Most bytes read from one ignore file; unreadable or oversized files are not
+/// allowed to make a scan fail.
+priv const GLOB_MAX_IGNORE_BYTES: u64 = 16 * 1024 * 1024u64
+/// Reference wall-clock deadline for one glob call. A scan that passes it stops and
+/// reports the matches gathered so far with the reference timeout wording.
+priv const GLOB_DEFAULT_TIMEOUT_MS: u64 = 5000u64
+
+priv struct ParsedGlob {
+    base: str,
+    segs: Vec<str>,
+    has_glob: bool,
+    directory_only: bool,
+    has_double_star: bool,
+    url_root: Option<str> = .None,
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct GlobDetails {
+    files: Vec<str>,
+}
+
+priv fn glob_details_value(move files: Vec<str>) -> Option<std.json.Value> {
+    let details = GlobDetails { files: files }
+    let encoded = std.json.encode(details)
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(encoded)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    };
+    parsed
+}
+
+priv fn glob_result(move call_id: str, move output: str, move files: Vec<str>) -> ToolResult {
+    ToolResult { call_id: call_id, ok: true, output: output, error: "", details: glob_details_value(files), useless: .None }
+}
+
+priv struct GlobHit {
+    rel: str,
+    is_dir: bool,
+    // Captured per root so multi-root results retain target-order provenance.
+    display: str,
+    mtime_ms: i64 = 0i64,
+}
+
+priv struct WalkStep {
+    dir: str,
+    prefix: str,
+    depth: u64,
+}
+
+priv struct GitIgnorePattern {
+    text: str,
+    // A literal backslash is represented by a private-use sentinel in the
+    // compiled pattern. Keeping the sentinel with the rule avoids rebuilding it
+    // for every candidate path.
+    backslash_sentinel: Option<str> = .None,
+}
+
+priv struct GitIgnoreRule {
+    pattern: GitIgnorePattern,
+    dir_only: bool,
+    whitelist: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum GitIgnoreKind { Ignore, Gitignore, Exclude, Repo, Global }
+
+priv struct GitIgnoreFile {
+    // Directory prefix relative to the search root; empty is the root itself.
+    base: str,
+    rules: Vec<GitIgnoreRule>,
+    // Ancestor files match up + candidate instead of stripping a local base.
+    // Ordinary per-directory files leave these at their defaults.
+    up: str = "",
+    ancestor: bool = false,
+    kind: GitIgnoreKind = .Gitignore,
+}
+
+@derive(Copy)
+priv enum GitIgnoreDecision { NoMatch, Ignored, Included }
+
+priv struct GlobWalk {
+    hits: Vec<GlobHit>,
+    stack: Vec<WalkStep>,
+    entries_seen: u64,
+    bounded: bool,
+    // The wall-clock deadline expired during this walk; the caller stops and reports.
+    timed_out: bool = false,
+    hidden: bool,
+    ignore_files: Vec<GitIgnoreFile>,
+    skip_git: bool,
+    skip_node_modules: bool,
+    exclusions: Vec<str>,
+}
+
+/// Shared bounds and results for all targets in one glob call. Keeping the
+/// counters here makes the directory/entry caps global rather than per path.
+priv struct GlobRunState {
+    hits: Vec<GlobHit>,
+    entries_seen: u64,
+    dirs_listed: u64,
+    bounded: bool,
+    // The wall-clock deadline expired somewhere in the scan; remaining patterns are
+    // skipped and the result carries the timeout notice.
+    timed_out: bool = false,
+    missing: Vec<str>,
+    exclusions: Vec<str>,
+}
+
+priv enum GlobScanOutcome { Done, Missing, Failed { result: ToolResult } }
+
+priv enum GlobSplitRequirement { None, Some, All }
+
+priv struct ClassRange {
+    lo: u32,
+    hi: u32,
+}
+
+priv struct GlobClass {
+    end: u64,
+    negated: bool,
+    ranges: Vec<ClassRange>,
+}
+
+// ----- matcher -----
+
+/// Whether `pattern` matches the `/`-separated relative path `rel`. `**` spans zero or
+/// more segments; `*`, `?` and `[...]` match inside one segment.
+pub fn glob_match(pattern: str, rel: str) -> bool {
+    let normalized: str = pattern.replace("\\", "/")
+    let pat_segs: Vec<str> = normalized.split("/")
+    let path_segs: Vec<str> = rel.split("/")
+    match_segs(pat_segs, 0u64, path_segs, 0u64)
+}
+
+priv fn match_segs(pat: Vec<str>, pi: u64, path: Vec<str>, ti: u64) -> bool {
+    if pi == pat.len() {
+        return ti == path.len()
+    }
+    if pat[pi].contains("{") {
+        let expanded = expand_brace(pat[pi], 0u64)
+        if expanded is .Some(alternatives) {
+            for candidate in alternatives {
+                let candidate_pattern = pat.clone()
+                candidate_pattern[pi] = candidate.clone()
+                if match_segs(candidate_pattern, pi, path, ti) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    let pseg: str = pat[pi]
+    if pseg == "**" {
+        // `**` matches zero or more whole segments; try every split point.
+        let k: u64 = ti
+        loop {
+            if match_segs(pat, pi + 1u64, path, k) {
+                return true
+            }
+            if k == path.len() {
+                return false
+            }
+            k = k + 1u64
+        }
+    }
+    if ti == path.len() {
+        return false
+    }
+    let tseg: str = path[ti]
+    if seg_match(pseg, 0u64, tseg, 0u64) {
+        return match_segs(pat, pi + 1u64, path, ti + 1u64)
+    }
+    false
+}
+
+/// One path segment against one glob segment, from byte `p` of `pat` and byte `t` of `text`.
+priv fn seg_match(pat: str, p: u64, text: str, t: u64) -> bool {
+    if p == pat.len() {
+        return t == text.len()
+    }
+    let pdec: std.text.Decoded = std.text.decode_char_bounded(pat, p, pat.len())
+    let pc: u32 = pdec.c
+    if pc == 42u32 {
+        // '*' matches any run of characters inside the segment.
+        let k: u64 = t
+        loop {
+            if seg_match(pat, p + pdec.len, text, k) {
+                return true
+            }
+            if k == text.len() {
+                return false
+            }
+            let kdec: std.text.Decoded = std.text.decode_char_bounded(text, k, text.len())
+            if kdec.len == 0u64 {
+                return false
+            }
+            k = k + kdec.len
+        }
+    }
+    if pc == 63u32 {
+        // '?' matches exactly one character.
+        if t == text.len() {
+            return false
+        }
+        let d: std.text.Decoded = std.text.decode_char_bounded(text, t, text.len())
+        if d.len == 0u64 {
+            return false
+        }
+        return seg_match(pat, p + pdec.len, text, t + d.len)
+    }
+    if pc == 91u32 {
+        // '[' opens a character class; an unterminated one is a literal '['.
+        let class_opt: Option<GlobClass> = parse_class(pat, p)
+        if class_opt is .Some(class) {
+            if t == text.len() {
+                return false
+            }
+            let d: std.text.Decoded = std.text.decode_char_bounded(text, t, text.len())
+            if d.len == 0u64 {
+                return false
+            }
+            let ch: u32 = d.c
+            let in_class: bool = false
+            let r: u64 = 0u64
+            while r < class.ranges.len() && !in_class {
+                if ch >= class.ranges[r].lo && ch <= class.ranges[r].hi {
+                    in_class = true
+                }
+                r = r + 1u64
+            }
+            if class.negated == in_class {
+                return false
+            }
+            return seg_match(pat, class.end, text, t + d.len)
+        }
+    }
+    // Literal character.
+    if t == text.len() {
+        return false
+    }
+    let d: std.text.Decoded = std.text.decode_char_bounded(text, t, text.len())
+    if d.len == 0u64 {
+        return false
+    }
+    let tch: u32 = d.c
+    if tch != pc {
+        return false
+    }
+    seg_match(pat, p + pdec.len, text, t + d.len)
+}
+
+/// Expands `{a,b}` at `start` into complete segment patterns. Nested braces are
+/// left in the candidates for the recursive matcher. Malformed expressions and
+/// expressions beyond the safety cap are treated as literal text.
+priv fn expand_brace(pat: str, start: u64) -> Option<Vec<str>> {
+    let commas: Vec<u64> = []
+    let close: Option<u64> = .None
+    let brace: Option<u64> = .None
+    let depth = 0u64
+    let i = start
+    while i < pat.len() {
+        let c = pat.byte(i)
+        if c == 123u8 {
+            if depth == 0u64 {
+                brace = .Some(i)
+            }
+            depth = depth + 1u64
+        } else if c == 125u8 {
+            if depth == 0u64 {
+                return .None
+            }
+            depth = depth - 1u64
+            if depth == 0u64 {
+                close = .Some(i)
+                break
+            }
+        } else if c == 44u8 && depth == 1u64 {
+            commas.push(i)
+        }
+        i = i + 1u64
+    }
+    let .Some(end) = close else { return .None }
+    let .Some(open) = brace else { return .None }
+    if commas.is_empty() {
+        return .None
+    }
+    let alternatives: Vec<str> = []
+    let part_start = open + 1u64
+    let part = 0u64
+    while part <= commas.len() {
+        let part_end = if part < commas.len() { commas[part] } else { end }
+        let candidate = std.text.with_capacity(pat.len())
+        candidate.push(pat[0..open])
+        candidate.push(pat[part_start..part_end])
+        candidate.push(pat[end + 1u64..])
+        alternatives.push(candidate)
+        if alternatives.len() > GLOB_MAX_BRACE_ALTERNATIVES {
+            return .None
+        }
+        part_start = part_end + 1u64
+        part = part + 1u64
+    }
+    .Some(alternatives)
+}
+
+/// Parses `[...]` at `start` (whose first byte is `[`) into a class. `None` means no
+/// closing `]`, so the `[` is a literal character.
+priv fn parse_class(pat: str, start: u64) -> Option<GlobClass> {
+    let i: u64 = start + 1u64
+    let negated: bool = false
+    if i < pat.len() && (pat.byte(i) == 33u8 || pat.byte(i) == 94u8) {
+        // '!' or '^' negates the class.
+        negated = true
+        i = i + 1u64
+    }
+    let ranges: Vec<ClassRange> = Vec.new()
+    let prev: Option<u32> = .None
+    let first_done: bool = false
+    loop {
+        if i >= pat.len() {
+            return Option.None
+        }
+        let c: u8 = pat.byte(i)
+        if c == 93u8 {
+            // ']'
+            if !first_done {
+                // A ']' right after '[' or '[!' is a literal member.
+                let dc: std.text.Decoded = std.text.decode_char_bounded(pat, i, pat.len())
+                let v: u32 = dc.c
+                ranges.push(ClassRange { lo: v, hi: v })
+                first_done = true
+                i = i + dc.len
+                continue()
+            }
+            return Option.Some(GlobClass { end: i + 1u64, negated, ranges })
+        }
+        let dc: std.text.Decoded = std.text.decode_char_bounded(pat, i, pat.len())
+        let cv: u32 = dc.c
+        if c == 45u8 && prev is .Some(lo) && i + 1u64 < pat.len() && pat.byte(i + 1u64) != 93u8 {
+            // '-' between two members is a range.
+            let hi_dec: std.text.Decoded = std.text.decode_char_bounded(pat, i + 1u64, pat.len())
+            let hv: u32 = hi_dec.c
+            ranges.push(ClassRange { lo, hi: hv })
+            i = i + 1u64 + hi_dec.len
+            prev = .None
+            first_done = true
+            continue()
+        }
+        ranges.push(ClassRange { lo: cv, hi: cv })
+        prev = .Some(cv)
+        first_done = true
+        i = i + dc.len
+    }
+}
+
+// ----- gitignore rules -----
+
+/// A private-use sentinel used only for a literal backslash in a compiled
+/// gitignore pattern. The normal glob dialect keeps its backslash-as-separator
+/// behavior; this encoding is confined to gitignore rules.
+priv fn gitignore_sentinel() -> str {
+    std.text.from_utf8_lossy(b"\xEE\x80\x80")
+}
+
+/// Drop trailing spaces unless they are backslash-escaped, matching
+/// gitignore(5). An escaped space is retained and earlier unescaped spaces are
+/// discarded together with the trailing run.
+priv fn gitignore_trim_trailing_spaces(line: str) -> str {
+    let last_space: Option<u64> = .None
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == 92u8 {
+            if i + 1u64 >= line.len() {
+                return line.clone()
+            }
+            i = i + 2u64
+            last_space = .None
+        } else if line.byte(i) == 32u8 {
+            if last_space is .None {
+                last_space = .Some(i)
+            }
+            i = i + 1u64
+        } else {
+            last_space = .None
+            i = i + 1u64
+        }
+    }
+    if last_space is .Some(at) {
+        line[0u64..at].clone()
+    } else {
+        line.clone()
+    }
+}
+
+/// Compile one gitignore pattern into the existing glob dialect. Only the
+/// metacharacters that would otherwise change meaning need a character class;
+/// literal spaces, '#', '!', ']' and '}' already match literally.
+priv fn gitignore_compile_pattern(pattern: str) -> Option<GitIgnorePattern> {
+    let out = std.text.with_capacity(pattern.len())
+    let backslash_sentinel: Option<str> = .None
+    let i = 0u64
+    while i < pattern.len() {
+        if pattern.byte(i) != 92u8 {
+            let decoded = std.text.decode_char_bounded(pattern, i, pattern.len())
+            out.push(pattern[i..i + decoded.len])
+            i = i + decoded.len
+            continue()
+        }
+        if i + 1u64 >= pattern.len() {
+            // A trailing escape is not a usable gitignore rule.
+            return .None
+        }
+        let next = i + 1u64
+        let decoded = std.text.decode_char_bounded(pattern, next, pattern.len())
+        let c = pattern.byte(next)
+        if c == 92u8 {
+            let sentinel = gitignore_sentinel()
+            out.push(sentinel)
+            backslash_sentinel = .Some(sentinel)
+        } else if c == 42u8 {
+            out.push("[*]")
+        } else if c == 63u8 {
+            out.push("[?]")
+        } else if c == 91u8 {
+            out.push("[[]")
+        } else if c == 123u8 {
+            out.push("[{]")
+        } else if c == 47u8 {
+            out.push("/")
+        } else {
+            // The backslash quotes an ordinary character; it is not itself
+            // part of the filename.
+            out.push(pattern[next..next + decoded.len])
+        }
+        i = next + decoded.len
+    }
+    .Some(GitIgnorePattern { text: out, backslash_sentinel })
+}
+
+/// Parse one gitignore line. Comments, blank lines, bare negation/anchor
+/// markers, and trailing escapes are no-ops.
+priv fn gitignore_parse_rule(line: str) -> Option<GitIgnoreRule> {
+    if line.starts_with("#") {
+        return .None
+    }
+    let current = gitignore_trim_trailing_spaces(line)
+    if current.is_empty() {
+        return .None
+    }
+    let whitelist = false
+    let absolute = false
+    if current.starts_with("\\!") || current.starts_with("\\#") {
+        current = current[1u64..].clone()
+    } else {
+        if current.starts_with("!") {
+            whitelist = true
+            current = current[1u64..].clone()
+        }
+        if current.starts_with("/") {
+            absolute = true
+            current = current[1u64..].clone()
+        }
+    }
+    if current.is_empty() {
+        return .None
+    }
+    let dir_only = current.ends_with("/")
+    if dir_only {
+        let end = current.len() - 1u64
+        let without_slash = current[0u64..end]
+        if without_slash.ends_with("\\") {
+            current = without_slash[0u64..without_slash.len() - 1u64].clone()
+        } else {
+            current = without_slash.clone()
+        }
+    }
+    if current.is_empty() {
+        return .None
+    }
+    let actual = if !absolute && !current.contains("/") && !current.starts_with("**/") && current != "**" {
+        std.text.concat("**/", current)
+    } else {
+        current.clone()
+    }
+    // gitignore's foo/** excludes descendants, not the foo directory itself.
+    let actual = if actual.ends_with("/**") { std.text.concat(actual, "/*") } else { actual }
+    let compiled: Option<GitIgnorePattern> = gitignore_compile_pattern(actual)
+    if compiled is .None {
+        return .None
+    }
+    let .Some(pattern) = compiled else { return .None }
+    .Some(GitIgnoreRule { pattern, dir_only, whitelist })
+}
+
+/// Parse a UTF-8 ignore file. CRLF and a leading BOM are accepted; malformed
+/// UTF-8 is rejected by the filesystem loader before this function is called.
+priv fn gitignore_parse_rules(text: str) -> Vec<GitIgnoreRule> {
+    let content = if text.len() >= 3u64 && text.byte(0u64) == 239u8 && text.byte(1u64) == 187u8 && text.byte(2u64) == 191u8 {
+        text[3u64..].clone()
+    } else {
+        text.clone()
+    }
+    let rules: Vec<GitIgnoreRule> = []
+    for raw_line in content.split("\n") {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0u64..raw_line.len() - 1u64].clone()
+        } else {
+            raw_line.clone()
+        }
+        let parsed = gitignore_parse_rule(line)
+        if parsed is .Some(rule) {
+            rules.push(rule)
+        }
+    }
+    rules
+}
+
+/// Whether a string contains a non-ASCII UTF-8 byte.
+priv fn gitignore_has_non_ascii(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) >= 128u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Encode each input byte as the corresponding U+0000..U+00FF scalar. This
+/// lets the existing scalar-based glob matcher implement gitignore's byte-oriented
+/// `?` without changing the normal glob tool's Unicode behavior.
+priv fn gitignore_byte_encode(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(192u8 + (b >> 6u8))
+            out.push_byte(128u8 + (b & 63u8))
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Match a compiled rule against a path relative to its ignore file.
+priv fn gitignore_rule_matches(rule: GitIgnoreRule, rel: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    if rule.pattern.backslash_sentinel is .Some(sentinel) {
+        glob_match(rule.pattern.text, rel.replace("\\", sentinel))
+    } else if rule.pattern.text.contains("?") && gitignore_has_non_ascii(rel) {
+        // The ignore crate's globset uses bytes for `?`; a single `?` therefore
+        // does not match the two UTF-8 bytes in `é`.
+        glob_match(gitignore_byte_encode(rule.pattern.text), gitignore_byte_encode(rel))
+    } else {
+        glob_match(rule.pattern.text, rel)
+    }
+}
+
+/// Return the path relative to one rule file, or None when the file is not an
+/// ancestor of the candidate. A file's own directory does not match its rules.
+priv fn gitignore_relative_to_base(base: str, rel: str) -> Option<str> {
+    if base.is_empty() {
+        return .Some(rel.clone())
+    }
+    let prefix = std.text.concat(base, "/")
+    if rel.starts_with(prefix) {
+        .Some(rel[prefix.len()..].clone())
+    } else {
+        .None
+    }
+}
+
+/// Last matching rule in one file wins.
+priv fn gitignore_file_decision(file: GitIgnoreFile, rel: str, is_dir: bool) -> GitIgnoreDecision {
+    let relative: Option<str> = if file.ancestor {
+        if file.up.is_empty() {
+            .Some(rel.clone())
+        } else {
+            .Some(std.text.concat(file.up, std.text.concat("/", rel)))
+        }
+    } else {
+        gitignore_relative_to_base(file.base, rel)
+    }
+    if relative is .None {
+        return .NoMatch
+    }
+    let .Some(path) = relative else { return .NoMatch }
+    let i = file.rules.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let rule = file.rules[i]
+        if gitignore_rule_matches(rule, path, is_dir) {
+            return if rule.whitelist { .Included } else { .Ignored }
+        }
+    }
+    .NoMatch
+}
+
+/// Whether a repository marker frame contains the candidate. Sibling repository
+/// markers must not suppress the outer repository's exclude rules.
+priv fn gitignore_repo_contains(file: GitIgnoreFile, rel: str) -> bool {
+    if file.ancestor || file.base.is_empty() {
+        return true
+    }
+    if rel == file.base {
+        return true
+    }
+    rel.starts_with(std.text.concat(file.base, "/"))
+}
+
+/// Evaluate the nearest matching file of each source kind. Walking from the
+/// nearest frame outwards, a repository marker prevents outer exclude files
+/// from being consulted below that repository boundary.
+priv fn gitignore_decision(files: Vec<GitIgnoreFile>, rel: str, is_dir: bool) -> GitIgnoreDecision {
+    let any_git = false
+    let j = files.len()
+    while j > 0u64 {
+        j = j - 1u64
+        let marker = files[j]
+        if marker.kind is .Repo && gitignore_repo_contains(marker, rel) {
+            any_git = true
+            break
+        }
+    }
+    let ignore: GitIgnoreDecision = .NoMatch
+    let gitignore: GitIgnoreDecision = .NoMatch
+    let exclude: GitIgnoreDecision = .NoMatch
+    let saw_git = false
+    let i = files.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let file = files[i]
+        if file.kind is .Repo {
+            if gitignore_repo_contains(file, rel) {
+                saw_git = true
+            }
+            continue()
+        }
+        if file.kind is .Global {
+            continue()
+        }
+        let current = if file.kind is .Ignore {
+            ignore
+        } else if file.kind is .Gitignore {
+            gitignore
+        } else {
+            exclude
+        }
+        if !(current is .NoMatch) {
+            continue()
+        }
+        if file.kind is .Exclude && (!any_git || saw_git) {
+            continue()
+        }
+        let candidate = gitignore_file_decision(file, rel, is_dir)
+        if candidate is .NoMatch {
+            continue()
+        }
+        if file.kind is .Ignore {
+            ignore = candidate
+        } else if file.kind is .Gitignore {
+            gitignore = candidate
+        } else {
+            exclude = candidate
+        }
+    }
+    if !(ignore is .NoMatch) {
+        return ignore
+    }
+    if !(gitignore is .NoMatch) {
+        return gitignore
+    }
+    if !(exclude is .NoMatch) {
+        return exclude
+    }
+    if !any_git {
+        return .NoMatch
+    }
+    let g = files.len()
+    while g > 0u64 {
+        g = g - 1u64
+        let file = files[g]
+        if file.kind is .Global {
+            let candidate = gitignore_file_decision(file, rel, is_dir)
+            if !(candidate is .NoMatch) {
+                return candidate
+            }
+        }
+    }
+    .NoMatch
+}
+
+/// Simulate the walker's ignore checks: an ignored directory is not entered,
+/// so a negated child cannot re-include a file below it. The candidate itself
+/// is checked after all of its ancestor directories.
+priv fn gitignore_hit_ignored(files: Vec<GitIgnoreFile>, rel: str, is_dir: bool) -> bool {
+    let end = rel.len()
+    while end > 0u64 {
+        let cursor = end
+        let slash: Option<u64> = .None
+        while cursor > 0u64 {
+            cursor = cursor - 1u64
+            if rel.byte(cursor) == 47u8 {
+                slash = .Some(cursor)
+                break
+            }
+        }
+        let .Some(at) = slash else { break }
+        let ancestor = rel[0u64..at].clone()
+        if gitignore_decision(files, ancestor, true) is .Ignored {
+            return true
+        }
+        end = at
+    }
+    gitignore_decision(files, rel, is_dir) is .Ignored
+}
+
+/// Read a file into bytes without making an unreadable or oversized ignore
+/// source fail the walk. Used for both rule files and git config discovery.
+priv fn glob_read_bytes_quiet(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let bytes_attempt: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        Result<std.bytes.Bytes, std.sys.IoError>.Ok(std.sys.Fs.read_regular_bounded(path, GLOB_MAX_IGNORE_BYTES)?)
+    } catch {
+        err => Result<std.bytes.Bytes, std.sys.IoError>.Err(err)
+    }
+    match bytes_attempt {
+        .Ok(bytes) => .Some(bytes),
+        .Err(_) => .None,
+    }
+}
+
+/// Read and parse one rule file at an arbitrary path. Ignore-file read failures
+/// are non-fatal, as they are for the native walker; an unreadable file
+/// contributes no rules rather than making the requested glob fail.
+priv fn glob_read_rules_at(path: str) -> Vec<GitIgnoreRule> needs { std.sys.Fs } {
+    let .Some(bytes) = glob_read_bytes_quiet(path) else { return [] }
+    let text_attempt: Result<str, std.Malformed> = try {
+        Result<str, std.Malformed>.Ok(bytes.to_str()?)
+    } catch {
+        err => Result<str, std.Malformed>.Err(err)
+    }
+    if text_attempt is .Err(_) {
+        return []
+    }
+    let text: str = match text_attempt {
+        .Ok(value) => value,
+        .Err(_) => return [],
+    }
+    gitignore_parse_rules(text)
+}
+
+/// Read and parse one directory's rule file. Ignore-file read failures are
+/// non-fatal, as they are for the native walker.
+priv fn glob_read_rules(dir: str, name: str) -> Vec<GitIgnoreRule> needs { std.sys.Fs } {
+    let path = if dir == "." {
+        name.clone()
+    } else if dir.ends_with("/") {
+        std.text.concat(dir, name)
+    } else {
+        std.text.concat(dir, std.text.concat("/", name))
+    }
+    glob_read_rules_at(path)
+}
+
+priv fn glob_read_gitignore(dir: str) -> Vec<GitIgnoreRule> needs { std.sys.Fs } {
+    glob_read_rules(dir, ".gitignore")
+}
+
+priv fn glob_read_ignore(dir: str) -> Vec<GitIgnoreRule> needs { std.sys.Fs } {
+    glob_read_rules(dir, ".ignore")
+}
+
+priv fn glob_config_is_space(byte: u8) -> bool {
+    byte == 9u8 || byte == 10u8 || byte == 11u8 || byte == 12u8 || byte == 13u8 || byte == 32u8
+}
+
+priv fn glob_config_skip_space(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() && glob_config_is_space(data[i]) {
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn glob_config_line_end(data: [u8], start: u64) -> bool {
+    let end = glob_config_skip_space(data, start)
+    if end == data.len() {
+        return true
+    }
+    let i = start
+    while i < end {
+        if data[i] == 10u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn glob_config_tail_matches(data: [u8], start: u64) -> bool {
+    let quote = glob_config_skip_space(data, start)
+    if glob_config_line_end(data, start) {
+        return true
+    }
+    if quote < data.len() && data[quote] == 34u8 {
+        return glob_config_line_end(data, quote + 1u64)
+    }
+    false
+}
+
+priv fn glob_config_capture(data: [u8], start: u64) -> Option<str> {
+    let end = start
+    while end < data.len() && !glob_config_is_space(data[end]) {
+        end = end + 1u64
+        if glob_config_tail_matches(data, end) {
+            let text_attempt: Result<str, std.Malformed> = try {
+                Result<str, std.Malformed>.Ok(std.text.from_utf8_slice(data[start..end])?)
+            } catch {
+                err => Result<str, std.Malformed>.Err(err)
+            }
+            if text_attempt is .Ok(value) {
+                return .Some(value)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn glob_config_key_matches(data: [u8], at: u64) -> bool {
+    let key = "excludesfile"
+    if at + key.len() > data.len() {
+        return false
+    }
+    let i = 0u64
+    while i < key.len() {
+        let byte = data[at + i]
+        let lower = if byte >= 65u8 && byte <= 90u8 { byte + 32u8 } else { byte }
+        if lower != key.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn glob_expand_tilde(value: str, home: Option<str>) -> str {
+    if value.len() > 0u64 && value.byte(0u64) == 126u8 {
+        if value.len() == 1u64 || std.path.is_sep_in(std.path.host_flavor(), value.byte(1u64)) {
+            if home is .Some(home_dir) {
+                return std.text.concat(home_dir, value[1u64..])
+            }
+        }
+    }
+    value.clone()
+}
+
+/// Port the reference `parse_excludes_file` byte parser: first line-start
+/// `excludesfile = value` wins, case-insensitively, with optional quotes and
+/// trailing whitespace. There is no `[core]` section requirement.
+priv fn glob_parse_excludes_file(data: [u8], home: Option<str>) -> Option<str> {
+    let start = 0u64
+    while start <= data.len() {
+        let key_start = glob_config_skip_space(data, start)
+        if glob_config_key_matches(data, key_start) {
+            let equals = glob_config_skip_space(data, key_start + 12u64)
+            if equals < data.len() && data[equals] == 61u8 {
+                let value_start = glob_config_skip_space(data, equals + 1u64)
+                let captured: Option<str> = if value_start < data.len() && data[value_start] == 34u8 {
+                    let quoted = glob_config_capture(data, glob_config_skip_space(data, value_start + 1u64))
+                    if quoted is .Some(value) {
+                        .Some(value)
+                    } else {
+                        glob_config_capture(data, value_start)
+                    }
+                } else {
+                    glob_config_capture(data, value_start)
+                }
+                if captured is .Some(value) {
+                    return .Some(glob_expand_tilde(value, home))
+                }
+            }
+        }
+        let next = start
+        while next < data.len() && data[next] != 10u8 {
+            next = next + 1u64
+        }
+        if next >= data.len() {
+            break
+        }
+        start = next + 1u64
+    }
+    .None
+}
+
+// ----- pattern parsing -----
+
+priv fn strip_outer_quotes(s: str) -> str {
+    if s.len() <= 1u64 || !s.starts_with("\"") || !s.ends_with("\"") {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(s.len() - 2u64)
+    out.push(s[1u64..s.len() - 1u64])
+    out
+}
+
+/// Strips trailing "/" characters; an all-slash path is the filesystem root.
+priv fn normalize_base(base: str) -> str {
+    if base.len() == 0u64 {
+        return "."
+    }
+    let end: u64 = base.len()
+    while end > 0u64 && base.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return "/"
+    }
+    if end == base.len() {
+        return base.clone()
+    }
+    let out: str = std.text.with_capacity(end)
+    out.push(base[0..end])
+    out
+}
+
+priv fn join_segments(segments: Vec<str>, from: u64, to: u64) -> str {
+    let out: str = ""
+    let i: u64 = from
+    while i < to {
+        if i > from {
+            out.push("/")
+        }
+        out.push(segments[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn segs_have_double_star(segs: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    let found: bool = false
+    while i < segs.len() && !found {
+        if segs[i] == "**" || (segs[i].contains("{") && segs[i].contains("**")) {
+            found = true
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+/// Splits an already trimmed, unquoted pattern into base directory and glob, mirroring
+/// the reference parseFindPattern: the base is the leading run of non-glob segments, a
+/// pattern starting with a glob searches from "." and recurses unless it already says
+/// `**/`, and a trailing "/" on the glob asks for directories only.
+priv fn parse_glob(cleaned: str) -> ParsedGlob {
+    let normalized: str = cleaned.replace("\\", "/")
+    let segments: Vec<str> = normalized.split("/")
+    let first: u64 = segments.len()
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < segments.len() && !found {
+        let seg: str = segments[i]
+        if seg.contains("*") || seg.contains("?") || seg.contains("[") || seg.contains("{") {
+            first = i
+            found = true
+        }
+        i = i + 1u64
+    }
+    if !found {
+        let segs: Vec<str> = Vec.new()
+        segs.push("**")
+        segs.push("*")
+        return ParsedGlob {
+            base: normalize_base(normalized),
+            segs,
+            has_glob: false,
+            directory_only: false,
+            has_double_star: true,
+            url_root: .None,
+        }
+    }
+    let (glob_str, base_raw): (str, str) = if first == 0u64 {
+        (
+            if normalized.starts_with("**/") { normalized.clone() } else { std.text.concat("**/", normalized) },
+            ".",
+        )
+    } else {
+        (join_segments(segments, first, segments.len()), join_segments(segments, 0, first))
+    };
+    let directory_only: bool = false
+    let glob_core: str = glob_str
+    if glob_core.ends_with("/") {
+        directory_only = true
+        let end: u64 = glob_core.len()
+        while end > 0u64 && glob_core.byte(end - 1u64) == 47u8 {
+            end = end - 1u64
+        }
+        if end == 0u64 {
+            glob_core = "**"
+        } else {
+            let core: str = std.text.with_capacity(end)
+            core.push(glob_core[0..end])
+            glob_core = core
+        }
+    }
+    let segs: Vec<str> = glob_core.split("/")
+    ParsedGlob {
+        base: normalize_base(base_raw),
+        segs,
+        has_glob: true,
+        directory_only,
+        has_double_star: segs_have_double_star(segs),
+        url_root: .None,
+    }
+}
+
+priv fn parse_glob_with_artifact_dir(cleaned: str, artifact_dir: view str) -> ParsedGlob fails { UrlGlobError } {
+    let normalized = normalize_local_url(cleaned)
+    if normalized.contains("://") || normalized.starts_with("local:/") {
+        let parsed = parse_local_url_glob(normalized, artifact_dir.to_owned())?
+        let UrlGlob { base_url, base_path, segs, has_glob, directory_only } = move parsed
+        return ParsedGlob {
+            base: base_path,
+            segs,
+            has_glob,
+            directory_only,
+            has_double_star: segs_have_double_star(segs),
+            url_root: .Some(base_url),
+        }
+    }
+    parse_glob(cleaned)
+}
+
+/// Whether `base` names the filesystem root: an absolute path with no real component
+/// (`/`, `//`, `/.`, `/a/..`). A relative base resolves against the working root.
+priv fn is_filesystem_root_base(base: str) -> bool {
+    if !base.starts_with("/") {
+        return false
+    }
+    let segs: Vec<str> = base.split("/")
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < segs.len() {
+        let seg: str = segs[i]
+        if seg.len() > 0u64 && seg != "." {
+            if seg == ".." {
+                if depth > 0u64 {
+                    depth = depth - 1u64
+                }
+            } else {
+                depth = depth + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    depth == 0u64
+}
+
+// ----- traversal -----
+
+@derive(Copy)
+priv struct RepoEntries {
+    marker: bool,
+    git_kind: Option<std.sys.FileKind>,
+}
+
+/// Inspect a directory listing without moving it for the subsequent walk loop.
+priv fn glob_repo_entries(entries: [std.sys.DirEntry]) -> RepoEntries {
+    let marker = false
+    let git_kind: Option<std.sys.FileKind> = .None
+    for entry in entries {
+        if entry.name == ".git" {
+            marker = true
+            git_kind = .Some(entry.kind)
+        } else if entry.name == ".jj" {
+            marker = true
+        }
+    }
+    RepoEntries { marker, git_kind }
+}
+
+/// Collects the entries of one directory that match the glob, pushing child directories
+/// worth descending into onto the walk stack. A fixed-segment glob (no `**`) matches
+/// paths of exactly `segs.len()` segments, so a directory whose children would sit
+/// deeper is never listed. Every entry is also checked against the wall-clock deadline
+/// `deadline_ns`; expiry stops the walk and sets `w.timed_out`.
+priv fn walk_collect(dir: str, entries: Vec<std.sys.DirEntry>, prefix: str, depth: u64, g: ParsedGlob, gitignore: bool, deadline_ns: u64, mut w: GlobWalk) needs { std.sys.Fs, std.sys.Clock } {
+    if gitignore {
+        let repo = glob_repo_entries(entries.view_of())
+        if repo.marker {
+            // Push the boundary before this directory's rule files. Reverse
+            // evaluation then processes the files before setting saw_git.
+            w.ignore_files.push(GitIgnoreFile { base: prefix.clone(), rules: Vec.new<GitIgnoreRule>(), kind: .Repo })
+        }
+        if repo.git_kind is .Some(kind) {
+            if kind is std.sys.FileKind.Dir {
+                let exclude_dir = glob_path_child(glob_path_child(dir, ".git"), "info")
+                let exclude_rules = glob_read_rules(exclude_dir, "exclude")
+                if !exclude_rules.is_empty() {
+                    w.ignore_files.push(GitIgnoreFile { base: prefix.clone(), rules: exclude_rules, kind: .Exclude })
+                }
+            } else if glob_linked_exclude_path(dir) is .Some(exclude_path) {
+                let exclude_rules = glob_read_rules_at(exclude_path)
+                if !exclude_rules.is_empty() {
+                    w.ignore_files.push(GitIgnoreFile { base: prefix.clone(), rules: exclude_rules, kind: .Exclude })
+                }
+            }
+        }
+        let ignore_rules = glob_read_ignore(dir)
+        if !ignore_rules.is_empty() {
+            w.ignore_files.push(GitIgnoreFile { base: prefix.clone(), rules: ignore_rules, kind: .Ignore })
+        }
+        let rules = glob_read_gitignore(dir)
+        if !rules.is_empty() {
+            w.ignore_files.push(GitIgnoreFile { base: prefix.clone(), rules })
+        }
+    }
+    let max_segs: u64 = g.segs.len()
+    let n: u64 = entries.len()
+    let i: u64 = 0u64
+    let stopped: bool = false
+    while i < n && !stopped {
+        if std.sys.Clock.now() >= deadline_ns {
+            // The deadline cancels the walk the same way the reference abort signal
+            // stops the native walker: keep what matched, report the notice.
+            w.timed_out = true
+            stopped = true
+        } else if w.entries_seen >= GLOB_MAX_ENTRIES {
+            w.bounded = true
+            stopped = true
+        } else {
+            w.entries_seen = w.entries_seen + 1u64
+            let name: str = entries[i].name
+            let kind: std.sys.FileKind = entries[i].kind
+            i = i + 1u64
+            if (w.hidden || !name.starts_with(".")) && name != "." && name != ".." {
+                if (w.skip_git && name == ".git") || (w.skip_node_modules && name == "node_modules") {
+                    continue()
+                }
+                let rel: str = if prefix.len() == 0u64 {
+                    name.clone()
+                } else {
+                    let r: str = std.text.with_capacity(prefix.len() + 1u64 + name.len())
+                    r.push(prefix)
+                    r.push("/")
+                    r.push(name)
+                    r
+                }
+                let is_dir: bool = kind is std.sys.FileKind.Dir
+                if gitignore && gitignore_hit_ignored(w.ignore_files, rel, is_dir) {
+                    // The native walker does not enter an ignored directory. In
+                    // particular, a nested negation cannot resurrect its children.
+                    continue()
+                }
+                if glob_hit_excluded(rel, w.exclusions) {
+                    // Exclusions have the same directory-pruning contract as the
+                    // native glob backend, not just a post-filter on returned hits.
+                    continue()
+                }
+                // A directory is descended into whether or not it matches; only the
+                // depth bound and ignore rules stop the walk.
+                let wants_step: bool = is_dir && (g.has_double_star || depth + 1u64 < max_segs)
+                let child_prefix: str = if wants_step { rel.clone() } else { "" }
+                let rel_segs: Vec<str> = rel.split("/")
+                if match_segs(g.segs, 0u64, rel_segs, 0u64) {
+                    let display = display_glob_path(g, rel)
+                    if g.directory_only {
+                        if is_dir {
+                            let mtime_ms = glob_entry_mtime_millis(glob_path_child(dir, name))
+                            w.hits.push(GlobHit { rel, is_dir: true, display, mtime_ms })
+                        } else if kind is std.sys.FileKind.Symlink {
+                            let full_path = glob_path_child(dir, name)
+                            if glob_followed_dir_mtime(full_path) is .Some(mtime_ms) {
+                                w.hits.push(GlobHit { rel, is_dir: true, display, mtime_ms })
+                            }
+                        }
+                    } else {
+                        let mtime_ms = glob_entry_mtime_millis(glob_path_child(dir, name))
+                        w.hits.push(GlobHit { rel, is_dir, display, mtime_ms })
+                    }
+                }
+                if wants_step {
+                    let child_dir: str = std.text.with_capacity(dir.len() + 1u64 + name.len())
+                    child_dir.push(dir)
+                    child_dir.push("/")
+                    child_dir.push(name)
+                    w.stack.push(WalkStep { dir: child_dir, prefix: child_prefix, depth: depth + 1u64 })
+                }
+            }
+        }
+    }
+}
+
+/// Display path for a hit: relative to the search base, with the base prefixed unless
+/// the base is the working root.
+priv fn display_path(base: str, rel: str) -> str needs { std.sys.Fs } {
+    let shown = glob_display_base(base)
+    if shown == "." {
+        return rel.clone()
+    }
+    let out: str = std.text.with_capacity(shown.len() + 1u64 + rel.len())
+    out.push(shown)
+    out.push("/")
+    out.push(rel)
+    out
+}
+
+/// Resolve an absolute search base inside cwd to its cwd-relative spelling;
+/// bases outside cwd keep their absolute spelling.
+priv fn glob_display_base(base: str) -> str needs { std.sys.Fs } {
+    let cwd_attempt: Result<str, std.sys.IoError> = try {
+        Result<str, std.sys.IoError>.Ok(std.sys.Fs.resolve(".")?)
+    } catch {
+        err => Result<str, std.sys.IoError>.Err(err)
+    };
+    let cwd = match cwd_attempt {
+        .Ok(value) => value,
+        .Err(_) => ".".clone(),
+    };
+    let base_attempt: Result<str, std.sys.IoError> = try {
+        Result<str, std.sys.IoError>.Ok(std.sys.Fs.resolve(base.clone())?)
+    } catch {
+        err => Result<str, std.sys.IoError>.Err(err)
+    };
+    let resolved = match base_attempt {
+        .Ok(value) => value,
+        .Err(_) => base.clone(),
+    };
+    let cwd_trim = if cwd.ends_with("/") { cwd[0u64..cwd.len() - 1u64].clone() } else { cwd.clone() }
+    let resolved_trim = if resolved.ends_with("/") { resolved[0u64..resolved.len() - 1u64].clone() } else { resolved.clone() }
+    if resolved_trim == cwd_trim {
+        return ".".clone()
+    }
+    let prefix = if cwd_trim.ends_with("/") { cwd_trim.clone() } else { std.text.concat(cwd_trim.clone(), "/") }
+    if resolved.starts_with(prefix.clone()) {
+        return resolved[prefix.len()..].clone()
+    }
+    base.clone()
+}
+
+priv fn display_glob_base(parsed: view ParsedGlob) -> str needs { std.sys.Fs } {
+    let root = parsed.url_root.clone()
+    if root is .Some(value) {
+        return value
+    }
+    glob_display_base(parsed.base.clone())
+}
+
+priv fn display_glob_path(parsed: view ParsedGlob, rel: str) -> str needs { std.sys.Fs } {
+    let root = parsed.url_root.clone()
+    if root is .Some(value) {
+        return join_url_path(value, rel)
+    }
+    display_path(parsed.base, rel)
+}
+
+/// A semicolon can be a real filename character. Probe the complete input before
+/// splitting it; only a missing whole path is treated as a delimited list.
+priv fn glob_literal_exists(pattern: str) -> bool needs { std.sys.Fs } {
+    // Fs.exists uses lstat: plain files and dangling symlinks count, and a
+    // missing entry or non-directory parent answers false without listing a dir.
+    let probe: Result<bool, std.sys.IoError> = try {
+        Result<bool, std.sys.IoError>.Ok(std.sys.Fs.exists(pattern)?)
+    } catch {
+        err => Result<bool, std.sys.IoError>.Err(err)
+    }
+    match probe {
+        .Ok(exists) => exists,
+        // Ambiguous errors preserve the literal instead of guessing a split.
+        .Err(err) => !(err.kind is std.sys.IoKind.NotFound || err.kind is std.sys.IoKind.NotDir),
+    }
+}
+
+/// Whether a path part names an existing native filesystem entry. A plain file
+/// is a successful `stat` in the reference even though `Fs.list` reports NotDir.
+priv fn glob_part_resolves(entry: str) -> bool needs { std.sys.Fs } {
+    if entry.contains("://") {
+        return true
+    }
+    let selector = split_path_and_sel(entry, true)
+    let parsed = parse_glob(selector.path)
+    glob_literal_exists(parsed.base)
+}
+
+priv fn has_glob_path_chars(value: str) -> bool {
+    value.contains("*") || value.contains("?") || value.contains("[") || value.contains("{")
+}
+
+/// Reference whitespace/mixed recovery refuses a bare glob fragment that starts
+/// with literal text: `research*.md other.ts` is a spaced name, not two targets.
+priv fn glob_bare_glob_fragment(part: str) -> bool {
+    if !has_glob_path_chars(part) || part.contains("/") || part.contains("\\") {
+        return false
+    }
+    !(part.starts_with("*") || part.starts_with("?") || part.starts_with("[") || part.starts_with("{"))
+}
+
+/// Apply the reference's per-entry quote and empty-field normalization to raw
+/// top-level parts. The raw vector is borrowed so its length remains available.
+priv fn glob_normalize_parts(raw: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in raw {
+        let normalized = strip_outer_quotes(part.trim())
+        if !normalized.is_empty() {
+            parts.push(normalized)
+        }
+    }
+    parts
+}
+
+/// Resolve the literal path used by reference selector-preferring probes. The
+/// complete raw entry wins; otherwise strict and unfolded selector paths are
+/// checked before committing to the strict split.
+priv fn glob_literal_path_for_probe(entry: str) -> str needs { std.sys.Fs } {
+    let strict = split_path_and_sel(entry, true)
+    if strict.sel is .None || glob_literal_exists(entry) {
+        return entry.clone()
+    }
+    let unfolded = split_path_and_sel(entry, false)
+    if unfolded.path != strict.path && glob_literal_exists(unfolded.path) {
+        return unfolded.path
+    }
+    strict.path
+}
+
+/// Whether delimiter recovery must preserve the complete entry because a
+/// literal path or selector-peeled path exists (or its probe is ambiguous).
+priv fn glob_literal_entry_preserved(entry: str) -> bool needs { std.sys.Fs } {
+    if glob_literal_exists(entry) {
+        return true
+    }
+    let strict = split_path_and_sel(entry, true)
+    if strict.sel is .Some && glob_literal_exists(strict.path) {
+        return true
+    }
+    let unfolded = split_path_and_sel(entry, false)
+    if unfolded.path != strict.path && glob_literal_exists(unfolded.path) {
+        return true
+    }
+    if !has_glob_path_chars(strict.path) && glob_part_resolves(entry) {
+        return true
+    }
+    false
+}
+
+/// A leading `!` is an exclusion only when the literal entry itself is missing;
+/// an existing file named `!notes.txt` remains a normal literal path.
+priv fn glob_is_exclusion(entry: str) -> bool needs { std.sys.Fs } {
+    if !entry.starts_with("!") {
+        return false
+    }
+    let probe = glob_literal_path_for_probe(entry)
+    !glob_literal_exists(probe)
+}
+
+/// Try one delimiter mode using the reference raw-part and resolution rules.
+priv fn glob_try_split(
+    entry: str,
+    mode: GlobDelimiter,
+    requirement: GlobSplitRequirement
+) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let raw = glob_split_delimited_raw(entry, mode)
+    if raw.len() < 2u64 {
+        return .None
+    }
+    let parts = glob_normalize_parts(raw)
+    if parts.len() == 0u64 || (parts.len() < 2u64 && raw.len() == parts.len()) {
+        return .None
+    }
+    if mode is .Whitespace || mode is .Mixed {
+        for part in parts {
+            if glob_bare_glob_fragment(part) {
+                return .None
+            }
+        }
+    }
+    if requirement is .None {
+        return .Some(parts)
+    }
+    let all_resolved = true
+    let any_resolved = false
+    for part in parts {
+        let resolved = glob_part_resolves(part)
+        if !resolved {
+            all_resolved = false
+        } else {
+            any_resolved = true
+        }
+    }
+    if (requirement is .All && !all_resolved) || (requirement is .Some && !any_resolved) {
+        return .None
+    }
+    .Some(parts)
+}
+
+/// Expand native flattened path lists. Internal URLs remain outside the native
+/// filesystem adapter; exclusions are partitioned by `glob_body` after splitting.
+priv fn glob_expand_patterns(entry: str) -> Vec<str> needs { std.sys.Fs } {
+    if entry.contains("://") {
+        return [entry.clone()]
+    }
+    let mixed_raw = glob_split_delimited_raw(entry, .Mixed)
+    let mixed_parts = glob_normalize_parts(mixed_raw)
+    if mixed_parts.len() == 0u64 {
+        return []
+    }
+    if mixed_raw.len() < 2u64 {
+        return [entry.clone()]
+    }
+    if glob_literal_entry_preserved(entry) {
+        return [entry.clone()]
+    }
+    let semicolon = glob_try_split(entry, .Semicolon, .None)
+    if semicolon is .Some(parts) {
+        return parts
+    }
+    let comma = glob_try_split(entry, .Comma, .Some)
+    if comma is .Some(parts) {
+        return parts
+    }
+    let whitespace = glob_try_split(entry, .Whitespace, .All)
+    if whitespace is .Some(parts) {
+        return parts
+    }
+    let mixed = glob_try_split(entry, .Mixed, .All)
+    if mixed is .Some(parts) {
+        return parts
+    }
+    [entry.clone()]
+}
+
+priv fn glob_expand_patterns_with_artifact_dir(entry: str, artifact_dir: view str) -> Vec<str> needs { std.sys.Fs } fails { UrlGlobError } {
+    let normalized = normalize_local_url(entry)
+    if !normalized.contains("://") && !normalized.starts_with("local:/") {
+        return glob_expand_patterns(entry)
+    }
+    let semicolon = glob_try_split(normalized, .Semicolon, .None)
+    if semicolon is .Some(parts) {
+        if parts.len() <= 1u64 {
+            return [normalized]
+        }
+        let all_urls = true
+        let i = 0u64
+        while i < parts.len() {
+            let part = parts[i].clone()
+            if !is_local_url(part) && !is_url_exclusion_part(part) {
+                all_urls = false
+            }
+            i = i + 1u64
+        }
+        if all_urls {
+            return parts
+        }
+        // A mixed list is split only after the whole local URL fails to
+        // resolve. An existing literal URL (including one containing ';')
+        // wins; non-local schemes still fail in the parser instead of being
+        // probed or guessed about.
+        let parsed = parse_local_url_glob(normalized, artifact_dir.to_owned())?
+        let tail_semicolon = if parsed.has_glob {
+            let base_len = parsed.base_url.len()
+            let i = base_len
+            let found = false
+            while i < normalized.len() {
+                if normalized.byte(i) == 59u8 {
+                    found = true
+                    break
+                }
+                i = i + 1u64
+            }
+            found
+        } else {
+            false
+        }
+        let probe_path = if tail_semicolon {
+            local_url_literal_path(normalized, artifact_dir.to_owned())?
+        } else {
+            parsed.base_path.clone()
+        }
+        if glob_literal_exists(probe_path) {
+            return [normalized]
+        }
+        return parts
+    }
+    [normalized]
+}
+
+/// Match a pattern against a hit or one of its ancestor directories. Native glob
+/// exclusion semantics do not enter a matched directory, so descendants are
+/// excluded too even though this bounded walk still lists them.
+priv fn glob_match_with_ancestors(pattern: str, rel: str) -> bool {
+    if glob_match(pattern, rel) {
+        return true
+    }
+    let end = rel.len()
+    while end > 0u64 {
+        let cursor = end
+        let slash: Option<u64> = .None
+        while cursor > 0u64 {
+            cursor = cursor - 1u64
+            if rel.byte(cursor) == 47u8 {
+                slash = .Some(cursor)
+                break
+            }
+        }
+        let .Some(at) = slash else { break }
+        if glob_match(pattern, rel[0..at]) {
+            return true
+        }
+        end = at
+    }
+    false
+}
+
+/// Rebase one exclusion onto a native search root. A leading `/` in the returned
+/// pattern anchors it to that root; patterns without `/` remain any-depth rules.
+priv fn glob_rebase_exclusion(root: str, pattern: str) -> Option<str> {
+    let normalized = pattern.trim().replace("\\", "/")
+    let end = normalized.len()
+    while end > 0u64 && normalized.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let trimmed = if end == normalized.len() { normalized } else { normalized[0..end].clone() }
+    if trimmed.starts_with("**") || !trimmed.contains("/") {
+        return .Some(trimmed)
+    }
+    if root == "." {
+        if trimmed.starts_with("./") {
+            return .Some(std.text.concat("/", trimmed[2..]))
+        }
+        if trimmed.starts_with("/") {
+            return .None
+        }
+        return .Some(std.text.concat("/", trimmed))
+    }
+    if root.starts_with("/") {
+        let target = if trimmed.starts_with("/") { trimmed.clone() } else { std.text.concat("/", trimmed) }
+        let prefix = std.text.concat(root, "/")
+        if target.starts_with(prefix) {
+            return .Some(std.text.concat("/", target[prefix.len()..]))
+        }
+        return .None
+    }
+    if trimmed.starts_with("./") {
+        return .None
+    }
+    let prefix = std.text.concat(root, "/")
+    if trimmed.starts_with(prefix) {
+        return .Some(std.text.concat("/", trimmed[prefix.len()..]))
+    }
+    .None
+}
+
+priv fn glob_exclusions_for_root(root: str, exclusions: Vec<str>) -> Vec<str> {
+    let rebased: Vec<str> = []
+    for pattern in exclusions {
+        let next = glob_rebase_exclusion(root, pattern)
+        if next is .Some(value) {
+            rebased.push(value)
+        }
+    }
+    rebased
+}
+
+priv fn glob_hit_excluded(rel: str, exclusions: Vec<str>) -> bool {
+    for pattern in exclusions {
+        if pattern.starts_with("/") {
+            if glob_match_with_ancestors(pattern[1..], rel) {
+                return true
+            }
+        } else if pattern.starts_with("**") {
+            if glob_match_with_ancestors(pattern, rel) {
+                return true
+            }
+        } else {
+            let any_depth = std.text.concat("**/", pattern)
+            if glob_match_with_ancestors(any_depth, rel) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Scan one parsed target into shared state. Missing bases are reported to the
+/// caller; fatal argument/root errors are returned as structured tool results.
+/// Native glob only descends into .git when a glob segment names it exactly.
+priv fn glob_pattern_mentions_git(parsed: view ParsedGlob) -> bool {
+    for segment in parsed.segs {
+        if segment == ".git" {
+            return true
+        }
+    }
+    false
+}
+
+/// The native selector treats any node_modules substring in its glob as an
+/// explicit request to include that tree.
+priv fn glob_pattern_mentions_node_modules(parsed: view ParsedGlob) -> bool {
+    for segment in parsed.segs {
+        if segment.contains("node_modules") {
+            return true
+        }
+    }
+    false
+}
+
+/// The tool also includes node_modules when the search root itself names it.
+priv fn glob_root_mentions_node_modules(root: str) -> bool {
+    for segment in root.split("/") {
+        if segment == "node_modules" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn glob_path_child(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        std.text.concat(dir, name)
+    } else {
+        std.text.concat(dir, std.text.concat("/", name))
+    }
+}
+
+priv fn glob_mtime_millis(ns: i64) -> i64 {
+    if ns >= 0i64 {
+        ns / 1000000i64
+    } else {
+        (ns - 999999i64) / 1000000i64
+    }
+}
+
+priv fn glob_entry_mtime_millis(path: str) -> i64 needs { std.sys.Fs } {
+    let attempt: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    }
+    match attempt {
+        .Ok(info) => glob_mtime_millis(info.modified.ns),
+        .Err(_) => 0i64,
+    }
+}
+
+/// Target mtime of a symlink that resolves to a directory, for directory-only
+/// filters (the reference resolves links to check their target type).
+priv fn glob_followed_dir_mtime(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let resolved_attempt: Result<str, std.sys.IoError> = try {
+        Result<str, std.sys.IoError>.Ok(std.sys.Fs.resolve(path)?)
+    } catch {
+        err => Result<str, std.sys.IoError>.Err(err)
+    }
+    let .Ok(resolved) = resolved_attempt else { return .None }
+    let stat_attempt: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat(resolved)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    }
+    match stat_attempt {
+        .Ok(info) => if info.kind is std.sys.FileKind.Dir {
+            .Some(glob_mtime_millis(info.modified.ns))
+        } else {
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Newest first by millisecond mtime, ties by walk-relative path.
+priv fn glob_hit_order(a: GlobHit, b: GlobHit) -> Ordering {
+    if a.mtime_ms > b.mtime_ms {
+        return Ordering.Less
+    }
+    if a.mtime_ms < b.mtime_ms {
+        return Ordering.Greater
+    }
+    a.rel.cmp(b.rel)
+}
+
+/// Stable merge order: newest first by millisecond mtime, preserving target
+/// order for equal timestamps.
+priv fn glob_hit_mtime_order(a: GlobHit, b: GlobHit) -> Ordering {
+    if a.mtime_ms > b.mtime_ms {
+        Ordering.Less
+    } else if a.mtime_ms < b.mtime_ms {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn glob_text_has_whitespace(input: str) -> bool {
+    let i = 0u64
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+            return true
+        }
+        if b >= 128u8 {
+            let decoded: std.text.Decoded = std.text.decode_char_bounded(input, i, input.len())
+            let c = decoded.c
+            if c == std.text.Char(0x85) || c == std.text.Char(0xA0) || c == std.text.Char(0x1680) ||
+                (c >= std.text.Char(0x2000) && c <= std.text.Char(0x200A)) ||
+                c == std.text.Char(0x2028) || c == std.text.Char(0x2029) || c == std.text.Char(0x202F) ||
+                c == std.text.Char(0x205F) || c == std.text.Char(0x3000) {
+                return true
+            }
+            if decoded.len == 0u64 {
+                break
+            }
+            i = i + decoded.len
+            continue
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn glob_parent_path(path: str) -> Option<str> {
+    let parent = std.path.parent_view(path)
+    if parent is .Some(value) {
+        .Some(value.to_owned())
+    } else {
+        .None
+    }
+}
+
+/// A .git or .jj entry marks a repository boundary, including a linked
+/// worktree's .git file.
+priv fn glob_repo_marker(dir: str) -> bool needs { std.sys.Fs } {
+    glob_literal_exists(glob_path_child(dir, ".git")) || glob_literal_exists(glob_path_child(dir, ".jj"))
+}
+
+/// Kind of a repository's .git entry, when it exists. A .git file is a linked
+/// worktree or submodule pointer; [[glob_linked_exclude_path]] resolves its
+/// exclude file.
+priv fn glob_git_kind(dir: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let path = glob_path_child(dir, ".git")
+    let attempt: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    }
+    if attempt is .Ok(info) {
+        .Some(info.kind)
+    } else {
+        .None
+    }
+}
+
+priv fn glob_pointer_path(data: [u8], prefix: [u8], base: str) -> Option<str> {
+    let end = data.len()
+    while end > 0u64 && (data[end - 1u64] == 10u8 || data[end - 1u64] == 13u8) {
+        end = end - 1u64
+    }
+    if end < prefix.len() {
+        return .None
+    }
+    let i = 0u64
+    while i < prefix.len() {
+        if data[i] != prefix[i] {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let start = prefix.len()
+    if start == end {
+        return .None
+    }
+    let text_attempt: Result<str, std.Malformed> = try {
+        Result<str, std.Malformed>.Ok(std.text.from_utf8_slice(data[start..end])?)
+    } catch {
+        err => Result<str, std.Malformed>.Err(err)
+    }
+    if text_attempt is .Ok(path) {
+        let joined = std.path.join(base, path)
+        .Some(std.path.normalize_in(std.path.host_flavor(), joined))
+    } else {
+        .None
+    }
+}
+
+priv fn glob_read_pointer_path(path: str, prefix: [u8], base: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = glob_read_bytes_quiet(path) else { return .None }
+    glob_pointer_path(bytes.view_of(), prefix, base)
+}
+
+/// The exclude file git reads for a linked worktree or submodule root whose
+/// `.git` is a pointer file. Relative `gitdir`/`commondir` values resolve
+/// against the worktree and git directory respectively.
+priv fn glob_linked_exclude_path(root: str) -> Option<str> needs { std.sys.Fs } {
+    let dot_git = glob_path_child(root, ".git")
+    let .Some(git_dir) = glob_read_pointer_path(dot_git, "gitdir: ", root) else { return .None }
+    let commondir_path = glob_path_child(git_dir, "commondir")
+    let common_dir: Option<str> = if glob_read_bytes_quiet(commondir_path) is .Some(bytes) {
+        glob_pointer_path(bytes.view_of(), "", git_dir)
+    } else {
+        .Some(git_dir)
+    }
+    let .Some(common_dir) = common_dir else { return .None }
+    let info = glob_path_child(common_dir, "info")
+    .Some(glob_path_child(info, "exclude"))
+}
+
+/// Path of the search root relative to an ancestor rule directory.
+priv fn glob_ancestor_up(dir: str, root: str) -> str {
+    let prefix = if dir.ends_with("/") { dir.clone() } else { std.text.concat(dir, "/") }
+    if root.starts_with(prefix) {
+        root[prefix.len()..].clone()
+    } else {
+        std.path.relative(dir, root)
+    }
+}
+
+/// Parent of a slash-relative path, or None at its first component.
+priv fn gitignore_parent_relative(path: str) -> Option<str> {
+    let cursor = path.len()
+    while cursor > 0u64 {
+        cursor = cursor - 1u64
+        if path.byte(cursor) == 47u8 {
+            return .Some(path[0u64..cursor].clone())
+        }
+    }
+    .None
+}
+
+/// Whether one rule would ignore the walk root or one of its ancestors. A
+/// whitelist match at the nearest path wins and therefore does not ignore it.
+priv fn gitignore_rule_ignores_path(rule: GitIgnoreRule, up: str) -> bool {
+    let current = up.clone()
+    while !current.is_empty() {
+        if gitignore_rule_matches(rule, current, true) {
+            return !rule.whitelist
+        }
+        let .Some(parent) = gitignore_parent_relative(current) else { break }
+        current = parent
+    }
+    false
+}
+
+/// Decision of one complete rule file for the walk root and its ancestors.
+priv fn gitignore_rules_root_decision(rules: Vec<GitIgnoreRule>, up: str) -> GitIgnoreDecision {
+    let current = up.clone()
+    while !current.is_empty() {
+        let i = rules.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let rule = rules[i]
+            if gitignore_rule_matches(rule, current, true) {
+                return if rule.whitelist { .Included } else { .Ignored }
+            }
+        }
+        let .Some(parent) = gitignore_parent_relative(current) else { break }
+        current = parent
+    }
+    .NoMatch
+}
+
+/// Ancestor rules that ignore the walk root are removed individually. If the
+/// complete file does not ignore the root, all of its rules are retained.
+priv fn gitignore_ancestor_rules(move rules: Vec<GitIgnoreRule>, up: str) -> Vec<GitIgnoreRule> {
+    let decision = gitignore_rules_root_decision(rules, up)
+    if !(decision is .Ignored) {
+        return rules
+    }
+    let kept: Vec<GitIgnoreRule> = []
+    rules.drain_with { move rule => {
+        if !gitignore_rule_ignores_path(rule, up) {
+            kept.push(move rule)
+        }
+    } }
+    kept
+}
+
+/// Read one ancestor rule source and apply the walk-root filtering. The
+/// caller supplies the source kind so .ignore retains its precedence over
+/// .gitignore independently of directory depth.
+priv fn glob_ancestor_rule_file(dir: str, up: str, name: str, kind: GitIgnoreKind) -> Option<GitIgnoreFile> needs { std.sys.Fs } {
+    let rules = glob_read_rules(dir, name)
+    if rules.is_empty() {
+        return .None
+    }
+    let kept = gitignore_ancestor_rules(move rules, up)
+    if kept.is_empty() {
+        return .None
+    }
+    .Some(GitIgnoreFile { base: "", rules: kept, up: up.clone(), ancestor: true, kind })
+}
+
+priv fn glob_ancestor_rule_path(path: str, up: str, kind: GitIgnoreKind) -> Option<GitIgnoreFile> needs { std.sys.Fs } {
+    let rules = glob_read_rules_at(path)
+    if rules.is_empty() {
+        return .None
+    }
+    let kept = gitignore_ancestor_rules(move rules, up)
+    if kept.is_empty() {
+        return .None
+    }
+    .Some(GitIgnoreFile { base: "", rules: kept, up: up.clone(), ancestor: true, kind })
+}
+
+/// Load ignore files above a native search root only inside the nearest
+/// repository. The returned chain is outermost-to-nearest so the ordinary
+/// reverse-precedence matcher can append the root and descendant files later.
+priv fn glob_ancestor_files(base: str) -> Vec<GitIgnoreFile> needs { std.sys.Fs } {
+    let root_attempt: Result<str, std.sys.IoError> = try {
+        Result<str, std.sys.IoError>.Ok(std.path.resolve(base)?)
+    } catch {
+        err => Result<str, std.sys.IoError>.Err(err)
+    }
+    if root_attempt is .Err(_) {
+        return []
+    }
+    let root: str = match root_attempt {
+        .Ok(value) => value,
+        .Err(_) => return [],
+    }
+    // Ancestor VCS rules do not apply above a repository containing the root.
+    if glob_repo_marker(root) {
+        return []
+    }
+    let ancestors: Vec<str> = []
+    let current = glob_parent_path(root)
+    let found_repo = false
+    loop {
+        let .Some(dir) = current.clone() else { break }
+        ancestors.push(dir.clone())
+        if glob_repo_marker(dir) {
+            found_repo = true
+            break
+        }
+        current = glob_parent_path(dir)
+    }
+    if !found_repo {
+        return []
+    }
+    let files: Vec<GitIgnoreFile> = []
+    let i = ancestors.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let dir = ancestors[i].clone()
+        let up = glob_ancestor_up(dir, root)
+        if glob_repo_marker(dir) {
+            files.push(GitIgnoreFile { base: "", rules: Vec.new<GitIgnoreRule>(), up: up.clone(), ancestor: true, kind: .Repo })
+            if glob_git_kind(dir) is .Some(kind) {
+                if kind is std.sys.FileKind.Dir {
+                    let exclude_dir = glob_path_child(glob_path_child(dir, ".git"), "info")
+                    if glob_ancestor_rule_file(exclude_dir, up, "exclude", .Exclude) is .Some(file) {
+                        files.push(file)
+                    }
+                } else if glob_linked_exclude_path(dir) is .Some(exclude_path) {
+                    if glob_ancestor_rule_path(exclude_path, up, .Exclude) is .Some(file) {
+                        files.push(file)
+                    }
+                }
+            }
+        }
+        if glob_ancestor_rule_file(dir, up, ".ignore", .Ignore) is .Some(file) {
+            files.push(file)
+        }
+        if glob_ancestor_rule_file(dir, up, ".gitignore", .Gitignore) is .Some(file) {
+            files.push(file)
+        }
+    }
+    files
+}
+
+priv fn glob_env_path(env: view std.sys.EnvMap, name: str) -> Option<str> {
+    if env.get(name) is .Some(value) {
+        if value.len > 0u64 {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+priv fn glob_home_dir(env: view std.sys.EnvMap) -> Option<str> {
+    match std.path.host_flavor() {
+        .Posix => glob_env_path(env, "HOME"),
+        .Windows => if glob_env_path(env, "USERPROFILE") is .Some(value) {
+            .Some(value)
+        } else {
+            glob_env_path(env, "HOME")
+        },
+    }
+}
+
+/// Match the reference's cwd-relative spelling for anchored global rules. A
+/// root outside cwd keeps its absolute spelling; a root equal to cwd has an
+/// empty prefix.
+priv fn glob_root_relative_cwd(root: str, cwd: str) -> str {
+    let cwd_trim = if cwd.ends_with("/") { cwd[0u64..cwd.len() - 1u64].clone() } else { cwd.clone() }
+    if cwd_trim.is_empty() {
+        return root.clone()
+    }
+    if root == cwd_trim {
+        return "".clone()
+    }
+    let prefix = if cwd_trim.ends_with("/") { cwd_trim.clone() } else { std.text.concat(cwd_trim.clone(), "/") }
+    if root.starts_with(prefix) {
+        return root[prefix.len()..].clone()
+    }
+    root.clone()
+}
+
+/// Load git's global excludes once for a native scan. Config discovery follows
+/// the reference: GIT_CONFIG_GLOBAL, $HOME/.gitconfig, XDG config, then
+/// GIT_CONFIG_SYSTEM or /etc/gitconfig. The first config with a readable
+/// excludesfile value wins; otherwise the XDG git/ignore fallback is tried.
+/// A chosen file that cannot be read contributes no global rules.
+priv fn glob_global_files(base: str, env: view std.sys.EnvMap) -> Vec<GitIgnoreFile> needs { std.sys.Fs } {
+    let home = glob_home_dir(env)
+    let xdg = glob_env_path(env, "XDG_CONFIG_HOME")
+    let config_home: Option<str> = if xdg is .Some(value) {
+        .Some(value)
+    } else if home.clone() is .Some(value) {
+        .Some(glob_path_child(value, ".config"))
+    } else {
+        .None
+    }
+    let configs: Vec<str> = []
+    if glob_env_path(env, "GIT_CONFIG_GLOBAL") is .Some(value) {
+        configs.push(value)
+    }
+    if home.clone() is .Some(value) {
+        configs.push(glob_path_child(value, ".gitconfig"))
+    }
+    if config_home.clone() is .Some(value) {
+        configs.push(glob_path_child(glob_path_child(value, "git"), "config"))
+    }
+    if glob_env_path(env, "GIT_CONFIG_SYSTEM") is .Some(value) {
+        configs.push(value)
+    } else {
+        configs.push("/etc/gitconfig".clone())
+    }
+    let chosen: Option<str> = .None
+    let found = false
+    let i = 0u64
+    while i < configs.len() && !found {
+        let path = configs[i].clone()
+        if glob_read_bytes_quiet(path) is .Some(bytes) {
+            if glob_parse_excludes_file(bytes.view_of(), home.clone()) is .Some(value) {
+                chosen = .Some(value)
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    let excludes_path: Option<str> = if chosen is .Some(value) {
+        .Some(value)
+    } else if config_home.clone() is .Some(value) {
+        .Some(glob_path_child(glob_path_child(value, "git"), "ignore"))
+    } else {
+        .None
+    }
+    let .Some(path) = excludes_path else { return [] }
+    let rules = glob_read_rules_at(path)
+    if rules.is_empty() {
+        return []
+    }
+    let cwd_attempt: Result<str, std.sys.IoError> = try {
+        Result<str, std.sys.IoError>.Ok(std.sys.Fs.resolve(".")?)
+    } catch {
+        err => Result<str, std.sys.IoError>.Err(err)
+    }
+    let cwd = match cwd_attempt {
+        .Ok(value) => value,
+        .Err(_) => ".".clone(),
+    }
+    let root_attempt: Result<str, std.sys.IoError> = try {
+        Result<str, std.sys.IoError>.Ok(std.path.resolve(base)?)
+    } catch {
+        err => Result<str, std.sys.IoError>.Err(err)
+    }
+    let root = match root_attempt {
+        .Ok(value) => value,
+        .Err(_) => base.clone(),
+    }
+    let up = glob_root_relative_cwd(root, cwd)
+    [GitIgnoreFile { base: "", rules, up, ancestor: true, kind: .Global }]
+}
+
+priv fn glob_scan_one(
+    parsed: ParsedGlob,
+    hidden: bool,
+    gitignore: bool,
+    deadline_ns: u64,
+    call_id: str,
+    env: view std.sys.EnvMap,
+    mut state: GlobRunState
+) -> GlobScanOutcome needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if state.bounded {
+        return .Done
+    }
+    if is_filesystem_root_base(parsed.base) {
+        return .Failed { result: failure(call_id.clone(), "refusing to search the filesystem root `${parsed.base}`; search a specific directory instead") }
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        state.timed_out = true
+        return .Done
+    }
+    let base_attempt: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        Result<Vec<std.sys.DirEntry>, std.sys.IoError>.Ok(std.sys.Fs.list(parsed.base)?)
+    } catch {
+        err => Result<Vec<std.sys.DirEntry>, std.sys.IoError>.Err(err)
+    }
+    if base_attempt is .Err(err) {
+        if err.kind is std.sys.IoKind.NotFound {
+            return .Missing
+        }
+        if err.kind is std.sys.IoKind.NotDir && !parsed.has_glob {
+            // A path with no glob that names a file is the file itself.
+            let display = display_glob_base(parsed)
+            let rel = if parsed.url_root is .Some(_) { "" } else { display.clone() }
+            let mtime_ms = glob_entry_mtime_millis(parsed.base)
+            state.hits.push(GlobHit { rel, is_dir: false, display, mtime_ms })
+            return .Done
+        }
+        if err.kind is std.sys.IoKind.NotDir {
+            return .Failed { result: failure(call_id.clone(), "Path is not a directory: ${display_glob_base(parsed)}") }
+        }
+        return .Failed { result: io_kind_failure(call_id.clone(), err.kind) }
+    }
+    let base_entries: Vec<std.sys.DirEntry> = match base_attempt {
+        .Ok(entries) => entries,
+        .Err(_) => Vec.new(),
+    }
+    if state.dirs_listed >= GLOB_MAX_DIRS {
+        state.bounded = true
+        return .Done
+    }
+    state.dirs_listed = state.dirs_listed + 1u64
+    let skip_git = !glob_pattern_mentions_git(parsed)
+    let search_root = display_glob_base(parsed)
+    let skip_node_modules = !(glob_pattern_mentions_node_modules(parsed) || glob_root_mentions_node_modules(search_root))
+    let ancestor_files: Vec<GitIgnoreFile> = if gitignore {
+        if parsed.url_root is .None {
+            glob_ancestor_files(parsed.base)
+        } else {
+            Vec.new<GitIgnoreFile>()
+        }
+    } else {
+        Vec.new<GitIgnoreFile>()
+    }
+    let ignore_files = ancestor_files
+    if gitignore && parsed.url_root is .None {
+        let global_files = glob_global_files(parsed.base, env)
+        for file in global_files {
+            ignore_files.push(file.clone())
+        }
+    }
+    let root_exclusions = if parsed.url_root is .Some(_) {
+        let url_exclusions: Vec<str> = []
+        for pattern in state.exclusions.clone() {
+            if !pattern.starts_with("/") {
+                url_exclusions.push(pattern.clone())
+            }
+        }
+        url_exclusions
+    } else {
+        glob_exclusions_for_root(parsed.base, state.exclusions)
+    }
+    let walk = GlobWalk { hits: Vec.new<GlobHit>(), stack: Vec.new<WalkStep>(), entries_seen: state.entries_seen, bounded: state.bounded, hidden, ignore_files, skip_git, skip_node_modules, exclusions: root_exclusions }
+    walk_collect(parsed.base, base_entries, "", 0u64, parsed, gitignore, deadline_ns, mut walk)
+    loop {
+        if walk.stack.is_empty() {
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            walk.timed_out = true
+            break
+        }
+        if state.dirs_listed >= GLOB_MAX_DIRS {
+            walk.bounded = true
+            break
+        }
+        state.dirs_listed = state.dirs_listed + 1u64
+        let step: WalkStep = try { walk.stack.pop()? } catch { NotFound {} => break }
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(step.dir.clone())?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.NotFound || kind is std.sys.IoKind.Denied {
+                    Option<Vec<std.sys.DirEntry>>.None
+                } else {
+                    fail std.sys.IoError { kind, path: step.dir.clone() }
+                }
+            }
+        }
+        let entries: Vec<std.sys.DirEntry> = match listed {
+            Option.Some(value) => value,
+            Option.None => Vec.new(),
+        }
+        walk_collect(step.dir, entries, step.prefix, step.depth, parsed, gitignore, deadline_ns, mut walk)
+    }
+    walk.hits.sort_by(|a: GlobHit, b: GlobHit| -> Ordering { glob_hit_order(a, b) })
+    state.entries_seen = walk.entries_seen
+    if walk.bounded {
+        state.bounded = true
+    }
+    if walk.timed_out {
+        state.timed_out = true
+    }
+    walk.hits.drain_with { move hit => {
+        state.hits.push(move hit)
+    } }
+    .Done
+}
+
+/// Reference `toPathList`: a string containing a JSON array of strings is a flat
+/// path list; malformed arrays and non-string elements remain one literal input.
+/// An empty array selects the working directory, as in the reference executor.
+priv fn glob_to_path_list(input: str) -> Vec<str> {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") {
+        return [input.clone()]
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result<std.json.Value, std.json.Bad>.Ok(std.json.Value.parse(trimmed)?)
+    } catch {
+        err => Result<std.json.Value, std.json.Bad>.Err(err)
+    }
+    let value: std.json.Value = match parsed {
+        .Ok(value) => value,
+        .Err(_) => return [input.clone()],
+    }
+    if !value.is_array() {
+        return [input.clone()]
+    }
+    let entries: Vec<str> = []
+    let count = value.len()
+    let i: u64 = 0u64
+    while i < count {
+        let item: std.json.Value = value.at(i) catch {
+            std.NotFound { .. } => return [input.clone()]
+        }
+        let .Some(text) = item.as_str() else { return [input.clone()] }
+        entries.push(text)
+        i = i + 1u64
+    }
+    if entries.len() == 0u64 {
+        return [".".clone()]
+    }
+    entries
+}
+
+/// The reference's seconds rendering for a timeout notice: a whole number of seconds
+/// when the duration is a whole number of seconds, else one truncated decimal digit.
+priv fn glob_timeout_seconds_text(timeout_ms: u64) -> str {
+    if timeout_ms % 1000u64 == 0u64 {
+        let whole: str = std.text.with_capacity(8)
+        whole.push_u64(timeout_ms / 1000u64)
+        return whole
+    }
+    let text: str = std.text.with_capacity(10)
+    text.push_u64(timeout_ms / 1000u64)
+    text.push(".")
+    text.push_u64((timeout_ms / 100u64) % 10u64)
+    text
+}
+
+/// Model-facing text for a scan that hit the tool deadline, matching the reference
+/// `globTimeoutNotice`: partial matches steer the caller to a deeper scope, and a
+/// zero-match timeout is explicitly not proof of absence.
+priv fn glob_timeout_notice(partial_count: u64, timeout_ms: u64) -> str {
+    let seconds: str = glob_timeout_seconds_text(timeout_ms)
+    if partial_count > 0u64 {
+        return "glob timed out after ${seconds}s; returning ${partial_count} partial matches — results are incomplete, scope to a deeper directory instead of retrying blindly"
+    }
+    "Glob timed out after ${seconds}s before finding any matches — the scan is incomplete, NOT proof of absence. The walk is bounded by directory size, not pattern width; scope the search to a deeper directory (e.g. `sub/dir/*.ext` instead of `*.ext` at a huge root)."
+}
+
+priv fn glob_body(entries: Vec<str>, requested_limit: u64, hidden: bool, gitignore: bool, call_id: str, config: RunConfig, artifact_dir: view str, deadline_ns: u64, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UrlGlobError } {
+    if requested_limit == 0u64 {
+        return failure(call_id.clone(), "limit must be at least 1")
+    }
+    let limit: u64 = if requested_limit < GLOB_MAX_LIMIT { requested_limit } else { GLOB_MAX_LIMIT }
+    let original_count = entries.len()
+    let has_whitespace = false
+    let patterns: Vec<str> = []
+    for entry in entries {
+        let cleaned = strip_outer_quotes(entry.trim())
+        if cleaned.len() == 0u64 {
+            return failure(call_id.clone(), "`path` must contain non-empty globs or paths")
+        }
+        if glob_text_has_whitespace(cleaned) {
+            has_whitespace = true
+        }
+        let expanded = glob_expand_patterns_with_artifact_dir(cleaned, artifact_dir)?
+        for pattern in expanded {
+            patterns.push(pattern.clone())
+        }
+    }
+    if patterns.len() == 0u64 {
+        return failure(call_id.clone(), "`path` must contain non-empty globs or paths")
+    }
+    let split_note: Option<str> = if has_whitespace && patterns.len() > original_count {
+        let quoted: Vec<str> = []
+        let qi = 0u64
+        while qi < patterns.len() {
+            let entry = patterns[qi]
+            quoted.push(std.text.concat("`", std.text.concat(entry, "`")))
+            qi = qi + 1u64
+        }
+        let text: str = std.text.with_capacity(32u64 + quoted.len())
+        text.push("`path` was split into ")
+        text.push_u64(patterns.len())
+        text.push(" entries: ")
+        text.push(std.text.join(quoted, ", "))
+        text.push("; to match a space inside one name, use `?`")
+        .Some(text)
+    } else {
+        .None
+    }
+    let include_patterns: Vec<str> = []
+    let exclusions: Vec<str> = []
+    patterns.drain_with { move raw => {
+        if glob_is_exclusion(raw) {
+            exclusions.push(raw[1..].clone())
+        } else {
+            include_patterns.push(raw)
+        }
+    } }
+    let patterns: Vec<str> = if include_patterns.len() == 0u64 {
+        [".".clone()]
+    } else {
+        include_patterns
+    }
+    let pattern_count = patterns.len()
+    let single = pattern_count == 1u64
+    let state = GlobRunState { hits: Vec.new<GlobHit>(), entries_seen: 0u64, dirs_listed: 0u64, bounded: false, missing: Vec.new<str>(), exclusions }
+    let i: u64 = 0u64
+    while i < pattern_count && !state.bounded && !state.timed_out {
+        let parsed = parse_glob_with_artifact_dir(patterns[i], artifact_dir)?
+        let base_for_error = display_glob_base(parsed)
+        let outcome = glob_scan_one(parsed, hidden, gitignore, deadline_ns, call_id.clone(), env, mut state)?
+        match outcome {
+            .Done => {},
+            .Missing => {
+                if single {
+                    return failure(call_id.clone(), "Path not found: ${base_for_error}")
+                }
+                state.missing.push(patterns[i].clone())
+            },
+            .Failed { result } => return result,
+        }
+        i = i + 1u64
+    }
+    if !single && state.missing.len() == pattern_count {
+        let missing_lines: Vec<str> = []
+        for missing in state.missing.clone() {
+            missing_lines.push("- ${missing}")
+        }
+        return failure(call_id.clone(), "None of the ${pattern_count} paths exist:\n${std.text.join(missing_lines, "\n")}")
+    }
+    let seen: std.Set<str> = std.Set.new()
+    let deduped: Vec<GlobHit> = Vec.new()
+    state.hits.drain_with { move hit => {
+        let key: str = if hit.is_dir {
+            std.text.concat(hit.display, "/")
+        } else {
+            hit.display.clone()
+        }
+        if !seen.contains_str(key) {
+            seen.insert(move key)
+            deduped.push(move hit)
+        }
+    } }
+    state.hits = deduped
+    state.hits.sort_by(|a: GlobHit, b: GlobHit| -> Ordering { glob_hit_mtime_order(a, b) })
+    let matched: u64 = state.hits.len()
+    let bounded: bool = state.bounded
+    let timed_out: bool = state.timed_out
+    let unlimited: bool = config.max_output_bytes == 0u64
+    let cap: u64 = config.max_output_bytes
+    let shown: u64 = if matched > limit { limit } else { matched }
+    let lines: Vec<str> = Vec.new()
+    let out_len: u64 = 0u64
+    let byte_truncated: bool = false
+    let stopped: bool = false
+    let i: u64 = 0u64
+    while i < shown && !stopped {
+        let hit: GlobHit = state.hits[i].clone()
+        let line: str = hit.display
+        if hit.is_dir {
+            line.push("/")
+        }
+        let sep: u64 = if out_len > 0u64 { 1u64 } else { 0u64 }
+        let need: u64 = line.len() + sep
+        if !unlimited && out_len + need > cap {
+            byte_truncated = true
+            stopped = true
+        } else {
+            lines.push(line)
+            out_len = out_len + need
+            i = i + 1u64
+        }
+    }
+    let notices: Vec<str> = Vec.new()
+    if byte_truncated {
+        notices.push("... [output truncated]")
+    }
+    if matched > limit {
+        // Mirror the reference (glob.ts): propose a concrete doubled limit capped at
+        // the max, and stay silent once the effective limit already is the cap — a
+        // larger value there would just clamp straight back.
+        let suggestion: u64 = std.num.min<u64>(limit * 2u64, GLOB_MAX_LIMIT)
+        let note: str = if requested_limit > GLOB_MAX_LIMIT {
+            "limit ${requested_limit} clamped to ${GLOB_MAX_LIMIT}; showing first ${limit} of ${matched} matches"
+        } else if limit < GLOB_MAX_LIMIT {
+            "showing first ${limit} of ${matched} matches; use limit=${suggestion} for more"
+        } else {
+            "showing first ${limit} of ${matched} matches"
+        }
+        notices.push(note)
+    }
+    if bounded {
+        notices.push("scan bounded at ${GLOB_MAX_DIRS} directories / ${GLOB_MAX_ENTRIES} entries; results may be incomplete")
+    }
+    if timed_out {
+        // The reference reports the limit-capped match count it actually returns and
+        // keeps this notice beside the missing-paths note, never beside a definitive
+        // emptiness claim.
+        notices.push(glob_timeout_notice(shown, GLOB_DEFAULT_TIMEOUT_MS))
+    }
+    if state.missing.len() > 0u64 {
+        notices.push("Skipped missing paths: ${std.text.join(state.missing, ", ")}")
+    }
+    let notes: str = if notices.len() > 0u64 { std.text.join(notices, "\n") } else { "" }
+    if lines.len() == 0u64 {
+        // Zero lines with a truncation notice means the cap dropped real matches, so
+        // the scan is not an empty one — never pair it with "No files found". A
+        // timed-out empty result is an incomplete scan, not a verified absence, so
+        // the definitive claim is dropped next to the timeout notice.
+        let split_text: str = if split_note is .Some(value) { value } else { "" }
+        let text: str = if timed_out || byte_truncated {
+            if split_text.len() > 0u64 {
+                if notes.len() > 0u64 {
+                    std.text.concat(split_text, std.text.concat("\n", notes))
+                } else {
+                    split_text
+                }
+            } else {
+                notes
+            }
+        } else if notes.len() > 0u64 {
+            if split_text.len() > 0u64 {
+                std.text.concat("No files found matching pattern", std.text.concat("\n", std.text.concat(split_text, std.text.concat("\n", notes))))
+            } else {
+                std.text.concat("No files found matching pattern\n", notes)
+            }
+        } else if split_text.len() > 0u64 {
+            std.text.concat("No files found matching pattern\n", split_text)
+        } else {
+            "No files found matching pattern"
+        }
+        let empty_files: Vec<str> = []
+        return glob_result(call_id.clone(), text, empty_files)
+    }
+    let out: str = std.text.join(lines, "\n")
+    if notes.len() > 0u64 {
+        out.push("\n\n")
+        out.push(notes)
+    }
+    glob_result(call_id.clone(), out, lines)
+}
+
+/// A member of `obj` that is present and not `null`, or `.None` when absent, `null`, or
+/// `obj` is not an object.
+priv fn glob_member(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let field: Option<std.json.Value> = try { .Some(std.json.Value.get(obj, key)?) } catch { NotFound {} => .None }
+    if field is .Some(value) {
+        if value.is_null() {
+            return .None
+        }
+    }
+    field
+}
+
+priv fn glob_argument_allowed(key: str) -> bool {
+    key == "path" || key == "hidden" || key == "gitignore" || key == "limit" || key == "pattern"
+}
+
+/// Return undeclared keys in their original JSON order. The view borrow keeps
+/// the parsed value available for the remaining argument extraction.
+priv fn glob_unknown_arguments(obj: view std.json.Value) -> Vec<str> {
+    let unknown: Vec<str> = []
+    match obj {
+        .Object { keys, .. } => {
+            let i = 0u64
+            while i < keys.len() {
+                let key = keys[i]
+                if !glob_argument_allowed(key) {
+                    unknown.push(key.clone())
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {},
+    }
+    unknown
+}
+
+/// Argument extraction for [[glob_run]]: `path` and `pattern` are optional strings;
+/// composition defaults an empty call to the working directory. `limit` is an
+/// unsigned integer or absent. Any problem is a structured invalid-arguments result.
+priv fn glob_run_impl(call_id: str, parsed: std.json.Value, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UrlGlobError } {
+    if !parsed.is_object() {
+        return failure(call_id.clone(), "invalid tool arguments")
+    }
+    let unknown = glob_unknown_arguments(parsed)
+    if !unknown.is_empty() {
+        let quoted: Vec<str> = []
+        for key in unknown {
+            quoted.push(std.text.concat("`", std.text.concat(key, "`")))
+        }
+        return failure(call_id.clone(), "glob has no ${std.text.join(quoted, ", ")} argument; put the glob in `path`")
+    }
+    let path_field: Option<std.json.Value> = glob_member(parsed, "path")
+    let path_arg: Option<str> = .None
+    if path_field is .Some(path_value) {
+        if !path_value.is_str() {
+            return failure(call_id.clone(), "invalid tool arguments")
+        }
+        path_arg = .Some(path_value.as_str() ?? "")
+    }
+    let pattern_field: Option<std.json.Value> = glob_member(parsed, "pattern")
+    let pattern_arg: Option<str> = .None
+    if pattern_field is .Some(pattern_value) {
+        if !pattern_value.is_str() {
+            return failure(call_id.clone(), "invalid tool arguments")
+        }
+        pattern_arg = .Some(pattern_value.as_str() ?? "")
+    }
+    let composed: Option<str> = glob_search_path(path_arg, pattern_arg)
+    let entries: Vec<str> = match composed {
+        .Some(value) => glob_to_path_list(value),
+        .None => [".".clone()],
+    }
+    let hidden_field: Option<std.json.Value> = glob_member(parsed, "hidden")
+    let hidden = if hidden_field is .Some(value) {
+        if !value.is_bool() {
+            return failure(call_id.clone(), "invalid tool arguments")
+        }
+        value.as_bool() ?? true
+    } else {
+        true
+    }
+    let gitignore_field: Option<std.json.Value> = glob_member(parsed, "gitignore")
+    let gitignore = if gitignore_field is .Some(value) {
+        if !value.is_bool() {
+            return failure(call_id.clone(), "invalid tool arguments")
+        }
+        value.as_bool() ?? true
+    } else {
+        true
+    }
+    let limit_field: Option<std.json.Value> = glob_member(parsed, "limit")
+    let requested_limit: u64 = GLOB_DEFAULT_LIMIT
+    if limit_field is .Some(limit_value) {
+        let parsed_limit: Option<u64> = limit_value.as_u64()
+        if parsed_limit is .Some(value) {
+            requested_limit = value
+        } else {
+            return failure(call_id.clone(), "invalid tool arguments")
+        }
+    }
+    // The reference starts the deadline when the call begins scanning, after argument
+    // extraction; argument parsing and the walk share the one 5000 ms budget.
+    let deadline_ns: u64 = std.sys.Clock.now() + GLOB_DEFAULT_TIMEOUT_MS * 1000000u64
+    glob_body(entries, requested_limit, hidden, gitignore, call_id, config, artifact_dir, deadline_ns, env)?
+}
+
+/// The glob tool over already-parsed arguments: `parsed` is the decoded `arguments`
+/// object carrying optional `path`/`pattern` strings and an optional `limit`. Dispatch
+/// parses and validates once; this entry never raises — filesystem and argument failures
+/// are structured `ToolResult`s.
+pub fn glob_run_with_artifact_dir_env(call_id: str, parsed: std.json.Value, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs, std.sys.Clock } {
+    let result = try {
+        glob_run_impl(call_id, parsed, config, artifact_dir, env)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_kind_failure(call_id.clone(), kind),
+        error => failure(call_id.clone(), url_glob_error_message(error)),
+    }
+    result
+}
+
+pub fn glob_run_with_artifact_dir(call_id: str, parsed: std.json.Value, config: RunConfig, artifact_dir: view str) -> ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    glob_run_with_artifact_dir_env(call_id, parsed, config, artifact_dir, env)
+}
+
+pub fn glob_run(call_id: str, parsed: std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let env = std.sys.Env.snapshot()
+    glob_run_with_artifact_dir_env(call_id, parsed, config, "", env)
+}
+
+/// [[glob_run]] over a raw `ToolCall`: decodes `call.arguments` and delegates.
+pub fn execute_glob(call: ToolCall, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let result = try {
+        let parsed: std.json.Value = std.json.Value.parse(call.arguments)?
+        let env = std.sys.Env.snapshot()
+        glob_run_with_artifact_dir_env(call.id.clone(), parsed, config, "", env)
+    } catch {
+        std.json.Bad { .. } => failure(call.id.clone(), "invalid tool arguments"),
+    }
+    result
+}
+
+// ----- tests -----
+
+test "glob brace expansion supports alternatives and nesting" {
+    assert glob_match("{a,b}.ts", "a.ts")
+    assert glob_match("{a,b}.ts", "b.ts")
+    assert !glob_match("{a,b}.ts", "c.ts")
+    assert glob_match("src/{a,{b,c}}/*.ts", "src/c/x.ts")
+    assert !glob_match("src/{a,{b,c}}/*.ts", "src/d/x.ts")
+    assert glob_match("{**,src}/*.ts", "x/y/a.ts")
+    assert !glob_match("{**,src}/*.ts", "x/y/a.tsx")
+    let too_many = "{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z,aa,ab,ac,ad,ae,af,ag,ah,ai,aj,ak,al,am,an,ao,ap,aq,ar,as,at,au,av,aw,ax,ay,az,ba,bb,bc,bd,be,bf,bg,bh,bi,bj,bk,bl,bm,bn,bo,bp,bq,br,bs,bt,bu,bv,bw,bx,by,bz}.ts"
+    assert !glob_match(too_many, "a.ts")
+}
+
+test "glob tool expands braces during filesystem traversal" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        std.sys.Fs.write_atomic("src/b.ts", "b")?
+        std.sys.Fs.write_atomic("src/c.ts", "c")?
+        let result = execute_glob(ToolCall { id: "brace", name: "glob", arguments: "{\"path\":\"src/{a,b}.ts\"}" }, RunConfig {})
+        assert result.ok && result.output == "src/a.ts\nsrc/b.ts"
+        let nested = execute_glob(ToolCall { id: "brace-nested", name: "glob", arguments: "{\"path\":\"src/{a,{b,c}}.ts\"}" }, RunConfig {})
+        assert nested.ok && nested.output == "src/a.ts\nsrc/b.ts\nsrc/c.ts"
+    }
+}
+
+test "glob hidden false excludes dotfiles and hidden directories" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/.secret")?
+        std.sys.Fs.write_atomic("src/.hidden.ts", "h")?
+        std.sys.Fs.write_atomic("src/visible.ts", "v")?
+        std.sys.Fs.write_atomic("src/.secret/nested.ts", "n")?
+        let visible = execute_glob(ToolCall { id: "visible", name: "glob", arguments: "{\"path\":\"src/*\",\"hidden\":false}" }, RunConfig {})
+        assert visible.ok && visible.output == "src/visible.ts"
+        let all = execute_glob(ToolCall { id: "all", name: "glob", arguments: "{\"path\":\"src/*\"}" }, RunConfig {})
+        assert all.ok && all.output.contains("src/.hidden.ts") && all.output.contains("src/.secret/")
+        let bad = execute_glob(ToolCall { id: "bad-hidden", name: "glob", arguments: "{\"path\":\"src/*\",\"hidden\":\"no\"}" }, RunConfig {})
+        assert !bad.ok && bad.error == "invalid tool arguments"
+    }
+}
+
+test "glob_match keeps single-segment metacharacters inside one segment" {
+    assert glob_match("*.ts", "a.ts")
+    assert glob_match("*.ts", ".ts")
+    assert !glob_match("*.ts", "a.tsx")
+    assert !glob_match("*.ts", "dir/a.ts")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "ac")
+    assert !glob_match("a?c", "abbc")
+    assert glob_match("a*c", "abbc")
+    assert glob_match("exact.ts", "exact.ts")
+    assert !glob_match("exact.ts", "exakt.ts")
+}
+
+test "glob_match spans ** across segments and supports character classes" {
+    assert glob_match("**/*.ts", "a.ts")
+    assert glob_match("**/*.ts", "x/a.ts")
+    assert glob_match("**/*.ts", "x/y/a.ts")
+    assert !glob_match("**/*.ts", "x/a.tsx")
+    assert glob_match("src/**/*.ts", "src/a.ts")
+    assert glob_match("src/**/*.ts", "src/x/y/z.ts")
+    assert !glob_match("src/**/*.ts", "lib/a.ts")
+    assert glob_match("[abc].ts", "b.ts")
+    assert !glob_match("[abc].ts", "d.ts")
+    assert glob_match("[a-c0-9].ts", "7.ts")
+    assert glob_match("[!a].ts", "b.ts")
+    assert !glob_match("[!a].ts", "a.ts")
+    assert glob_match("[[]a", "[a")
+    assert !glob_match("[[]a", "[")
+    assert glob_match("[]]", "]")
+    assert glob_match("un[terminated", "un[terminated")
+}
+
+test "glob tool recurses for bare globs and scopes dir globs to direct children" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/sub/deep")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        std.sys.Fs.write_atomic("src/b.ts", "b")?
+        std.sys.Fs.write_atomic("src/sub/c.ts", "c")?
+        std.sys.Fs.write_atomic("src/sub/deep/d.ts", "d")?
+        std.sys.Fs.write_atomic("README.md", "r")?
+        let bare = execute_glob(ToolCall { id: "g1", name: "glob", arguments: "{\"path\":\"*.ts\"}" }, RunConfig {})
+        assert bare.ok && bare.error == ""
+        assert bare.output == "src/a.ts\nsrc/b.ts\nsrc/sub/c.ts\nsrc/sub/deep/d.ts"
+        let scoped = execute_glob(ToolCall { id: "g2", name: "glob", arguments: "{\"path\":\"src/*.ts\"}" }, RunConfig {})
+        assert scoped.ok
+        assert scoped.output == "src/a.ts\nsrc/b.ts"
+        let plain = execute_glob(ToolCall { id: "g2a", name: "glob", arguments: "{\"path\":\"src\"}" }, RunConfig {})
+        assert plain.ok
+        assert plain.output == "src/a.ts\nsrc/b.ts\nsrc/sub/\nsrc/sub/c.ts\nsrc/sub/deep/\nsrc/sub/deep/d.ts"
+    }
+}
+
+test "glob tool anchors an absolute glob at its base directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/src/sub/deep")?
+        std.sys.Fs.write_atomic("/src/a.ts", "a")?
+        std.sys.Fs.write_atomic("/src/b.ts", "b")?
+        std.sys.Fs.write_atomic("/src/sub/c.ts", "c")?
+        std.sys.Fs.write_atomic("/src/sub/deep/d.ts", "d")?
+        let anchored = execute_glob(ToolCall { id: "g2b", name: "glob", arguments: "{\"path\":\"/src/**/*.ts\"}" }, RunConfig {})
+        assert anchored.ok
+        assert anchored.output == "/src/a.ts\n/src/b.ts\n/src/sub/c.ts\n/src/sub/deep/d.ts"
+        let shallow = execute_glob(ToolCall { id: "g2c", name: "glob", arguments: "{\"path\":\"/src/*.ts\"}" }, RunConfig {})
+        assert shallow.ok
+        assert shallow.output == "/src/a.ts\n/src/b.ts"
+    }
+}
+
+test "glob tool lists matched directories with a trailing slash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/sub")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        let result = execute_glob(ToolCall { id: "g3", name: "glob", arguments: "{\"path\":\"src/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output == "src/a.ts\nsrc/sub/"
+        let dirs = execute_glob(ToolCall { id: "g3b", name: "glob", arguments: "{\"path\":\"src/*/\"}" }, RunConfig {})
+        assert dirs.ok
+        assert dirs.output == "src/sub/"
+    }
+}
+
+test "glob directory-only resolves symlinks to directories" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("real")?
+        std.sys.Fs.write_atomic("file.txt", "x")?
+        std.sys.Fs.symlink("real", "link")?
+        std.sys.Fs.symlink("file.txt", "file-link")?
+        std.sys.Fs.symlink("missing", "dangling")?
+        let result = execute_glob(ToolCall { id: "dir-link", name: "glob", arguments: "{\"path\":\"*/\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("link/")
+        assert result.output.contains("real/")
+        assert !result.output.contains("file-link/")
+        assert !result.output.contains("dangling/")
+        let all = execute_glob(ToolCall { id: "dir-link-all", name: "glob", arguments: "{\"path\":\"*\"}" }, RunConfig {})
+        assert all.ok
+        assert all.output.contains("file-link")
+        assert all.output.contains("dangling")
+    }
+}
+
+test "glob tool includes dotfiles and never follows symlinks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/real")?
+        std.sys.Fs.write_atomic("src/.hidden.ts", "h")?
+        std.sys.Fs.write_atomic("src/real/vis.ts", "v")?
+        std.sys.Fs.symlink("src/real", "link")?
+        let result = execute_glob(ToolCall { id: "g4", name: "glob", arguments: "{\"path\":\"**/*.ts\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output == "src/.hidden.ts\nsrc/real/vis.ts"
+        assert !result.output.contains("link/")
+    }
+}
+
+test "glob tool notices when the limit truncates results" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        std.sys.Fs.write_atomic("t/f0.ts", "0")?
+        std.sys.Fs.write_atomic("t/f1.ts", "1")?
+        std.sys.Fs.write_atomic("t/f2.ts", "2")?
+        std.sys.Fs.write_atomic("t/f3.ts", "3")?
+        std.sys.Fs.write_atomic("t/f4.ts", "4")?
+        let limited = execute_glob(ToolCall { id: "g5", name: "glob", arguments: "{\"path\":\"t/f*.ts\",\"limit\":2}" }, RunConfig {})
+        assert limited.ok
+        assert limited.output == "t/f0.ts\nt/f1.ts\n\nshowing first 2 of 5 matches; use limit=4 for more"
+        let full = execute_glob(ToolCall { id: "g5b", name: "glob", arguments: "{\"path\":\"t/f*.ts\"}" }, RunConfig {})
+        assert full.ok
+        assert full.output == "t/f0.ts\nt/f1.ts\nt/f2.ts\nt/f3.ts\nt/f4.ts"
+    }
+}
+
+test "glob tool clamps an oversized limit and says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        let i: u64 = 0u64
+        while i < 250u64 {
+            let name: str = std.text.with_capacity(12)
+            name.push("t/f")
+            name.push_u64(i)
+            name.push(".ts")
+            std.sys.Fs.write_atomic(name, "x")?
+            i = i + 1u64
+        }
+        let clamped = execute_glob(ToolCall { id: "g6", name: "glob", arguments: "{\"path\":\"t/f*.ts\",\"limit\":500}" }, RunConfig {})
+        assert clamped.ok
+        assert clamped.output.contains("limit 500 clamped to 200")
+        assert clamped.output.contains("showing first 200 of 250 matches")
+        let body_lines: Vec<str> = clamped.output.split("\n")
+        let path_lines: u64 = body_lines.len() - 2u64
+        assert path_lines == 200u64
+    }
+}
+
+test "glob tool suggests a doubled limit below the cap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        std.sys.Fs.write_atomic("t/f0.ts", "0")?
+        std.sys.Fs.write_atomic("t/f1.ts", "1")?
+        std.sys.Fs.write_atomic("t/f2.ts", "2")?
+        std.sys.Fs.write_atomic("t/f3.ts", "3")?
+        std.sys.Fs.write_atomic("t/f4.ts", "4")?
+        let limited = execute_glob(ToolCall { id: "lim-dbl", name: "glob", arguments: "{\"path\":\"t/f*.ts\",\"limit\":3}" }, RunConfig {})
+        assert limited.ok
+        assert limited.output == "t/f0.ts\nt/f1.ts\nt/f2.ts\n\nshowing first 3 of 5 matches; use limit=6 for more"
+    }
+}
+
+test "glob tool caps the doubled suggestion and suppresses it at the limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        let i: u64 = 0u64
+        while i < 210u64 {
+            let name: str = std.text.with_capacity(12)
+            name.push("t/f")
+            name.push_u64(i)
+            name.push(".ts")
+            std.sys.Fs.write_atomic(name, "x")?
+            i = i + 1u64
+        }
+        // Below the cap the suggestion doubles, but never past the max.
+        let capped = execute_glob(ToolCall { id: "lim-cap", name: "glob", arguments: "{\"path\":\"t/f*.ts\",\"limit\":150}" }, RunConfig {})
+        assert capped.ok
+        assert capped.output.contains("showing first 150 of 210 matches; use limit=200 for more")
+        // At the cap there is no larger usable limit, so no advice is offered.
+        let at_max = execute_glob(ToolCall { id: "lim-max", name: "glob", arguments: "{\"path\":\"t/f*.ts\",\"limit\":200}" }, RunConfig {})
+        assert at_max.ok
+        assert at_max.output.contains("showing first 200 of 210 matches")
+        assert !at_max.output.contains("use limit=")
+        // The default limit is the cap, so it suppresses the suggestion too.
+        let defaulted = execute_glob(ToolCall { id: "lim-def", name: "glob", arguments: "{\"path\":\"t/f*.ts\"}" }, RunConfig {})
+        assert defaulted.ok
+        assert defaulted.output.contains("showing first 200 of 210 matches")
+        assert !defaulted.output.contains("use limit=")
+    }
+}
+
+test "glob tool reports missing paths, non-directories, and root refusal" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write_atomic("/src/a.ts", "a")?
+        let missing = execute_glob(ToolCall { id: "g7", name: "glob", arguments: "{\"path\":\"/nope/*.ts\"}" }, RunConfig {})
+        assert !missing.ok && missing.output == ""
+        assert missing.error == "Path not found: /nope"
+        let notdir = execute_glob(ToolCall { id: "g8", name: "glob", arguments: "{\"path\":\"/src/a.ts/*.ts\"}" }, RunConfig {})
+        assert !notdir.ok
+        assert notdir.error == "Path is not a directory: /src/a.ts"
+        let root = execute_glob(ToolCall { id: "g9", name: "glob", arguments: "{\"path\":\"//\"}" }, RunConfig {})
+        assert !root.ok
+        assert root.error.contains("filesystem root")
+        let slash = execute_glob(ToolCall { id: "g10", name: "glob", arguments: "{\"path\":\"/\"}" }, RunConfig {})
+        assert !slash.ok
+        assert slash.error.contains("filesystem root")
+        let file = execute_glob(ToolCall { id: "g11", name: "glob", arguments: "{\"path\":\"/src/a.ts\"}" }, RunConfig {})
+        assert file.ok && file.error == ""
+        assert file.output == "/src/a.ts"
+    }
+}
+
+test "glob tool bounds output to the configured byte cap" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.write_atomic("d/abcdefgh.ts", "x")?
+        let tiny = execute_glob(ToolCall { id: "g17", name: "glob", arguments: "{\"path\":\"d/*.ts\"}" }, RunConfig { max_output_bytes: 12u64 })
+        assert tiny.ok && tiny.error == ""
+        assert tiny.output == "... [output truncated]"
+        let roomy = execute_glob(ToolCall { id: "g17b", name: "glob", arguments: "{\"path\":\"d/*.ts\"}" }, RunConfig { max_output_bytes: 64u64 })
+        assert roomy.ok
+        assert roomy.output == "d/abcdefgh.ts"
+    }
+}
+
+test "glob_run accepts pre-parsed arguments and refuses bad shapes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        let parsed: std.json.Value = std.json.Value.parse("{\"path\":\"src/*.ts\"}")?
+        let result = glob_run("run1", parsed, RunConfig {})
+        assert result.ok && result.error == ""
+        assert result.output == "src/a.ts"
+        let limited: std.json.Value = std.json.Value.parse("{\"path\":\"src/*.ts\",\"limit\":1}")?
+        let one = glob_run("run2", limited, RunConfig {})
+        assert one.ok && one.output == "src/a.ts"
+        let bad_type: std.json.Value = std.json.Value.parse("{\"path\":42}")?
+        let failed = glob_run("run3", bad_type, RunConfig {})
+        assert !failed.ok && failed.error == "invalid tool arguments"
+        let not_object: std.json.Value = std.json.Value.parse("\"src/*.ts\"")?
+        let also_failed = glob_run("run4", not_object, RunConfig {})
+        assert !also_failed.ok && also_failed.error == "invalid tool arguments"
+        let no_path: std.json.Value = std.json.Value.parse("{}")?
+        let missing = glob_run("run5", no_path, RunConfig {})
+        assert missing.ok && missing.output.contains("src/a.ts")
+    }
+}
+
+test "glob recovers native comma and whitespace path lists with reference guards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("a.ts", "a")?
+        std.sys.Fs.write_atomic("b.ts", "b")?
+        std.sys.Fs.write_atomic("notes.md", "n")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        std.sys.Fs.write_atomic("src/b.md", "b")?
+        std.sys.Fs.write_atomic("foo!bar.ts", "f")?
+        let comma = execute_glob(ToolCall { id: "comma", name: "glob", arguments: "{\"path\":\"a.ts,b.ts\"}" }, RunConfig {})
+        assert comma.ok && comma.output == "a.ts\nb.ts"
+        let partial = execute_glob(ToolCall { id: "comma-partial", name: "glob", arguments: "{\"path\":\"a.ts,missing.ts\"}" }, RunConfig {})
+        assert partial.ok && partial.output.contains("Skipped missing paths: missing.ts")
+        let whitespace = execute_glob(ToolCall { id: "whitespace", name: "glob", arguments: "{\"path\":\"a.ts b.ts\"}" }, RunConfig {})
+        assert whitespace.ok && whitespace.output == "a.ts\nb.ts"
+        let missing_whitespace = execute_glob(ToolCall { id: "whitespace-missing", name: "glob", arguments: "{\"path\":\"a.ts missing.ts\"}" }, RunConfig {})
+        assert !missing_whitespace.ok && missing_whitespace.error == "Path not found: a.ts missing.ts"
+        let bare = execute_glob(ToolCall { id: "bare-list", name: "glob", arguments: "{\"path\":\"*.ts *.md\"}" }, RunConfig {})
+        assert bare.ok && bare.output.contains("a.ts") && bare.output.contains("notes.md") && bare.output.contains("src/a.ts")
+        let trailing = execute_glob(ToolCall { id: "trailing", name: "glob", arguments: "{\"path\":\"a.ts;\"}" }, RunConfig {})
+        assert trailing.ok && trailing.output == "a.ts"
+        let repeated = execute_glob(ToolCall { id: "repeated", name: "glob", arguments: "{\"path\":\"a.ts,,b.ts\"}" }, RunConfig {})
+        assert repeated.ok && repeated.output == "a.ts\nb.ts"
+        let quoted = execute_glob(ToolCall { id: "quoted", name: "glob", arguments: r#"{"path":"a.ts,\"b.ts\""}"# }, RunConfig {})
+        assert quoted.ok && quoted.output == "a.ts\nb.ts"
+        let bang = execute_glob(ToolCall { id: "bang", name: "glob", arguments: "{\"path\":\"foo!bar.ts,b.ts\"}" }, RunConfig {})
+        assert bang.ok && bang.output == "foo!bar.ts\nb.ts"
+    }
+}
+
+test "glob delimiter recovery preserves selector-shaped literal paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.write_atomic("a.ts,b.ts", "literal")?
+        std.sys.Fs.write_atomic("a.ts:1-30,", "unfolded")?
+        std.sys.Fs.write_atomic("b.ts", "b")?
+        std.sys.Fs.write_atomic("!notes.txt", "literal")?
+        let preserved = glob_expand_patterns("a.ts,b.ts:1-2")
+        assert preserved == ["a.ts,b.ts:1-2"]
+        let unfolded = glob_expand_patterns("a.ts:1-30,:-30")
+        assert unfolded == ["a.ts:1-30,:-30"]
+        let split = glob_expand_patterns("missing.ts:1-2,b.ts")
+        assert split == ["missing.ts:1-2", "b.ts"]
+        assert !glob_is_exclusion("!notes.txt:1-2")
+    }
+}
+
+test "glob applies any-depth and anchored exclusions while preserving literal bang files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/sub")?
+        std.sys.Fs.write_atomic("a.ts", "a")?
+        std.sys.Fs.write_atomic("notes.md", "n")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        std.sys.Fs.write_atomic("src/sub/a.ts", "a")?
+        std.sys.Fs.write_atomic("src/sub/b.md", "b")?
+        std.sys.Fs.write_atomic("!notes.txt", "literal")?
+        let any_depth = execute_glob(ToolCall { id: "any-depth", name: "glob", arguments: "{\"path\":\"!*.ts\"}" }, RunConfig {})
+        assert any_depth.ok && any_depth.output.contains("notes.md") && !any_depth.output.contains("a.ts")
+        let explicit = execute_glob(ToolCall { id: "explicit-file", name: "glob", arguments: "{\"path\":\"a.ts;!*.ts\"}" }, RunConfig {})
+        assert explicit.ok && explicit.output == "a.ts"
+        let anchored = execute_glob(ToolCall { id: "anchored", name: "glob", arguments: "{\"path\":\"src;!src/*.ts\"}" }, RunConfig {})
+        assert anchored.ok && !anchored.output.contains("src/a.ts") && anchored.output.contains("src/sub/a.ts")
+        let literal = execute_glob(ToolCall { id: "literal-bang", name: "glob", arguments: "{\"path\":\"!notes.txt\"}" }, RunConfig {})
+        assert literal.ok && literal.output == "!notes.txt"
+    }
+}
+
+test "glob composes path and pattern lists across roots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all("docs")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        std.sys.Fs.write_atomic("src/b.md", "b")?
+        std.sys.Fs.write_atomic("docs/x.md", "x")?
+        let composed = execute_glob(ToolCall { id: "composed", name: "glob", arguments: "{\"path\":\"src;docs\",\"pattern\":\"*.ts;*.md\"}" }, RunConfig {})
+        assert composed.ok && composed.output == "src/a.ts\nsrc/b.md\ndocs/x.md"
+        let pattern_only = execute_glob(ToolCall { id: "pattern-only", name: "glob", arguments: "{\"pattern\":\"src/*.ts;docs/*.md\"}" }, RunConfig {})
+        assert pattern_only.ok && pattern_only.output == "src/a.ts\ndocs/x.md"
+        let empty_pattern = execute_glob(ToolCall { id: "empty-pattern", name: "glob", arguments: "{\"path\":\"src\",\"pattern\":\"; ;\"}" }, RunConfig {})
+        assert empty_pattern.ok && empty_pattern.output.contains("src/a.ts")
+        let no_args = execute_glob(ToolCall { id: "no-args", name: "glob", arguments: "{}" }, RunConfig {})
+        assert no_args.ok && no_args.output.contains("src/a.ts") && no_args.output.contains("docs/x.md")
+        let array = execute_glob(ToolCall { id: "array", name: "glob", arguments: r#"{"path":"[\"src\",\"docs\"]"}"# }, RunConfig {})
+        assert array.ok && array.output.contains("src/a.ts") && array.output.contains("docs/x.md")
+        let empty_array = execute_glob(ToolCall { id: "empty-array", name: "glob", arguments: r#"{"path":"[]"}"# }, RunConfig {})
+        assert empty_array.ok && empty_array.output.contains("src/a.ts") && empty_array.output.contains("docs/x.md")
+    }
+}
+
+test "glob multi-path missing entries are partitioned" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.make_dir_all("docs")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        std.sys.Fs.write_atomic("docs/x.md", "x")?
+        let partial = execute_glob(ToolCall { id: "partial", name: "glob", arguments: "{\"path\":\"src;missing;docs\",\"pattern\":\"*.ts;*.md\"}" }, RunConfig {})
+        assert partial.ok && partial.output.contains("Skipped missing paths: missing/*.ts, missing/*.md")
+        let all_missing = execute_glob(ToolCall { id: "all-missing", name: "glob", arguments: "{\"path\":\"missing;also-missing\",\"pattern\":\"*.ts\"}" }, RunConfig {})
+        assert !all_missing.ok && all_missing.error == "None of the 2 paths exist:\n- missing/*.ts\n- also-missing/*.ts"
+    }
+}
+
+test "glob preserves an existing semicolon filename" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.write_atomic("semi;name.ts", "x")?
+        let literal = execute_glob(ToolCall { id: "literal", name: "glob", arguments: "{\"path\":\"semi;name.ts\"}" }, RunConfig {})
+        assert literal.ok && literal.output == "semi;name.ts"
+        let array = execute_glob(ToolCall { id: "literal-array", name: "glob", arguments: r#"{"path":"[\"semi;name.ts\"]"}"# }, RunConfig {})
+        assert array.ok && array.output == "semi;name.ts"
+    }
+}
+
+test "glob backslash normalization matches reference path splitting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/app/nested")?
+        std.sys.Fs.write_atomic("src/app/a.tsx", "a")?
+        std.sys.Fs.write_atomic("src/app/nested/b.tsx", "b")?
+        std.sys.Fs.write_atomic("src/app/a.ts", "a")?
+        std.sys.Fs.write_atomic("a.ts", "a")?
+        let direct_args = std.json.object()
+        direct_args.push("path", .Str { value: r#"src/app/\*.tsx"#.clone() })
+        let direct = glob_run("slash-direct", std.json.ObjectBuilder.finish(direct_args), RunConfig {})
+        assert direct.ok && direct.output == "src/app/a.tsx"
+        let leading_args = std.json.object()
+        leading_args.push("path", .Str { value: r#"\*.ts"#.clone() })
+        let leading = glob_run("slash-leading", std.json.ObjectBuilder.finish(leading_args), RunConfig {})
+        assert leading.ok && leading.output == "a.ts"
+        let empty_args = std.json.object()
+        empty_args.push("path", .Str { value: r#"src/app/**/\*.tsx"#.clone() })
+        let empty_segment = glob_run("slash-empty", std.json.ObjectBuilder.finish(empty_args), RunConfig {})
+        assert empty_segment.ok && empty_segment.output == "No files found matching pattern"
+    }
+}
+
+test "glob tool reports empty results and bad arguments" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        let none = execute_glob(ToolCall { id: "g12", name: "glob", arguments: "{\"path\":\"*.xyz\"}" }, RunConfig {})
+        assert none.ok && none.error == ""
+        assert none.output == "No files found matching pattern"
+        let bad = execute_glob(ToolCall { id: "g13", name: "glob", arguments: "not json" }, RunConfig {})
+        assert !bad.ok && bad.error == "invalid tool arguments"
+        let missing_arg = execute_glob(ToolCall { id: "g14", name: "glob", arguments: "{}" }, RunConfig {})
+        assert missing_arg.ok && missing_arg.output.contains("src/a.ts")
+        let empty_path = execute_glob(ToolCall { id: "g15", name: "glob", arguments: "{\"path\":\"  \"}" }, RunConfig {})
+        assert !empty_path.ok
+        assert empty_path.error.contains("non-empty")
+        let zero = execute_glob(ToolCall { id: "g16", name: "glob", arguments: "{\"path\":\"*.ts\",\"limit\":0}" }, RunConfig {})
+        assert !zero.ok && zero.error == "limit must be at least 1"
+    }
+}
+
+test "gitignore rules implement wildcards, anchoring, directory-only rules, and negation" {
+    let files: Vec<GitIgnoreFile> = [GitIgnoreFile {
+        base: "",
+        rules: gitignore_parse_rules("*.log\n!keep.log\n/build\ncache/\n"),
+    }]
+    assert gitignore_decision(files, "a/b.log", false) is .Ignored
+    assert gitignore_decision(files, "a/keep.log", false) is .Included
+    assert gitignore_decision(files, "build", true) is .Ignored
+    assert gitignore_decision(files, "a/build", true) is .NoMatch
+    assert gitignore_decision(files, "cache", true) is .Ignored
+    assert gitignore_decision(files, "cache", false) is .NoMatch
+}
+
+test "gitignore question marks use byte semantics for non-ASCII paths" {
+    let files: Vec<GitIgnoreFile> = [GitIgnoreFile {
+        base: "",
+        rules: gitignore_parse_rules("?\n"),
+    }]
+    assert gitignore_decision(files, "a", false) is .Ignored
+    assert gitignore_decision(files, "é", false) is .NoMatch
+    assert gitignore_decision(files, "éx", false) is .NoMatch
+}
+
+test "gitignore escaping preserves literal markers and trailing spaces" {
+    let files: Vec<GitIgnoreFile> = [GitIgnoreFile {
+        base: "",
+        rules: gitignore_parse_rules("\\#file\n\\!bang\nesc\\ \nfoo\\   \n"),
+    }]
+    assert gitignore_decision(files, "#file", false) is .Ignored
+    assert gitignore_decision(files, "!bang", false) is .Ignored
+    assert gitignore_decision(files, "esc ", false) is .Ignored
+    assert gitignore_decision(files, "esc", false) is .NoMatch
+    assert gitignore_decision(files, "foo ", false) is .Ignored
+    assert gitignore_decision(files, "foo  ", false) is .NoMatch
+}
+
+test "glob honors nested gitignore rules and can disable them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/nested")?
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write_atomic(".gitignore", "*.log\nbuild/\n!build/keep.txt\n")?
+        std.sys.Fs.write_atomic("src/.gitignore", "!keep.log\n")?
+        std.sys.Fs.write_atomic("src/nested/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("src/keep.log", "k")?
+        std.sys.Fs.write_atomic("src/drop.log", "d")?
+        std.sys.Fs.write_atomic("src/nested/keep.log", "n")?
+        std.sys.Fs.write_atomic("build/keep.txt", "b")?
+        std.sys.Fs.write_atomic("build/drop.txt", "d")?
+        let result = execute_glob(ToolCall { id: "ignore", name: "glob", arguments: "{\"path\":\"**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("src/keep.log")
+        assert !result.output.contains("src/drop.log")
+        assert !result.output.contains("src/nested/keep.log")
+        assert !result.output.contains("build/")
+        let all = execute_glob(ToolCall { id: "ignore-off", name: "glob", arguments: "{\"path\":\"**/*\",\"gitignore\":false}" }, RunConfig {})
+        assert all.ok
+        assert all.output.contains("src/drop.log")
+        assert all.output.contains("src/nested/keep.log")
+        assert all.output.contains("build/keep.txt")
+        let bad = execute_glob(ToolCall { id: "ignore-bad", name: "glob", arguments: "{\"path\":\"**/*\",\"gitignore\":\"yes\"}" }, RunConfig {})
+        assert !bad.ok && bad.error == "invalid tool arguments"
+    }
+}
+
+test "glob prunes git and node_modules unless the target names them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("repo/.git")?
+        std.sys.Fs.make_dir_all("worktree")?
+        std.sys.Fs.make_dir_all("node_modules/pkg")?
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("repo/.git/config", "config")?
+        std.sys.Fs.write_atomic("repo/.gitignore", "ignored")?
+        std.sys.Fs.write_atomic("worktree/.git", "gitdir: repo/.git")?
+        std.sys.Fs.write_atomic("node_modules/pkg/index.js", "pkg")?
+        std.sys.Fs.write_atomic("node_modules/root.js", "root")?
+        std.sys.Fs.write_atomic("src/index.js", "src")?
+        let all = execute_glob(ToolCall { id: "prune-all", name: "glob", arguments: "{\"path\":\"**/*\"}" }, RunConfig {})
+        assert all.ok
+        assert all.output.contains("repo/.gitignore")
+        assert all.output.contains("src/index.js")
+        assert !all.output.contains("repo/.git/")
+        assert !all.output.contains("worktree/.git")
+        assert !all.output.contains("node_modules")
+        let git = execute_glob(ToolCall { id: "prune-git", name: "glob", arguments: "{\"path\":\"*/.git\"}" }, RunConfig {})
+        assert git.ok
+        assert git.output.contains("repo/.git/")
+        assert git.output.contains("worktree/.git")
+        let git_config = execute_glob(ToolCall { id: "prune-git-config", name: "glob", arguments: "{\"path\":\"repo/.git/*\"}" }, RunConfig {})
+        assert git_config.ok && git_config.output.contains("repo/.git/config")
+        let modules = execute_glob(ToolCall { id: "prune-modules", name: "glob", arguments: "{\"path\":\"node_modules/**/*.js\"}" }, RunConfig {})
+        assert modules.ok && modules.output.contains("node_modules/pkg/index.js")
+        let js = execute_glob(ToolCall { id: "prune-js", name: "glob", arguments: "{\"path\":\"**/*.js\"}" }, RunConfig {})
+        assert js.ok && js.output.contains("src/index.js") && !js.output.contains("node_modules")
+        let root_modules = execute_glob(ToolCall { id: "prune-root-modules", name: "glob", arguments: "{\"path\":\"node_modules/*.js\"}" }, RunConfig {})
+        assert root_modules.ok && root_modules.output.contains("node_modules/root.js")
+    }
+}
+
+test "glob inherits repository ancestor gitignore rules with nested precedence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/sub/nested")?
+        std.sys.Fs.write_atomic("/repo/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("/repo/sub/.gitignore", "!keep.log\n")?
+        std.sys.Fs.write_atomic("/repo/sub/nested/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("/repo/sub/keep.log", "keep")?
+        std.sys.Fs.write_atomic("/repo/sub/drop.log", "drop")?
+        std.sys.Fs.write_atomic("/repo/sub/nested/keep.log", "nested keep")?
+        std.sys.Fs.write_atomic("/repo/sub/nested/drop.log", "nested drop")?
+        std.sys.Fs.write_atomic("/repo/sub/nested/keep.txt", "text")?
+        let result = execute_glob(ToolCall { id: "ancestor", name: "glob", arguments: "{\"path\":\"/repo/sub/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("/repo/sub/keep.log")
+        assert !result.output.contains("/repo/sub/drop.log")
+        assert !result.output.contains("/repo/sub/nested/keep.log")
+        assert !result.output.contains("/repo/sub/nested/drop.log")
+        assert result.output.contains("/repo/sub/nested/keep.txt")
+        let all = execute_glob(ToolCall { id: "ancestor-off", name: "glob", arguments: "{\"path\":\"/repo/sub/**/*\",\"gitignore\":false}" }, RunConfig {})
+        assert all.ok
+        assert all.output.contains("/repo/sub/drop.log")
+        assert all.output.contains("/repo/sub/nested/keep.log")
+    }
+}
+
+test "glob drops ancestor rules that ignore the search root" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/ignored/package/nested")?
+        std.sys.Fs.write_atomic("/repo/.gitignore", "*.log\nignored/**\n")?
+        std.sys.Fs.write_atomic("/repo/ignored/package/keep.ts", "keep")?
+        std.sys.Fs.write_atomic("/repo/ignored/package/trace.log", "trace")?
+        std.sys.Fs.write_atomic("/repo/ignored/package/nested/.gitignore", "generated.ts\n")?
+        std.sys.Fs.write_atomic("/repo/ignored/package/nested/generated.ts", "generated")?
+        std.sys.Fs.write_atomic("/repo/ignored/package/nested/keep.ts", "nested keep")?
+        let result = execute_glob(ToolCall { id: "ancestor-root", name: "glob", arguments: "{\"path\":\"/repo/ignored/package/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("/repo/ignored/package/keep.ts")
+        assert result.output.contains("/repo/ignored/package/nested/keep.ts")
+        assert result.output.contains("/repo/ignored/package/nested/.gitignore")
+        assert !result.output.contains("trace.log")
+        assert !result.output.contains("generated.ts")
+    }
+}
+
+test "glob does not inherit ancestor gitignore files outside a repository" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/plain/project")?
+        std.sys.Fs.write_atomic("/plain/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("/plain/project/keep.log", "keep")?
+        std.sys.Fs.write_atomic("/plain/project/keep.txt", "text")?
+        let result = execute_glob(ToolCall { id: "outside-repo", name: "glob", arguments: "{\"path\":\"/plain/project/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("/plain/project/keep.log")
+        assert result.output.contains("/plain/project/keep.txt")
+    }
+}
+
+test "glob .ignore rules take precedence over deeper gitignore files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src/nested")?
+        std.sys.Fs.write_atomic(".gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic(".ignore", "!keep.log\n")?
+        std.sys.Fs.write_atomic("src/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("src/keep.log", "keep")?
+        std.sys.Fs.write_atomic("src/drop.log", "drop")?
+        std.sys.Fs.write_atomic("src/nested/keep.log", "nested keep")?
+        let result = execute_glob(ToolCall { id: "dot-ignore", name: "glob", arguments: "{\"path\":\"**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("src/keep.log")
+        assert result.output.contains("src/nested/keep.log")
+        assert !result.output.contains("src/drop.log")
+        let all = execute_glob(ToolCall { id: "dot-ignore-off", name: "glob", arguments: "{\"path\":\"**/*\",\"gitignore\":false}" }, RunConfig {})
+        assert all.ok && all.output.contains("src/drop.log")
+    }
+}
+
+test "glob ancestor .ignore rules beat nested gitignore rules" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.Fs.write_atomic("/repo/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("/repo/.ignore", "!keep.log\n")?
+        std.sys.Fs.write_atomic("/repo/sub/.gitignore", "*.log\n")?
+        std.sys.Fs.write_atomic("/repo/sub/keep.log", "keep")?
+        std.sys.Fs.write_atomic("/repo/sub/drop.log", "drop")?
+        let result = execute_glob(ToolCall { id: "ancestor-dot-ignore", name: "glob", arguments: "{\"path\":\"/repo/sub/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output.contains("/repo/sub/keep.log")
+        assert !result.output.contains("/repo/sub/drop.log")
+    }
+}
+
+test "glob honors git exclude files with gitignore precedence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".git/info")?
+        std.sys.Fs.write_atomic(".git/info/exclude", "*.tmp\n")?
+        std.sys.Fs.write_atomic(".gitignore", "!keep.tmp\n*.log\n")?
+        std.sys.Fs.write_atomic("drop.tmp", "drop")?
+        std.sys.Fs.write_atomic("keep.tmp", "keep")?
+        std.sys.Fs.write_atomic("drop.log", "drop")?
+        std.sys.Fs.write_atomic("keep.txt", "text")?
+        let result = execute_glob(ToolCall { id: "git-exclude", name: "glob", arguments: "{\"path\":\"**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert !result.output.contains("drop.tmp")
+        assert result.output.contains("keep.tmp")
+        assert !result.output.contains("drop.log")
+        assert result.output.contains("keep.txt")
+    }
+}
+
+test "glob excludes stop at nested and linked repository boundaries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all(".git/info")?
+        std.sys.Fs.make_dir_all("inner/.git")?
+        std.sys.Fs.make_dir_all("linked")?
+        std.sys.Fs.write_atomic(".git/info/exclude", "*.tmp\n")?
+        std.sys.Fs.write_atomic("a.tmp", "root drop")?
+        std.sys.Fs.write_atomic("inner/b.tmp", "nested keep")?
+        std.sys.Fs.write_atomic("linked/.git", "gitdir: /missing\n")?
+        std.sys.Fs.write_atomic("linked/c.tmp", "linked keep")?
+        let result = execute_glob(ToolCall { id: "repo-boundary", name: "glob", arguments: "{\"path\":\"**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert !result.output.contains("a.tmp")
+        assert result.output.contains("inner/b.tmp")
+        assert result.output.contains("linked/c.tmp")
+    }
+}
+
+test "glob notes whitespace-split empty results" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("dir")?
+        std.sys.Fs.make_dir_all("dir2")?
+        let result = execute_glob(ToolCall { id: "split-note", name: "glob", arguments: "{\"path\":\"dir/*.xyz dir2/*.xyz\"}" }, RunConfig {})
+        assert result.ok
+        assert result.output == "No files found matching pattern\n`path` was split into 2 entries: `dir/*.xyz`, `dir2/*.xyz`; to match a space inside one name, use `?`"
+    }
+}
+
+test "glob hit ranking is newest first with path ties" {
+    let hits: Vec<GlobHit> = [
+        GlobHit { rel: "old.txt", is_dir: false, display: "old.txt", mtime_ms: 100i64 },
+        GlobHit { rel: "tie-b.txt", is_dir: false, display: "tie-b.txt", mtime_ms: 200i64 },
+        GlobHit { rel: "newer.txt", is_dir: false, display: "newer.txt", mtime_ms: 300i64 },
+        GlobHit { rel: "tie-a.txt", is_dir: false, display: "tie-a.txt", mtime_ms: 200i64 },
+    ]
+    hits.sort_by(|a: GlobHit, b: GlobHit| -> Ordering { glob_hit_order(a, b) })
+    assert hits[0].rel == "newer.txt"
+    assert hits[1].rel == "tie-a.txt"
+    assert hits[2].rel == "tie-b.txt"
+    assert hits[3].rel == "old.txt"
+    let merged: Vec<GlobHit> = [
+        GlobHit { rel: "first.txt", is_dir: false, display: "first.txt", mtime_ms: 200i64 },
+        GlobHit { rel: "second.txt", is_dir: false, display: "second.txt", mtime_ms: 200i64 },
+        GlobHit { rel: "newer.txt", is_dir: false, display: "newer.txt", mtime_ms: 300i64 },
+    ]
+    merged.sort_by(|a: GlobHit, b: GlobHit| -> Ordering { glob_hit_mtime_order(a, b) })
+    assert merged[0].rel == "newer.txt"
+    assert merged[1].rel == "first.txt"
+    assert merged[2].rel == "second.txt"
+    assert glob_mtime_millis(-1i64) == -1i64
+    assert glob_mtime_millis(1999999i64) == 1i64
+}
+
+test "glob deduplicates overlapping roots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.Fs.write_atomic("src/a.ts", "a")?
+        let result = execute_glob(ToolCall { id: "dedup", name: "glob", arguments: r#"{"path":"[\"src/*.ts\",\"src/**/*.ts\"]"}"# }, RunConfig {})
+        assert result.ok && result.output == "src/a.ts"
+    }
+}
+
+test "glob honors linked worktree exclude files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/wt/.gitdir")?
+        std.sys.Fs.make_dir_all("/shared/info")?
+        std.sys.Fs.make_dir_all("/wt/sub")?
+        std.sys.Fs.write_atomic("/wt/.git", "gitdir: .gitdir\n")?
+        std.sys.Fs.write_atomic("/wt/.gitdir/commondir", "../../shared\n")?
+        std.sys.Fs.write_atomic("/shared/info/exclude", "drop.tmp\n")?
+        std.sys.Fs.write_atomic("/wt/drop.tmp", "drop")?
+        std.sys.Fs.write_atomic("/wt/sub/keep.tmp", "keep")?
+        std.sys.Fs.write_atomic("/wt/sub/drop.tmp", "drop")?
+        std.sys.Fs.write_atomic("/wt/keep.txt", "keep")?
+        let result = execute_glob(ToolCall { id: "linked-exclude", name: "glob", arguments: "{\"path\":\"/wt/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert !result.output.contains("drop.tmp")
+        assert result.output.contains("keep.tmp")
+        assert result.output.contains("keep.txt")
+        let direct = execute_glob(ToolCall { id: "linked-direct", name: "glob", arguments: "{\"path\":\"/wt/sub/*.tmp\"}" }, RunConfig {})
+        assert direct.ok
+        assert !direct.output.contains("drop.tmp")
+        assert direct.output.contains("keep.tmp")
+        let all = execute_glob(ToolCall { id: "linked-off", name: "glob", arguments: "{\"path\":\"/wt/sub/*.tmp\",\"gitignore\":false}" }, RunConfig {})
+        assert all.ok && all.output.contains("drop.tmp") && all.output.contains("keep.tmp")
+
+        std.sys.Fs.make_dir_all("/wt2/.gitdir/info")?
+        std.sys.Fs.write_atomic("/wt2/.git", "gitdir: .gitdir")?
+        std.sys.Fs.write_atomic("/wt2/.gitdir/info/exclude", "*.log\n")?
+        std.sys.Fs.write_atomic("/wt2/drop.log", "drop")?
+        std.sys.Fs.write_atomic("/wt2/keep.txt", "keep")?
+        let direct_gitdir = execute_glob(ToolCall { id: "linked-gitdir", name: "glob", arguments: "{\"path\":\"/wt2/**/*\"}" }, RunConfig {})
+        assert direct_gitdir.ok
+        assert !direct_gitdir.output.contains("drop.log")
+        assert direct_gitdir.output.contains("keep.txt")
+    }
+}
+
+test "glob inherits linked worktree ancestor exclude files from commondir" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/repo/.git/worktrees/wt/info")?
+        std.sys.Fs.make_dir_all("/repo/.git/info")?
+        std.sys.Fs.make_dir_all("/wt/sub")?
+        std.sys.Fs.write_atomic("/wt/.git", "gitdir: ../repo/.git/worktrees/wt\n")?
+        std.sys.Fs.write_atomic("/repo/.git/worktrees/wt/commondir", "../..\n")?
+        std.sys.Fs.write_atomic("/repo/.git/info/exclude", "sub/drop.tmp\n")?
+        std.sys.Fs.write_atomic("/repo/.git/worktrees/wt/info/exclude", "keep.tmp\n")?
+        std.sys.Fs.write_atomic("/wt/sub/drop.tmp", "drop")?
+        std.sys.Fs.write_atomic("/wt/sub/keep.tmp", "keep")?
+        std.sys.Fs.write_atomic("/wt/sub/keep.txt", "text")?
+        let result = execute_glob(ToolCall { id: "linked-ancestor", name: "glob", arguments: "{\"path\":\"/wt/sub/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert !result.output.contains("drop.tmp")
+        assert result.output.contains("keep.tmp")
+        assert result.output.contains("keep.txt")
+    }
+}
+
+test "glob inherits ordinary repository ancestor exclude files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/repo/.git/info")?
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.Fs.write_atomic("/repo/.git/info/exclude", "*.tmp\n")?
+        std.sys.Fs.write_atomic("/repo/sub/drop.tmp", "drop")?
+        std.sys.Fs.write_atomic("/repo/sub/keep.txt", "text")?
+        let result = execute_glob(ToolCall { id: "ancestor-exclude", name: "glob", arguments: "{\"path\":\"/repo/sub/**/*\"}" }, RunConfig {})
+        assert result.ok
+        assert !result.output.contains("drop.tmp")
+        assert result.output.contains("/repo/sub/keep.txt")
+    }
+}
+
+test "glob refuses undeclared arguments before execution" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.write_atomic("a.ts", "text")?
+        let result = execute_glob(ToolCall { id: "unknown-glob-arg", name: "glob", arguments: "{\"path\":\"**/*\",\"unexpected\":true}" }, RunConfig {})
+        assert !result.ok
+        assert result.error == "glob has no `unexpected` argument; put the glob in `path`"
+        let multiple = execute_glob(ToolCall { id: "unknown-glob-args", name: "glob", arguments: "{\"z\":1,\"a\":2}" }, RunConfig {})
+        assert !multiple.ok
+        assert multiple.error == "glob has no `z`, `a` argument; put the glob in `path`"
+        let precedence = execute_glob(ToolCall { id: "unknown-glob-precedence", name: "glob", arguments: "{\"path\":1,\"unexpected\":true}" }, RunConfig {})
+        assert !precedence.ok
+        assert precedence.error == "glob has no `unexpected` argument; put the glob in `path`"
+    }
+}
+
+test "glob deadline stops the walk and reports partial matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let name: str = std.text.with_capacity(8)
+            name.push("t/f")
+            name.push_u64(i)
+            name.push(".ts")
+            std.sys.Fs.write_atomic(name, "x")?
+            i = i + 1u64
+        }
+        // One second of clock advance per `now` read: the default 5000 ms deadline
+        // expires a few entries into the walk, so the outcome is deterministic.
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000000 })
+        let result = execute_glob(ToolCall { id: "deadline-partial", name: "glob", arguments: "{\"path\":\"t/*.ts\"}" }, RunConfig {})
+        assert result.ok
+        assert result.error == ""
+        assert result.output.contains("t/f0.ts")
+        assert result.output.contains("glob timed out after 5s")
+        assert result.output.contains("partial matches")
+        assert result.output.contains("results are incomplete")
+        assert result.output.contains("scope to a deeper directory instead of retrying blindly")
+        assert !result.output.contains("No files found matching pattern")
+        assert !result.output.contains("t/f11.ts")
+    }
+}
+
+test "glob deadline with zero matches never claims absence" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let name: str = std.text.with_capacity(8)
+            name.push("t/f")
+            name.push_u64(i)
+            name.push(".ts")
+            std.sys.Fs.write_atomic(name, "x")?
+            i = i + 1u64
+        }
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000000 })
+        let result = execute_glob(ToolCall { id: "deadline-empty", name: "glob", arguments: "{\"path\":\"t/*.xyz\"}" }, RunConfig {})
+        assert result.ok
+        assert result.error == ""
+        assert result.output.contains("Glob timed out after 5s before finding any matches")
+        assert result.output.contains("NOT proof of absence")
+        assert result.output.contains("scope the search to a deeper directory")
+        assert !result.output.contains("No files found matching pattern")
+    }
+}
+
+test "glob without an expired deadline returns complete results" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("t")?
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let name: str = std.text.with_capacity(8)
+            name.push("t/f")
+            name.push_u64(i)
+            name.push(".ts")
+            std.sys.Fs.write_atomic(name, "x")?
+            i = i + 1u64
+        }
+        // The fixed clock never advances, so the 5000 ms deadline cannot expire: the
+        // same tree scans to completion, definitive empty-result claim included.
+        let full = execute_glob(ToolCall { id: "deadline-control", name: "glob", arguments: "{\"path\":\"t/*.ts\"}" }, RunConfig {})
+        assert full.ok
+        assert full.output.contains("t/f0.ts")
+        assert full.output.contains("t/f11.ts")
+        assert !full.output.contains("timed out")
+        let none = execute_glob(ToolCall { id: "deadline-control-empty", name: "glob", arguments: "{\"path\":\"t/*.xyz\"}" }, RunConfig {})
+        assert none.ok
+        assert none.output == "No files found matching pattern"
+    }
+}
+
+test "glob honors git global excludes only inside repositories with local precedence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("GIT_CONFIG_GLOBAL", "/home/u/.gitconfig")
+        std.sys.Env.Test.set("GIT_CONFIG_SYSTEM", "/home/u/system.config")
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.write_atomic("/home/u/.gitconfig", "[core]\n\texcludesfile = ~/.global-ignore\n")?
+        std.sys.Fs.write_atomic("/home/u/.global-ignore", "*.g\nsub/*.h\n")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.Fs.write_atomic("/repo/.gitignore", "!keep.g\n")?
+        std.sys.Fs.write_atomic("/repo/x.g", "x")?
+        std.sys.Fs.write_atomic("/repo/keep.g", "keep")?
+        std.sys.Fs.write_atomic("/repo/sub/x.h", "h")?
+        std.sys.Fs.write_atomic("/repo/sub/x.g", "g")?
+        std.sys.Fs.write_atomic("/repo/sub/keep.txt", "t")?
+        std.sys.Fs.make_dir_all("/plain/sub")?
+        std.sys.Fs.write_atomic("/plain/x.g", "x")?
+        std.sys.Fs.write_atomic("/plain/sub/x.h", "h")?
+        let repo = execute_glob(ToolCall { id: "global-repo", name: "glob", arguments: "{\"path\":\"/repo/**/*\"}" }, RunConfig {})
+        assert repo.ok
+        assert repo.output.contains("/repo/keep.g")
+        assert repo.output.contains("/repo/sub/x.h")
+        assert repo.output.contains("/repo/sub/keep.txt")
+        assert !repo.output.contains("/repo/x.g")
+        assert !repo.output.contains("/repo/sub/x.g")
+        let plain = execute_glob(ToolCall { id: "global-plain", name: "glob", arguments: "{\"path\":\"/plain/**/*\"}" }, RunConfig {})
+        assert plain.ok
+        assert plain.output.contains("/plain/x.g")
+        assert plain.output.contains("/plain/sub/x.h")
+        let off = execute_glob(ToolCall { id: "global-off", name: "glob", arguments: "{\"path\":\"/repo/**/*\",\"gitignore\":false}" }, RunConfig {})
+        assert off.ok
+        assert off.output.contains("/repo/x.g")
+        assert off.output.contains("/repo/sub/x.g")
+    }
+}
+
+test "glob global excludes use cwd-relative anchored paths and XDG fallback" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("GIT_CONFIG_GLOBAL", "/missing/config")
+        std.sys.Env.Test.set("GIT_CONFIG_SYSTEM", "/missing/system")
+        std.sys.Fs.make_dir_all("/home/u/.config/git")?
+        std.sys.Fs.write_atomic("/home/u/.config/git/ignore", "sub/*.h\n")?
+        std.sys.Fs.make_dir_all("sub")?
+        std.sys.Fs.make_dir_all(".git")?
+        std.sys.Fs.write_atomic("sub/x.h", "h")?
+        std.sys.Fs.write_atomic("sub/keep.txt", "t")?
+        let rooted = execute_glob(ToolCall { id: "global-cwd", name: "glob", arguments: "{\"path\":\"**/*\"}" }, RunConfig {})
+        assert rooted.ok
+        assert !rooted.output.contains("sub/x.h")
+        assert rooted.output.contains("sub/keep.txt")
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/sub")?
+        std.sys.Fs.write_atomic("/repo/sub/x.h", "h")?
+        std.sys.Fs.write_atomic("/repo/sub/keep.txt", "t")?
+        let outside = execute_glob(ToolCall { id: "global-outside-cwd", name: "glob", arguments: "{\"path\":\"/repo/**/*\"}" }, RunConfig {})
+        assert outside.ok
+        assert outside.output.contains("/repo/sub/x.h")
+        assert outside.output.contains("/repo/sub/keep.txt")
+    }
+}

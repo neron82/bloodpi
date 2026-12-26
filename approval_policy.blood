@@ -1,0 +1,725 @@
+namespace bloodpi
+
+// Pure approval-policy core, ported from the oh-my-pi reference semantics:
+// - `packages/coding-agent/src/tools/approval.ts`: the four approval modes
+//   (`APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"]`),
+//   the `allow|deny|prompt` policy values, the read/write/exec capability
+//   tiers with `TIER_RANK` and `APPROVAL_MODE_MAX_TIER`, the resolution order
+//   of `resolvePolicy` (an explicit user policy beats the mode tier
+//   comparison in every mode; yolo ignores the tier ceiling and allows
+//   unless a policy says otherwise), and the `denyError` message shapes
+//   distinguishing user-owned policy from tool-owned policy.
+// - Per-tool tier declarations were read from the OMP tool sources
+//   (`todo.ts`/`wait.ts`/`ask.ts`/`checkpoint.ts`/`memory-edit.ts`/
+//   `memory-recall.ts`/`memory-reflect.ts` declare `"read"`;
+//   `web/search/index.ts` declares `"read"`; `eval.ts`/`task/index.ts`/
+//   `security-scan.ts` declare `"exec"`; `write.ts`/`ast-edit.ts`/
+//   `manage-skill.ts`/`context-notes.ts`/`new_context` declare write;
+//   `glob.ts`/`grep.ts`/`ast-grep.ts`/`jfind` use `searchPathTier`, the read
+//   tier for ordinary paths; `gh.ts`/`gl.ts`/`debug.ts`/`lsp/tool.ts` are
+//   argument-dependent).
+//
+// Deliberate omissions (flagged, not stubbed — MissingToolsScout §1.7):
+// cached grants (`always-ask-cached` therefore behaves exactly like
+// `always-ask`: read-tier calls run, write/exec prompt), restricted folders,
+// `bash.patterns`, the toolInterceptor judge, session grants, and the
+// argument-dependent per-action tiers of `gh`/`gl`/`debug`/`lsp` (the pure
+// table picks the strictest tier those tools can reach). Tool-owned
+// decisions (resolvePolicy step 1) have no Blood counterpart yet: dispatch
+// classifies every call through {@link tool_tier}, so the table is the single
+// source of tier truth.
+//
+// This module is side-effect free: parsing is total (returns Option/Result,
+// never traps), and no clock, filesystem, or UI access happens here.
+
+/// The four approval modes, wire strings from OMP `APPROVAL_MODES`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ApprovalMode {
+    /// `"always-ask"`: read-tier calls run; write and exec prompt.
+    AlwaysAsk,
+    /// `"always-ask-cached"`: identical to {@link ApprovalMode.AlwaysAsk}
+    /// without a grant store (read-tier runs, everything else prompts).
+    AlwaysAskCached,
+    /// `"write"`: read and write tier run; exec prompts.
+    Write,
+    /// `"yolo"`: every tier runs unless an explicit per-tool policy
+    /// (`allow`/`deny`/`prompt`) overrides the mode. The harness default:
+    /// auto-running every tool matches the reference `yolo` schema default.
+    Yolo,
+}
+
+/// Capability tier of a tool call, least to most privileged (OMP `TIER_RANK`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ToolTier {
+    Read,
+    Write,
+    Exec,
+}
+
+/// The resolved outcome for one call (OMP `ApprovalPolicy`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+    Prompt,
+}
+
+/// What decided a resolution: the mode tier comparison, or an explicit
+/// per-tool user policy. (OMP also sources decisions from tool-owned
+/// declarations and folder restrictions; neither exists in this pure core.)
+@derive(Copy, std.Eq, std.Show)
+pub enum ApprovalSource {
+    Mode,
+    UserPolicy,
+}
+
+/// The default mode: `yolo`, preserving the harness's current run-everything
+/// behaviour and matching the reference schema default.
+pub const DEFAULT_APPROVAL_MODE: ApprovalMode = ApprovalMode.Yolo
+
+/// Canonical wire names of the modes (OMP `APPROVAL_MODES`, same order).
+pub const APPROVAL_MODE_NAMES: [str; 4] = [
+    "always-ask", "always-ask-cached", "write", "yolo",
+]
+
+/// Parse a mode string leniently: surrounding whitespace and case are
+/// trimmed/lowered, then the canonical hyphenated name must match exactly.
+/// Underscore variants and abbreviations are rejected — a typo'd config mode
+/// must not silently fall back to a permissive default.
+pub fn parse_approval_mode(text: str) -> Option<ApprovalMode> {
+    let lowered = std.text.lower(text).trim()
+    if lowered == APPROVAL_MODE_NAMES[0] {
+        return .Some(ApprovalMode.AlwaysAsk)
+    }
+    if lowered == APPROVAL_MODE_NAMES[1] {
+        return .Some(ApprovalMode.AlwaysAskCached)
+    }
+    if lowered == APPROVAL_MODE_NAMES[2] {
+        return .Some(ApprovalMode.Write)
+    }
+    if lowered == APPROVAL_MODE_NAMES[3] {
+        return .Some(ApprovalMode.Yolo)
+    }
+    .None
+}
+
+/// Canonical wire name of a mode (the inverse of {@link parse_approval_mode}
+/// on canonical input).
+pub fn approval_mode_name(mode: ApprovalMode) -> str {
+    match mode {
+        .AlwaysAsk => APPROVAL_MODE_NAMES[0],
+        .AlwaysAskCached => APPROVAL_MODE_NAMES[1],
+        .Write => APPROVAL_MODE_NAMES[2],
+        .Yolo => APPROVAL_MODE_NAMES[3],
+    }
+}
+
+/// Parse a capability tier string (`read`/`write`/`exec`), lenient on
+/// whitespace and case, exact on the name (OMP `TIER_VALUES`).
+pub fn parse_tool_tier(text: str) -> Option<ToolTier> {
+    let lowered = std.text.lower(text).trim()
+    if lowered == "read" {
+        return .Some(ToolTier.Read)
+    }
+    if lowered == "write" {
+        return .Some(ToolTier.Write)
+    }
+    if lowered == "exec" {
+        return .Some(ToolTier.Exec)
+    }
+    .None
+}
+
+/// Canonical wire name of a tier.
+pub fn tool_tier_name(tier: ToolTier) -> str {
+    match tier {
+        .Read => "read",
+        .Write => "write",
+        .Exec => "exec",
+    }
+}
+
+/// Parse a policy string (`allow`/`deny`/`prompt`), lenient on whitespace and
+/// case, exact on the name (OMP `normalizePolicy`/`POLICY_VALUES`).
+pub fn parse_approval_decision(text: str) -> Option<ApprovalDecision> {
+    let lowered = std.text.lower(text).trim()
+    if lowered == "allow" {
+        return .Some(ApprovalDecision.Allow)
+    }
+    if lowered == "deny" {
+        return .Some(ApprovalDecision.Deny)
+    }
+    if lowered == "prompt" {
+        return .Some(ApprovalDecision.Prompt)
+    }
+    .None
+}
+
+/// Canonical wire name of a decision.
+pub fn approval_decision_name(decision: ApprovalDecision) -> str {
+    match decision {
+        .Allow => "allow",
+        .Deny => "deny",
+        .Prompt => "prompt",
+    }
+}
+
+// --- Tool tier classification ---------------------------------------------
+//
+// Canonical (post `resolve_tool_name`) tool names only; dispatch canonicalizes
+// before classifying, so the Claude/legacy aliases (`search` -> `grep`,
+// `skill` -> `read`, `Agent` -> `task`, ...) never reach these lists as
+// aliases. `tool_tier` lowercases its input as a safety net.
+
+/// Tools whose OMP approval declaration is a static `"read"` tier, or the read
+/// case of an argument-dependent declaration (`searchPathTier` names ordinary
+/// paths; `retain` reads at project scope — its global scope, which would
+/// reach write tier, does not exist here because the store is project-only).
+/// `search` is the legacy alias of `grep`, kept because it is advertised on
+/// the wire. The `memory_*` entries are the OMP inventory names; `retain`,
+/// `recall`, `memory_edit`, and `reflect` are this harness's implementation
+/// of the same tools (OMP `memory-edit.ts` and `memory-reflect.ts` declare
+/// `"read"`; `learn` mutates, so it stays in {@link WRITE_TIER_TOOLS}).
+pub const READ_TIER_TOOLS: [str; 18] = [
+    "read", "search", "glob", "grep", "find", "ast_grep", "todo", "wait",
+    "ask", "checkpoint", "rewind", "memory_edit", "memory_recall",
+    "memory_reflect", "web_search", "retain", "recall", "reflect",
+]
+
+/// Tools whose OMP approval declaration is a static write tier, or the
+/// strictest tier an argument-dependent declaration can reach
+/// (`context_notes`, `memory_retain`, `learn` are read without a mutating
+/// argument, write with one; `lsp` is read for query actions, write for
+/// rename-style edits).
+pub const WRITE_TIER_TOOLS: [str; 9] = [
+    "write", "edit", "ast_edit", "manage_skill", "new_context",
+    "context_notes", "memory_retain", "learn", "lsp",
+]
+
+/// Tools whose OMP approval declaration is exec, or the strictest tier an
+/// argument-dependent declaration can reach (`gh`/`gl` run exec ops such as
+/// `pr_push`; `debug` launches processes for everything outside its
+/// read-only action set). The list documents the table: {@link tool_tier}
+/// needs no lookup for these — unknown names fail closed to exec anyway.
+pub const EXEC_TIER_TOOLS: [str; 7] = [
+    "bash", "eval", "task", "security_scan", "github", "gitlab", "debug",
+]
+
+priv fn name_in_list(names: [str], name: str) -> bool {
+    for item in names {
+        if item == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Capability tier of a tool name. Known names classify through the tables
+/// above; every other name — MCP tools (`mcp__...`), extension tools, typos,
+/// the empty string — fails closed to {@link ToolTier.Exec}, so approval
+/// policies apply at the strictest tier. Callers pass canonical names
+/// (post `resolve_tool_name`); lowercasing here is only a safety net.
+pub fn tool_tier(name: str) -> ToolTier {
+    let lowered = std.text.lower(name)
+    if name_in_list(READ_TIER_TOOLS, lowered) {
+        return .Read
+    }
+    if name_in_list(WRITE_TIER_TOOLS, lowered) {
+        return .Write
+    }
+    .Exec
+}
+
+// --- Resolution ------------------------------------------------------------
+
+/// The resolved outcome of one call: what to do, the tier the call was
+/// classified at, and what decided it.
+@derive(Copy, std.Eq, std.Show)
+pub struct ApprovalResolution {
+    pub decision: ApprovalDecision,
+    pub tier: ToolTier,
+    pub source: ApprovalSource,
+}
+
+/// Privilege ordering of the tiers, least to most privileged (OMP
+/// `TIER_RANK`: read 0, write 1, exec 2).
+pub fn tier_rank(tier: ToolTier) -> u64 {
+    match tier {
+        .Read => 0u64,
+        .Write => 1u64,
+        .Exec => 2u64,
+    }
+}
+
+/// The most privileged tier a mode runs without prompting (OMP
+/// `APPROVAL_MODE_MAX_TIER`): read for both always-ask modes, write for
+/// `write`, exec for `yolo`.
+pub fn mode_max_tier(mode: ApprovalMode) -> ToolTier {
+    match mode {
+        .AlwaysAsk => .Read,
+        .AlwaysAskCached => .Read,
+        .Write => .Write,
+        .Yolo => .Exec,
+    }
+}
+
+/// Whether the mode's tier ceiling covers `tier` (OMP `modeApprovesTier`).
+pub fn mode_approves_tier(mode: ApprovalMode, tier: ToolTier) -> bool {
+    tier_rank(tier) <= tier_rank(mode_max_tier(mode))
+}
+
+/// The per-tool policy for `tool_name`, or `.None` when unset. The map keys
+/// are canonical tool names; unknown and MCP tools are policy-able like any
+/// other name. An empty map means "no per-tool policy".
+pub fn policy_for_tool(policies: Map<str, ApprovalDecision>, tool_name: str) -> Option<ApprovalDecision> {
+    policies.lookup(tool_name)
+}
+
+/// Resolve one call. Resolution order (OMP `resolvePolicy`, user-config slice):
+///
+/// 1. An explicit per-tool policy in `policies` is authoritative in every
+///    mode — `deny`, `allow`, and `prompt` all override the mode (the
+///    reference checks user `deny` before the yolo branch, and user
+///    `allow`/`prompt` before the mode tier comparison).
+/// 2. `yolo` allows every tier (its ceiling is exec).
+/// 3. Otherwise the mode tier comparison decides: a call at or below the
+///    mode's ceiling runs, anything above prompts.
+///
+/// `always-ask-cached` without a grant store collapses into rule 3 exactly as
+/// the reference does for a call with no remembered grants (read-tier runs,
+/// write/exec prompt).
+///
+/// `policies` borrows the caller's map; an empty map means "no per-tool
+/// policy" (Blood move semantics make `Option<Map>` impractical for the
+/// per-call reuse dispatch needs).
+pub fn resolve_approval(
+    mode: ApprovalMode,
+    tier: ToolTier,
+    tool_name: str,
+    policies: Map<str, ApprovalDecision>,
+) -> ApprovalResolution {
+    if policy_for_tool(policies, tool_name) is .Some(decision) {
+        return ApprovalResolution { decision, tier, source: .UserPolicy }
+    }
+    if mode == ApprovalMode.Yolo || mode_approves_tier(mode, tier) {
+        return ApprovalResolution { decision: .Allow, tier, source: .Mode }
+    }
+    ApprovalResolution { decision: .Prompt, tier, source: .Mode }
+}
+
+/// Classify `tool_name` through {@link tool_tier} and resolve it in one step —
+/// the entry point dispatch uses.
+pub fn resolve_tool_approval(
+    mode: ApprovalMode,
+    tool_name: str,
+    policies: Map<str, ApprovalDecision>,
+) -> ApprovalResolution {
+    resolve_approval(mode, tool_tier(tool_name), tool_name, policies)
+}
+
+// --- Dispatch enforcement ---------------------------------------------------
+
+/// The honest denial message for a denied call (OMP `denyError`). A
+/// user-policy denial names the config entry to remove; a mode denial (which
+/// this core never produces — modes only allow or prompt) keeps a generic
+/// shape so a future tool-owned policy source stays honest.
+pub fn denial_error(tool_name: str, source: ApprovalSource) -> str {
+    if source == .UserPolicy {
+        return "Tool \"$tool_name\" is blocked by user policy.\nTo allow: remove \"tools.approval.$tool_name: deny\" from config."
+    }
+    "Tool \"$tool_name\" is blocked by approval policy."
+}
+
+/// The fail-closed message for a call that resolved to `prompt` but has no
+/// interactive channel to ask through (headless runs, worker fibers without
+/// the approval channel). The reference fails closed the same way: an
+/// unanswered prompt is a denial, never a silent allow.
+pub fn prompt_unavailable_error(tool_name: str) -> str {
+    "Tool \"$tool_name\" requires interactive approval, but no approval channel is available in this run; denying (fail-closed)."
+}
+
+/// The dispatch contract, pure. Returns the error text that must block the
+/// call, or `.None` when the call may proceed:
+///
+/// - {@link ApprovalDecision.Deny} -> the denial error, always.
+/// - {@link ApprovalDecision.Prompt} with `has_ui` -> `.None`: the caller
+///   runs its interactive confirm through the approval channel; a refused
+///   confirm feeds back as a denial on the same path.
+/// - {@link ApprovalDecision.Prompt} without `has_ui` -> the fail-closed
+///   denial (an unasked prompt must not run the tool).
+/// - {@link ApprovalDecision.Allow} -> `.None`.
+pub fn enforce_approval(resolution: ApprovalResolution, tool_name: str, has_ui: bool) -> Option<str> {
+    match resolution.decision {
+        .Deny => .Some(denial_error(tool_name, resolution.source)),
+        .Prompt => {
+            if has_ui {
+                .None
+            } else {
+                .Some(prompt_unavailable_error(tool_name))
+            }
+        }
+        .Allow => .None,
+    }
+}
+
+// --- Config parsing ----------------------------------------------------------
+
+/// Why {@link parse_approval_settings} rejected a settings document.
+@derive(std.Eq, std.Show)
+pub enum ApprovalSettingsError {
+    /// The document is not strictly valid JSON, or a value it reads is not
+    /// valid JSON at its position.
+    MalformedJson,
+    /// A top-level field outside `mode`/`approval` (typo guard: a misspelled
+    /// field must not be silently ignored).
+    UnknownField { field: str },
+    /// `mode` is present but not a string.
+    ModeNotString,
+    /// `mode` is a string outside the canonical mode names.
+    UnknownMode { value: str },
+    /// `approval` is present but not an object.
+    PoliciesNotObject,
+    /// A per-tool policy value is not a string.
+    PolicyNotString { tool: str },
+    /// A per-tool policy value is outside `allow`/`deny`/`prompt`.
+    UnknownPolicy { tool: str, value: str },
+}
+
+/// A parsed approval settings document:
+///
+/// ```json
+/// { "mode": "yolo", "approval": { "bash": "deny", "read": "allow" } }
+/// ```
+///
+/// `mode` defaults to {@link DEFAULT_APPROVAL_MODE} (`yolo`) when absent;
+/// `approval` is optional. Unknown top-level fields are rejected so a typo
+/// cannot silently widen or narrow the policy. Duplicate keys resolve
+/// last-wins, matching the JSON iteration order.
+pub struct ApprovalSettings {
+    pub mode: ApprovalMode,
+    pub policies: Map<str, ApprovalDecision>,
+}
+
+priv fn parse_approval_settings_body(text: str) -> Result<ApprovalSettings, ApprovalSettingsError> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    if cursor.kind()? != .Object {
+        return .Err(ApprovalSettingsError.MalformedJson)
+    }
+    let mode_text: Option<str> = .None
+    let policies: Option<Map<str, ApprovalDecision>> = .None
+    loop {
+        let .Some(field) = cursor.next_field()? else {
+            break
+        }
+        if field.key_eq("mode") {
+            if field.value.kind()? != .Str {
+                return .Err(ApprovalSettingsError.ModeNotString)
+            }
+            mode_text = .Some(field.value.as_str()?)
+        } else if field.key_eq("approval") {
+            let inner = field.value
+            if inner.kind()? != .Object {
+                return .Err(ApprovalSettingsError.PoliciesNotObject)
+            }
+            let map: Map<str, ApprovalDecision> = Map.new()
+            loop {
+                let .Some(entry) = inner.next_field()? else {
+                    break
+                }
+                let tool = entry.key_str()?
+                if entry.value.kind()? != .Str {
+                    return .Err(ApprovalSettingsError.PolicyNotString { tool })
+                }
+                let value = entry.value.as_str()?
+                let .Some(decision) = parse_approval_decision(value) else {
+                    return .Err(ApprovalSettingsError.UnknownPolicy { tool, value })
+                }
+                map.insert(tool, decision)
+            }
+            policies = .Some(map)
+        } else {
+            return .Err(ApprovalSettingsError.UnknownField { field: field.key_str()? })
+        }
+    }
+    if !cursor.at_end() {
+        return .Err(ApprovalSettingsError.MalformedJson)
+    }
+    let mode = if mode_text is .Some(value) {
+        match parse_approval_mode(value) {
+            .Some(parsed) => parsed,
+            .None => return .Err(ApprovalSettingsError.UnknownMode { value }),
+        }
+    } else {
+        DEFAULT_APPROVAL_MODE
+    }
+    let resolved_policies = if policies is .Some(map) { map } else { Map.new() }
+    .Ok(ApprovalSettings { mode, policies: resolved_policies })
+}
+
+/// Parse one approval settings document strictly: the whole text must be one
+/// JSON object with optional `mode` (string) and `approval` (object mapping
+/// canonical tool names to `allow`/`deny`/`prompt`). Any JSON-level failure
+/// reports {@link ApprovalSettingsError.MalformedJson}. Pure and total.
+pub fn parse_approval_settings(text: str) -> Result<ApprovalSettings, ApprovalSettingsError> {
+    parse_approval_settings_body(text) catch { _ => .Err(ApprovalSettingsError.MalformedJson) }
+}
+
+// --- Tests --------------------------------------------------------------------
+
+test "mode parsing accepts canonical names leniently and rejects typos" {
+    assert parse_approval_mode("always-ask") == .Some(ApprovalMode.AlwaysAsk)
+    assert parse_approval_mode("ALWAYS-ASK-CACHED") == .Some(ApprovalMode.AlwaysAskCached)
+    assert parse_approval_mode("  Write ") == .Some(ApprovalMode.Write)
+    assert parse_approval_mode("yolo") == .Some(ApprovalMode.Yolo)
+    assert parse_approval_mode("always_ask") is .None
+    assert parse_approval_mode("auto") is .None
+    assert parse_approval_mode("") is .None
+    assert parse_approval_mode("   ") is .None
+    assert parse_approval_mode("yol") is .None
+}
+
+test "mode tier and decision names round-trip through parsing" {
+    for name in APPROVAL_MODE_NAMES {
+        let .Some(mode) = parse_approval_mode(name) else {
+            assert false
+            continue
+        }
+        assert approval_mode_name(mode) == name
+    }
+    for tier_text in ["read", "write", "exec"] {
+        let .Some(tier) = parse_tool_tier(tier_text) else {
+            assert false
+            continue
+        }
+        assert tool_tier_name(tier) == tier_text
+    }
+    for decision_text in ["allow", "deny", "prompt"] {
+        let .Some(decision) = parse_approval_decision(decision_text) else {
+            assert false
+            continue
+        }
+        assert approval_decision_name(decision) == decision_text
+    }
+    assert parse_tool_tier("Read") == .Some(ToolTier.Read)
+    assert parse_tool_tier("exec ") == .Some(ToolTier.Exec)
+    assert parse_tool_tier("mutation") is .None
+    assert parse_approval_decision("Allow") == .Some(ApprovalDecision.Allow)
+    assert parse_approval_decision(" block ") is .None
+}
+
+test "tier rank and mode ceilings match the reference ordering" {
+    assert tier_rank(.Read) == 0u64
+    assert tier_rank(.Write) == 1u64
+    assert tier_rank(.Exec) == 2u64
+    assert mode_max_tier(.AlwaysAsk) == .Read
+    assert mode_max_tier(.AlwaysAskCached) == .Read
+    assert mode_max_tier(.Write) == .Write
+    assert mode_max_tier(.Yolo) == .Exec
+    // Full 4x3 mode x tier approval matrix.
+    assert mode_approves_tier(.AlwaysAsk, .Read)
+    assert !mode_approves_tier(.AlwaysAsk, .Write)
+    assert !mode_approves_tier(.AlwaysAsk, .Exec)
+    assert mode_approves_tier(.AlwaysAskCached, .Read)
+    assert !mode_approves_tier(.AlwaysAskCached, .Write)
+    assert !mode_approves_tier(.AlwaysAskCached, .Exec)
+    assert mode_approves_tier(.Write, .Read)
+    assert mode_approves_tier(.Write, .Write)
+    assert !mode_approves_tier(.Write, .Exec)
+    assert mode_approves_tier(.Yolo, .Read)
+    assert mode_approves_tier(.Yolo, .Write)
+    assert mode_approves_tier(.Yolo, .Exec)
+}
+
+test "tool tier table classifies known tools and fails closed on unknown" {
+    // Read tier: static read declarations and searchPathTier tools.
+    for name in READ_TIER_TOOLS {
+        assert tool_tier(name) == .Read
+        assert tool_tier(std.text.upper(name)) == .Read
+    }
+    // Write tier: static write declarations and the strictest argument-dependent tier.
+    for name in WRITE_TIER_TOOLS {
+        assert tool_tier(name) == .Write
+    }
+    // Exec tier: declared exec tools.
+    for name in EXEC_TIER_TOOLS {
+        assert tool_tier(name) == .Exec
+    }
+    // Fail-closed: unknown, MCP, extension, and empty names are exec.
+    assert tool_tier("mcp__server__tool") == .Exec
+    assert tool_tier("totally_unknown") == .Exec
+    assert tool_tier("") == .Exec
+    // The alias `search` is classified directly (dispatch also canonicalizes it).
+    assert tool_tier("search") == .Read
+    assert tool_tier("BASH") == .Exec
+}
+
+test "resolver without a policy follows the mode tier comparison" {
+    let modes: [ApprovalMode; 4] = [.AlwaysAsk, .AlwaysAskCached, .Write, .Yolo]
+    let tiers: [ToolTier; 3] = [.Read, .Write, .Exec]
+    for mode in modes {
+        for tier in tiers {
+            let resolved = resolve_approval(mode, tier, "some_tool", Map.new())
+            if mode_approves_tier(mode, tier) {
+                assert resolved.decision == .Allow
+                assert resolved.source == .Mode
+            } else {
+                assert resolved.decision == .Prompt
+                assert resolved.source == .Mode
+            }
+            assert resolved.tier == tier
+        }
+    }
+    // Spot-check the documented cells: always-ask runs reads but prompts on
+    // writes and exec; write mode runs writes but prompts on exec; yolo runs
+    // everything; cached mode without grants matches always-ask exactly.
+    assert resolve_approval(.AlwaysAsk, .Read, "read", Map.new()).decision == .Allow
+    assert resolve_approval(.AlwaysAsk, .Write, "edit", Map.new()).decision == .Prompt
+    assert resolve_approval(.AlwaysAskCached, .Read, "grep", Map.new()).decision == .Allow
+    assert resolve_approval(.AlwaysAskCached, .Exec, "bash", Map.new()).decision == .Prompt
+    assert resolve_approval(.Write, .Exec, "bash", Map.new()).decision == .Prompt
+    assert resolve_approval(.Yolo, .Exec, "bash", Map.new()).decision == .Allow
+}
+
+test "explicit per-tool policy overrides the mode in every mode" {
+    let modes: [ApprovalMode; 4] = [.AlwaysAsk, .AlwaysAskCached, .Write, .Yolo]
+    let tiers: [ToolTier; 3] = [.Read, .Write, .Exec]
+    let decisions: [ApprovalDecision; 3] = [.Allow, .Deny, .Prompt]
+    for mode in modes {
+        for tier in tiers {
+            for decision in decisions {
+                let policies: Map<str, ApprovalDecision> = Map.new()
+                policies.insert("bash", decision)
+                let resolved = resolve_approval(mode, tier, "bash", policies)
+                // The reference checks user deny first and user allow/prompt
+                // before the mode comparison, so the policy always wins.
+                assert resolved.decision == decision
+                assert resolved.source == .UserPolicy
+                assert resolved.tier == tier
+            }
+        }
+    }
+    // Yolo honours a restrictive policy but never re-prompts on tier.
+    let deny_map: Map<str, ApprovalDecision> = Map.new()
+    deny_map.insert("bash", .Deny)
+    assert resolve_approval(.Yolo, .Exec, "bash", deny_map).decision == .Deny
+    // A policy for an unclassified (MCP) tool still applies under yolo.
+    let mcp_map: Map<str, ApprovalDecision> = Map.new()
+    mcp_map.insert("mcp__srv__tool", .Deny)
+    assert resolve_approval(.Yolo, .Exec, "mcp__srv__tool", mcp_map).decision == .Deny
+    // An unrelated tool's policy does not leak.
+    let other_map: Map<str, ApprovalDecision> = Map.new()
+    other_map.insert("write", .Deny)
+    assert resolve_approval(.Yolo, .Exec, "bash", other_map).decision == .Allow
+}
+
+test "resolve_tool_approval classifies and resolves in one step" {
+    assert resolve_tool_approval(.Yolo, "bash", Map.new()).decision == .Allow
+    assert resolve_tool_approval(.Yolo, "bash", Map.new()).tier == .Exec
+    assert resolve_tool_approval(.Write, "task", Map.new()).decision == .Prompt
+    assert resolve_tool_approval(.Write, "edit", Map.new()).decision == .Allow
+    assert resolve_tool_approval(.AlwaysAsk, "bash", Map.new()).decision == .Prompt
+    assert resolve_tool_approval(.AlwaysAsk, "grep", Map.new()).decision == .Allow
+    // Unknown tools fail closed to exec: write mode prompts on them.
+    assert resolve_tool_approval(.Write, "mcp__x__y", Map.new()).decision == .Prompt
+    assert resolve_tool_approval(.Write, "mcp__x__y", Map.new()).tier == .Exec
+}
+
+test "settings parser accepts the documented shape and defaults the mode" {
+    let full = parse_approval_settings(
+        "{\"mode\": \"write\", \"approval\": {\"bash\": \"deny\", \"read\": \"allow\"}}"
+    )
+    assert full.is_ok()
+    let .Ok(settings) = full else {
+        assert false
+        return
+    }
+    assert settings.mode == .Write
+    assert settings.policies.len() == 2u64
+    assert policy_for_tool(settings.policies, "bash") == .Some(.Deny)
+    assert policy_for_tool(settings.policies, "read") == .Some(.Allow)
+    assert policy_for_tool(settings.policies, "eval") is .None
+
+    // Absent mode and absent approval both fall back to the defaults.
+    let .Ok(bare) = parse_approval_settings("{}") else {
+        assert false
+        return
+    }
+    assert bare.mode == DEFAULT_APPROVAL_MODE
+    assert bare.policies.len() == 0u64
+
+    // Lenient policy values are accepted (whitespace and case), but a typo
+    // near a canonical value is rejected, never guessed.
+    let .Ok(cased) = parse_approval_settings("{\"mode\": \" YOLO \", \"approval\": {\"task\": \"Deny\"}}") else {
+        assert false
+        return
+    }
+    assert cased.mode == .Yolo
+    assert policy_for_tool(cased.policies, "task") == .Some(.Deny)
+    assert parse_approval_settings("{\"approval\": {\"task\": \" PROMMIT \"}}").is_err()
+}
+
+priv fn settings_error_is(result: Result<ApprovalSettings, ApprovalSettingsError>, want: ApprovalSettingsError) -> bool {
+    let .Err(error) = result else {
+        return false
+    }
+    error == want
+}
+
+test "settings parser rejects malformed documents honestly" {
+    assert settings_error_is(parse_approval_settings("not json"), ApprovalSettingsError.MalformedJson)
+    assert settings_error_is(parse_approval_settings("[]"), ApprovalSettingsError.MalformedJson)
+    assert settings_error_is(parse_approval_settings("{\"mode\": \"auto\"}"), ApprovalSettingsError.UnknownMode { value: "auto" })
+    assert settings_error_is(parse_approval_settings("{\"mode\": 7}"), ApprovalSettingsError.ModeNotString)
+    assert settings_error_is(parse_approval_settings("{\"mod\": \"yolo\"}"), ApprovalSettingsError.UnknownField { field: "mod" })
+    assert settings_error_is(parse_approval_settings("{\"approval\": []}"), ApprovalSettingsError.PoliciesNotObject)
+    assert settings_error_is(parse_approval_settings("{\"approval\": {\"bash\": 1}}"), ApprovalSettingsError.PolicyNotString { tool: "bash" })
+    assert settings_error_is(parse_approval_settings("{\"approval\": {\"bash\": \"block\"}}"), ApprovalSettingsError.UnknownPolicy { tool: "bash", value: "block" })
+    assert settings_error_is(parse_approval_settings("{\"mode\": \"yolo\"} trailing"), ApprovalSettingsError.MalformedJson)
+}
+
+test "enforcement contract blocks denies and unanswerable prompts only" {
+    let denied_user = ApprovalResolution {
+        decision: .Deny,
+        tier: .Exec,
+        source: .UserPolicy,
+    }
+    let .Some(message) = enforce_approval(denied_user, "bash", true) else {
+        assert false
+        return
+    }
+    assert message.contains("bash")
+    assert message.contains("blocked by user policy")
+    assert message.contains("tools.approval.bash")
+
+    let denied_mode = ApprovalResolution { decision: .Deny, tier: .Exec, source: .Mode }
+    let .Some(mode_message) = enforce_approval(denied_mode, "task", false) else {
+        assert false
+        return
+    }
+    assert mode_message.contains("task")
+    assert mode_message.contains("blocked by approval policy")
+
+    let prompt = ApprovalResolution { decision: .Prompt, tier: .Exec, source: .Mode }
+    // With a UI the caller runs the confirm; enforcement stays out of the way.
+    assert enforce_approval(prompt, "bash", true) is .None
+    // Without a UI the prompt fails closed: an unasked prompt never runs.
+    let .Some(fail_closed) = enforce_approval(prompt, "bash", false) else {
+        assert false
+        return
+    }
+    assert fail_closed.contains("bash")
+    assert fail_closed.contains("fail-closed")
+
+    let allowed = ApprovalResolution { decision: .Allow, tier: .Read, source: .Mode }
+    assert enforce_approval(allowed, "read", false) is .None
+}
+
+test "denial messages name the tool and stay honest for every source" {
+    let user_message = denial_error("write", .UserPolicy)
+    assert user_message.starts_with("Tool \"write\" is blocked by user policy.")
+    assert user_message.contains("remove")
+    let mode_message = denial_error("eval", .Mode)
+    assert mode_message.starts_with("Tool \"eval\" is blocked by approval policy.")
+    assert !mode_message.contains("user policy")
+}

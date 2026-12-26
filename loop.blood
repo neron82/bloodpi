@@ -1,0 +1,2087 @@
+namespace bloodpi
+
+priv fn observe(
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    move event: Event
+) fails { AgentError } {
+    match emit(event) {
+        .Ok(()) => {},
+        .Err(error) => fail error,
+    }
+}
+
+priv fn aborted_results(calls: [ToolCall], reason: str) -> Vec<ToolResult> {
+    let results: Vec<ToolResult> = []
+    for call in calls {
+        results.push(ToolResult {
+            call_id: call.id.clone(),
+            ok: false,
+            output: "",
+            error: reason.clone(),
+        })
+    }
+    results
+}
+
+priv fn abort_message(
+    mut conversation: Conversation,
+    move message: Message,
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
+) {
+    let reason = if message.stop_reason == .Some("error".clone()) {
+        message.error_message.clone() ?? "provider error".clone()
+    } else {
+        "cancelled".clone()
+    }
+    let results = aborted_results(message.tool_calls.view_of(), reason)
+    conversation.append_assistant(message)
+    conversation.append_tool_results(results)
+    let _ = turn_emit(conversation)
+}
+
+priv fn abort_empty(
+    mut conversation: Conversation,
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
+) {
+    abort_message(mut conversation, Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [],
+        tool_call_id: .None,
+        stop_reason: .Some("aborted".clone()),
+    }, turn_emit)
+}
+
+priv fn abort_settled(
+    mut conversation: Conversation,
+    move turn: AgentTurn,
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
+) {
+    turn.message.stop_reason = .Some("aborted".clone())
+    conversation.append_assistant(turn.message)
+    conversation.append_tool_results(turn.results)
+    let _ = turn_emit(conversation)
+}
+
+// Borrowed precheck mirroring agent.blood's ids_need_repair, but testing
+// history collisions directly against conversation messages so the common
+// no-collision turn never clones historical ids into a reserved vec. Empty
+// history ids never match a non-empty candidate, matching the skip-empty rule
+// of conversation_tool_call_ids.
+priv fn conversation_ids_need_repair(c: view Conversation, calls: [ToolCall]) -> bool {
+    for i in 0u64..calls.len() {
+        let id = calls[i].id
+        if id.is_empty() {
+            return true
+        }
+        for j in 0u64..i {
+            if calls[j].id == id {
+                return true
+            }
+        }
+        for message in c.messages {
+            for call in message.tool_calls {
+                if call.id == id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn repair_message_ids(
+    move message: Message,
+    conversation: view Conversation,
+    nonce: u64
+) -> Message {
+    if !conversation_ids_need_repair(conversation, message.tool_calls.view_of()) {
+        return message
+    }
+    let reserved = conversation_tool_call_ids(conversation)
+    repair_tool_call_ids(message, reserved.view_of(), nonce)
+}
+
+pub fn run_agent(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_observed(mut conversation, config, stream, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) })?
+}
+
+priv fn stream_batch_from_result(move result: std.Result<Vec<StreamEvent>, AgentError>) -> StreamBatch {
+    match result {
+        .Ok(events) => StreamBatch { events, error: .None },
+        .Err(error) => StreamBatch { events: [], error: .Some(error) },
+    }
+}
+
+priv fn persist_stopped_message(
+    mut conversation: Conversation,
+    move message: Message,
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
+) needs { std.sys.Clock } {
+    let message = repair_message_ids(message, conversation, std.sys.Clock.now())
+    abort_message(mut conversation, message, turn_emit)
+}
+
+priv fn abort_stream_events(
+    mut conversation: Conversation,
+    move events: Vec<StreamEvent>,
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
+) needs { std.sys.Clock } {
+    let assembly = assemble_stream(move events)
+    let message = assembly.into_aborted_message()
+    persist_stopped_message(mut conversation, message, turn_emit)
+}
+
+priv fn recover_transient_tool_message(message: view Message) -> Option<Message> {
+    if message.stop_reason != .Some("error".clone()) || message.tool_calls.is_empty() {
+        return .None
+    }
+    for call in message.tool_calls {
+        if !is_known_tool(call.name) {
+            return .None
+        }
+    }
+    let recoverable = if message.error_message is .Some(text) {
+        is_recoverable_stream_error_text(text)
+    } else {
+        false
+    }
+    if !recoverable {
+        return .None
+    }
+    let recovered: Message = message.to_owned()
+    recovered.stop_reason = .Some("toolUse".clone())
+    recovered.error_message = .None
+    .Some(recovered)
+}
+
+priv fn run_agent_core(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {},
+    mut artifacts: ArtifactContext,
+    session_path: str,
+    compaction_facts: Option<CompactionLoopFacts>,
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    on_compacted: (move str) -> std.Result<(), AgentError> from {},
+    advisor_facts: Option<AdvisorRuntimeConfig>,
+    advisor_stream: (view Conversation) -> StreamBatch from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let compaction_session_id: str = if session_path.is_empty() { "" } else { journal_session_id(session_path) }
+    let compaction_cwd: str = if session_path.is_empty() { "." } else { journal_cwd(session_path) }
+    // Compaction bookkeeping: the dead-end record for the current message
+    // span, the last provider-reported context tokens (the trigger anchor),
+    // and the run-local compaction sequence (the no-journal entry id source).
+    let dead_end: Option<CompactionDeadEnd> = .None
+    let last_prompt_tokens: u64 = 0
+    let compaction_seq: u64 = 0
+    // `max_turns` bounds one interactive prompt/run when positive; 0 means
+    // unlimited (default, matching OMP's uncapped agent loop). `conversation.turns`
+    // is the lifetime turn total (persisted and shown in the UI), and must not
+    // exhaust a resumed session or a later prompt in the same TUI session.
+    let run_turns: u64 = 0
+    let run_turn_limit: u64 = conversation.max_turns
+    while run_turn_limit == 0u64 || run_turns < run_turn_limit {
+        if std.tasks.scope_cancelled() {
+            abort_empty(mut conversation, turn_emit)
+            fail AgentError.Cancelled
+        }
+        // Compaction pass (when enabled): runs before the turn's stream call so
+        // the provider sees the rewritten conversation. A blocked pass leaves
+        // the conversation and journal unchanged and records a dead end at the
+        // cut, suppressing retries until the conversation grows past it.
+        match compaction_facts {
+            .None => {},
+            .Some(facts) => {
+                let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, false)
+                match outcome {
+                    .Declined => {},
+                    .Blocked { cut_key } => {
+                        dead_end = .Some(CompactionDeadEnd { first_kept_id: .Some(cut_key) })
+                    },
+                    .Compacted { conversation: rewritten, entry_id, cut_key, headroom } => {
+                        conversation = rewritten
+                        let _ = on_compacted(entry_id)
+                        compaction_seq += 1
+                        dead_end = if headroom { .None } else { .Some(CompactionDeadEnd { first_kept_id: .Some(cut_key) }) }
+                        // The rewrite invalidates provider-side accounting.
+                        last_prompt_tokens = 0
+                    },
+                }
+            },
+        }
+        let batch = stream(conversation, config)
+        // Track the provider-reported context tokens for the compaction trigger.
+        let reported_tokens: Option<u64> = compaction_batch_prompt_tokens(batch.events.view_of())
+        if reported_tokens is .Some(tokens) {
+            last_prompt_tokens = tokens
+        }
+        let StreamBatch { events, error: stream_error } = batch
+        let message = match stream_error {
+            .Some(error) => {
+                if std.tasks.scope_cancelled() || error is .Cancelled {
+                    abort_stream_events(mut conversation, move events, turn_emit)
+                    fail AgentError.Cancelled
+                }
+                match error {
+                    .Provider { message: provider_message } => {
+                        let assembly = assemble_stream_for_error(move events)
+                        if assembly.errors != 0u64 {
+                            fail AgentError.Provider { message: provider_message }
+                        }
+                        let error_message = assembly.into_error_message(provider_message.clone())
+                        if recover_transient_tool_message(error_message) is .Some(recovered) {
+                            recovered
+                        } else {
+                            persist_stopped_message(mut conversation, error_message, turn_emit)
+                            fail AgentError.Provider { message: provider_message }
+                        }
+                    },
+                    .Cancelled => fail AgentError.Cancelled,
+                }
+            },
+            .None => {
+                if std.tasks.scope_cancelled() {
+                    abort_stream_events(mut conversation, move events, turn_emit)
+                    fail AgentError.Cancelled
+                }
+                let assembly = assemble_stream(move events)
+                let provider_error: Option<str> = if assembly.errors == 0u64 { assembly.error.clone() } else { .None }
+                if provider_error is .Some(message) {
+                    let error_message = assembly.into_error_message(message.clone())
+                    if recover_transient_tool_message(error_message) is .Some(recovered) {
+                        recovered
+                    } else {
+                        persist_stopped_message(mut conversation, error_message, turn_emit)
+                        fail AgentError.Provider { message }
+                    }
+                } else {
+                    // Malformed local stream data remains a fail-fast assembly error.
+                    assembly.into_message()?
+                }
+            },
+        }
+        let message = repair_message_ids(message, conversation, std.sys.Clock.now())
+        if !message.content.is_empty() {
+            match emit(Event.Text { delta: message.content.clone() }) {
+                .Ok(()) => {},
+                .Err(error) => {
+                    if std.tasks.scope_cancelled() || error is .Cancelled {
+                        message.stop_reason = .Some("aborted".clone())
+                        abort_message(mut conversation, message, turn_emit)
+                        fail AgentError.Cancelled
+                    }
+                    fail error
+                },
+            }
+        }
+        let has_tools = !message.tool_calls.is_empty()
+        let turn_batch = execute_turn_batch_observed_with_artifacts(message, config, emit, mut artifacts)
+        let AgentTurnBatch { turn, error: turn_error } = turn_batch
+        if turn_error is .Some(error) {
+            if std.tasks.scope_cancelled() || error is .Cancelled {
+                abort_settled(mut conversation, turn, turn_emit)
+                fail AgentError.Cancelled
+            }
+            fail error
+        }
+        // Rich settled results (post-spill) in call order; the runtime itself
+        // stays limited to live lifecycle events from its workers.
+        let result_count = turn.results.len()
+        let result_index = 0u64
+        while result_index < result_count {
+            let result = turn.results[result_index].clone()
+            match emit(Event.ToolResult { result }) {
+                .Ok(()) => {},
+                .Err(error) => {
+                    if std.tasks.scope_cancelled() || error is .Cancelled {
+                        abort_settled(mut conversation, turn, turn_emit)
+                        fail AgentError.Cancelled
+                    }
+                    fail error
+                },
+            }
+            result_index += 1u64
+        }
+        if std.tasks.scope_cancelled() {
+            abort_settled(mut conversation, turn, turn_emit)
+            fail AgentError.Cancelled
+        }
+        conversation.record_turn_result(turn)
+        run_turns += 1u64
+        if std.tasks.scope_cancelled() {
+            let _ = turn_emit(conversation)
+            fail AgentError.Cancelled
+        }
+        match turn_emit(conversation) {
+            .Ok(()) => {},
+            .Err(error) => fail error,
+        }
+        if std.tasks.scope_cancelled() {
+            fail AgentError.Cancelled
+        }
+        if !has_tools {
+            // Advisor review hook: the turn is already persisted, so the review
+            // request is built from the live conversation. Provider errors and
+            // cancellations degrade to a bounded status event and never fail or
+            // corrupt the primary turn; accepted advice is appended as one
+            // marked user message and re-persisted. The review request is a
+            // separate conversation, so advisor output never re-enters this
+            // loop, and this branch returns immediately, bounding the review to
+            // one attempt per run.
+            match advisor_facts {
+                .None => {},
+                .Some(facts) => {
+                    let outcome = run_advisor_review(conversation, facts, advisor_stream)
+                    match outcome {
+                        .Skipped => {},
+                        .Failed { status } => {
+                            let _ = emit(Event.Status { text: "advisor review unavailable: $status" })
+                        },
+                        .Reviewed { advice } => {
+                            conversation.append_user(advisor_advice_content(advice))
+                            match turn_emit(conversation) {
+                                .Ok(()) => {
+                                    let _ = emit(Event.Status { text: ADVISOR_STATUS_INJECTED.clone() })
+                                },
+                                .Err(_) => {
+                                    let _ = emit(Event.Status { text: ADVISOR_STATUS_NOT_PERSISTED.clone() })
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+            // A cancellation landing while the advisor review runs must not
+            // surface as a completed run: the turn is already persisted, so
+            // fail instead of publishing Done.
+            if std.tasks.scope_cancelled() {
+                fail AgentError.Cancelled
+            }
+            observe(emit, Event.Done)?
+            return true
+        }
+    }
+    false
+}
+
+/// Human-facing turn-cap message. Headless reports "turn limit reached" as
+/// the error; interactive surfaces say how to continue instead of stopping
+/// silently.
+pub fn turn_limit_message(max_turns: u64) -> str {
+    let unit = if max_turns == 1u64 { "turn" } else { "turns" }
+    "turn limit reached (${max_turns} ${unit} this prompt); send another prompt to continue"
+}
+
+pub fn run_agent_observed(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, { (c: view Conversation, cfg: RunConfig) -> StreamBatch =>
+        stream_batch_from_result(stream(c, cfg))
+    }, emit, { (_: view Conversation) -> std.Result<(), AgentError> => .Ok(()) }, mut ArtifactContext.disabled(), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+}
+
+// Journal persistence for the persistent loop. The reference (oh-my-pi's
+// session manager) derives the session id (a UUID), the cwd (the process
+// working directory), and per-entry timestamps from runtime state; the
+// harness loop has no such sources, so each is derived from the session path
+// or the clock, with these documented deviations:
+// - session id: the normalized session path — stable across resumes of the
+//   same file, distinct across files; the store layer never validates it.
+// - cwd: the session file's directory, `"."` when the path has no parent
+//   (the harness has no access to the process working directory).
+// - timestamp: one wall-clock reading per persist call, stamped on every
+//   entry that call appends (the reference stamps entries individually).
+
+/// The journal session id: the session path, normalized.
+priv fn journal_session_id(session_path: str) -> str {
+    std.path.normalize(session_path)
+}
+
+/// The journal cwd: the session file's directory, or `"."` when it has none.
+priv fn journal_cwd(session_path: str) -> str {
+    match std.path.parent_view(session_path) {
+        .Some(parent) => {
+            let dir: str = parent.to_owned()
+            if dir.is_empty() { "." } else { dir }
+        },
+        .None => ".",
+    }
+}
+
+/// The journal timestamp: the current wall-clock time as one RFC 3339 instant.
+priv fn journal_timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+priv fn persist_turn(session_path: str, c: view Conversation) -> std.Result<(), AgentError> needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.is_empty() {
+        .Ok(())
+    } else {
+        try {
+            // Append-only journal persistence: message entries append
+            // incrementally and metadata rides in `conversation-init` entries,
+            // so a turn no longer rewrites the whole pretty-JSON conversation.
+            append_conversation_journal(session_path, c, journal_session_id(session_path), journal_timestamp(), journal_cwd(session_path))?
+            .Ok(())
+        } catch {
+            JournalWireError.PayloadNotObject => .Err(AgentError.Provider { message: "session write failed" }),
+            std.sys.IoError { .. } => .Err(AgentError.Provider { message: "session write failed" }),
+        }
+    }
+}
+
+/// The compaction-aware turn persistence: dispatches on the journal's
+/// compaction state via `append_conversation_journal_auto`, so post-compaction
+/// turns append under compaction entry ids instead of positional ones.
+priv fn persist_turn_auto(session_path: str, c: view Conversation) -> std.Result<(), AgentError> needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.is_empty() {
+        .Ok(())
+    } else {
+        try {
+            append_conversation_journal_auto(session_path, c, journal_session_id(session_path), journal_timestamp(), journal_cwd(session_path))?
+            .Ok(())
+        } catch {
+            JournalWireError.PayloadNotObject => .Err(AgentError.Provider { message: "session write failed" }),
+            std.sys.IoError { .. } => .Err(AgentError.Provider { message: "session write failed" }),
+        }
+    }
+}
+
+/// The facts the loop needs to run a compaction pass: the budget anchors from
+/// the active and compaction models, the policy knobs, and the kept-recent
+/// tail sizing. A zero window means unknown (the trigger never runs).
+@derive(Copy)
+pub struct CompactionLoopFacts {
+    /// The active model's context window (the threshold trigger anchor).
+    pub context_window: u64
+    /// The compaction model's window (what the concrete request is validated
+    /// against). Equal to `context_window` for a same-model compaction.
+    pub compaction_context_window: u64
+    /// Output reserve charged against the compaction model's window.
+    pub output_reserve: u64
+    /// Request template and system overhead charged against the compaction
+    /// model's window.
+    pub template_overhead: u64
+    /// The compaction policy knobs (enable flag plus reserve/threshold).
+    pub policy: CompactionPolicy
+    /// Desired kept recent tail in tokens (the reference's keepRecentTokens).
+    pub keep_recent_tokens: u64
+}
+
+/// The outcome of one compaction pass over the live conversation.
+priv enum CompactionPassOutcome {
+    /// The trigger declined this pass (disabled, below threshold, dead-end
+    /// suppressed, or no safe cut). Nothing changed; the caller keeps its
+    /// dead-end record.
+    Declined,
+    /// The attempt was blocked before any mutation: the summary stream failed,
+    /// the response was unusable, or the journal write failed. `cut_key` is
+    /// the boundary's first-kept journal entry id, so the caller can record a
+    /// dead end and suppress retries at the same cut.
+    Blocked { cut_key: str },
+    /// The conversation was rewritten and the compaction journaled. Carries
+    /// the rewritten conversation, the compaction entry id (the caller's
+    /// prefix-invalidation hook detail), the cut key, and whether the rewrite
+    /// created recovery-band headroom.
+    Compacted {
+        conversation: Conversation,
+        entry_id: str,
+        cut_key: str,
+        headroom: bool,
+    },
+}
+
+/// The largest provider-reported prompt-token count among `events`, or `.None`
+/// when the batch carried no usage. The loop keeps the last seen value as the
+/// compaction trigger's provider anchor until a rewrite invalidates it.
+priv fn compaction_batch_prompt_tokens(events: [StreamEvent]) -> Option<u64> {
+    let seen: u64 = 0
+    let any: bool = false
+    for event in events {
+        match event {
+            .Usage { usage } => {
+                if usage.prompt_tokens > seen {
+                    seen = usage.prompt_tokens
+                }
+                any = true
+            },
+            _ => {},
+        }
+    }
+    if any { .Some(seen) } else { .None }
+}
+
+/// The journal entry id of the live message at index `safe`: positional
+/// `msg-<safe>` while the journal has no usable compaction, and derived from
+/// the newest compaction entry's kept-tail ids (or its post-compaction message
+/// ids) once it does. This is the boundary's firstKeptEntryId and the
+/// dead-end cut key, so it is shift-invariant across no-progress rewrites.
+priv fn compaction_first_kept_journal_id(loaded: Option<JournalLoadResult>, safe: u64) -> str {
+    let .Some(journal) = loaded else {
+        return "msg-${safe}"
+    }
+    let .Some(state) = conversation_journal_latest_compaction(journal.entries) else {
+        return "msg-${safe}"
+    }
+    if safe == 0 {
+        return state.entry.id.clone()
+    }
+    if safe - 1 < state.tail_entry_ids.len() {
+        return state.tail_entry_ids[safe - 1].clone()
+    }
+    "${state.entry.id}-msg-${safe - state.tail_entry_ids.len() - 1}"
+}
+
+/// One compaction pass over the live conversation: estimate the stored
+/// conversation, pick the kept-recent cut, run the trigger, send the summary
+/// request through the caller's compaction stream path, rewrite the
+/// conversation, and journal the compaction append-only. Every mutation
+/// happens only after the whole pass succeeds; a blocked pass leaves the
+/// conversation and the journal unchanged. The trigger validated the exact
+/// request it approved (same numbers), so no request trimming is needed here.
+priv fn run_compaction_pass(
+    conversation: Conversation,
+    session_path: str,
+    session_id: str,
+    cwd: str,
+    facts: CompactionLoopFacts,
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    provider_context_tokens: u64,
+    dead_end: Option<CompactionDeadEnd>,
+    run_seq: u64,
+    force: bool,
+) -> CompactionPassOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let messages = conversation.messages
+    let total: u64 = messages.len()
+    if total == 0 {
+        return .Declined
+    }
+    // Local stored-conversation estimate (the trigger anchor beside the
+    // provider-reported number).
+    let stored_estimate: u64 = compaction_estimate_tokens(conversation.system_prompt)
+    let index: u64 = 0
+    while index < total {
+        let .Some(message) = messages.get_cloned(index) else { break }
+        stored_estimate += compaction_message_estimate_tokens(message)
+        index += 1
+    }
+    // Desired cut: keep the most recent tail within the kept-tail budget,
+    // repaired to a tool-pair boundary.
+    let tail_budget: u64 = compaction_kept_tail_budget(facts.context_window, facts.policy, facts.keep_recent_tokens)
+    let desired: u64 = compaction_recent_tail_boundary(messages, tail_budget)
+    let safe: u64 = compaction_safe_boundary(messages, desired)
+    if safe == 0 || safe >= total {
+        // The whole conversation already fits the kept tail: nothing to summarize.
+        return .Declined
+    }
+    // Journal state (if any): the newest usable compaction determines the
+    // journal ids of live messages and the compaction entry numbering. An
+    // unreadable journal degrades to positional ids; the persist below fails
+    // and blocks the pass if the journal really is unwritable.
+    let loaded: Option<JournalLoadResult> = if session_path.is_empty() {
+        .None
+    } else {
+        try {
+            load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+    };
+    // The boundary's first-kept journal entry id: the dead-end cut key and the
+    // compaction entry's firstKeptEntryId.
+    let first_kept_entry_id: str = compaction_first_kept_journal_id(loaded, safe)
+    // Build the summarization request (the builder repairs the cut pair-safely).
+    let request = compaction_summary_request(conversation, desired)
+    // Rebuild the dead-end record: the parameter is a read borrow, and the
+    // trigger input owns its fields.
+    let dead_end_field: Option<CompactionDeadEnd> = match dead_end {
+        .Some(recorded) => {
+            let kept: Option<str> = match recorded.first_kept_id {
+                .Some(id) => .Some(id.clone()),
+                .None => .None,
+            }
+            .Some(CompactionDeadEnd { first_kept_id: kept })
+        },
+        .None => .None,
+    }
+    let input = CompactionTriggerInput {
+        provider_context_tokens: provider_context_tokens,
+        stored_estimate_tokens: stored_estimate,
+        context_window: facts.context_window,
+        compaction_context_window: facts.compaction_context_window,
+        output_reserve: facts.output_reserve,
+        template_overhead: facts.template_overhead,
+        request_tokens_estimate: request.tokens_estimate + COMPACTION_REQUEST_OVERHEAD_TOKENS,
+        settings: facts.policy,
+        dead_end: dead_end_field,
+        prepared_first_kept_id: .Some(first_kept_entry_id.clone()),
+    }
+    let decision = if force {
+        let validation = validate_compaction_request(input.request_tokens_estimate, input.compaction_context_window, input.output_reserve, input.template_overhead)
+        let context_tokens = compaction_context_tokens(input.provider_context_tokens, input.stored_estimate_tokens)
+        let threshold_tokens = compaction_threshold_tokens(input.context_window, input.settings)
+        if validation.fits {
+            CompactionTriggerDecision { should_run: true, reason: CompactionTriggerReason.Runs, context_tokens, threshold_tokens, validation }
+        } else {
+            CompactionTriggerDecision { should_run: false, reason: CompactionTriggerReason.RequestOverflow { excess: validation.excess }, context_tokens, threshold_tokens, validation }
+        }
+    } else {
+        compaction_trigger_decision(input)
+    }
+    if !decision.should_run {
+        return .Declined
+    }
+    // Send the built request through the caller's compaction stream path. A
+    // provider error, abort, cancel, or unusable response blocks the pass with
+    // everything unchanged.
+    let batch = compaction_stream(request.conversation)
+    if batch.error is .Some(_) {
+        return .Blocked { cut_key: first_kept_entry_id.clone() }
+    }
+    let assembly = assemble_stream(move batch.events)
+    if assembly.errors > 0 || assembly.error is .Some(_) {
+        return .Blocked { cut_key: first_kept_entry_id.clone() }
+    }
+    let .Some(summary) = compaction_parse_summary_response(assembly.content) else {
+        return .Blocked { cut_key: first_kept_entry_id.clone() }
+    }
+    // Rewrite the live conversation. The refusals (NothingToSummarize,
+    // EmptySummary) cannot occur here: safe > 0 was checked above and the
+    // parser rejects empty summaries.
+    let new_conversation: Conversation = match compaction_rewrite_conversation(conversation, desired, summary) {
+        .Rewritten { conversation: rewritten, .. } => rewritten,
+        _ => return .Blocked { cut_key: first_kept_entry_id.clone() },
+    }
+    let tokens_before: u64 = stored_estimate
+    // Residual estimate of the rewritten conversation (the journal's tokensAfter).
+    let residual_estimate: u64 = compaction_estimate_tokens(new_conversation.system_prompt)
+    let residual_index: u64 = 0
+    while residual_index < new_conversation.messages.len() {
+        let .Some(message) = new_conversation.messages.get_cloned(residual_index) else { break }
+        residual_estimate += compaction_message_estimate_tokens(message)
+        residual_index += 1
+    }
+    let headroom: bool = compaction_created_headroom(residual_estimate, 0, facts.context_window, facts.policy)
+    if session_path.is_empty() {
+        return .Compacted { conversation: new_conversation, entry_id: "compaction-${run_seq}", cut_key: first_kept_entry_id, headroom: headroom }
+    }
+    // Journal the compaction (append-only): sync the pre-rewrite history first
+    // so the compaction entry's firstKeptEntryId resolves against entries
+    // already on disk, then append the compaction entry after it.
+    let disk_compaction_count: u64 = if loaded is .Some(journal) {
+        let count: u64 = 0
+        let entry_index: u64 = 0
+        while entry_index < journal.entries.len() {
+            if journal.entries[entry_index].r#type == COMPACTION_ENTRY_TYPE {
+                count += 1
+            }
+            entry_index += 1
+        }
+        count
+    } else {
+        0
+    }
+    let entry_id: str = "compaction-${disk_compaction_count}"
+    let timestamp: str = journal_timestamp()
+    let persisted: Option<Option<str>> = try {
+        .Some(append_conversation_journal_auto(session_path, conversation, session_id, timestamp, cwd)?)
+    } catch {
+        JournalWireError.PayloadNotObject => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(parent) = persisted else {
+        // Journal sync failed: leave the conversation and journal unchanged.
+        return .Blocked { cut_key: first_kept_entry_id }
+    }
+    let entry = compaction_entry_from_summary(summary, entry_id.clone(), parent.clone(), timestamp, first_kept_entry_id.clone(), tokens_before, .Some(residual_estimate), .Some(CompactionMethod.Remote))
+    let journal_entry: Option<JournalEntry> = try {
+        .Some(conversation_journal_compaction_entry(entry, parent)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(journal_entry) = journal_entry else {
+        return .Blocked { cut_key: first_kept_entry_id }
+    }
+    let appended: bool = try {
+        append_journal_entry_file(session_path, journal_entry)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !appended {
+        return .Blocked { cut_key: first_kept_entry_id }
+    }
+    .Compacted { conversation: new_conversation, entry_id: entry_id, cut_key: first_kept_entry_id, headroom: headroom }
+}
+
+/// Outcome of a user-requested manual `/compact` pass.
+pub enum ManualCompactionOutcome {
+    Declined,
+    Blocked { reason: str },
+    Compacted { conversation: Conversation, entry_id: str },
+}
+
+/// Runs one forced compaction pass for the interactive `/compact` command:
+/// threshold/dead-end gating is bypassed, but the concrete request must still
+/// fit the compaction model's effective budget and the journal remains
+/// append-only. Errors leave the conversation and journal untouched.
+pub fn compact_conversation_now(
+    conversation: Conversation,
+    facts: CompactionLoopFacts,
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    session_path: str
+) -> ManualCompactionOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let session_id = if session_path.is_empty() { "" } else { journal_session_id(session_path) }
+    let cwd = if session_path.is_empty() { "." } else { journal_cwd(session_path) }
+    let outcome = run_compaction_pass(conversation, session_path, session_id, cwd, facts, compaction_stream, 0u64, .None, 0u64, true)
+    match outcome {
+        .Declined => ManualCompactionOutcome.Declined,
+        .Blocked { cut_key } => ManualCompactionOutcome.Blocked { reason: "compaction could not run at ${cut_key} (request overflow or summary failure)" },
+        .Compacted { conversation: rewritten, entry_id, .. } => ManualCompactionOutcome.Compacted { conversation: rewritten, entry_id },
+    }
+}
+
+pub fn run_agent_persistent_observed(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, { (c: view Conversation, cfg: RunConfig) -> StreamBatch =>
+        stream_batch_from_result(stream(c, cfg))
+    }, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn(session_path, c)
+    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+}
+
+pub fn run_agent_persistent_batch_observed(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn(session_path, c)
+    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+}
+
+pub fn run_agent_persistent_batch(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    session_path: str
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_persistent_batch_observed(mut conversation, config, stream, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }, session_path)?
+}
+
+/// The status text published when a compaction lands. The manual `/compact`
+/// path and any `on_compacted` callback wiring share this wording so both
+/// surfaces read the same.
+pub fn compaction_status_text(move entry_id: str) -> str {
+    "compacted: ${entry_id}".clone()
+}
+
+/// A persistent loop with live compaction: runs a compaction pass before each
+/// turn (see `run_compaction_pass`), rewriting the conversation in place,
+/// appending the compaction entry to the journal, and notifying `on_compacted`
+/// with the compaction entry id (the prefix-invalidation detail). Turn
+/// persistence is compaction-aware (`persist_turn_auto`), so post-compaction
+/// messages append under the compaction entry's ids.
+///
+/// `compaction_stream` sends the built summary request (the executor-built
+/// conversation up to the boundary) and returns the batch; a provider error,
+/// abort, cancel, or unusable response blocks the pass with everything
+/// unchanged. `facts` supplies the budget anchors; a disabled policy or an
+/// unknown window declines every pass.
+pub fn run_agent_persistent_batch_compaction_observed(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn_auto(session_path, c)
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+}
+
+/// A persistent loop with live compaction and a no-op event observer.
+pub fn run_agent_persistent_batch_compaction(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_persistent_batch_compaction_observed(mut conversation, config, stream, compaction_stream, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }, session_path, facts, on_compacted)?
+}
+
+/// A persistent loop with live compaction and a live advisor review hook:
+/// after the assistant's final response, `advisor_facts` (when enabled with a
+/// resolved model) drives one bounded review through `advisor_stream`; accepted
+/// advice is appended to the conversation as one marked user message and
+/// persisted. `.None` advisor facts issue zero advisor requests. Advisor
+/// provider errors and cancellations surface as a bounded status event and
+/// never fail or corrupt the primary turn.
+pub fn run_agent_persistent_batch_compaction_advisor_observed(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    advisor_facts: Option<AdvisorRuntimeConfig>,
+    advisor_stream: (view Conversation) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn_auto(session_path, c)
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream)?
+}
+
+/// A persistent compaction loop with an advisor review hook and a no-op event
+/// observer.
+pub fn run_agent_persistent_batch_compaction_advisor(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    advisor_facts: Option<AdvisorRuntimeConfig>,
+    advisor_stream: (view Conversation) -> StreamBatch from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_persistent_batch_compaction_advisor_observed(mut conversation, config, stream, compaction_stream, advisor_facts, advisor_stream, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }, session_path, facts, on_compacted)?
+}
+
+pub fn run_agent_persistent(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> from {},
+    session_path: str
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_persistent_observed(mut conversation, config, stream, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }, session_path)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_repair_message_ids(move message: Message, conversation: view Conversation, nonce: u64) -> Message {
+    repair_message_ids(message, conversation, nonce)
+}
+
+test "budget: loop id repair fast path allocates nothing on clean ids" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "hist1", name: "read", arguments: "{}" }],
+        tool_call_id: .None,
+    })
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+            ToolCall { id: "fresh1", name: "read", arguments: "{}" },
+            ToolCall { id: "fresh2", name: "bash", arguments: "{}" },
+        ],
+        tool_call_id: .None,
+    }
+    let repaired = budget_repair_message_ids(message, conversation, 42u64)
+    assert repaired.tool_calls[0].id == "fresh1"
+    assert repaired.tool_calls[1].id == "fresh2"
+}
+
+test "loop id repair dedups ids colliding with history" {
+    let conversation = Conversation.new("system", 4)
+    conversation.append_assistant(Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
+        tool_call_id: .None,
+    })
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }],
+        tool_call_id: .None,
+    }
+    let repaired = repair_message_ids(message, conversation, 42u64)
+    assert repaired.tool_calls[0].id == "c1_dup1"
+}
+
+test "persistent loop saves completed turns" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 0 {
+                .Ok([StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" }, StreamEvent.Done])
+            } else {
+                .Ok([StreamEvent.Text { delta: "done" }, StreamEvent.Done])
+            }
+        }, "/conversation.json")?
+        assert completed
+        let saved = load_conversation("/conversation.json")?
+        assert saved.turns == 2
+        assert saved.messages.len() == 4
+        assert saved.messages[3].content == "done"
+    }
+}
+
+test "persistent loop appends journal entries instead of rewriting pretty JSON" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 0 {
+                .Ok([StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" }, StreamEvent.Done])
+            } else {
+                .Ok([StreamEvent.Text { delta: "done" }, StreamEvent.Done])
+            }
+        }, "/journal-loop.json")?
+        assert completed
+        let text: str = std.sys.Fs.read_text("/journal-loop.json")?
+        // JSONL journal, not the legacy pretty-JSON conversation.
+        assert text.starts_with("{\"type\":\"session\"")
+        // Two persist calls: the first wrote the full journal, the second
+        // appended; each metadata state gets its own init entry.
+        let inits: Vec<str> = text.split(CONVERSATION_INIT_CUSTOM_TYPE)
+        assert inits.len() == 3
+        let saved = load_conversation("/journal-loop.json")?
+        assert saved.turns == 2
+        assert saved.messages.len() == 4
+        assert saved.messages[3].content == "done"
+    }
+}
+
+test "persistent loop resumes a previous run's journal and keeps appending" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let first = Conversation.new("system", 4)
+        first.append_user("go")
+        let completed = run_agent_persistent(mut first, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 0 {
+                .Ok([StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" }, StreamEvent.Done])
+            } else {
+                .Ok([StreamEvent.Text { delta: "done" }, StreamEvent.Done])
+            }
+        }, "/resume-journal.json")?
+        assert completed
+        let before = load_conversation("/resume-journal.json")?
+        assert before.turns == 2
+        assert before.messages.len() == 4
+        let resumed = load_or_new_conversation("/resume-journal.json", "system", 4)?
+        resumed.append_user("again")
+        let completed_again = run_agent_persistent(mut resumed, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            .Ok([StreamEvent.Text { delta: "done2" }, StreamEvent.Done])
+        }, "/resume-journal.json")?
+        assert completed_again
+        let saved = load_conversation("/resume-journal.json")?
+        assert saved.turns == 3
+        assert saved.messages.len() == 6
+        assert saved.messages[4].content == "again"
+        assert saved.messages[5].content == "done2"
+    }
+}
+
+test "persistent sessions retain spill artifacts across turns" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let big = std.text.repeat("x", 60000)
+        std.sys.Fs.write_atomic("/big.txt", big.clone())?
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent(mut conversation, RunConfig { workers: 1, max_output_bytes: 100000 }, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 0 {
+                .Ok([StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{\"path\":\"/big.txt\"}" }, StreamEvent.Done])
+            } else if c.turns == 1 {
+                .Ok([StreamEvent.ToolCallDelta { index: 0, id: "c2", name: "read", arguments: "{\"path\":\"/big.txt\"}" }, StreamEvent.Done])
+            } else {
+                .Ok([StreamEvent.Text { delta: "done" }, StreamEvent.Done])
+            }
+        }, "/session.json")?
+        assert completed
+        let saved = load_conversation("/session.json")?
+        assert saved.turns == 3
+        let saw_zero = false
+        let saw_one = false
+        for message in saved.messages.view_of() {
+            if message.role == "tool" && message.content.contains("local://0.log") {
+                saw_zero = true
+            }
+            if message.role == "tool" && message.content.contains("local://1.log") {
+                saw_one = true
+            }
+        }
+        assert saw_zero && saw_one
+        let recovered_zero = execute_tool_with_artifact_dir(ToolCall { id: "r0", name: "read", arguments: "{\"path\":\"local://0.log\"}" }, RunConfig { max_output_bytes: 100000 }, "/session.json.artifacts")
+        let recovered_one = execute_tool_with_artifact_dir(ToolCall { id: "r1", name: "read", arguments: "{\"path\":\"local://1.log\"}" }, RunConfig { max_output_bytes: 100000 }, "/session.json.artifacts")
+        assert recovered_zero.ok && recovered_zero.output == big
+        assert recovered_one.ok && recovered_one.output == big
+    }
+}
+
+test "cancelled batch persists partial assistant output and placeholder results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let cancelled = try {
+            run_agent_persistent_batch(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch {
+                    events: [
+                        StreamEvent.Text { delta: "partial" },
+                        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{}" },
+                        StreamEvent.Done,
+                    ],
+                    error: .Some(AgentError.Cancelled),
+                }
+            }, "/cancelled.json")?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            _ => false,
+        }
+        assert cancelled
+        let saved = load_conversation("/cancelled.json")?
+        assert saved.turns == 0
+        let saw_assistant = false
+        let saw_placeholder = false
+        for message in saved.messages.view_of() {
+            if message.role == "assistant" && message.stop_reason == .Some("aborted".clone()) {
+                assert message.content == "partial"
+                assert message.tool_calls.len() == 1
+                saw_assistant = true
+            }
+            if message.role == "tool" && message.tool_call_id == .Some("c1".clone()) {
+                assert message.content == "cancelled"
+                saw_placeholder = true
+            }
+        }
+        assert saw_assistant && saw_placeholder
+    }
+}
+
+test "cancelled text observer persists aborted partial message" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let cancelled = try {
+            run_agent_persistent_observed(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                .Ok([StreamEvent.Text { delta: "partial" }, StreamEvent.Done])
+            }, { (move event: Event) -> std.Result<(), AgentError> =>
+                match event {
+                    .Text { .. } => .Err(AgentError.Cancelled),
+                    _ => .Ok(()),
+                }
+            }, "/observer-cancel.json")?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            _ => false,
+        }
+        assert cancelled
+        let saved = load_conversation("/observer-cancel.json")?
+        assert saved.turns == 0
+        assert saved.messages.len() == 2
+        assert saved.messages[1].role == "assistant"
+        assert saved.messages[1].content == "partial"
+        assert saved.messages[1].stop_reason == .Some("aborted".clone())
+    }
+}
+test "cancelled tool observer persists settled results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let cancelled = try {
+            run_agent_persistent_observed(mut conversation, RunConfig { workers: 1 }, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                .Ok([StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" }, StreamEvent.Done])
+            }, { (move event: Event) -> std.Result<(), AgentError> =>
+                match event {
+                    .ToolCallEnded { .. } => .Err(AgentError.Cancelled),
+                    _ => .Ok(()),
+                }
+            }, "/tool-observer-cancel.json")?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            _ => false,
+        }
+        assert cancelled
+        let saved = load_conversation("/tool-observer-cancel.json")?
+        assert saved.turns == 0
+        assert saved.messages.len() == 3
+        assert saved.messages[1].role == "assistant"
+        assert saved.messages[1].stop_reason == .Some("aborted".clone())
+        assert saved.messages[2].role == "tool"
+        assert saved.messages[2].content == "Tool missing not found"
+    }
+}
+test "loop feeds tool results back and stops on a final response" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = try {
+            run_agent(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                if c.turns > 100 {
+                    .Err(AgentError.Cancelled)
+                } else {
+                    let events: Vec<StreamEvent> = if c.turns == 0 {
+                        [
+                            StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" },
+                            StreamEvent.Done,
+                        ]
+                    } else {
+                        [StreamEvent.Text { delta: "done" }, StreamEvent.Done]
+                    }
+                    .Ok(events)
+                }
+            })?
+            true
+        } catch {
+            _ => false,
+        }
+        assert completed
+        assert conversation.turns == 2
+        assert conversation.messages.len() == 4
+        assert conversation.messages[1].role == "assistant"
+        assert conversation.messages[2].role == "tool"
+        assert conversation.messages[2].tool_call_id == .Some("c1")
+        assert conversation.messages[3].content == "done"
+    }
+}
+
+test "streaming transport drives a complete tool turn" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, http.Client.Stub(.empty()), std.sys.Env.Empty } {
+        http.ClientStubCtrl.on_post("/v1/one/chat/completions", 200, r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"missing","arguments":"{}"}}]}}]}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.on_post("/v1/two/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"done"}}]}
+
+data: [DONE]
+
+"#)
+        let first = Config {
+            provider_url: "http://local/v1/one".clone(),
+            model: "test-model".clone(),
+            ..Config.default()
+        }
+        let second = Config {
+            provider_url: "http://local/v1/two".clone(),
+            model: "test-model".clone(),
+            ..Config.default()
+        }
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 0 {
+                stream_completion(c, first, [], "")
+            } else {
+                stream_completion(c, second, [], "")
+            }
+        })?
+        assert completed
+        assert conversation.turns == 2
+        assert conversation.messages.len() == 4
+        assert conversation.messages[2].role == "tool"
+        assert conversation.messages[2].tool_call_id == .Some("c1")
+        assert conversation.messages[3].content == "done"
+    }
+}
+
+test "observed loop emits rich lifecycle events for parallel tools" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let seen: Vec<Event> = []
+        let conversation = Conversation.new("system", 2)
+        conversation.append_user("go")
+        let completed = run_agent_observed(mut conversation, RunConfig { workers: 2 }, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 0 {
+                .Ok([
+                    StreamEvent.ToolCallDelta { index: 0, id: "a", name: "missing-a", arguments: "{\"path\":\"/a.txt\"}" },
+                    StreamEvent.ToolCallDelta { index: 1, id: "b", name: "missing-b", arguments: "{\"path\":\"/b.txt\"}" },
+                    StreamEvent.Done,
+                ])
+            } else {
+                .Ok([StreamEvent.Text { delta: "done" }, StreamEvent.Done])
+            }
+        }, { (move event: Event) -> std.Result<(), AgentError> => {
+            seen.push(event)
+            .Ok(())
+        } })?
+        assert completed
+        // Per call: ToolCall, ToolCallStarted, ToolCallEnded, plus one ordered
+        // ToolResult; then the final Text and Done.
+        assert seen.len() == 10
+        let a_call = false
+        let b_call = false
+        let a_open = false
+        let b_open = false
+        let a_ended = false
+        let b_ended = false
+        let violations = 0u64
+        let text_count = 0u64
+        let done_count = 0u64
+        let call_events = 0u64
+        let result_events = 0u64
+        seen.drain_with { move event => {
+            match event {
+                .ToolCall { call } => {
+                    call_events += 1
+                    if call.id == "a" {
+                        assert call.name == "missing-a" && call.arguments == "{\"path\":\"/a.txt\"}"
+                        a_call = true
+                    } else if call.id == "b" {
+                        assert call.name == "missing-b" && call.arguments == "{\"path\":\"/b.txt\"}"
+                        b_call = true
+                    } else {
+                        violations += 1
+                    }
+                },
+                .ToolCallStarted { call_id, .. } => {
+                    if call_id == "a" {
+                        if a_call { a_open = true } else { violations += 1 }
+                    } else if call_id == "b" {
+                        if b_call { b_open = true } else { violations += 1 }
+                    } else {
+                        violations += 1
+                    }
+                },
+                .ToolCallEnded { call_id, ok } => {
+                    assert !ok
+                    if call_id == "a" {
+                        if a_open {
+                            a_open = false
+                            a_ended = true
+                        } else { violations += 1 }
+                    } else if call_id == "b" {
+                        if b_open {
+                            b_open = false
+                            b_ended = true
+                        } else { violations += 1 }
+                    } else {
+                        violations += 1
+                    }
+                },
+                .ToolResult { result } => {
+                    result_events += 1
+                    assert !result.ok && result.output == ""
+                    if result.call_id == "a" {
+                        assert result.error == "Tool missing-a not found"
+                        if !a_ended { violations += 1 }
+                    } else if result.call_id == "b" {
+                        assert result.error == "Tool missing-b not found"
+                        if !b_ended { violations += 1 }
+                    } else {
+                        violations += 1
+                    }
+                },
+                .Text { .. } => text_count += 1,
+                .Done => done_count += 1,
+                _ => { violations += 1 },
+            }
+        } }
+        assert violations == 0
+        assert !a_open && !b_open
+        assert call_events == 2 && result_events == 2
+        assert text_count == 1
+        assert done_count == 1
+        assert conversation.messages.len() == 5
+        assert conversation.messages[2].role == "tool"
+        assert conversation.messages[2].tool_call_id == .Some("a")
+        assert conversation.messages[3].role == "tool"
+        assert conversation.messages[3].tool_call_id == .Some("b")
+        assert conversation.messages[4].content == "done"
+    }
+}
+
+test "provider stream errors persist an error message without done or tool dispatch" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let done_seen = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let outcome = try {
+            run_agent_persistent_observed(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                .Ok([
+                    StreamEvent.Text { delta: "partial" },
+                    StreamEvent.ToolCallDelta { index: 0, id: "unsafe", name: "missing", arguments: "{}" },
+                    StreamEvent.Error { message: "offline" },
+                    StreamEvent.Done,
+                ])
+            }, { (move event: Event) -> std.Result<(), AgentError> =>
+                if event is .Done {
+                    let _ = done_seen.fetch_or(1u64, .SeqCst)
+                }
+                .Ok(())
+            }, "/conversation.json")?
+            "completed"
+        } catch {
+            AgentError.Provider { message } => "provider: $message",
+            AgentError.Cancelled => "cancelled",
+        }
+        assert outcome == "provider: offline"
+        assert done_seen.load(.SeqCst) == 0
+        assert conversation.messages.len() == 2
+        assert conversation.messages[1].role == "assistant"
+        assert conversation.messages[1].content == "partial"
+        assert conversation.messages[1].tool_calls.len() == 0
+        assert conversation.messages[1].stop_reason == .Some("error".clone())
+        assert conversation.messages[1].error_message == .Some("offline".clone())
+        assert conversation.turns == 0
+        let saved = load_conversation("/conversation.json")?
+        assert saved.messages.len() == 2
+    }
+}
+
+test "turn budget is per prompt and does not exhaust a resumed conversation" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 2)
+        conversation.turns = 10
+        conversation.append_user("continue")
+        let completed = run_agent_observed(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            if c.turns == 10 {
+                .Ok([
+                    StreamEvent.ToolCallDelta { index: 0, id: "a", name: "read", arguments: "{\"path\":\"/missing.txt\"}" },
+                    StreamEvent.Done,
+                ])
+            } else {
+                .Ok([StreamEvent.Text { delta: "continued" }, StreamEvent.Done])
+            }
+        }, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) })?
+        assert completed
+        assert conversation.turns == 12u64
+        assert conversation.messages[conversation.messages.len() - 1u64].content == "continued"
+    }
+}
+
+test "per-prompt turn cap still stops after max_turns and exposes a notice" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 1)
+        conversation.turns = 10
+        conversation.append_user("work")
+        let completed = run_agent_observed(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            .Ok([
+                StreamEvent.ToolCallDelta { index: 0, id: "a", name: "read", arguments: "{\"path\":\"/missing.txt\"}" },
+                StreamEvent.Done,
+            ])
+        }, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) })?
+        assert !completed
+        assert conversation.turns == 11u64
+        assert turn_limit_message(1u64) == "turn limit reached (1 turn this prompt); send another prompt to continue"
+    }
+}
+
+test "zero turn cap continues past the former 32-turn default" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 0)
+        conversation.append_user("long task")
+        let calls = 0u64
+        let completed = run_agent_observed(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            calls += 1u64
+            if c.turns < 35u64 {
+                .Ok([
+                    StreamEvent.ToolCallDelta { index: 0, id: "a", name: "read", arguments: "{\"path\":\"/missing.txt\"}" },
+                    StreamEvent.Done,
+                ])
+            } else {
+                .Ok([StreamEvent.Text { delta: "finished" }, StreamEvent.Done])
+            }
+        }, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) })?
+        assert completed
+        assert conversation.turns == 36u64
+        assert calls == 36u64
+        assert conversation.messages[conversation.messages.len() - 1u64].content == "finished"
+    }
+}
+
+test "observed loop publishes text and done events" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let seen = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 2)
+        conversation.append_user("go")
+        let completed = run_agent_observed(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            .Ok([StreamEvent.Text { delta: "hello" }, StreamEvent.Done])
+        }, { (move event: Event) -> std.Result<(), AgentError> =>
+            match event {
+                .Text { .. } => { let _ = seen.fetch_or(1u64, .SeqCst) },
+                .Done => { let _ = seen.fetch_or(2u64, .SeqCst) },
+                _ => { let _ = seen.fetch_or(4u64, .SeqCst) },
+            }
+            .Ok(())
+        })?
+        assert completed
+        assert seen.load(.SeqCst) == 3
+    }
+}
+
+test "provider failures persist an error message without discarding prior history" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let failed = try {
+            run_agent(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                .Err(AgentError.Provider { message: "offline" })
+            })?
+            false
+        } catch {
+            AgentError.Provider { .. } => true,
+            AgentError.Cancelled => false,
+        }
+        assert failed
+        assert conversation.messages.len() == 2
+        assert conversation.messages[1].role == "assistant"
+        assert conversation.messages[1].stop_reason == .Some("error".clone())
+        assert conversation.messages[1].error_message == .Some("offline".clone())
+        assert conversation.turns == 0
+    }
+}
+
+test "transport provider errors retain partial batch content" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let failed = try {
+            run_agent_persistent_batch(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch {
+                    events: [StreamEvent.Text { delta: "partial" }],
+                    error: .Some(AgentError.Provider { message: "offline".clone() }),
+                }
+            }, "/provider-batch.json")?
+            false
+        } catch {
+            AgentError.Provider { .. } => true,
+            AgentError.Cancelled => false,
+        }
+        assert failed
+        let saved = load_conversation("/provider-batch.json")?
+        assert saved.turns == 0
+        assert saved.messages.len() == 2
+        assert saved.messages[1].content == "partial"
+        assert saved.messages[1].stop_reason == .Some("error".clone())
+        assert saved.messages[1].error_message == .Some("offline".clone())
+    }
+}
+
+test "cancelled provider result persists an empty aborted assistant message" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let cancelled = try {
+            run_agent_persistent(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                .Err(AgentError.Cancelled)
+            }, "/conversation.json")?
+            false
+        } catch {
+            AgentError.Cancelled => true,
+            _ => false,
+        }
+        assert cancelled
+        assert conversation.messages.len() == 2
+        assert conversation.messages[1].role == "assistant"
+        assert conversation.messages[1].stop_reason == .Some("aborted".clone())
+        assert conversation.turns == 0
+        let saved = load_conversation("/conversation.json")?
+        assert saved.messages.len() == 2
+        assert saved.messages[1].stop_reason == .Some("aborted".clone())
+    }
+}
+
+test "cancelled clean stream persists partial text and placeholder results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        scope {
+            let parent = std.tasks.scope_token()
+            let conversation = Conversation.new("system", 4)
+            conversation.append_user("go")
+            let cancelled = try {
+                run_agent_persistent(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                    parent.cancel()
+                    .Ok([
+                        StreamEvent.Text { delta: "partial" },
+                        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" },
+                        StreamEvent.Done,
+                    ])
+                }, "/conversation.json")?
+                false
+            } catch {
+                AgentError.Cancelled => true,
+                _ => false,
+            }
+            assert cancelled
+            assert conversation.messages.len() == 3
+            assert conversation.messages[1].content == "partial"
+            assert conversation.messages[1].tool_calls.len() == 1
+            assert conversation.messages[1].stop_reason == .Some("aborted".clone())
+            assert conversation.messages[2].role == "tool"
+            assert conversation.messages[2].tool_call_id == .Some("c1")
+            assert conversation.messages[2].content == "cancelled"
+            assert conversation.turns == 0
+            let saved = load_conversation("/conversation.json")?
+            assert saved.messages.len() == 3
+        }
+    }
+}
+
+test "cancellation after tool settlement persists real results without a turn increment" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        scope {
+            let parent = std.tasks.scope_token()
+            let conversation = Conversation.new("system", 4)
+            conversation.append_user("go")
+            let cancelled = try {
+                run_agent_persistent_observed(mut conversation, RunConfig { workers: 1 }, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                    .Ok([
+                        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" },
+                        StreamEvent.Done,
+                    ])
+                }, { (move event: Event) -> std.Result<(), AgentError> =>
+                    if event is .ToolCallEnded {
+                        parent.cancel()
+                    }
+                    .Ok(())
+                }, "/conversation.json")?
+                false
+            } catch {
+                AgentError.Cancelled => true,
+                _ => false,
+            }
+            assert cancelled
+            assert conversation.messages.len() == 3
+            assert conversation.messages[1].stop_reason == .Some("aborted".clone())
+            assert conversation.messages[2].role == "tool"
+            assert conversation.messages[2].content == "Tool missing not found"
+            assert conversation.turns == 0
+            let saved = load_conversation("/conversation.json")?
+            assert saved.messages.len() == 3
+        }
+    }
+}
+
+test "reasoning deltas persist to the journal and never reach the wire" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("ponder this")
+        let completed = run_agent_persistent_batch_observed(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+            StreamBatch { events: [
+                StreamEvent.Reasoning { delta: "thinking " },
+                StreamEvent.Reasoning { delta: "hard" },
+                StreamEvent.Text { delta: "answer" },
+                StreamEvent.Done,
+            ], error: .None }
+        }, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }, "/reasoning.json")?
+        assert completed
+        // The journal carries the assembled reasoning alongside the turn.
+        let text: str = std.sys.Fs.read_text("/reasoning.json")?
+        assert text.contains(r#""reasoning":"thinking hard""#)
+        // Resume restores the reasoning with the transcript.
+        let saved = load_conversation("/reasoning.json")?
+        assert saved.messages.len() == 2
+        assert saved.messages[1].content == "answer"
+        assert saved.messages[1].reasoning is .Some(r) && r == "thinking hard"
+        // The wire request never replays reasoning to the provider.
+        let config: Config = Config { model: "m", ..Config.default() }
+        let specs: [ToolSpec] = []
+        let request = build_request(saved, config, specs, true)?
+        let body: str = std.json.encode(request)
+        assert !body.contains("reasoning")
+    }
+}
+
+test "cancellation inside the stream callback persists the abort without Done" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        scope {
+            let parent = std.tasks.scope_token()
+            let done_seen = std.sync.Atomic.new<u64>(0)
+            let conversation = Conversation.new("system", 4)
+            conversation.append_user("go")
+            let cancelled = try {
+                run_agent_persistent_batch_observed(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                    parent.cancel()
+                    StreamBatch { events: [
+                        StreamEvent.Text { delta: "partial" },
+                        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" },
+                        StreamEvent.Done,
+                    ], error: .None }
+                }, { (move event: Event) -> std.Result<(), AgentError> =>
+                    if event is .Done {
+                        let _ = done_seen.fetch_add(1u64, .SeqCst)
+                    }
+                    .Ok(())
+                }, "/conversation.json")?
+                false
+            } catch {
+                AgentError.Cancelled => true,
+                _ => false,
+            }
+            assert cancelled
+            assert done_seen.load(.SeqCst) == 0u64
+            // The aborted turn is still persisted: partial text plus a
+            // placeholder result for the unsettled tool call.
+            let saved = load_conversation("/conversation.json")?
+            assert saved.messages.len() == 3
+            assert saved.messages[1].content == "partial"
+            assert saved.messages[1].stop_reason == .Some("aborted".clone())
+            assert saved.messages[2].role == "tool"
+            assert saved.messages[2].content == "cancelled"
+        }
+    }
+}
+
+test "recoverable provider errors execute retained tool calls through transport" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()), std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty } {
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: .BodyErr {
+                prefix: std.bytes.of_str(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"path\":\"/http-recovered.txt\",\"content\":\"ok\"}"}},{"index":1,"id":"unsafe","function":{"name":"bash","arguments":"{"}}]}}]}
+
+"#),
+                kind: http.RequestError.BodyRead { detail: "connection reset".clone() },
+            },
+        })
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let outcome = try {
+            let completed = run_agent_persistent_batch(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                if c.turns == 0 {
+                    stream_completion_batch(c, Config {
+                        provider_url: "http://local/v1".clone(),
+                        model: "test-model".clone(),
+                        ..Config.default()
+                    }, [], "")
+                } else {
+                    StreamBatch {
+                        events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done],
+                        error: .None,
+                    }
+                }
+            }, "/recovered-http.json")?
+            if completed { "completed".clone() } else { "incomplete".clone() }
+        } catch {
+            AgentError.Provider { message } => "provider: $message".clone(),
+            AgentError.Cancelled => "cancelled".clone(),
+        }
+        assert outcome == "completed"
+        let saved = load_conversation("/recovered-http.json")?
+        assert saved.turns == 2
+        assert saved.messages.len() == 4
+        assert saved.messages[1].stop_reason == .Some("toolUse".clone())
+        assert saved.messages[1].error_message is .None
+        assert saved.messages[1].tool_calls.len() == 1
+        assert saved.messages[1].tool_calls[0].name == "write"
+        assert saved.messages[2].role == "tool"
+        assert saved.messages[2].content.contains("wrote 2 bytes")
+        assert std.sys.Fs.read_text("/http-recovered.txt")? == "ok"
+    }
+}
+
+test "provider errors retain ended calls and pair placeholder results" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let failed = try {
+            run_agent_persistent_batch(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch {
+                    events: [
+                        StreamEvent.Text { delta: "partial" },
+                        StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{" },
+                        StreamEvent.ToolCallEnd { index: 0, call: ToolCall { id: "c1", name: "read", arguments: "{}" } },
+                        StreamEvent.ToolCallDelta { index: 1, id: "unsafe", name: "bash", arguments: "{" },
+                    ],
+                    error: .Some(AgentError.Provider { message: "offline".clone() }),
+                }
+            }, "/provider-ended.json")?
+            false
+        } catch {
+            AgentError.Provider { .. } => true,
+            AgentError.Cancelled => false,
+        }
+        assert failed
+        let saved = load_conversation("/provider-ended.json")?
+        assert saved.turns == 0
+        assert saved.messages.len() == 3
+        assert saved.messages[1].stop_reason == .Some("error".clone())
+        assert saved.messages[1].error_message == .Some("offline".clone())
+        assert saved.messages[1].tool_calls.len() == 1
+        assert saved.messages[1].tool_calls[0].id == "c1"
+        assert saved.messages[2].role == "tool"
+        assert saved.messages[2].tool_call_id == .Some("c1".clone())
+        assert saved.messages[2].content == "offline"
+    }
+}
+
+test "finish reason and trailing usage propagate through the loop" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 2)
+        conversation.append_user("go")
+        let completed = run_agent(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+            .Ok([
+                StreamEvent.Text { delta: "hello" },
+                StreamEvent.Finish { stop_reason: "stop", error_message: .None },
+                StreamEvent.Usage { usage: StreamUsage { prompt_tokens: 1, completion_tokens: 2 } },
+                StreamEvent.Done,
+            ])
+        })?
+        assert completed
+        assert conversation.messages.len() == 2
+        assert conversation.messages[1].role == "assistant"
+        assert conversation.messages[1].content == "hello"
+        assert conversation.messages[1].stop_reason == .Some("stop")
+    }
+}
+
+/// A conversation whose stored estimate (system prompt + twelve 202-byte user
+/// messages) clears a 600-token threshold under a 2000-token window, with a
+/// kept-tail budget of 180 tokens.
+priv fn compaction_test_conversation() -> Conversation {
+    let conversation = Conversation.new("system", 8)
+    let big = std.text.repeat("a", 202)
+    let index: u64 = 0
+    while index < 12 {
+        conversation.append_user(big.clone())
+        index += 1
+    }
+    conversation
+}
+
+priv fn compaction_test_facts() -> CompactionLoopFacts {
+    CompactionLoopFacts {
+        context_window: 2000,
+        compaction_context_window: 2000,
+        output_reserve: 0,
+        template_overhead: 0,
+        policy: CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(600), threshold_percent: .None },
+        keep_recent_tokens: 200,
+    }
+}
+
+test "compaction rewrites the conversation, journals the entry, and resumes" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let session_path = "/e2e.json"
+        let conversation = compaction_test_conversation()
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            session_path,
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        // The journal keeps the original history append-only, then the
+        // compaction entry, then the post-compaction message under its ids.
+        let journal = std.sys.Fs.read_text(session_path)?
+        assert journal.contains("\"msg-0\"")
+        assert journal.contains("\"msg-11\"")
+        assert journal.contains("\"compaction-0\"")
+        assert journal.contains("SUMMARY")
+        assert journal.contains("compaction-0-msg-0")
+        // Resume reconstructs the compacted conversation: summary head, the
+        // kept tail, and the new message.
+        let resumed = load_conversation(session_path)?
+        assert resumed.messages.len() == 5
+        assert resumed.messages[0].content.contains("[compaction summary]")
+        assert resumed.messages[0].content.contains("SUMMARY")
+        assert resumed.messages[1].content == std.text.repeat("a", 202)
+        assert resumed.messages[4].content == "done"
+    }
+}
+
+test "compaction provider error leaves the conversation and journal unchanged" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let session_path = "/err.json"
+        let conversation = compaction_test_conversation()
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction offline" }) }
+            },
+            session_path,
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        // The run completes on the unchanged conversation; the journal holds
+        // only positional history (no compaction entry, no summary).
+        let journal = std.sys.Fs.read_text(session_path)?
+        assert journal.contains("\"msg-0\"")
+        assert !journal.contains("compaction")
+        let resumed = load_conversation(session_path)?
+        assert resumed.messages[0].role == "user"
+        assert !resumed.messages[0].content.contains("[compaction summary]")
+    }
+}
+
+test "compaction keeps a tool-call group intact across the cut" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let session_path = "/tools.json"
+        // Nine 202-byte user messages, then an assistant tool call with a large
+        // argument frame and its result: the kept-tail budget fits the result
+        // but not the call, so the desired cut lands on the tool result and the
+        // safe-boundary repair moves it to the assistant call.
+        let conversation = Conversation.new("system", 8)
+        let big = std.text.repeat("a", 202)
+        let index: u64 = 0
+        while index < 9 {
+            conversation.append_user(big.clone())
+            index += 1
+        }
+        conversation.append_assistant(Message {
+            role: "assistant",
+            content: "",
+            tool_calls: [ToolCall { id: "c1".clone(), name: "read".clone(), arguments: std.text.repeat("j", 600) }],
+            tool_call_id: .None,
+            stop_reason: .None,
+            error_message: .None,
+        })
+        let results: Vec<ToolResult> = [ToolResult { call_id: "c1".clone(), ok: true, output: std.text.repeat("t", 100), error: "" }]
+        conversation.append_tool_results(results)
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            session_path,
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        // The cut was repaired: the kept tail starts with the assistant call
+        // and its result together, so no tool message is orphaned.
+        let resumed = load_conversation(session_path)?
+        assert resumed.messages[0].content.contains("[compaction summary]")
+        assert resumed.messages[1].role == "assistant"
+        assert resumed.messages[1].tool_calls.len() == 1
+        assert resumed.messages[1].tool_calls[0].id == "c1"
+        assert resumed.messages[2].role == "tool"
+        assert resumed.messages[2].tool_call_id == .Some("c1".clone())
+    }
+}
+test "advisor disabled facts issue zero advisor requests" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let advisor_calls = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch_compaction_advisor(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) }
+            },
+            .None,
+            { (_: view Conversation) -> StreamBatch =>
+                let _ = advisor_calls.fetch_add(1u64, .SeqCst)
+                StreamBatch { events: [], error: .None }
+            },
+            "/advisor-off.json",
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        assert advisor_calls.load(.SeqCst) == 0u64
+        let saved = load_conversation("/advisor-off.json")?
+        assert saved.messages.len() == 2u64
+        assert saved.messages[1].content == "done"
+    }
+}
+
+test "advisor disabled config issues zero advisor requests" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let advisor_calls = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch_compaction_advisor(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) }
+            },
+            .Some(AdvisorRuntimeConfig.disabled()),
+            { (_: view Conversation) -> StreamBatch =>
+                let _ = advisor_calls.fetch_add(1u64, .SeqCst)
+                StreamBatch { events: [], error: .None }
+            },
+            "/advisor-disabled.json",
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        assert advisor_calls.load(.SeqCst) == 0u64
+        let saved = load_conversation("/advisor-disabled.json")?
+        assert saved.messages.len() == 2u64
+    }
+}
+
+test "advisor enabled reviews the final response once and persists advice" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let advisor_calls = std.sync.Atomic.new<u64>(0)
+        let review_shape_seen = std.sync.Atomic.new<u64>(0)
+        let injected_seen = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch_compaction_advisor_observed(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) }
+            },
+            .Some(AdvisorRuntimeConfig { enabled: true, model: "advisor-model", ..AdvisorRuntimeConfig.disabled() }),
+            { (request: view Conversation) -> StreamBatch =>
+                let _ = advisor_calls.fetch_add(1u64, .SeqCst)
+                // Record the review request shape: advisor system prompt plus a
+                // transcript of the completed turn.
+                if request.system_prompt == ADVISOR_REVIEW_SYSTEM_PROMPT {
+                    let body: str = request.messages[0].content
+                    if body.contains("user: go") {
+                        if body.contains("assistant: done") {
+                            let _ = review_shape_seen.fetch_add(1u64, .SeqCst)
+                        }
+                    }
+                }
+                StreamBatch { events: [StreamEvent.Text { delta: "check the tests" }, StreamEvent.Done], error: .None }
+            },
+            { (move event: Event) -> std.Result<(), AgentError> =>
+                match event {
+                    .Status { text } => {
+                        if text == ADVISOR_STATUS_INJECTED {
+                            let _ = injected_seen.fetch_add(1u64, .SeqCst)
+                        }
+                    },
+                    _ => {},
+                }
+                .Ok(())
+            },
+            "/advisor-on.json",
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        assert advisor_calls.load(.SeqCst) == 1u64
+        assert review_shape_seen.load(.SeqCst) == 1u64
+        assert injected_seen.load(.SeqCst) == 1u64
+        let saved = load_conversation("/advisor-on.json")?
+        assert saved.messages.len() == 3u64
+        assert saved.messages[2].role == "user"
+        assert saved.messages[2].content == "[advisor] check the tests"
+    }
+}
+
+test "advisor provider failure leaves the primary turn intact" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let unavailable_seen = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch_compaction_advisor_observed(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) }
+            },
+            .Some(AdvisorRuntimeConfig { enabled: true, model: "advisor-model", ..AdvisorRuntimeConfig.disabled() }),
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "advisor offline" }) }
+            },
+            { (move event: Event) -> std.Result<(), AgentError> =>
+                match event {
+                    .Status { text } => {
+                        if text.contains("advisor review unavailable") {
+                            let _ = unavailable_seen.fetch_add(1u64, .SeqCst)
+                        }
+                    },
+                    _ => {},
+                }
+                .Ok(())
+            },
+            "/advisor-fail.json",
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        assert unavailable_seen.load(.SeqCst) == 1u64
+        let saved = load_conversation("/advisor-fail.json")?
+        assert saved.messages.len() == 2u64
+        assert saved.messages[1].content == "done"
+    }
+}
+
+test "advisor reviews once across a multi-turn run" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let advisor_calls = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch_compaction_advisor(
+            mut conversation,
+            RunConfig {},
+            { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                if c.turns == 0 {
+                    StreamBatch { events: [StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" }, StreamEvent.Done], error: .None }
+                } else {
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) }
+            },
+            .Some(AdvisorRuntimeConfig { enabled: true, model: "advisor-model", ..AdvisorRuntimeConfig.disabled() }),
+            { (_: view Conversation) -> StreamBatch =>
+                let _ = advisor_calls.fetch_add(1u64, .SeqCst)
+                StreamBatch { events: [StreamEvent.Text { delta: "look closer" }, StreamEvent.Done], error: .None }
+            },
+            "/advisor-multi.json",
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        assert advisor_calls.load(.SeqCst) == 1u64
+        let saved = load_conversation("/advisor-multi.json")?
+        // user, assistant tool call, tool result, assistant final, advisor advice.
+        assert saved.messages.len() == 5u64
+        assert saved.messages[4].role == "user"
+        assert saved.messages[4].content == "[advisor] look closer"
+    }
+}
+
+test "compaction status text names the entry id" {
+    assert compaction_status_text("compaction-0".clone()) == "compacted: compaction-0"
+}

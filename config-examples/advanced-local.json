@@ -1,0 +1,158 @@
+{
+  "config_version": 1,
+  "provider": "openai-compatible",
+  "provider_url": "http://127.0.0.1:8080/v1",
+  "model": "local-model:high",
+  "api_key_file": "/path/to/API.key",
+  "allow_http": true,
+  "allow_private_ips": true,
+  "active_profile": "local-deep",
+  "default_agent": "generalist",
+  "max_turns": 48,
+  "workers": 8,
+  "timeout_ms": 120000,
+  "timeout_tool_ms": 900000,
+  "compaction_enabled": true,
+  "compaction_threshold_percent": 80,
+  "compaction_output_reserve_tokens": 8192,
+  "advisor_enabled": false,
+  "profiles": [
+    {
+      "name": "local-base",
+      "description": "Local models through a local OpenAI-compatible endpoint",
+      "settings": {
+        "provider": "local",
+        "api_key_file": "/path/to/API.key",
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "stop": []
+      }
+    },
+    {
+      "name": "local-fast",
+      "extends": "local-base",
+      "description": "Low latency local coding",
+      "settings": {
+        "model": "local-model:low",
+        "reasoning_effort": "low",
+        "max_turns": 32,
+        "workers": 4,
+        "tools_disabled": ["github", "web_search"]
+      }
+    },
+    {
+      "name": "local-deep",
+      "extends": "local-base",
+      "description": "Local deep reasoning with review prompt",
+      "settings": {
+        "model": "local-model-large:high",
+        "reasoning_effort": "high",
+        "system_prompt_file": "prompts/local-deep.md",
+        "prompt_context_enabled": true,
+        "context_disabled": ["CLAUDE.md"],
+        "tools_disabled": ["web_search"],
+        "max_turns": 64,
+        "workers": 8
+      }
+    }
+  ],
+  "providers": [
+    {
+      "id": "local",
+      "display_name": "Local OpenAI-compatible endpoint",
+      "kind": "openai_compatible",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "api_key_file": "/path/to/API.key",
+      "headers": [{ "name": "X-Local-Engine", "value": "local" }],
+      "request_params": { "chat_template_kwargs": { "enable_thinking": true } },
+      "timeout_ms": 120000,
+      "retry_attempts": 3
+    },
+    {
+      "id": "local-small",
+      "display_name": "Secondary local endpoint",
+      "kind": "openai_compatible",
+      "base_url": "http://127.0.0.1:8081/v1",
+      "api_key_file": "/path/to/API.key"
+    }
+  ],
+  "models": [
+    {
+      "id": "local-model",
+      "display_name": "Local Model",
+      "aliases": ["local", "coder"],
+      "provider": "local",
+      "context_window": 131072,
+      "max_output_tokens": 8192,
+      "local": true,
+      "temperature": 0.2,
+      "top_p": 0.9,
+      "reasoning_effort": "high",
+      "supports_tools": true,
+      "supports_vision": true
+    },
+    {
+      "id": "local-model-large",
+      "display_name": "Local Large Model",
+      "aliases": ["large"],
+      "provider": "local",
+      "context_window": 262144,
+      "max_output_tokens": 16384,
+      "local": true,
+      "reasoning_effort": "high"
+    },
+    {
+      "id": "local-model-small",
+      "display_name": "Local Small Model",
+      "provider": "local-small",
+      "context_window": 65536,
+      "max_output_tokens": 4096,
+      "local": true,
+      "reasoning_effort": "low",
+      "request_params": { "top_k": 40 }
+    }
+  ],
+  "agents": [
+    {
+      "name": "generalist",
+      "description": "Default primary coding agent",
+      "settings": {
+        "tools_enabled": ["read", "write", "edit", "bash", "glob", "grep", "search", "task", "wait", "todo"],
+        "compaction_threshold_percent": 80
+      }
+    },
+    {
+      "name": "scout",
+      "description": "Read-only repository explorer",
+      "extends": "generalist",
+      "settings": {
+        "model": "local-model:low",
+        "reasoning_effort": "low",
+        "tools_enabled": ["read", "glob", "grep"],
+        "system_prompt_override": "You are a fast read-only scout. Report exact file references and findings."
+      }
+    },
+    {
+      "name": "reviewer",
+      "description": "Independent code reviewer",
+      "extends": "generalist",
+      "settings": {
+        "model": "local-model-small",
+        "system_prompt_file": "prompts/reviewer.md",
+        "tools_enabled": ["read", "glob", "grep", "bash"],
+        "temperature": 0.1
+      }
+    }
+  ],
+  "task_profiles": [
+    { "name": "default", "model": "local-model:high", "agent": "generalist" },
+    { "name": "scout", "model": "local-model:low", "agent": "scout", "max_turns": 16, "workers": 4 },
+    { "name": "review", "model": "local-model-small", "agent": "reviewer", "max_turns": 24, "workers": 4 }
+  ],
+  "skills_dirs": ["examples/skills"],
+  "skills_disabled": ["experimental-skill"],
+  "context_files": ["instructions/team-style.md"],
+  "context_disabled": ["CLAUDE.md"],
+  "tools_disabled": ["github"],
+  "request_params": { "chat_template_kwargs": { "enable_thinking": true } }
+}

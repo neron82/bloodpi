@@ -1,0 +1,1518 @@
+namespace bloodpi
+
+// Bounded regex search backed by ripgrep. The first pass collects matching file
+// names; the second searches only the requested page. This keeps both process
+// output and the number of files searched bounded. Archive members, URLs, and
+// internal selectors are deliberately not emulated by this slice.
+priv const GREP_FILE_PAGE_SIZE: u64 = 20u64
+priv const GREP_SINGLE_FILE_MATCHES: u64 = 50u64
+priv const GREP_MULTI_FILE_MATCHES: u64 = 10u64
+priv const GREP_MAX_BYTES: u64 = 51200u64
+// Budget for probing whether gitignored files would match a directory
+// search that found nothing; mirrors GITIGNORE_PROBE_TIMEOUT_MS in the
+// reference.
+priv const GREP_GITIGNORE_PROBE_TIMEOUT_MS: u64 = 5000u64
+
+priv struct GrepHeadTruncation {
+    content: str,
+    kept_lines: u64,
+    truncated: bool,
+}
+
+priv struct GrepMatch {
+    line_number: u64,
+    text: str,
+    is_match: bool,
+}
+
+priv struct GrepFileSection {
+    file: str,
+    display: str,
+    matches: Vec<GrepMatch>,
+    match_count: u64,
+    capped: bool,
+}
+
+priv struct GrepExclusion {
+    pattern: str,
+    any_depth: bool,
+}
+
+priv struct GrepTarget {
+    base: str,
+    glob: str,
+    has_glob: bool,
+    bare_glob: bool,
+    is_dir: bool,
+    is_file: bool,
+    ranges: Vec<LineRange>,
+    exclusions: Vec<GrepExclusion>,
+}
+
+priv struct GrepRangeSpec {
+    display: str,
+    ranges: Vec<LineRange>,
+}
+
+priv struct GrepScope {
+    targets: Vec<GrepTarget>,
+    missing: Vec<str>,
+    root_refused: Option<str>,
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct GrepFileMatchDetail {
+    path: str,
+    count: u64,
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct GrepTruncation {
+    content: str,
+    truncated: bool,
+    truncated_by: str,
+    total_lines: u64,
+    total_bytes: u64,
+    output_lines: u64,
+    output_bytes: u64,
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct GrepDetails {
+    match_count: u64,
+    file_count: u64,
+    files: Vec<str>,
+    file_matches: Vec<GrepFileMatchDetail>,
+    @std.Json(omit_empty: true)
+    file_limit_reached: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    per_file_limit_reached: Option<u64> = .None,
+    truncated: bool,
+    @std.Json(omit_empty: true)
+    scope_path: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    missing_paths: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    binary_matches: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    display_content: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    truncation: Option<GrepTruncation> = .None,
+}
+
+// A directory search that respected .gitignore and found nothing says
+// whether ignored files would have matched, so "no matches" is not
+// mistaken for absence (generated docs, plans, vendored sources). The
+// probe is bounded: one --no-ignore files-with-matches run with a
+// 5-second budget and the first eligible hit wins. Best effort: a probe
+// that times out, fails, or finds nothing leaves the plain no-match
+// result, matching the reference's swallow-on-probe-failure.
+priv fn grep_gitignore_probe_note(
+    eligible: bool,
+    pattern: str,
+    scope: view GrepScope,
+    case_sensitive: bool,
+    config: RunConfig,
+    call_id: str
+) -> str needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !eligible || scope.targets.len() != 1u64 {
+        return ""
+    }
+    let note = ""
+    for target in scope.targets {
+        let paths_arr: [str] = [target.base.clone()]
+        let probe_cmd = grep_command(pattern.clone(), paths_arr, true, case_sensitive, false, 1u64, 0u64, 0u64, false)
+        probe_cmd.timeout_ns = GREP_GITIGNORE_PROBE_TIMEOUT_MS * 1000000u64
+        let probed: Option<ToolResult> = try {
+            .Some(run_process_cancellable(probe_cmd, config, call_id.clone(), true)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        };
+        let .Some(result) = probed else {
+            continue
+        };
+        if !result.ok {
+            continue
+        };
+        let .Some(example) = grep_gitignore_example(result.output, target.base.clone(), target) else {
+            continue
+        };
+        note.push(grep_gitignore_ignored_note(grep_display_path(example)))
+    }
+    note
+}
+
+// First probe hit wins: rg --files-with-matches lists files in path
+// order, and glob/exclusion-filtered hits are not examples.
+priv fn grep_gitignore_example(output: str, base: str, target: view GrepTarget) -> Option<str> {
+    for line in output.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let rel = grep_target_rel(line.clone(), base.clone())
+        if !grep_target_matches(target, rel) {
+            continue
+        }
+        return .Some(line.clone())
+    }
+    .None
+}
+
+// Exact reference wording: ignored files would have matched, so the
+// caller does not read "no matches" as absence.
+priv fn grep_gitignore_ignored_note(example: str) -> str {
+    "Gitignored files match (e.g. ${example}); pass `gitignore: false` to search them.".clone()
+}
+
+priv fn grep_empty_details(
+    move scope_path: str,
+    move missing_paths: Vec<str>,
+    move binary_matches: Vec<str>
+) -> GrepDetails {
+    GrepDetails {
+        match_count: 0u64,
+        file_count: 0u64,
+        files: [],
+        file_matches: [],
+        file_limit_reached: .None,
+        per_file_limit_reached: .None,
+        truncated: false,
+        scope_path: .Some(scope_path),
+        missing_paths: missing_paths,
+        binary_matches: binary_matches,
+        display_content: .None,
+        truncation: .None,
+    }
+}
+
+priv fn grep_scope_display(entries: Vec<str>, multi: bool) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for entry in entries {
+        let normalized = grep_strip_quotes(entry)
+        let shown = grep_display_path(normalized.clone())
+        if !multi && shown.ends_with("/") && shown.len() > 1u64 {
+            parts.push(shown[0u64..shown.len() - 1u64].clone())
+        } else {
+            parts.push(shown)
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn grep_details_value(details: GrepDetails) -> Option<std.json.Value> {
+    let encoded = std.json.encode(details)
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(encoded)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    };
+    parsed
+}
+
+priv fn grep_result(
+    move call_id: str,
+    ok: bool,
+    move output: str,
+    move error: str,
+    move details: Option<GrepDetails>,
+    useless: bool
+) -> ToolResult {
+    let value: Option<std.json.Value> = match details {
+        .Some(chosen) => grep_details_value(chosen),
+        .None => Option<std.json.Value>.None,
+    }
+    let useless_value: Option<bool> = if useless { Option<bool>.Some(true) } else { Option<bool>.None }
+    ToolResult { call_id: call_id, ok: ok, output: output, error: error, details: value, useless: useless_value }
+}
+
+priv fn grep_has_glob_chars(path: str) -> bool {
+    for c: u32 in path.chars() {
+        if c == 42u32 || c == 63u32 || c == 91u32 || c == 123u32 || c == 125u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grep_strip_quotes(input: str) -> str {
+    let trimmed = input.trim()
+    if trimmed.len() > 1u64 && trimmed.byte(0u64) == 34u8 && trimmed.byte(trimmed.len() - 1u64) == 34u8 {
+        return trimmed[1u64..trimmed.len() - 1u64].clone()
+    }
+    trimmed
+}
+
+priv fn grep_to_path_list(raw: str) -> Vec<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() >= 2u64 && trimmed.starts_with("[") && trimmed.ends_with("]") {
+        let decoded: Vec<str> = try {
+            std.json.decode<Vec<str>>(trimmed.clone())?
+        } catch {
+            std.json.Bad { .. } => return {
+                let fallback: Vec<str> = []
+                fallback.push(raw.clone())
+                fallback
+            },
+        };
+        return decoded
+    }
+    let list: Vec<str> = []
+    list.push(raw.clone())
+    list
+}
+
+priv fn grep_normalize_raw_parts(raw: Vec<str>) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in raw {
+        let normalized = grep_strip_quotes(part)
+        if !normalized.is_empty() {
+            parts.push(normalized)
+        }
+    }
+    parts
+}
+
+priv fn grep_literal_exists(path: str) -> bool needs { std.sys.Fs } {
+    let attempt: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result<std.sys.Stat, std.sys.IoError>.Ok(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        err => Result<std.sys.Stat, std.sys.IoError>.Err(err)
+    };
+    match attempt {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn grep_glob_prefix_len(path: str) -> u64 {
+    let normalized = std.text.replace(path, "\\", "/")
+    let i = 0u64
+    while i < normalized.len() {
+        let b = normalized.byte(i)
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 123u8 {
+            return i
+        }
+        i = i + 1u64
+    }
+    normalized.len()
+}
+
+priv fn grep_glob_last_slash(normalized: str, before: u64) -> Option<u64> {
+    let i = 0u64
+    let last: Option<u64> = .None
+    while i < before {
+        if normalized.byte(i) == 47u8 {
+            last = .Some(i)
+        }
+        i = i + 1u64
+    }
+    last
+}
+
+priv fn grep_glob_base(path: str) -> str {
+    let normalized = std.text.replace(path, "\\", "/")
+    let first = grep_glob_prefix_len(normalized.clone())
+    match grep_glob_last_slash(normalized.clone(), first) {
+        .None => ".".clone(),
+        .Some(at) => {
+            let base = normalized[0u64..at].clone()
+            if base.is_empty() {
+                "/".clone()
+            } else {
+                base
+            }
+        },
+    }
+}
+
+priv fn grep_glob_pattern(path: str) -> str {
+    let normalized = std.text.replace(path, "\\", "/")
+    let first = grep_glob_prefix_len(normalized.clone())
+    match grep_glob_last_slash(normalized.clone(), first) {
+        .None => normalized,
+        .Some(at) => normalized[at + 1u64..normalized.len()].clone(),
+    }
+}
+
+priv fn grep_part_resolves(part: str) -> bool needs { std.sys.Fs } {
+    if grep_has_glob_chars(part.clone()) {
+        return grep_literal_exists(grep_glob_base(part.clone()))
+    }
+    grep_literal_exists(part)
+}
+
+priv fn grep_bare_glob_fragment(part: str) -> bool {
+    if !grep_has_glob_chars(part.clone()) || part.contains("/") || part.contains("\\") {
+        return false
+    }
+    let b = part.byte(0u64)
+    !(b == 42u8 || b == 63u8 || b == 91u8 || b == 123u8)
+}
+
+priv fn grep_any_resolves(parts: Vec<str>) -> bool needs { std.sys.Fs } {
+    for part in parts {
+        if grep_part_resolves(part.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grep_all_resolve(parts: Vec<str>) -> bool needs { std.sys.Fs } {
+    for part in parts {
+        if !grep_part_resolves(part.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn grep_any_bare_glob_fragment(parts: Vec<str>) -> bool {
+    for part in parts {
+        if grep_bare_glob_fragment(part.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grep_expand_entry(entry: str) -> Vec<str> needs { std.sys.Fs } {
+    let normalized = grep_strip_quotes(entry)
+    let one: Vec<str> = []
+    if normalized.is_empty() {
+        return one
+    }
+    let mixed_raw = glob_split_delimited_raw(normalized.clone(), .Mixed)
+    if mixed_raw.len() < 2u64 {
+        one.push(normalized)
+        return one
+    }
+    if grep_literal_exists(normalized.clone()) {
+        one.push(normalized)
+        return one
+    }
+    let split_probe = split_path_and_sel(normalized.clone(), true)
+    if split_probe.sel is .Some(_) && grep_literal_exists(split_probe.path.clone()) {
+        one.push(normalized)
+        return one
+    }
+    let semis_raw = glob_split_delimited_raw(normalized.clone(), .Semicolon)
+    if semis_raw.len() >= 2u64 {
+        let parts = grep_normalize_raw_parts(semis_raw)
+        if !parts.is_empty() {
+            return parts
+        }
+    }
+    let commas_raw = glob_split_delimited_raw(normalized.clone(), .Comma)
+    if commas_raw.len() >= 2u64 {
+        let parts = grep_normalize_raw_parts(commas_raw)
+        if parts.len() >= 2u64 && grep_any_resolves(parts.clone()) {
+            return parts
+        }
+    }
+    let ws_raw = glob_split_delimited_raw(normalized.clone(), .Whitespace)
+    if ws_raw.len() >= 2u64 {
+        let parts = grep_normalize_raw_parts(ws_raw)
+        if parts.len() >= 2u64 && !grep_any_bare_glob_fragment(parts.clone()) && grep_all_resolve(parts.clone()) {
+            return parts
+        }
+    }
+    let mixed_parts = grep_normalize_raw_parts(glob_split_delimited_raw(normalized.clone(), .Mixed))
+    if mixed_parts.len() >= 2u64 && !grep_any_bare_glob_fragment(mixed_parts.clone()) && grep_all_resolve(mixed_parts.clone()) {
+        return mixed_parts
+    }
+    one.push(normalized)
+    one
+}
+
+priv fn grep_expand_paths(raw: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = grep_to_path_list(raw)
+    let expanded: Vec<str> = []
+    for entry in entries {
+        let parts = grep_expand_entry(entry.clone())
+        for part in parts {
+            expanded.push(part.clone())
+        }
+    }
+    if expanded.is_empty() {
+        expanded.push(".".clone())
+    }
+    expanded
+}
+
+priv fn grep_normalize_exclusion(pattern: str) -> str {
+    let normalized = std.text.replace(pattern, "\\", "/")
+    while normalized.ends_with("/") && normalized.len() > 1u64 {
+        normalized = normalized[0u64..normalized.len() - 1u64].clone()
+    }
+    if normalized.starts_with("./") {
+        normalized = normalized[2u64..normalized.len()].clone()
+    }
+    normalized
+}
+
+priv fn grep_compile_exclusion(pattern: str, root_display: str) -> Option<GrepExclusion> {
+    let normalized = grep_normalize_exclusion(pattern.clone())
+    if normalized.is_empty() {
+        return .None
+    }
+    let anchored = (normalized.contains("/") || pattern.contains("/")) && !normalized.starts_with("**")
+    if !anchored {
+        return .Some(GrepExclusion { pattern: normalized, any_depth: true })
+    }
+    if root_display.is_empty() || root_display == "." {
+        return .Some(GrepExclusion { pattern: normalized, any_depth: false })
+    }
+    let prefix = "${root_display}/"
+    if normalized.starts_with(prefix.clone()) {
+        return .Some(GrepExclusion { pattern: normalized[prefix.len()..].clone(), any_depth: false })
+    }
+    if normalized == root_display {
+        return .None
+    }
+    .None
+}
+
+priv fn grep_compile_exclusions(patterns: Vec<str>, target: view GrepTarget) -> Vec<GrepExclusion> needs { std.sys.Fs } {
+    let compiled: Vec<GrepExclusion> = []
+    if !target.is_dir {
+        return compiled
+    }
+    let root_display = grep_display_path(target.base.clone())
+    for pattern in patterns {
+        match grep_compile_exclusion(pattern.clone(), root_display.clone()) {
+            .Some(exclusion) => compiled.push(exclusion),
+            .None => {},
+        }
+    }
+    compiled
+}
+
+priv fn grep_resolve_scope(entries: Vec<str>) -> GrepScope needs { std.sys.Fs } {
+    let raw_targets: Vec<GrepTarget> = []
+    let exclusions: Vec<str> = []
+    let missing: Vec<str> = []
+    let root_refused: Option<str> = .None
+    for entry in entries {
+        let normalized = grep_strip_quotes(entry)
+        if normalized.is_empty() {
+            continue
+        }
+        let split = split_path_and_sel(normalized.clone(), true)
+        let whole_exists = grep_literal_exists(normalized.clone())
+        let split_exists = split.sel is .Some(_) && grep_literal_exists(split.path.clone())
+        let literal_exists = whole_exists || split_exists
+        if normalized.starts_with("!") && !literal_exists {
+            exclusions.push(normalized[1u64..normalized.len()].clone())
+            continue
+        }
+        let has_selector = !whole_exists && split.sel is .Some(_)
+        let path_part = if has_selector { split.path.clone() } else { normalized.clone() }
+        let parsed_ranges = if has_selector {
+            let parsed: Option<ReadSelector> = try {
+                .Some(parse_read_selector(split.sel.clone())?)
+            } catch {
+                err => .None,
+            };
+            match parsed {
+                .Some(.Lines { ranges: value, .. }) => value,
+                _ => [],
+            }
+        } else {
+            []
+        };
+        let ranges = parsed_ranges
+        let has_glob = grep_has_glob_chars(path_part.clone()) && !grep_literal_exists(path_part.clone())
+        let base = if has_glob { grep_glob_base(path_part.clone()) } else { path_part.clone() }
+        let pattern = if has_glob { grep_glob_pattern(path_part.clone()) } else { "".clone() }
+        if !grep_literal_exists(base.clone()) {
+            missing.push(normalized)
+            continue
+        }
+        let stat_kind: Option<std.sys.FileKind> = try {
+            .Some(std.sys.Fs.stat(base.clone())?.kind)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        };
+        let is_dir = stat_kind is .Some(kind) && kind is std.sys.FileKind.Dir
+        let is_file = stat_kind is .Some(kind) && kind is std.sys.FileKind.File
+        if has_glob && !is_dir {
+            missing.push(normalized)
+            continue
+        }
+        let resolved = try {
+            std.sys.Fs.resolve(base.clone())?
+        } catch {
+            std.sys.IoError { .. } => base.clone(),
+        };
+        if resolved == "/" && base != "." && root_refused is .None {
+            root_refused = .Some(base.clone())
+        }
+        let bare_glob = has_glob && !path_part.contains("/") && !path_part.contains("\\")
+        raw_targets.push(GrepTarget { base, glob: pattern, has_glob, bare_glob, is_dir, is_file, ranges, exclusions: [] })
+    }
+    if raw_targets.is_empty() && !exclusions.is_empty() {
+        let base = ".".clone()
+        let resolved = try {
+            std.sys.Fs.resolve(base.clone())?
+        } catch {
+            std.sys.IoError { .. } => base.clone(),
+        };
+        if resolved == "/" && root_refused is .None {
+            root_refused = .Some(base.clone())
+        }
+        raw_targets.push(GrepTarget {
+            base,
+            glob: "".clone(),
+            has_glob: false,
+            bare_glob: false,
+            is_dir: true,
+            is_file: false,
+            ranges: [],
+            exclusions: [],
+        })
+    }
+    let targets: Vec<GrepTarget> = []
+    raw_targets.drain_with { move target =>
+        let compiled = grep_compile_exclusions(exclusions.clone(), target)
+        let GrepTarget { base, glob, has_glob, bare_glob, is_dir, is_file, ranges, exclusions: _ } = move target
+        targets.push(GrepTarget { base, glob, has_glob, bare_glob, is_dir, is_file, ranges, exclusions: compiled })
+    }
+    GrepScope { targets, missing, root_refused }
+}
+
+priv fn grep_basename(path: str) -> str {
+    match std.bytes.rfind_byte(path.clone(), 47u8) {
+        .Some(at) => path[at + 1u64..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn grep_target_rel(file: str, base: str) -> str {
+    let normalized_file = std.text.replace(file, "\\", "/")
+    let normalized_base = std.text.replace(base, "\\", "/")
+    let clean_base = normalized_base
+    while clean_base.ends_with("/") && clean_base.len() > 1u64 {
+        clean_base = clean_base[0u64..clean_base.len() - 1u64].clone()
+    }
+    if clean_base == "." || clean_base == "./" {
+        if normalized_file.starts_with("./") {
+            return normalized_file[2u64..normalized_file.len()].clone()
+        }
+        return normalized_file
+    }
+    let prefix = "${clean_base}/"
+    if normalized_file.starts_with(prefix.clone()) {
+        return normalized_file[prefix.len()..normalized_file.len()].clone()
+    }
+    if normalized_file.starts_with("./") {
+        return normalized_file[2u64..normalized_file.len()].clone()
+    }
+    normalized_file
+}
+
+priv fn grep_exclusion_matches(exclusion: view GrepExclusion, rel: str) -> bool {
+    if exclusion.any_depth {
+        if glob_match(exclusion.pattern.clone(), rel.clone()) {
+            return true
+        }
+        for segment in rel.split("/") {
+            if glob_match(exclusion.pattern.clone(), segment.clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    if glob_match(exclusion.pattern.clone(), rel.clone()) {
+        return true
+    }
+    let i = 0u64
+    while i < rel.len() {
+        if rel.byte(i) == 47u8 {
+            if glob_match(exclusion.pattern.clone(), rel[0u64..i].clone()) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn grep_target_matches(target: view GrepTarget, rel: str) -> bool {
+    for exclusion in target.exclusions {
+        if grep_exclusion_matches(exclusion, rel.clone()) {
+            return false
+        }
+    }
+    if !target.has_glob {
+        return true
+    }
+    if target.bare_glob {
+        for segment in rel.split("/") {
+            if glob_match(target.glob.clone(), segment.clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    glob_match(target.glob.clone(), rel)
+}
+
+priv fn grep_line_in_ranges(line: u64, ranges: Vec<LineRange>) -> bool {
+    for range in ranges {
+        let after_start = line >= range.start
+        let before_end = match range.end {
+            .Some(end) => line <= end,
+            .None => true,
+        }
+        if after_start && before_end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grep_display_path(file: str) -> str needs { std.sys.Fs } {
+    let normalized = std.text.replace(file, "\\", "/")
+    let stripped = if normalized.starts_with("./") {
+        normalized[2u64..normalized.len()].clone()
+    } else {
+        normalized
+    }
+    let cwd_opt: Option<str> = try {
+        .Some(std.sys.Fs.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    let .Some(cwd_raw) = cwd_opt else {
+        return stripped
+    };
+    let cwd = if cwd_raw.ends_with("/") && cwd_raw.len() > 1u64 {
+        cwd_raw[0u64..cwd_raw.len() - 1u64].clone()
+    } else {
+        cwd_raw
+    };
+    if cwd == "/" {
+        if stripped.starts_with("/") {
+            return stripped[1u64..stripped.len()].clone()
+        }
+        return stripped
+    }
+    let prefix = "${cwd}/"
+    if stripped.starts_with(prefix.clone()) {
+        return stripped[prefix.len()..stripped.len()].clone()
+    }
+    if stripped == cwd {
+        return ".".clone()
+    }
+    stripped
+}
+
+
+priv fn grep_format_capped_files(paths: Vec<str>) -> str {
+    let shown: Vec<str> = []
+    let limit = if paths.len() < 5u64 { paths.len() } else { 5u64 }
+    for i in 0u64..limit {
+        shown.push(paths[i].clone())
+    }
+    let joined = std.text.join(shown, ", ")
+    let rest = if paths.len() > 5u64 { paths.len() - 5u64 } else { 0u64 }
+    if rest > 0u64 {
+        let label = if rest == 1u64 { "file" } else { "files" }
+        return "${joined} and ${rest} more ${label}"
+    }
+    joined
+}
+
+priv fn grep_sanitize(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 27u8 {
+            i = i + 1u64
+            if i < text.len() && text.byte(i) == 91u8 {
+                i = i + 1u64
+                let done = false
+                while i < text.len() && !done {
+                    let c = text.byte(i)
+                    i = i + 1u64
+                    if c >= 64u8 && c <= 126u8 {
+                        done = true
+                    }
+                }
+            }
+            continue
+        }
+        if b == 9u8 || b == 10u8 {
+            out.push_byte(b)
+        } else if b <= 8u8 || (b >= 11u8 && b <= 31u8) || (b >= 127u8 && b <= 159u8) {
+            // stripped control character
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn grep_parse_line_rest(line: str, prefix: str, separator: str, is_match: bool) -> Option<GrepMatch> {
+    let rest = line[prefix.len()..line.len()].clone()
+    let .Some(at) = std.text.find_sub_in(rest.clone(), 0u64, rest.len(), separator) else {
+        return .None
+    }
+    let number_text = rest[0u64..at].clone()
+    let number = try {
+        std.text.parse_u64(number_text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    };
+    let raw_text = rest[at + 1u64..rest.len()].clone()
+    .Some(GrepMatch { line_number: number, text: grep_sanitize(raw_text), is_match })
+}
+
+priv fn grep_count_lines(text: str) -> u64 {
+    let count = 1u64
+    for _line in text.split("\n") {
+        count = count + 1u64
+    }
+    count - 1u64
+}
+
+priv fn grep_truncate_head(text: str, max_bytes: u64) -> GrepHeadTruncation {
+    if text.len() <= max_bytes {
+        return GrepHeadTruncation {
+            content: text.clone(),
+            kept_lines: grep_count_lines(text),
+            truncated: false,
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let used = 0u64
+    let kept = 0u64
+    for line in text.split("\n") {
+        let sep = if kept > 0u64 { 1u64 } else { 0u64 }
+        let needed = used + sep + line.len()
+        if needed > max_bytes {
+            break
+        }
+        if kept > 0u64 {
+            out.push_str("\n")
+        }
+        out.push_str(line)
+        used = needed
+        kept = kept + 1u64
+    }
+    GrepHeadTruncation { content: out.into_str_lossy(), kept_lines: kept, truncated: true }
+}
+
+priv fn grep_section_end(ends: Vec<GroupedSectionEnd>, path: str) -> Option<u64> {
+    for end in ends {
+        if end.path == path {
+            return .Some(end.line_end)
+        }
+    }
+    .None
+}
+
+priv fn grep_filter_capped(
+    capped_names: Vec<str>,
+    ends: Vec<GroupedSectionEnd>,
+    kept_lines: u64,
+    single_scope: bool
+) -> Vec<str> {
+    let shown: Vec<str> = []
+    for name in capped_names {
+        if single_scope {
+            shown.push(name.clone())
+            continue
+        }
+        match grep_section_end(ends.clone(), name.clone()) {
+            .Some(end) => {
+                if end <= kept_lines {
+                    shown.push(name.clone())
+                }
+            }
+            .None => shown.push(name.clone()),
+        }
+    }
+    shown
+}
+
+priv fn grep_trailer(
+    page_message: str,
+    warning: str,
+    capped_names: Vec<str>,
+    single_scope: bool,
+    match_cap: u64
+) -> str {
+    let suffix = ""
+    if !page_message.is_empty() {
+        suffix.push("\n\n")
+        suffix.push(page_message)
+    }
+    if !warning.is_empty() {
+        suffix.push("\n\n")
+        suffix.push(warning)
+    }
+    if !capped_names.is_empty() {
+        suffix.push("\n\n")
+        if single_scope {
+            suffix.push("More than ${match_cap} matches; grep keeps the first ${match_cap} in a file. Add a line range (`path:N-M`) or narrow the pattern for the rest.".clone())
+        } else {
+            let names = grep_format_capped_files(capped_names)
+            suffix.push("More than ${match_cap} matches in ${names}; grep keeps the first ${match_cap} per file when searching several. Search one file alone for up to ${GREP_SINGLE_FILE_MATCHES}.".clone())
+        }
+    }
+    suffix
+}
+
+priv fn grep_effective_max_bytes(config: RunConfig) -> u64 {
+    if config.max_output_bytes == 0u64 || config.max_output_bytes > GREP_MAX_BYTES {
+        GREP_MAX_BYTES
+    } else {
+        config.max_output_bytes
+    }
+}
+
+priv fn grep_context_line(line_number: u64, text: str) -> str {
+    " ${line_number}|${text}"
+}
+
+priv fn grep_section_lines(matches: Vec<GrepMatch>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let last_line = 0u64
+    for item in matches {
+        if last_line > 0u64 && item.line_number > last_line + 1u64 {
+            lines.push("...".clone())
+        }
+        if item.is_match {
+            lines.push(grouped_match_line(item.line_number, item.text.clone()))
+        } else {
+            lines.push(grep_context_line(item.line_number, item.text.clone()))
+        }
+        last_line = item.line_number
+    }
+    lines
+}
+
+
+// The reference floors finite non-negative numbers and clamps the result to the
+// number of matching files. Compare in f64 before casting so a hostile huge
+// number cannot overflow a u64 conversion.
+priv fn grep_skip_label(skip: f64) -> str {
+    if !std.f64.is_finite(skip) || skip <= 0.0 {
+        return "0".clone()
+    }
+    let floored = std.f64.floor(skip)
+    if floored >= 18446744073709551615.0 {
+        return "18446744073709551615".clone()
+    }
+    "${floored.to_u64()}".clone()
+}
+
+priv fn grep_skip_past_end_notice(total_files: u64, skip: f64) -> str {
+    "No more results (${total_files} files total; skip=${grep_skip_label(skip)} is past the end)".clone()
+}
+
+priv fn grep_skip_index(skip: f64, total_files: u64) -> u64 {
+    if !std.f64.is_finite(skip) || skip <= 0.0 {
+        return 0u64
+    }
+    let total = total_files.to_f64()
+    if skip >= total {
+        return total_files
+    }
+    let floored = std.f64.floor(skip)
+    if floored >= std.u64.MAX.to_f64() {
+        return std.u64.MAX
+    }
+    floored.to_u64()
+}
+
+priv fn grep_command(
+    pattern: str,
+    paths: [str],
+    files_only: bool,
+    case_sensitive: bool,
+    use_gitignore: bool,
+    match_cap: u64,
+    context_before: u64,
+    context_after: u64,
+    search_binary: bool
+) -> std.sys.Command {
+    let cmd = std.sys.command("rg")
+    std.sys.arg(mut cmd, "--no-config")
+    std.sys.arg(mut cmd, "--color")
+    std.sys.arg(mut cmd, "never")
+    std.sys.arg(mut cmd, "--sort")
+    std.sys.arg(mut cmd, "path")
+    std.sys.arg(mut cmd, "--hidden")
+    if search_binary {
+        std.sys.arg(mut cmd, "--text")
+    }
+    if files_only {
+        std.sys.arg(mut cmd, "--files-with-matches")
+        if match_cap > 0u64 {
+            std.sys.arg(mut cmd, "--max-count")
+            std.sys.arg(mut cmd, "${match_cap}".clone())
+        }
+    } else {
+        std.sys.arg(mut cmd, "--with-filename")
+        std.sys.arg(mut cmd, "--line-number")
+        std.sys.arg(mut cmd, "--no-heading")
+        std.sys.arg(mut cmd, "--max-count")
+        std.sys.arg(mut cmd, "${match_cap}".clone())
+        if context_before > 0u64 {
+            std.sys.arg(mut cmd, "--before-context")
+            std.sys.arg(mut cmd, "${context_before}".clone())
+        }
+        if context_after > 0u64 {
+            std.sys.arg(mut cmd, "--after-context")
+            std.sys.arg(mut cmd, "${context_after}".clone())
+        }
+    }
+    let multiline = pattern.contains("\n") || pattern.contains("\\n")
+    if multiline {
+        std.sys.arg(mut cmd, "--multiline")
+        std.sys.arg(mut cmd, "--max-filesize")
+        std.sys.arg(mut cmd, "4194304")
+    }
+    if !case_sensitive {
+        std.sys.arg(mut cmd, "-i")
+    }
+    if !use_gitignore {
+        std.sys.arg(mut cmd, "--no-ignore")
+    }
+    // --regexp keeps dash-leading patterns positional-argument safe; -- keeps
+    // dash-leading paths from being interpreted as ripgrep options.
+    std.sys.arg(mut cmd, "--regexp")
+    std.sys.arg(mut cmd, pattern)
+    std.sys.arg(mut cmd, "--")
+    for path in paths {
+        std.sys.arg(mut cmd, path.clone())
+    }
+    cmd
+}
+
+priv fn grep_timeout(config: RunConfig) -> u64 {
+    if config.timeout_ms == 0u64 { 0u64 } else { config.timeout_ms }
+}
+
+/// Executes an already parsed grep call. Validation is repeated here so direct
+/// callers get the same structured errors as dispatch callers.
+pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if validate_tool_arguments("grep", args) is .Some(error) {
+        return failure(call_id.clone(), error)
+    }
+    let pattern = arg_str(args, "pattern")
+    let multiline = pattern.contains("\n") || pattern.contains("\\n")
+    if std.text.trim_matches(pattern, " \t\n\r").is_empty() {
+        return failure(call_id.clone(), "Pattern must not be empty")
+    }
+    let case_sensitive = opt_arg_bool(args, "case") ?? true
+    let use_gitignore = opt_arg_bool(args, "gitignore") ?? true
+    let raw_path = opt_arg_str(args, "path") ?? "".clone()
+    let skip = match args.get_view("skip") {
+        .Some(value) => value.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+    if !std.f64.is_finite(skip) || skip < 0.0 {
+        return failure(call_id.clone(), "Skip must be a non-negative number")
+    }
+
+    let entries = grep_expand_paths(raw_path)
+    let multi_requested = entries.len() > 1u64
+    let scope_path = grep_scope_display(entries.clone(), multi_requested)
+    let scope = grep_resolve_scope(entries)
+    if scope.root_refused is .Some(root) {
+        return failure(call_id.clone(), "Refusing to search the filesystem root: ${root}. Search a subdirectory or name files explicitly.".clone())
+    }
+    if scope.targets.is_empty() {
+        if !scope.missing.is_empty() {
+            return failure(call_id.clone(), "Path not found: ${std.text.join(scope.missing, ", ")}")
+        }
+        return failure(call_id.clone(), "Path not found")
+    }
+    let is_grouped = scope.targets.len() > 1u64 || (scope.targets.len() == 1u64 && scope.targets[0].is_dir)
+    let single_scope = !is_grouped
+    // A single directory search that respected .gitignore gets an
+    // ignored-files probe when it finds nothing (reference parity).
+    let ignored_probe_eligible = use_gitignore && !multi_requested && scope.targets.len() == 1u64 && scope.targets[0].is_dir
+    let range_specs: Vec<GrepRangeSpec> = []
+    for target in scope.targets {
+        if !target.ranges.is_empty() {
+            range_specs.push(GrepRangeSpec { display: grep_display_path(target.base.clone()), ranges: target.ranges.clone() })
+        }
+    }
+    let files: Vec<str> = []
+    let file_keys: Vec<str> = []
+    for target in scope.targets {
+        let paths_arr: [str] = [target.base.clone()]
+        let list_cmd = grep_command(pattern.clone(), paths_arr, true, case_sensitive, use_gitignore, 0u64, 0u64, 0u64, target.is_file)
+        list_cmd.timeout_ns = grep_timeout(config) * 1000000u64
+        let listed = run_process_cancellable(list_cmd, config, call_id.clone(), true)?
+        if !listed.ok {
+            return listed
+        }
+        for file in listed.output.split("\n") {
+            if file.is_empty() {
+                continue
+            }
+            let rel = grep_target_rel(file.clone(), target.base.clone())
+            if !grep_target_matches(target, rel) {
+                continue
+            }
+            let key = grep_display_path(file.clone())
+            if !file_keys.contains(key.clone()) {
+                file_keys.push(key)
+                files.push(file.clone())
+            }
+        }
+    }
+    let binary_matches: Vec<str> = []
+    let binary_keys: Vec<str> = []
+    for target in scope.targets {
+        if target.is_dir {
+            let paths_arr: [str] = [target.base.clone()]
+            let probe_cmd = grep_command(pattern.clone(), paths_arr, true, case_sensitive, use_gitignore, 0u64, 0u64, 0u64, true)
+            probe_cmd.timeout_ns = grep_timeout(config) * 1000000u64
+            let probed = run_process_cancellable(probe_cmd, config, call_id.clone(), true)?
+            if probed.ok {
+                for file in probed.output.split("\n") {
+                    if file.is_empty() {
+                        continue
+                    }
+                    let rel = grep_target_rel(file.clone(), target.base.clone())
+                    if !grep_target_matches(target, rel) {
+                        continue
+                    }
+                    let key = grep_display_path(file.clone())
+                    if !file_keys.contains(key.clone()) && !binary_keys.contains(key.clone()) {
+                        binary_keys.push(key.clone())
+                        binary_matches.push(key)
+                    }
+                }
+            }
+        }
+    }
+    binary_matches.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b.clone()) })
+    files.sort_by(|a: str, b: str| -> std.Ordering { grep_display_path(a.clone()).cmp(grep_display_path(b.clone())) })
+    let multiline_oversized: Vec<str> = []
+    if multiline && scope.targets.len() == 1u64 && scope.targets[0].is_file {
+        let size = try {
+            std.sys.Fs.stat(scope.targets[0].base.clone())?.len
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        };
+        if size > 4194304u64 {
+            multiline_oversized.push(grep_display_path(scope.targets[0].base.clone()))
+        }
+    }
+    let oversized_note = if multiline_oversized.is_empty() {
+        "".clone()
+    } else {
+        "Multiline search read only the first 4MB of large files (matches past the 4MB window are not shown; search without a newline in the pattern, or use `read`, for the rest): ${std.text.join(multiline_oversized, ", ")}".clone()
+    }
+    let binary_note = if binary_matches.is_empty() {
+        "".clone()
+    } else {
+        "Binary files also match (name one as `path` to search it as text): ${grep_format_capped_files(binary_matches.clone())}".clone()
+    }
+    if !multiline_oversized.is_empty() && files.len() == 1u64 {
+        let message = "No matches in searched content (multiline search limited large files to their first 4MB)".clone()
+        if !scope.missing.is_empty() {
+            message.push("\nSkipped missing paths: ${std.text.join(scope.missing, ", ")}")
+        }
+        if !oversized_note.is_empty() {
+            message.push("\n${oversized_note}")
+        }
+        return grep_result(call_id.clone(), true, message, "", .Some(grep_empty_details(scope_path.clone(), scope.missing.clone(), binary_matches.clone())), true)
+    }
+    let total_files = files.len()
+    if total_files == 0u64 {
+        let message = if !binary_matches.is_empty() {
+            "No matches in text files".clone()
+        } else if !multiline_oversized.is_empty() {
+            "No matches in searched content (multiline search limited large files to their first 4MB)".clone()
+        } else {
+            "No matches found".clone()
+        }
+        let ignored_note = grep_gitignore_probe_note(ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
+        if !ignored_note.is_empty() {
+            message.push("\n${ignored_note}")
+        }
+        if !scope.missing.is_empty() {
+            message.push("\nSkipped missing paths: ${std.text.join(scope.missing, ", ")}")
+        }
+        if !oversized_note.is_empty() {
+            message.push("\n${oversized_note}")
+        }
+        if !binary_note.is_empty() {
+            message.push("\n${binary_note}")
+        }
+        return grep_result(call_id.clone(), true, message, "", .Some(grep_empty_details(scope_path.clone(), scope.missing.clone(), binary_matches.clone())), true)
+    }
+    let skip_index = grep_skip_index(skip, total_files)
+    if skip_index >= total_files {
+        let notice = grep_skip_past_end_notice(total_files, skip)
+        return grep_result(call_id.clone(), true, notice, "", .Some(grep_empty_details(scope_path.clone(), scope.missing.clone(), binary_matches.clone())), true)
+    }
+    let remaining = total_files - skip_index
+    let page_end = if remaining < GREP_FILE_PAGE_SIZE { total_files } else { skip_index + GREP_FILE_PAGE_SIZE }
+    let selected: Vec<str> = []
+    for i in skip_index..page_end {
+        selected.push(files[i].clone())
+    }
+    let match_cap = if single_scope { GREP_SINGLE_FILE_MATCHES } else { GREP_MULTI_FILE_MATCHES }
+    let fetch_cap = match_cap + 1u64
+    if !range_specs.is_empty() {
+        let cap = 0u64
+        for spec in range_specs {
+            for range in spec.ranges.clone() {
+                let candidate = match range.end {
+                    .Some(end) => end,
+                    .None => range.start - 1u64 + match_cap + 1u64,
+                }
+                if candidate > cap {
+                    cap = candidate
+                }
+            }
+        }
+        if cap > fetch_cap {
+            fetch_cap = cap
+        }
+    }
+    let search_cmd = grep_command(pattern, selected.view_of(), false, case_sensitive, use_gitignore, fetch_cap, config.grep_context_before, config.grep_context_after, true)
+    search_cmd.timeout_ns = grep_timeout(config) * 1000000u64
+    let searched = run_process_cancellable(search_cmd, config, call_id.clone(), true)?
+    if !searched.ok {
+        return searched
+    }
+    if std.text.trim_matches(searched.output, " \t\r\n").is_empty() {
+        let message = if !binary_matches.is_empty() {
+            "No matches in text files".clone()
+        } else if !multiline_oversized.is_empty() {
+            "No matches in searched content (multiline search limited large files to their first 4MB)".clone()
+        } else {
+            "No matches found".clone()
+        }
+        let ignored_note = grep_gitignore_probe_note(ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
+        if !ignored_note.is_empty() {
+            message.push("\n${ignored_note}")
+        }
+        if !scope.missing.is_empty() {
+            message.push("\nSkipped missing paths: ${std.text.join(scope.missing, ", ")}")
+        }
+        if !oversized_note.is_empty() {
+            message.push("\n${oversized_note}")
+        }
+        if !binary_note.is_empty() {
+            message.push("\n${binary_note}")
+        }
+        return grep_result(call_id.clone(), true, message, "", .Some(grep_empty_details(scope_path.clone(), scope.missing.clone(), binary_matches.clone())), true)
+    }
+    let groups: Vec<GrepFileSection> = []
+    for line in searched.output.split("\n") {
+        if line.is_empty() {
+            continue
+        }
+        let parsed_file: Option<str> = .None
+        let parsed_match: Option<GrepMatch> = .None
+        for candidate in selected {
+            let colon_prefix = std.text.concat(candidate.clone(), ":")
+            if line.starts_with(colon_prefix.clone()) {
+                let parsed = grep_parse_line_rest(line.clone(), colon_prefix, ":", true)
+                if parsed is .Some(value) {
+                    parsed_file = .Some(candidate.clone())
+                    parsed_match = .Some(value)
+                    break
+                }
+            }
+            let dash_prefix = std.text.concat(candidate.clone(), "-")
+            if line.starts_with(dash_prefix.clone()) {
+                let parsed = grep_parse_line_rest(line.clone(), dash_prefix, "-", false)
+                if parsed is .Some(value) {
+                    parsed_file = .Some(candidate.clone())
+                    parsed_match = .Some(value)
+                    break
+                }
+            }
+        }
+        let .Some(file) = parsed_file else {
+            continue
+        }
+        let .Some(parsed) = parsed_match else {
+            continue
+        }
+        let display = grep_display_path(file.clone())
+        let keep_match = true
+        for spec in range_specs {
+            if spec.display == display {
+                if !grep_line_in_ranges(parsed.line_number, spec.ranges.clone()) {
+                    keep_match = false
+                }
+                break
+            }
+        }
+        if !keep_match {
+            continue
+        }
+        let found = u64.MAX
+        let g = 0u64
+        while g < groups.len() {
+            if groups[g].file == file {
+                found = g
+                break
+            }
+            g = g + 1u64
+        }
+        if found == u64.MAX {
+            let list: Vec<GrepMatch> = []
+            let initial_count = if parsed.is_match { 1u64 } else { 0u64 }
+            list.push(parsed)
+            groups.push(GrepFileSection {
+                file: file.clone(),
+                display: display.clone(),
+                matches: list,
+                match_count: initial_count,
+                capped: false,
+            })
+        } else if !parsed.is_match {
+            groups[found].matches.push(parsed)
+        } else if groups[found].match_count < match_cap {
+            groups[found].matches.push(parsed)
+            groups[found].match_count = groups[found].match_count + 1u64
+        } else {
+            groups[found].capped = true
+        }
+    }
+    if groups.is_empty() {
+        let message = if !binary_matches.is_empty() {
+            "No matches in text files".clone()
+        } else if !multiline_oversized.is_empty() {
+            "No matches in searched content (multiline search limited large files to their first 4MB)".clone()
+        } else {
+            "No matches found".clone()
+        }
+        let ignored_note = grep_gitignore_probe_note(ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
+        if !ignored_note.is_empty() {
+            message.push("\n${ignored_note}")
+        }
+        if !scope.missing.is_empty() {
+            message.push("\nSkipped missing paths: ${std.text.join(scope.missing, ", ")}")
+        }
+        if !oversized_note.is_empty() {
+            message.push("\n${oversized_note}")
+        }
+        if !binary_note.is_empty() {
+            message.push("\n${binary_note}")
+        }
+        return grep_result(call_id.clone(), true, message, "", .Some(grep_empty_details(scope_path.clone(), scope.missing.clone(), binary_matches.clone())), true)
+    }
+    let detail_file_count = groups.len()
+    let detail_match_count = 0u64
+    let detail_files: Vec<str> = []
+    let detail_file_matches: Vec<GrepFileMatchDetail> = []
+    for group in groups {
+        detail_match_count = detail_match_count + group.match_count
+        detail_files.push(group.display.clone())
+        detail_file_matches.push(GrepFileMatchDetail { path: group.display.clone(), count: group.match_count })
+    }
+    let sections: Vec<GroupedSection> = []
+    let capped_names: Vec<str> = []
+    groups.drain_with { move group =>
+        if group.capped {
+            capped_names.push(group.display.clone())
+        }
+        let lines = grep_section_lines(group.matches)
+        let tag: Option<str> = if config.edit_hashline { hashline_file_hash(group.file.clone()) } else { .None }
+        sections.push(GroupedSection { path: group.display, lines, tag })
+    }
+    let GroupedRendered { text, ends } = format_grouped_sections_meta(move sections, is_grouped)
+    let page_message = if page_end < total_files {
+        "Showing files ${skip_index + 1u64}-${page_end} of ${total_files}. Use skip=${page_end} for the next page, or narrow paths/pattern.".clone()
+    } else {
+        "".clone()
+    }
+    let warning = if scope.missing.is_empty() {
+        binary_note.clone()
+    } else if binary_note.is_empty() {
+        "Skipped missing paths: ${std.text.join(scope.missing, ", ")}".clone()
+    } else {
+        "Skipped missing paths: ${std.text.join(scope.missing, ", ")}\n${binary_note}".clone()
+    }
+    let budget = grep_effective_max_bytes(config)
+    let reserved = grep_trailer(page_message.clone(), warning.clone(), capped_names.clone(), single_scope, match_cap).len()
+    let suffix = grep_trailer(page_message.clone(), warning.clone(), capped_names.clone(), single_scope, match_cap)
+    let trunc = GrepHeadTruncation { content: text.clone(), kept_lines: 0u64, truncated: false }
+    let done = false
+    while !done {
+        let max_body = if budget > reserved { budget - reserved } else { 0u64 }
+        trunc = grep_truncate_head(text.clone(), max_body)
+        let shown_capped = grep_filter_capped(capped_names.clone(), ends.clone(), trunc.kept_lines, single_scope)
+        suffix = grep_trailer(page_message.clone(), warning.clone(), shown_capped, single_scope, match_cap)
+        if suffix.len() <= reserved {
+            break
+        }
+        reserved = suffix.len()
+    }
+    let truncation_meta: Option<GrepTruncation> = if trunc.truncated {
+        .Some(GrepTruncation {
+            content: trunc.content.clone(),
+            truncated: true,
+            truncated_by: "bytes".clone(),
+            total_lines: grep_count_lines(text.clone()),
+            total_bytes: text.len(),
+            output_lines: trunc.kept_lines,
+            output_bytes: trunc.content.len(),
+        })
+    } else {
+        .None
+    }
+    let output = trunc.content
+    output.push(suffix)
+    let file_limit_reached: Option<u64> = if page_end < total_files { Option<u64>.Some(GREP_FILE_PAGE_SIZE) } else { Option<u64>.None }
+    let per_file_limit_reached: Option<u64> = if capped_names.len() > 0u64 { Option<u64>.Some(match_cap) } else { Option<u64>.None }
+    let truncated = page_end < total_files || capped_names.len() > 0u64 || trunc.truncated
+    let details = GrepDetails {
+        match_count: detail_match_count,
+        file_count: detail_file_count,
+        files: detail_files,
+        file_matches: detail_file_matches,
+        file_limit_reached: file_limit_reached,
+        per_file_limit_reached: per_file_limit_reached,
+        truncated: truncated,
+        scope_path: .Some(scope_path.clone()),
+        missing_paths: scope.missing.clone(),
+        binary_matches: binary_matches.clone(),
+        display_content: .Some(output.clone()),
+        truncation: truncation_meta,
+    }
+    grep_result(call_id.clone(), true, output, "", .Some(details), false)
+}
+
+pub fn execute_grep(call: ToolCall, config: RunConfig) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if std.tasks.scope_cancelled() {
+        return failure(call.id.clone(), "cancelled")
+    }
+    let .Some(args) = parse_tool_arguments(call.arguments) else {
+        return failure(call.id.clone(), "tool arguments are not valid JSON")
+    }
+    let result = try {
+        grep_run(call.id, args, config)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if std.tasks.scope_cancelled() {
+                failure(call.id.clone(), "cancelled")
+            } else {
+                io_kind_failure(call.id.clone(), kind)
+            }
+        },
+    }
+    result
+}
+
+test "grep path entries trim semicolon lists and default to the current directory" {
+    provide { std.sys.MemFs } {
+        let paths = grep_expand_paths("src; tests".clone())
+        assert paths.len() == 2u64
+        assert paths[0] == "src"
+        assert paths[1] == "tests"
+        let default_paths = grep_expand_paths("".clone())
+        assert default_paths.len() == 1u64 && default_paths[0] == "."
+    }
+}
+
+test "grep skip floors and clamps before integer conversion" {
+    assert grep_skip_index(1.9f64, 10u64) == 1u64
+    assert grep_skip_index(99.0f64, 10u64) == 10u64
+    assert grep_skip_index(0.0f64, 10u64) == 0u64
+    assert grep_skip_index(1e15f64, 10u64) == 10u64
+}
+
+test "grep skip-past-end notice reports total files and normalized skip" {
+    assert grep_skip_past_end_notice(10u64, 99.0f64) == "No more results (10 files total; skip=99 is past the end)"
+    assert grep_skip_past_end_notice(3u64, 4.9f64) == "No more results (3 files total; skip=4 is past the end)"
+}
+
+test "grep rejects whitespace-only patterns before spawning" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs } {
+        let parsed: std.json.Value = std.json.Value.parse(r#"{"pattern":" \t"}"#)?
+        let result = grep_run("blank", parsed, RunConfig {})?
+        assert !result.ok && result.error == "Pattern must not be empty"
+    }
+}
+
+test "grep gitignore note uses the reference wording" {
+    assert grep_gitignore_ignored_note("docs/plan.md") == "Gitignored files match (e.g. docs/plan.md); pass `gitignore: false` to search them."
+}
+
+test "grep gitignore example picks the first eligible probe hit" {
+    let plain = GrepTarget { base: ".".clone(), glob: "".clone(), has_glob: false, bare_glob: false, is_dir: true, is_file: false, ranges: [], exclusions: [] }
+    match grep_gitignore_example("./build/out.txt\n./notes.txt".clone(), ".".clone(), plain) {
+        .Some(value) => assert value == "./build/out.txt",
+        .None => assert false,
+    }
+    let globbed = GrepTarget { base: ".".clone(), glob: "*.txt".clone(), has_glob: true, bare_glob: true, is_dir: true, is_file: false, ranges: [], exclusions: [GrepExclusion { pattern: "build".clone(), any_depth: false }] }
+    match grep_gitignore_example("./build/out.txt\n./notes.txt".clone(), ".".clone(), globbed) {
+        .Some(value) => assert value == "./notes.txt",
+        .None => assert false,
+    }
+    let excluded = GrepTarget { base: ".".clone(), glob: "".clone(), has_glob: false, bare_glob: false, is_dir: true, is_file: false, ranges: [], exclusions: [GrepExclusion { pattern: "build".clone(), any_depth: false }] }
+    match grep_gitignore_example("./build/out.txt\n./notes.txt".clone(), ".".clone(), excluded) {
+        .Some(value) => assert value == "./notes.txt",
+        .None => assert false,
+    }
+    match grep_gitignore_example("".clone(), ".".clone(), plain) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "grep notes gitignored matches on empty directory searches" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        let root = std.r#test.TempDir.keep(std.r#test.TempDir.new_in("/tmp", "grep-gitignore-note")?)
+        std.sys.Fs.make_dir_all("${root}/build")?
+        // ripgrep only honors .gitignore inside a git repository by default; an empty
+        // .git directory is enough for repository detection.
+        std.sys.Fs.make_dir_all("${root}/.git")?
+        std.sys.write_text("${root}/.gitignore", "build/\n")?
+        std.sys.write_text("${root}/build/out.txt", "needle here\n")?
+        std.sys.write_text("${root}/main.txt", "clean\n")?
+        let needle_json = std.text.concat(std.text.concat(r#"{"pattern":"needle","path":""#, root), r#""}"#)
+        let parsed: std.json.Value = std.json.Value.parse(needle_json)?
+        let result = grep_run("gitignore-note", parsed, RunConfig {})?
+        assert result.ok
+        assert result.output.starts_with("No matches found\n")
+        assert result.output.contains("Gitignored files match (e.g. ")
+        assert result.output.contains("build/out.txt")
+        assert result.output.contains("pass `gitignore: false` to search them.")
+        // gitignore: false searches ignored files directly; the probe never runs
+        let raw_json = std.text.concat(std.text.concat(r#"{"pattern":"needle","path":""#, root), r#"","gitignore":false}"#)
+        let raw_parsed: std.json.Value = std.json.Value.parse(raw_json)?
+        let raw_result = grep_run("gitignore-raw", raw_parsed, RunConfig {})?
+        assert raw_result.ok
+        assert raw_result.output.contains("needle here")
+        assert !raw_result.output.contains("Gitignored files match")
+        // A pattern matching nothing anywhere leaves the plain notice
+        let absent_json = std.text.concat(std.text.concat(r#"{"pattern":"zzz-absent","path":""#, root), r#""}"#)
+        let absent_parsed: std.json.Value = std.json.Value.parse(absent_json)?
+        let absent_result = grep_run("gitignore-absent", absent_parsed, RunConfig {})?
+        assert absent_result.ok
+        assert absent_result.output == "No matches found"
+        // File scopes never probe
+        let file_json = std.text.concat(std.text.concat(r#"{"pattern":"needle","path":""#, root), r#"/main.txt"}"#)
+        let file_parsed: std.json.Value = std.json.Value.parse(file_json)?
+        let file_result = grep_run("gitignore-file", file_parsed, RunConfig {})?
+        assert file_result.ok
+        assert file_result.output == "No matches found"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+

@@ -1,0 +1,1734 @@
+namespace bloodpi
+
+/// Maximum subagent nesting depth: a subagent may not spawn subagents.
+pub const MAX_SUBAGENT_DEPTH: u64 = 1u64
+
+/// Environment variable naming the harness binary used to run a subagent.
+pub const HARNESS_BIN_ENV: str = "HARNESS_BIN"
+
+/// Environment variable naming the harness config file a subagent runs with.
+pub const HARNESS_CONFIG_PATH_ENV: str = "HARNESS_CONFIG_PATH"
+
+/// Environment variable carrying the subagent nesting depth of the current process.
+pub const HARNESS_SUBAGENT_DEPTH_ENV: str = "HARNESS_SUBAGENT_DEPTH"
+
+/// Environment variable overriding the model every subagent uses.
+pub const HARNESS_SUBAGENT_MODEL_ENV: str = "HARNESS_SUBAGENT_MODEL"
+
+/// Environment variable overriding the default task profile for subagent model resolution.
+pub const HARNESS_DEFAULT_PROFILE_ENV: str = "HARNESS_DEFAULT_PROFILE"
+
+/// Environment variable overriding the config default model.
+pub const HARNESS_MODEL_ENV: str = "HARNESS_MODEL"
+
+/// Environment variable naming the parent process's session journal. A
+/// subagent child must not inherit it: its isolated config clears
+/// `session_path`, and a leaked env value would re-point the child at the
+/// parent's session file.
+pub const HARNESS_SESSION_PATH_ENV: str = "HARNESS_SESSION_PATH"
+
+/// Largest prompt accepted by the task tool, in bytes.
+pub const MAX_SUBAGENT_PROMPT_BYTES: u64 = 32u64 * 1024u64
+
+/// Largest subagent tracker file read back, in bytes.
+pub const SUBAGENT_TRACKER_MAX_BYTES: u64 = 1024u64 * 1024u64
+
+/// How long one background-task wait slice sleeps before re-checking liveness.
+pub const SUBAGENT_WAIT_SLICE_NS: u64 = 250u64 * 1000000u64
+
+/// Byte budget for the task summary printed on a subagent status line, cut at
+/// a UTF-8 scalar boundary so the line is always valid UTF-8.
+pub const SUBAGENT_STATUS_TASK_CLIP: u64 = 80u64
+
+/// One probe outcome for a tracked background subagent pid.
+@derive(Copy, std.Eq, std.Show)
+pub enum SubagentPeek {
+    Running,
+    Exited { code: u8 },
+    Signaled { number: u8 },
+    Gone,
+    Unknown,
+}
+
+/// Lifecycle status of a tracked background subagent.
+@derive(Copy, std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Unknown,
+}
+
+/// One tracked background subagent, persisted in the artifact directory.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SubagentRecord {
+    pub id: str
+    pub prompt: str
+    pub description: str
+    pub model: str
+    pub profile: str
+    pub pid: u64
+    pub output_path: str
+    pub status: SubagentStatus
+    pub exit_code: i64
+    /// Session journal path of the spawning parent process, when known.
+    /// OMP tracks the analogous `parentSessionKey` on `AgentRef`; absent in
+    /// trackers written before linkage existed, and it decodes to `.None`.
+    @std.Json(omit_empty: true) pub parent_session: Option<str> = .None
+    /// Process id of the spawning parent process, when known. Absent in
+    /// trackers written before linkage existed; decodes to `.None`.
+    @std.Json(omit_empty: true) pub parent_pid: Option<u64> = .None
+}
+
+/// Validated arguments of the task tool.
+pub struct SubagentRequest {
+    pub prompt: str
+    pub description: str
+    pub model: str
+    pub profile: str
+    pub background: bool
+}
+
+/// Parses the task tool arguments. `prompt` is required, non-empty after
+/// trimming, and capped at `MAX_SUBAGENT_PROMPT_BYTES`; the optional string
+/// fields are trimmed; `background` defaults to false.
+pub fn parse_subagent_request(args: view std.json.Value) -> std.Result<SubagentRequest, str> {
+    if !args.is_object() {
+        return std.Result.Err { error: "tool arguments must be a JSON object" }
+    }
+    let prompt_view = args.get_view("prompt")
+    let .Some(prompt_field) = prompt_view else {
+        return std.Result.Err { error: "missing required argument: prompt" }
+    }
+    let .Some(prompt) = prompt_field.as_str() else {
+        return std.Result.Err { error: "argument 'prompt' must be a string" }
+    }
+    let trimmed = std.text.trim_matches(prompt, " \t\n\r")
+    if trimmed.len() == 0u64 {
+        return std.Result.Err { error: "argument 'prompt' must not be empty" }
+    }
+    if trimmed.len() > MAX_SUBAGENT_PROMPT_BYTES {
+        return std.Result.Err { error: "argument 'prompt' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes" }
+    }
+    let description = match parse_optional_trimmed_str(args, "description") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let model = match parse_optional_trimmed_str(args, "model") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let profile = match parse_optional_trimmed_str(args, "profile") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let background_view = args.get_view("background")
+    let background = match background_view {
+        std.Option.Some(value) => value.as_bool() ?? false,
+        std.Option.None => false,
+    }
+    std.Result.Ok { value: SubagentRequest { prompt: trimmed, description, model, profile, background } }
+}
+
+/// Parses one optional string field, trimmed; absent means the empty string.
+/// Wrong types are rejected with a field-specific message.
+priv fn parse_optional_trimmed_str(args: view std.json.Value, name: str) -> std.Result<str, str> {
+    let .Some(field) = args.get_view(name) else {
+        return std.Result.Ok { value: "" }
+    }
+    let .Some(text) = field.as_str() else {
+        return std.Result.Err { error: "argument '${name}' must be a string" }
+    }
+    std.Result.Ok { value: std.text.trim_matches(text, " \t\n\r") }
+}
+
+/// Parses the optional `timeout_ms` of the wait tool. Absent means 0 (settle
+/// once, never poll); wire validation already rejects negatives and non-integers.
+pub fn parse_wait_timeout_ms(args: view std.json.Value) -> std.Result<u64, str> {
+    if !args.is_object() {
+        return std.Result.Err { error: "tool arguments must be a JSON object" }
+    }
+    let .Some(field) = args.get_view("timeout_ms") else {
+        return std.Result.Ok { value: 0u64 }
+    }
+    let .Some(value) = field.as_u64() else {
+        return std.Result.Err { error: "argument 'timeout_ms' must be a non-negative integer" }
+    }
+    std.Result.Ok { value }
+}
+
+/// Reads `name` from `env`, trimmed; absent, empty, or whitespace-only is `.None`.
+priv fn trimmed_env_value(env: view std.sys.EnvMap, name: str) -> std.Option<str> {
+    let .Some(value) = env.get(name) else {
+        return .None
+    }
+    let trimmed = std.text.trim_matches(value, " \t\n\r")
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+/// The subagent binary from `HARNESS_BIN`, if set and non-blank.
+pub fn subagent_binary(env: view std.sys.EnvMap) -> std.Option<str> {
+    trimmed_env_value(env, HARNESS_BIN_ENV)
+}
+
+/// The subagent binary: `HARNESS_BIN` when set, otherwise this process's own
+/// executable path. `.None` when neither yields a non-blank path; an
+/// unreadable self path (for example under `std.sys.Process.Test`) counts as
+/// absent so the caller can fail clearly.
+pub fn subagent_binary_with_self(env: view std.sys.EnvMap) -> std.Option<str> needs { std.sys.Process } {
+    let .Some(binary) = subagent_binary(env) else {
+        let resolved: std.Option<str> = try {
+            std.Option.Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        let .Some(path) = resolved else {
+            return .None
+        }
+        let trimmed = std.text.trim_matches(path, " \t\n\r")
+        if trimmed.len() == 0u64 {
+            return .None
+        }
+        return .Some(trimmed)
+    }
+    .Some(binary)
+}
+
+/// The harness config file a subagent runs with (`HARNESS_CONFIG_PATH`).
+pub fn subagent_config_path(env: view std.sys.EnvMap) -> std.Option<str> {
+    trimmed_env_value(env, HARNESS_CONFIG_PATH_ENV)
+}
+
+/// The subagent nesting depth of the current process, from
+/// `HARNESS_SUBAGENT_DEPTH`; missing, malformed, or overflowing values read 0.
+pub fn subagent_depth(env: view std.sys.EnvMap) -> u64 {
+    let .Some(value) = env.get(HARNESS_SUBAGENT_DEPTH_ENV) else {
+        return 0u64
+    }
+    try {
+        std.text.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+/// The depth-guard failure message when `depth` may not spawn further, else `.None`.
+pub fn subagent_depth_message(depth: u64) -> std.Option<str> {
+    if depth >= MAX_SUBAGENT_DEPTH {
+        return .Some("subagent nesting limit reached: task cannot run inside a subagent (depth ${depth}, max ${MAX_SUBAGENT_DEPTH})")
+    }
+    .None
+}
+
+/// Matches one env name against `target` under the environment's case mode.
+priv fn subagent_env_name_matches(name: str, target: str, mode: std.sys.EnvCase) -> bool {
+    match mode {
+        std.sys.EnvCase.Exact => name == target,
+        std.sys.EnvCase.AsciiFold => std.text.eq_ignore_ascii_case(name, target),
+    }
+}
+
+/// True for the git repo-location variable names (child_env's shared list).
+priv fn is_subagent_git_location_name(name: str, mode: std.sys.EnvCase) -> bool {
+    for git_name in GIT_REPO_LOCATION_ENV_NAMES {
+        if subagent_env_name_matches(name, git_name, mode) {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes one raw env entry; entries that are not valid UTF-8 are `.None`.
+priv fn decode_subagent_env_entry(key: std.bytes.Bytes, value: std.bytes.Bytes) -> std.Option<(str, str)> {
+    try {
+        std.Option.Some((key.to_str()?, value.to_str()?))
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+    }
+}
+
+/// Builds the child environment for a subagent: every inherited entry except
+/// the git repo-location names (which would pin the child inside this
+/// repository's worktree), any stale `HARNESS_SUBAGENT_DEPTH` or
+/// `HARNESS_MODEL`, and the parent's `HARNESS_CONFIG_PATH` /
+/// `HARNESS_SESSION_PATH` pins (the child receives its own config path via
+/// argv, and inheriting the parent's session path would defeat the isolated
+/// config's cleared `session_path`), plus the fresh depth and, when
+/// non-empty, the resolved model. Unlike the bash tool's child env, provider
+/// API keys are kept: a subagent needs them to talk to its provider. The
+/// result is `KEY=VALUE` strings for `std.sys.Command.env = .Some(...)`,
+/// which replaces the child environment entirely.
+pub fn build_subagent_child_env(env: view std.sys.EnvMap, child_depth: u64, model: view str) -> Vec<str> {
+    let mode = env.case_mode()
+    let entries = env.entries_bytes()
+    let out: Vec<str> = []
+    for entry in entries {
+        let .Some(pair) = decode_subagent_env_entry(entry.key, entry.value) else { continue() }
+        let name = pair.0
+        let value = pair.1
+        if is_subagent_git_location_name(name, mode) {
+            continue()
+        }
+        if subagent_env_name_matches(name, HARNESS_SUBAGENT_DEPTH_ENV, mode) {
+            continue()
+        }
+        if subagent_env_name_matches(name, HARNESS_MODEL_ENV, mode) {
+            continue()
+        }
+        if subagent_env_name_matches(name, HARNESS_CONFIG_PATH_ENV, mode) {
+            continue()
+        }
+        if subagent_env_name_matches(name, HARNESS_SESSION_PATH_ENV, mode) {
+            continue()
+        }
+        out.push("$name=$value")
+    }
+    out.push("${HARNESS_SUBAGENT_DEPTH_ENV}=$child_depth")
+    if model.len() > 0u64 {
+        out.push("${HARNESS_MODEL_ENV}=$model")
+    }
+    out
+}
+
+/// Loads and decodes the harness config at `path`, bounded at 1 MiB. Only
+/// `std.sys.Fs` is needed, unlike `load_config` which also reads env.
+pub fn load_subagent_child_config(path: str) -> std.Result<Config, str> needs { std.sys.Fs } {
+    let read: std.Result<std.bytes.Bytes, str> = try {
+        std.Result.Ok(std.sys.Fs.read_regular_bounded(path, SUBAGENT_TRACKER_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => std.Result.Err { error: "unreadable" },
+    }
+    let .Ok(bytes) = read else {
+        return std.Result.Err { error: "child config file is unreadable: $path" }
+    }
+    let text: std.Result<str, str> = try {
+        std.Result.Ok(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => std.Result.Err { error: "not-utf8" },
+    }
+    let .Ok(text) = text else {
+        return std.Result.Err { error: "child config file is not valid UTF-8: $path" }
+    }
+    let decoded: std.Result<Config, str> = try {
+        std.Result.Ok(std.json.decode<Config>(text)?)
+    } catch {
+        std.json.Bad { .. } => std.Result.Err { error: "not-json" },
+    }
+    match decoded {
+        std.Result.Ok(value) => std.Result.Ok { value },
+        std.Result.Err(_) => std.Result.Err { error: "child config file is not valid harness config JSON: $path" },
+    }
+}
+
+/// Resolves the model a subagent child runs with, layering the parent's
+/// profile/request/override/role defaults with the env supplements:
+/// `HARNESS_DEFAULT_PROFILE` overrides the default profile name,
+/// `HARNESS_SUBAGENT_MODEL` overrides the agent-level model, and
+/// `HARNESS_MODEL` overrides the config default model (the env must win over
+/// a stale file model, or the parent would pin the child to it).
+pub fn resolve_subagent_model(config: view Config, env: view std.sys.EnvMap, request: view SubagentRequest) -> ResolvedTaskModel {
+    let requested_profile: std.Option<str> = if request.profile.len() == 0u64 { std.Option.None } else { std.Option.Some(request.profile.clone()) }
+    let requested_model: std.Option<str> = if request.model.len() == 0u64 { std.Option.None } else { std.Option.Some(request.model.clone()) }
+    let default_profile = match trimmed_env_value(env, HARNESS_DEFAULT_PROFILE_ENV) {
+        std.Option.Some(value) => value,
+        std.Option.None => config.default_profile.clone(),
+    }
+    let profile = resolve_profile(config.task_profiles.clone(), requested_profile, default_profile)
+    let agent_override = trimmed_env_value(env, HARNESS_SUBAGENT_MODEL_ENV)
+    let config_default = match trimmed_env_value(env, HARNESS_MODEL_ENV) {
+        std.Option.Some(value) => value,
+        std.Option.None => config.model.clone(),
+    }
+    resolve_model(requested_model, profile, agent_override, std.Option.Some(config.subagent_model.clone()), config_default)
+}
+
+/// Apply the selected task profile's agent routing and per-task budgets to a
+/// child config. `TaskProfile.agent` now selects a real agent profile;
+/// `max_turns` and `workers` are no longer display-only metadata.
+pub fn apply_task_profile_to_child_config(config: Config, env: view std.sys.EnvMap, request: view SubagentRequest) -> Config {
+    let updated = config.clone()
+    let requested_profile: std.Option<str> = if request.profile.len() == 0u64 { std.Option.None } else { std.Option.Some(request.profile.clone()) }
+    let default_profile = match trimmed_env_value(env, HARNESS_DEFAULT_PROFILE_ENV) {
+        std.Option.Some(value) => value,
+        std.Option.None => updated.default_profile.clone(),
+    }
+    // Exact profile selection: agent/max_turns/workers are routing/budget
+    // fields, so model-role inheritance must not swap in a different profile.
+    // This matches resolve_subagent_model, which also uses resolve_profile.
+    let selected = resolve_profile(updated.task_profiles.clone(), requested_profile, default_profile)
+    match selected {
+        .Some(profile) => {
+            if profile.agent is .Some(agent_name) && !agent_name.trim().is_empty() {
+                updated.default_agent = agent_name.trim().clone()
+            }
+            if profile.max_turns is .Some(value) && value > 0u64 {
+                updated.max_turns = value
+            }
+            if profile.workers is .Some(value) && value > 0u64 {
+                updated.workers = value
+            }
+        },
+        .None => {},
+    }
+    updated
+}
+
+/// Writes an isolated child config for one subagent: the parent config with
+/// `session_path` cleared, so the child's `agent` run cannot resume or
+/// overwrite the parent's conversation file. The file lives in
+/// `artifact_dir` (or the working directory when empty) and is passed to the
+/// child as its config path.
+pub fn write_isolated_child_config(mut config: Config, artifact_dir: view str, id: view str) -> std.Result<str, str> needs { std.sys.Fs } {
+    config.session_path = ""
+    let path = subagent_child_config_path(artifact_dir, id)
+    if !artifact_dir.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(artifact_dir.to_owned())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return std.Result.Err { error: "could not create the subagent artifact directory: ${artifact_dir}" }
+        }
+    }
+    let written = try {
+        std.sys.Fs.write_atomic(path, std.json.encode(config))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        return std.Result.Err { error: "could not write the isolated child config: $path" }
+    }
+    std.Result.Ok { value: path }
+}
+
+/// Builds the child command: `<binary> agent <config_path> <prompt>`. The
+/// prompt goes through argv (capped well below ARG_MAX); stdin stays
+/// inherited-free because the child never reads it.
+pub fn build_subagent_command(binary: view str, config_path: view str, prompt: view str) -> std.sys.Command {
+    let cmd = std.sys.command(binary.to_owned())
+    std.sys.arg(mut cmd, "agent")
+    std.sys.arg(mut cmd, config_path.to_owned())
+    std.sys.arg(mut cmd, prompt.to_owned())
+    cmd
+}
+
+/// The foreground task budget: the larger of the run and tool timeouts, in
+/// nanoseconds; 0 means unlimited.
+priv fn subagent_budget_ns(config: RunConfig) -> u64 {
+    let ceiling = std.num.max<u64>(config.timeout_ms, config.tool_timeout_ms)
+    ceiling * 1000000u64
+}
+
+/// The tracker file path: `<artifact_dir>/subagents.json`, or
+/// `.harness-subagents.json` in the working directory when no artifact dir.
+pub fn subagent_tracker_path(artifact_dir: view str) -> str {
+    if artifact_dir.is_empty() {
+        ".harness-subagents.json"
+    } else {
+        "${artifact_dir}/subagents.json"
+    }
+}
+
+/// Loads the tracker file; a missing, unreadable, or malformed file reads as
+/// no records, matching the todo tool's loader.
+pub fn load_subagent_records(path: str) -> Vec<SubagentRecord> needs { std.sys.Fs } {
+    let bytes: std.Option<std.bytes.Bytes> = try {
+        std.Option.Some(std.sys.Fs.read_regular_bounded(path, SUBAGENT_TRACKER_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    let .Some(bytes) = bytes else { return [] }
+    let text: std.Option<str> = try {
+        std.Option.Some(bytes.to_str()?)
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+    }
+    let .Some(text) = text else { return [] }
+    let parsed: std.Option<Vec<SubagentRecord>> = try {
+        std.Option.Some(std.json.decode<Vec<SubagentRecord>>(text)?)
+    } catch {
+        std.json.Bad { .. } => std.Option.None,
+    }
+    let .Some(records) = parsed else { return [] }
+    records
+}
+
+/// Saves the tracker file, creating `artifact_dir` when set. Returns false
+/// when the directory cannot be created or the file cannot be written.
+pub fn save_subagent_records(path: str, artifact_dir: view str, records: Vec<SubagentRecord>) -> bool needs { std.sys.Fs } {
+    if !artifact_dir.is_empty() {
+        let made = try {
+            std.sys.Fs.make_dir_all(artifact_dir.to_owned())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return false
+        }
+    }
+    let encoded = std.json.encode(records)
+    let written = try {
+        std.sys.Fs.write_atomic(path, encoded)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    written
+}
+
+/// Sanitizes a task call id into a safe output file stem: ASCII letters,
+/// digits, `.`, `_`, and `-` only, capped at 64 characters; empty results
+/// fall back to "subagent".
+pub fn subagent_output_file_name(id: view str) -> str {
+    let limit = std.num.min<u64>(id.len(), 64u64)
+    let end = limit
+    let i = 0u64
+    while i < end {
+        let b = id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    if end == 0u64 {
+        "subagent"
+    } else {
+        id[0..end]
+    }
+}
+
+/// The child stdout/stderr capture file for one task call id.
+pub fn subagent_output_path(artifact_dir: view str, id: view str) -> str {
+    let name = "subagent-${subagent_output_file_name(id)}.out"
+    if artifact_dir.is_empty() {
+        ".$name"
+    } else {
+        "${artifact_dir}/$name"
+    }
+}
+
+/// The isolated child config file for one task call id: written by
+/// [[write_isolated_child_config]] before spawn and removed once the task
+/// settles, so a delivered subagent never leaves its config copy behind.
+priv fn subagent_child_config_path(artifact_dir: view str, id: view str) -> str {
+    let name = "subagent-${subagent_output_file_name(id)}-config.json"
+    if artifact_dir.is_empty() {
+        ".$name"
+    } else {
+        "${artifact_dir}/$name"
+    }
+}
+
+/// Probes one pid's liveness with `kill -0` through the ordinary process
+/// capability (no ProcSys capability cascade). A zero exit means the process
+/// still exists; a nonzero exit or permission failure reads `Gone`; dispatch
+/// errors read `Unknown`. Detached children are not waitable, so an exited
+/// child's numeric exit code is unavailable here; callers needing exact
+/// codes inject a probe via [[wait_run_with_probe]].
+pub fn subagent_peek_live(pid: u64) -> SubagentPeek needs { std.sys.Process } {
+    if pid == 0u64 || pid > std.sys.PID_MAX {
+        return SubagentPeek.Unknown
+    }
+    let cmd = std.sys.command("kill")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, "${pid}")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return SubagentPeek.Unknown,
+        std.sys.Nonzero { .. } => return SubagentPeek.Gone,
+    }
+    SubagentPeek.Running
+}
+
+/// One settle pass: every Running record is probed and transitioned; other
+/// records pass through unchanged. Pure — the probe is injected.
+pub fn settle_subagent_pass(records: Vec<SubagentRecord>, probe: (u64) -> SubagentPeek from {}) -> Vec<SubagentRecord> {
+    let out: Vec<SubagentRecord> = []
+    for record in records {
+        if record.status is SubagentStatus.Running {
+            let peek = probe(record.pid)
+            out.push(settle_record(record, peek))
+        } else {
+            out.push(record.clone())
+        }
+    }
+    out
+}
+
+/// Applies one probe outcome to a Running record. Exited 0 is Completed with
+/// code 0; any other exit code is Failed with that code; a signal is Failed
+/// with `-(number + 1)`; a vanished or unknown child is Unknown with -1.
+/// Every other field — including the parent linkage — carries over untouched.
+priv fn settle_record(record: SubagentRecord, peek: SubagentPeek) -> SubagentRecord {
+    let settled = record.clone()
+    match peek {
+        SubagentPeek.Running => {},
+        SubagentPeek.Exited { code } => {
+            settled.status = if code == 0u8 { SubagentStatus.Completed } else { SubagentStatus.Failed }
+            settled.exit_code = code.to_i64()
+        },
+        SubagentPeek.Signaled { number } => {
+            settled.status = SubagentStatus.Failed
+            settled.exit_code = 0 - number.to_i64() - 1
+        },
+        SubagentPeek.Gone => {
+            settled.status = SubagentStatus.Unknown
+            settled.exit_code = -1
+        },
+        SubagentPeek.Unknown => {
+            settled.status = SubagentStatus.Unknown
+            settled.exit_code = -1
+        },
+    }
+    settled
+}
+
+/// True when any record is still Running.
+pub fn subagent_has_running(records: [SubagentRecord]) -> bool {
+    for record in records {
+        if record.status is SubagentStatus.Running {
+            return true
+        }
+    }
+    false
+}
+
+/// One report line for a settled record: the status line, plus the captured
+/// output block for completed tasks.
+pub fn subagent_task_line(record: view SubagentRecord, output_text: view str) -> str {
+    match record.status {
+        SubagentStatus.Completed => {
+            let head = "background task ${record.id}: completed (exit 0)"
+            if output_text.len() == 0u64 {
+                head
+            } else {
+                "$head\noutput:\n$output_text"
+            }
+        },
+        SubagentStatus.Failed => {
+            if record.exit_code >= 0 {
+                "background task ${record.id}: failed (exit ${record.exit_code})"
+            } else if record.exit_code <= -2 {
+                "background task ${record.id}: failed (signal ${0 - record.exit_code - 1})"
+            } else {
+                "background task ${record.id}: failed (unknown exit status)"
+            }
+        },
+        SubagentStatus.Unknown => "background task ${record.id}: state unknown (pid ${record.pid} is no longer a live child of this process)",
+        SubagentStatus.Running => "background task ${record.id}: still running (pid ${record.pid})",
+    }
+}
+
+/// Counts records by status: (completed, failed, running, unknown).
+pub fn subagent_wait_counts(records: [SubagentRecord]) -> (u64, u64, u64, u64) {
+    let completed = 0u64
+    let failed = 0u64
+    let running = 0u64
+    let unknown = 0u64
+    for record in records {
+        if record.status is SubagentStatus.Completed {
+            completed += 1u64
+        } else if record.status is SubagentStatus.Failed {
+            failed += 1u64
+        } else if record.status is SubagentStatus.Running {
+            running += 1u64
+        } else {
+            unknown += 1u64
+        }
+    }
+    (completed, failed, running, unknown)
+}
+
+/// Reads a captured output file lossily; missing or unreadable is `.None`.
+priv fn subagent_read_output_text(path: str, cap: u64) -> std.Option<str> needs { std.sys.Fs } {
+    let read: std.Option<std.bytes.Bytes> = try {
+        std.Option.Some(std.sys.Fs.read_regular_bounded(path, cap)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    let .Some(bytes) = read else {
+        return .None
+    }
+    .Some(bytes.into_str_lossy())
+}
+
+priv fn subagent_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Builds a tool result with no details, matching the other tools' shape.
+priv fn subagent_result(move call_id: str, ok: bool, move output: str, move error: str) -> ToolResult {
+    ToolResult { call_id, ok, output, error }
+}
+
+/// Builds a failed tool result with empty output.
+priv fn subagent_failure(move call_id: str, move message: str) -> ToolResult {
+    subagent_result(move call_id, false, "", move message)
+}
+
+/// Runs one task tool call: validates the request, resolves the child model,
+/// writes an isolated child config, and runs the child harness either in the
+/// foreground (bounded by the run/tool timeout ceiling) or detached in the
+/// background with its output captured to a file and tracked for `wait`.
+/// Depth-guarded: a subagent may not spawn subagents.
+pub fn task_run(
+    move call_id: str,
+    args: view std.json.Value,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let depth = subagent_depth(env)
+    if subagent_depth_message(depth) is std.Option.Some(message) {
+        return subagent_failure(call_id, message)
+    }
+    let request = match parse_subagent_request(args) {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return subagent_failure(call_id, message),
+    }
+    let .Some(binary) = subagent_binary_with_self(env) else {
+        return subagent_failure(call_id, "task requires a harness binary: set ${HARNESS_BIN_ENV} or run the harness from an executable path")
+    }
+    let .Some(parent_config_path) = subagent_config_path(env) else {
+        return subagent_failure(call_id, "task requires ${HARNESS_CONFIG_PATH_ENV} to point at the harness config file")
+    }
+    let parent_config = match load_subagent_child_config(parent_config_path) {
+        std.Result.Err(message) => return subagent_failure(call_id, "task child config: $message"),
+        std.Result.Ok(value) => value,
+    }
+    let child_config = apply_task_profile_to_child_config(parent_config.clone(), env, request)
+    let effective_config = match resolve_effective_config(child_config.clone()) {
+        .Ok(value) => value,
+        .Err(error) => return subagent_failure(call_id, "task profile/agent config: ${ProfileError.message(error)}"),
+    }
+    let resolved = resolve_subagent_model(effective_config, env, request)
+    // Parent linkage is captured before the isolated config clears the
+    // session: the env override wins, matching how the parent's own config
+    // would load, and the file value is the fallback.
+    let parent_session = match trimmed_env_value(env, HARNESS_SESSION_PATH_ENV) {
+        std.Option.Some(value) => value,
+        std.Option.None => parent_config.session_path.clone(),
+    }
+    let parent_pid = std.sys.Process.pid().to_u64()
+    let child_config_path = match write_isolated_child_config(mut child_config, artifact_dir, call_id) {
+        std.Result.Err(message) => return subagent_failure(call_id, message),
+        std.Result.Ok(value) => value,
+    }
+    let cmd = build_subagent_command(binary, child_config_path.clone(), request.prompt)
+    cmd.env = std.Option.Some(build_subagent_child_env(env, depth + 1u64, resolved.model))
+    cmd.timeout_ns = subagent_budget_ns(config)
+    if request.background {
+        // The record carries the profile the task actually resolved to, not
+        // only the requested name, mirroring the resolved model.
+        let resolved_profile = match resolved.profile {
+            std.Option.Some(name) => name,
+            std.Option.None => request.profile.clone(),
+        }
+        task_background(call_id, request, mut cmd, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid)
+    } else {
+        defer subagent_remove_quiet(child_config_path.clone())
+        run_process_cancellable(cmd, config, call_id, false)?
+    }
+}
+
+/// Spawns a detached background subagent, records it in the tracker, and
+/// reports the pid. Spawn, detach, or tracker failures report honestly
+/// instead of pretending the task started.
+priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let output_path = subagent_output_path(artifact_dir, call_id)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: output_path.clone() },
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    cmd.timeout_ns = 0u64
+    let child_opt: std.Option<std.sys.IoChild> = try {
+        std.Option.Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    let .Some(child) = child_opt else {
+        return subagent_failure(call_id, "could not start the background subagent (check ${HARNESS_BIN_ENV}; the binary may not exist or spawning may be denied)")
+    }
+    let pid = match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value } => value.to_u64(),
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+            std.sys.IoChild.abort(move leftover)
+            return subagent_failure(call_id, "could not detach the background subagent")
+        },
+    }
+    let record = SubagentRecord {
+        id: call_id.clone(),
+        prompt: request.prompt.clone(),
+        description: request.description.clone(),
+        model: model.clone(),
+        profile: profile.clone(),
+        pid,
+        output_path: output_path.clone(),
+        status: SubagentStatus.Running,
+        exit_code: -1,
+        parent_session: if parent_session.len() == 0u64 { std.Option.None } else { std.Option.Some(parent_session.clone()) },
+        parent_pid: std.Option.Some(parent_pid),
+    }
+    let tracker = subagent_tracker_path(artifact_dir)
+    let records = load_subagent_records(tracker)
+    records.push(record)
+    if !save_subagent_records(tracker, artifact_dir, records) {
+        return subagent_failure(call_id, "background subagent started (pid ${pid}) but the subagent tracker could not be updated; wait cannot collect it")
+    }
+    subagent_result(call_id, true, "started background subagent ${pid}; use wait to collect its output", "")
+}
+
+/// Runs the wait tool with the live liveness probe: settles tracked
+/// background subagents, optionally polling until `timeout_ms`, reports one
+/// line per task plus a summary, prunes settled records, and fails the call
+/// when any tracked task failed or its state is unknown. An empty tracker is
+/// an honest success ("no pending background tasks"), not a fabricated one.
+pub fn wait_run(move call_id: str, args: view std.json.Value, config: RunConfig, artifact_dir: view str) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    wait_run_with_probe(call_id, args, config, artifact_dir, { (pid: u64) -> SubagentPeek => subagent_peek_live(pid) })
+}
+
+/// The testable core of `wait_run`: identical, but the liveness probe is
+/// injected so stub tests can drive settle transitions without real pids.
+pub fn wait_run_with_probe(
+    move call_id: str,
+    args: view std.json.Value,
+    config: RunConfig,
+    artifact_dir: view str,
+    probe: (u64) -> SubagentPeek from {},
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let timeout_ms = match parse_wait_timeout_ms(args) {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return subagent_failure(call_id, message),
+    }
+    let tracker = subagent_tracker_path(artifact_dir)
+    let records = load_subagent_records(tracker)
+    if records.len() == 0u64 {
+        return subagent_result(call_id, true, "no pending background tasks", "")
+    }
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let settled = settle_subagent_pass(records, probe)
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1000000u64
+    let timed_out = false
+    while timeout_ms > 0u64 && subagent_has_running(settled.view_of()) {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let remaining_ns = deadline_ns - now
+        let slice_ns = std.num.min<u64>(SUBAGENT_WAIT_SLICE_NS, remaining_ns)
+        let slept = try {
+            std.tasks.sleep(std.time.nanos(slice_ns))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        if !slept || std.tasks.scope_cancelled() {
+            return subagent_failure(call_id, "cancelled")
+        }
+        settled = settle_subagent_pass(settled, probe)
+    }
+    let lines: Vec<str> = []
+    for record in settled {
+        let output_text = if record.status is SubagentStatus.Completed && record.output_path.len() > 0u64 {
+            match subagent_read_output_text(record.output_path, cap) {
+                std.Option.Some(text) => text,
+                std.Option.None => "(output unavailable)",
+            }
+        } else {
+            ""
+        }
+        lines.push(subagent_task_line(record, output_text))
+    }
+    let (completed, failed, running, unknown) = subagent_wait_counts(settled.view_of())
+    let summary = "checked ${settled.len()} background task(s): ${completed} completed, ${failed} failed, ${running} still running, ${unknown} unknown"
+    if timed_out && running > 0u64 {
+        summary = "${summary} (wait limited to ${timeout_ms} ms)"
+    }
+    let ok = failed == 0u64 && unknown == 0u64
+    let error = if ok {
+        ""
+    } else {
+        "${failed} background task(s) failed and ${unknown} are unknown; see output"
+    }
+    let remaining: Vec<SubagentRecord> = []
+    for record in settled {
+        if record.status is SubagentStatus.Running {
+            remaining.push(record.clone())
+        } else {
+            // The task settled and its output was delivered: the isolated
+            // child config copy is no longer needed by anyone.
+            subagent_remove_quiet(subagent_child_config_path(artifact_dir, record.id))
+        }
+    }
+    let out = summary
+    for line in lines {
+        out = "$out\n$line"
+    }
+    if !save_subagent_records(tracker, artifact_dir, remaining) {
+        out = "$out\nwarning: could not update the subagent tracker; later waits may re-report settled tasks"
+    }
+    subagent_result(call_id, ok, out, error)
+}
+
+/// Loads the tracked subagent records for `artifact_dir` from the bounded
+/// tracker file. The read is capped at `SUBAGENT_TRACKER_MAX_BYTES`, and a
+/// missing, unreadable, oversized, or malformed tracker reads as no records,
+/// so a corrupted file can never crash or exhaust the caller.
+pub fn subagent_records_for(artifact_dir: view str) -> Vec<SubagentRecord> needs { std.sys.Fs } {
+    load_subagent_records(subagent_tracker_path(artifact_dir))
+}
+
+/// Sends `SIGTERM` to `pid` through the process layer and reports whether the
+/// subagent is no longer running afterwards: `true` when the signal was
+/// delivered or the process had already exited (`ESRCH`), `false` when the
+/// signal could not be delivered (for example a permission failure). An out
+/// of range pid trips the layer's own validation and reads `false`.
+priv fn subagent_kill_process(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, std.os.SIGTERM)?
+    } catch {
+        std.os.Errno { code } => return code == std.os.ESRCH,
+    }
+    true
+}
+
+/// The testable core of [[cancel_subagent]]: identical, but the kill step is
+/// injected so stub tests can drive cancellation without real processes. It
+/// finds the record whose id is `id`, signals a still-`Running` subagent with
+/// `kill`, and on success drops that record from the tracker and removes its
+/// isolated child config copy. It returns `false`, leaving the tracker
+/// untouched, when no record matches, when the record is no longer `Running`
+/// (its pid may already belong to an unrelated reused process), when the
+/// signal cannot be delivered, or when the tracker cannot be saved — there is
+/// no fake success.
+pub fn cancel_subagent_with_kill(
+    artifact_dir: view str,
+    id: str,
+    kill: (u64) -> bool from {},
+) -> bool needs { std.sys.Fs } {
+    let tracker = subagent_tracker_path(artifact_dir)
+    let records = load_subagent_records(tracker)
+    let target = u64.MAX
+    let count = records.len()
+    let i = 0u64
+    while i < count {
+        if records[i].id == id {
+            target = i
+            break
+        }
+        i += 1u64
+    }
+    if target == u64.MAX {
+        return false
+    }
+    let running = records[target].status is SubagentStatus.Running
+    if !running || !kill(records[target].pid) {
+        return false
+    }
+    let remaining: Vec<SubagentRecord> = []
+    let j = 0u64
+    while j < count {
+        if j != target {
+            remaining.push(records[j].clone())
+        }
+        j += 1u64
+    }
+    if !save_subagent_records(tracker, artifact_dir, remaining) {
+        return false
+    }
+    // The cancelled child will not run again, so its isolated config copy is
+    // dead weight; remove it quietly, mirroring the settle-time cleanup.
+    subagent_remove_quiet(subagent_child_config_path(artifact_dir, id))
+    true
+}
+
+/// Cancels a background subagent by id: looks up its tracker record, signals
+/// the live process with `SIGTERM`, and removes the record once the signal is
+/// delivered. Returns `true` only when a `Running` subagent was signalled and
+/// the tracker was updated; an unknown id, a settled record, an undeliverable
+/// signal, or a tracker write failure all read `false` with the tracker left
+/// as it was.
+pub fn cancel_subagent(artifact_dir: view str, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    cancel_subagent_with_kill(artifact_dir, id, { (pid: u64) -> bool => subagent_kill_process(pid) })
+}
+
+/// Clips `text` to at most `max` bytes, cutting at a UTF-8 scalar boundary so
+/// the result is always valid UTF-8.
+priv fn subagent_clip(text: view str, max: u64) -> str {
+    if text.len() <= max {
+        return text.to_owned()
+    }
+    let owned: str = text.to_owned()
+    let cut = std.text.floor_char_boundary(owned, max)
+    owned[0..cut].clone()
+}
+
+/// The model text for a status line: the recorded model, or `unknown` when the
+/// tracker carries none.
+priv fn subagent_model_label(model: view str) -> str {
+    if model.len() == 0u64 {
+        return "unknown"
+    }
+    model.to_owned()
+}
+
+/// The task summary for a status line: the record's description, else a
+/// clipped prompt, else a plain placeholder.
+priv fn subagent_status_task(record: view SubagentRecord) -> str {
+    let source = if record.description.len() > 0u64 { record.description } else { record.prompt }
+    if source.len() == 0u64 {
+        return "(no task description)"
+    }
+    subagent_clip(source, SUBAGENT_STATUS_TASK_CLIP)
+}
+
+/// One human-readable status line for a tracked subagent: its id, lifecycle
+/// status, model, task summary, and — when the tracker carries it — the
+/// parent session and process it was spawned from. States the tracker does
+/// not know are reported as unknown rather than guessed.
+priv fn subagent_status_line(record: view SubagentRecord) -> str {
+    let status = match record.status {
+        SubagentStatus.Running => "running (pid ${record.pid})",
+        SubagentStatus.Completed => "completed",
+        SubagentStatus.Failed => "failed",
+        SubagentStatus.Unknown => "state unknown",
+    }
+    let model = subagent_model_label(record.model)
+    let task = subagent_status_task(record)
+    let parent_pid: str = match record.parent_pid {
+        std.Option.Some(pid) => "; parent pid: ${pid}",
+        std.Option.None => "",
+    }
+    let parent_session: str = match record.parent_session {
+        std.Option.Some(session) if session.len() > 0u64 => "; parent session: ${session}",
+        _ => "",
+    }
+    "${record.id}: ${status}; model: ${model}; ${task}${parent_pid}${parent_session}"
+}
+
+/// Human-readable status lines for every tracked subagent in `artifact_dir`,
+/// one line per record in tracker order. An empty or corrupted tracker yields
+/// no lines.
+pub fn subagent_status_lines(artifact_dir: view str) -> Vec<str> needs { std.sys.Fs } {
+    let records = load_subagent_records(subagent_tracker_path(artifact_dir))
+    let lines: Vec<str> = []
+    for record in records {
+        lines.push(subagent_status_line(record))
+    }
+    lines
+}
+
+/// Status counts for the tracker in `artifact_dir`, as
+/// (completed, failed, running, unknown) — the same shape as
+/// [[subagent_wait_counts]]. Pure read: it never settles, probes, or prunes,
+/// and a missing or corrupted tracker counts as all zeros. This is the
+/// summary API for TUI/runtime surfaces that only need counts.
+pub fn subagent_counts_for(artifact_dir: view str) -> (u64, u64, u64, u64) needs { std.sys.Fs } {
+    subagent_wait_counts(subagent_records_for(artifact_dir).view_of())
+}
+
+test "task request parsing trims prompt and defaults optional fields" {
+    let ok: std.json.Value = std.json.Value.parse("{\"prompt\":\"  do work  \",\"description\":\"  d  \",\"model\":\"  m  \",\"profile\":\" p \",\"background\":true}")?
+    let .Ok(request) = parse_subagent_request(ok) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert request.prompt == "do work"
+    assert request.description == "d"
+    assert request.model == "m"
+    assert request.profile == "p"
+    assert request.background
+    let minimal: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\"}")?
+    let .Ok(request) = parse_subagent_request(minimal) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert request.description.len() == 0u64 && request.model.len() == 0u64 && request.profile.len() == 0u64 && !request.background
+}
+
+/// Test helper: the task-parse error message, or .None when parsing succeeded.
+priv fn test_request_error(args: view std.json.Value) -> std.Option<str> {
+    match parse_subagent_request(args) {
+        std.Result.Ok(_) => std.Option.None,
+        std.Result.Err(message) => std.Option.Some(message),
+    }
+}
+
+/// Test helper: the wait-parse error message, or .None when parsing succeeded.
+priv fn test_wait_error(args: view std.json.Value) -> std.Option<str> {
+    match parse_wait_timeout_ms(args) {
+        std.Result.Ok(_) => std.Option.None,
+        std.Result.Err(message) => std.Option.Some(message),
+    }
+}
+
+/// Test helper: the wait-parse value, or .None on a parse error.
+priv fn test_wait_value(args: view std.json.Value) -> std.Option<u64> {
+    match parse_wait_timeout_ms(args) {
+        std.Result.Ok(value) => std.Option.Some(value),
+        std.Result.Err(_) => std.Option.None,
+    }
+}
+
+test "task request parsing rejects missing, empty, oversized, and mistyped prompts" {
+    let missing: std.json.Value = std.json.Value.parse("{}")?
+    assert test_request_error(missing) is .Some("missing required argument: prompt")
+    let empty: std.json.Value = std.json.Value.parse("{\"prompt\":\"   \"}")?
+    assert test_request_error(empty) is .Some("argument 'prompt' must not be empty")
+    let long_prompt = "x".repeat(MAX_SUBAGENT_PROMPT_BYTES + 1u64)
+    let oversized: std.json.Value = std.json.Value.parse("{\"prompt\":\"$long_prompt\"}")?
+    let .Some(oversized_message) = test_request_error(oversized) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert oversized_message == "argument 'prompt' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes"
+    let typed: std.json.Value = std.json.Value.parse("{\"prompt\":5}")?
+    assert test_request_error(typed) is .Some("argument 'prompt' must be a string")
+    let bad_background: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"background\":\"yes\"}")?
+    assert parse_subagent_request(bad_background) is std.Result.Ok
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert test_request_error(not_object) is .Some("tool arguments must be a JSON object")
+    let bad_optional: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"model\":5}")?
+    assert test_request_error(bad_optional) is .Some("argument 'model' must be a string")
+}
+
+test "wait timeout parsing accepts absent and non-negative integers only" {
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    assert test_wait_value(empty) is .Some(0u64)
+    let set: std.json.Value = std.json.Value.parse("{\"timeout_ms\":1500}")?
+    assert test_wait_value(set) is .Some(1500u64)
+    let negative: std.json.Value = std.json.Value.parse("{\"timeout_ms\":-1}")?
+    assert test_wait_error(negative) is .Some("argument 'timeout_ms' must be a non-negative integer")
+    let fractional: std.json.Value = std.json.Value.parse("{\"timeout_ms\":1.5}")?
+    assert test_wait_error(fractional) is .Some("argument 'timeout_ms' must be a non-negative integer")
+    let text: std.json.Value = std.json.Value.parse("{\"timeout_ms\":\"5\"}")?
+    assert test_wait_error(text) is .Some("argument 'timeout_ms' must be a non-negative integer")
+}
+
+test "subagent depth parses and guards" {
+    let env0 = std.sys.EnvMap.empty()
+    assert subagent_depth(env0) == 0u64
+    let env1 = std.sys.EnvMap.from([("HARNESS_SUBAGENT_DEPTH", "2")])?
+    assert subagent_depth(env1) == 2u64
+    let bad = std.sys.EnvMap.from([("HARNESS_SUBAGENT_DEPTH", "x")])?
+    assert subagent_depth(bad) == 0u64
+    assert subagent_depth_message(0u64) is std.Option.None
+    assert subagent_depth_message(1u64) is std.Option.Some
+    assert subagent_depth_message(2u64) is std.Option.Some
+}
+
+test "subagent binary and config path come from env only when non-blank" {
+    let env = std.sys.EnvMap.empty()
+    assert subagent_binary(env) is std.Option.None
+    let blank = std.sys.EnvMap.from([("HARNESS_BIN", "   ")])?
+    assert subagent_binary(blank) is std.Option.None
+    let set = std.sys.EnvMap.from([("HARNESS_BIN", " /bin/true "), ("HARNESS_CONFIG_PATH", " cfg.json ")])?
+    assert subagent_binary(set) is std.Option.Some { value: "/bin/true" }
+    assert subagent_config_path(set) is std.Option.Some { value: "cfg.json" }
+    assert subagent_config_path(env) is std.Option.None
+}
+
+test "child env strips git pins and stale subagent vars, keeps secrets" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "secret-value"),
+        ("GIT_DIR", "/repo/.git"),
+        ("GIT_WORK_TREE", "/repo"),
+        ("HARNESS_SUBAGENT_DEPTH", "3"),
+        ("HARNESS_MODEL", "old-model"),
+        ("PATH", "/bin"),
+    ])?
+    let built = build_subagent_child_env(env, 1u64, "new-model")
+    assert built.len() == 4u64
+    assert built.contains("API_KEY=secret-value")
+    assert built.contains("PATH=/bin")
+    assert built.contains("HARNESS_SUBAGENT_DEPTH=1")
+    assert built.contains("HARNESS_MODEL=new-model")
+    let no_model = build_subagent_child_env(env, 2u64, "")
+    assert no_model.len() == 3u64
+    assert no_model.contains("HARNESS_SUBAGENT_DEPTH=2")
+    let saw_model = false
+    for entry in no_model {
+        if entry.starts_with("HARNESS_MODEL=") {
+            saw_model = true
+        }
+    }
+    assert !saw_model
+}
+
+test "child env strips the parent config and session pins" {
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "secret-value"),
+        ("HARNESS_CONFIG_PATH", "/parent/config.json"),
+        ("HARNESS_SESSION_PATH", "/parent/session.jsonl"),
+        ("PATH", "/bin"),
+    ])?
+    let built = build_subagent_child_env(env, 1u64, "")
+    // API_KEY + PATH survive; the two parent pins are stripped; the fresh
+    // depth is added; no model is set.
+    assert built.len() == 3u64
+    assert built.contains("API_KEY=secret-value")
+    assert built.contains("PATH=/bin")
+    assert built.contains("HARNESS_SUBAGENT_DEPTH=1")
+    let saw_pin = false
+    for entry in built {
+        if entry.starts_with("HARNESS_CONFIG_PATH=") || entry.starts_with("HARNESS_SESSION_PATH=") {
+            saw_pin = true
+        }
+    }
+    assert !saw_pin
+}
+
+test "subagent model resolution layers request, profile, overrides, and defaults" {
+    let config = Config {
+        model: "base-model",
+        subagent_model: "role-model",
+        task_profiles: [TaskProfile { name: "fast", model: std.Option.Some("profile-model") }],
+        ..Config.default()
+    }
+    let env = std.sys.EnvMap.empty()
+    let request = SubagentRequest { prompt: "p", description: "", model: "req-model", profile: "", background: false }
+    let resolved = resolve_subagent_model(config, env, request)
+    assert resolved.model == "req-model"
+    assert resolved.origin is ModelOrigin.Request
+    let plain = SubagentRequest { prompt: "p", description: "", model: "", profile: "", background: false }
+    let resolved_plain = resolve_subagent_model(config, env, plain)
+    assert resolved_plain.model == "role-model"
+    assert resolved_plain.origin is ModelOrigin.RoleDefault
+    let profiled = SubagentRequest { prompt: "p", description: "", model: "", profile: "fast", background: false }
+    let resolved_profiled = resolve_subagent_model(config, env, profiled)
+    assert resolved_profiled.model == "profile-model"
+    assert resolved_profiled.origin is ModelOrigin.Profile
+    let with_env = std.sys.EnvMap.from([("HARNESS_MODEL", "env-model"), ("HARNESS_SUBAGENT_MODEL", "override-model")])?
+    let resolved_env = resolve_subagent_model(config, with_env, plain)
+    assert resolved_env.model == "override-model"
+    assert resolved_env.origin is ModelOrigin.AgentOverride
+    let role_only = std.sys.EnvMap.from([("HARNESS_SUBAGENT_MODEL", " ")])?
+    let resolved_role = resolve_subagent_model(config, role_only, plain)
+    assert resolved_role.model == "role-model"
+    assert resolved_role.origin is ModelOrigin.RoleDefault
+    let none_at_all = Config { model: "", subagent_model: "", task_profiles: [], ..Config.default() }
+    let resolved_disabled = resolve_subagent_model(none_at_all, env, plain)
+    assert resolved_disabled.origin is ModelOrigin.Disabled
+}
+
+test "task profile injection applies agent and budgets to child config" {
+    let task_profiles: Vec<TaskProfile> = [
+        TaskProfile { name: "scout", model: .Some("scout-model"), agent: .Some("scout-agent"), max_turns: .Some(16u64), workers: .Some(2u64) },
+        TaskProfile { name: "worker", agent: .Some("worker-agent") },
+    ]
+    let config = Config { default_agent: "parent-agent", task_profiles: task_profiles.clone(), ..Config.default() }
+    let request = SubagentRequest { prompt: "p", description: "", model: "", profile: "scout", background: false }
+    let child = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), request)
+    assert child.default_agent == "scout-agent"
+    assert child.max_turns == 16u64
+    assert child.workers == 2u64
+    // A profile without agent/max_turns/workers keeps the parent values.
+    let plain = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), SubagentRequest { prompt: "p", description: "", model: "", profile: "worker", background: false })
+    assert plain.default_agent == "worker-agent"
+    assert plain.max_turns == 0u64
+    assert plain.workers == 4u64
+    // No matching profile leaves the child config untouched.
+    let none = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), SubagentRequest { prompt: "p", description: "", model: "", profile: "ghost", background: false })
+    assert none.default_agent == "parent-agent"
+}
+
+test "task profile injection honours default profile and harness env override" {
+    let task_profiles: Vec<TaskProfile> = [
+        TaskProfile { name: "cfg-profile", agent: .Some("cfg-agent") },
+        TaskProfile { name: "env-profile", agent: .Some("env-agent") },
+    ]
+    let config = Config { default_profile: "cfg-profile", task_profiles: task_profiles.clone(), ..Config.default() }
+    let request = SubagentRequest { prompt: "p", description: "", model: "", profile: "", background: false }
+    let by_config = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), request)
+    assert by_config.default_agent == "cfg-agent"
+    let env = std.sys.EnvMap.from([("HARNESS_DEFAULT_PROFILE", "env-profile")])?
+    let by_env = apply_task_profile_to_child_config(config, env, request)
+    assert by_env.default_agent == "env-agent"
+}
+
+test "task profile injection keeps role profile agent and leaves session path" {
+    // "smol" is a model role; role inheritance would otherwise resolve it to
+    // "default" and inject the wrong agent. Exact selection keeps "smol-agent".
+    let task_profiles: Vec<TaskProfile> = [
+        TaskProfile { name: "smol", agent: .Some("smol-agent") },
+        TaskProfile { name: "default", model: .Some("default-model"), agent: .Some("default-agent") },
+    ]
+    let config = Config { session_path: "/tmp/parent-session.json".clone(), task_profiles: task_profiles.clone(), ..Config.default() }
+    let request = SubagentRequest { prompt: "p", description: "", model: "", profile: "smol", background: false }
+    let child = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), request)
+    assert child.default_agent == "smol-agent"
+    // Isolation of the session path belongs to write_isolated_child_config;
+    // injection must not touch it.
+    assert child.session_path == "/tmp/parent-session.json"
+}
+test "output file names sanitize ids and cap length" {
+    assert subagent_output_file_name("call_123") == "call_123"
+    assert subagent_output_file_name("a/b c") == "a"
+    assert subagent_output_file_name("///") == "subagent"
+    let long = "x".repeat(100u64)
+    assert subagent_output_file_name(long).len() == 64u64
+    assert subagent_output_path("", "t1") == ".subagent-t1.out"
+    assert subagent_output_path("art", "t1") == "art/subagent-t1.out"
+}
+
+test "settle pass transitions running records by probe outcome" {
+    let records: Vec<SubagentRecord> = [
+        SubagentRecord { id: "a", prompt: "p", description: "", model: "", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        SubagentRecord { id: "b", prompt: "p", description: "", model: "", profile: "", pid: 2u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        SubagentRecord { id: "c", prompt: "p", description: "", model: "", profile: "", pid: 3u64, output_path: "o", status: SubagentStatus.Failed, exit_code: 3 },
+    ]
+    let settled = settle_subagent_pass(records, { (pid: u64) -> SubagentPeek =>
+        if pid == 1u64 {
+            SubagentPeek.Exited { code: 0 }
+        } else if pid == 2u64 {
+            SubagentPeek.Signaled { number: 9 }
+        } else {
+            SubagentPeek.Gone
+        }
+    })
+    assert settled.len() == 3u64
+    assert settled[0].status is SubagentStatus.Completed && settled[0].exit_code == 0
+    assert settled[1].status is SubagentStatus.Failed && settled[1].exit_code == -10
+    assert settled[2].status is SubagentStatus.Failed && settled[2].exit_code == 3
+    let (completed, failed, running, unknown) = subagent_wait_counts(settled.view_of())
+    assert completed == 1u64 && failed == 2u64 && running == 0u64 && unknown == 0u64
+    assert !subagent_has_running(settled.view_of())
+}
+
+test "task lines report status, output, and exit details" {
+    let done = SubagentRecord { id: "a", prompt: "p", description: "", model: "", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Completed, exit_code: 0 }
+    assert subagent_task_line(done, "out") == "background task a: completed (exit 0)\noutput:\nout"
+    assert subagent_task_line(done, "") == "background task a: completed (exit 0)"
+    let failed = SubagentRecord { id: "b", prompt: "p", description: "", model: "", profile: "", pid: 2u64, output_path: "o", status: SubagentStatus.Failed, exit_code: 2 }
+    assert subagent_task_line(failed, "") == "background task b: failed (exit 2)"
+    let signaled = SubagentRecord { id: "c", prompt: "p", description: "", model: "", profile: "", pid: 3u64, output_path: "o", status: SubagentStatus.Failed, exit_code: -10 }
+    assert subagent_task_line(signaled, "") == "background task c: failed (signal 9)"
+    let lost = SubagentRecord { id: "d", prompt: "p", description: "", model: "", profile: "", pid: 4u64, output_path: "o", status: SubagentStatus.Unknown, exit_code: -1 }
+    assert subagent_task_line(lost, "").starts_with("background task d: state unknown")
+    let live = SubagentRecord { id: "e", prompt: "p", description: "", model: "", profile: "", pid: 5u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 }
+    assert subagent_task_line(live, "") == "background task e: still running (pid 5)"
+}
+
+test "subagent tracker round-trips records through JSON" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "d", model: "m", profile: "", pid: 42u64, output_path: "o", status: SubagentStatus.Completed, exit_code: 0 },
+            SubagentRecord { id: "t2", prompt: "p2", description: "", model: "", profile: "", pid: 43u64, output_path: "o2", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 2u64
+        assert loaded[0].id == "t1" && loaded[0].status is SubagentStatus.Completed && loaded[0].pid == 42u64 && loaded[0].exit_code == 0
+        assert loaded[1].status is SubagentStatus.Running
+        assert load_subagent_records("no-such-file.json").len() == 0u64
+    }
+}
+
+test "tracker round-trips parent linkage and omits it when unset" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "m", profile: "", pid: 42u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1, parent_session: .Some("/parent/session.jsonl"), parent_pid: .Some(7u64) },
+            SubagentRecord { id: "t2", prompt: "p", description: "", model: "", profile: "", pid: 43u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 2u64
+        assert match loaded[0].parent_session { .Some(value) => value == "/parent/session.jsonl", .None => false }
+        assert match loaded[0].parent_pid { .Some(value) => value == 7u64, .None => false }
+        // The unset record encodes without the linkage keys at all.
+        let encoded = std.json.encode(loaded[1].clone())
+        assert !encoded.contains("parent_session") && !encoded.contains("parent_pid")
+        // A tracker written before linkage existed decodes with .None fields.
+        std.sys.Fs.write_atomic(subagent_tracker_path(""), r#"[{"id":"old","prompt":"p","description":"","model":"","profile":"","pid":9,"output_path":"o","status":"completed","exit_code":0}]"#)?
+        let legacy = load_subagent_records(subagent_tracker_path(""))
+        assert legacy.len() == 1u64
+        assert legacy[0].parent_session is .None
+        assert legacy[0].parent_pid is .None
+    }
+}
+
+test "settle carries parent linkage over onto the settled record" {
+    let records: Vec<SubagentRecord> = [
+        SubagentRecord { id: "a", prompt: "p", description: "", model: "m", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1, parent_session: .Some("/s.jsonl"), parent_pid: .Some(3u64) },
+    ]
+    let settled = settle_subagent_pass(records, { (pid: u64) -> SubagentPeek => SubagentPeek.Exited { code: 0 } })
+    assert settled.len() == 1u64
+    assert settled[0].status is SubagentStatus.Completed
+    assert match settled[0].parent_session { .Some(value) => value == "/s.jsonl", .None => false }
+    assert match settled[0].parent_pid { .Some(value) => value == 3u64, .None => false }
+    // A vanished child keeps its linkage but reports honestly as unknown.
+    let lost = settle_subagent_pass(vec_one_linked(), { (pid: u64) -> SubagentPeek => SubagentPeek.Gone })
+    assert lost[0].status is SubagentStatus.Unknown && lost[0].exit_code == -1
+    assert match lost[0].parent_pid { .Some(value) => value == 3u64, .None => false }
+}
+
+/// Test helper: one linked Running record for settle probes.
+priv fn vec_one_linked() -> Vec<SubagentRecord> {
+    [SubagentRecord { id: "a", prompt: "p", description: "", model: "m", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1, parent_session: .Some("/s.jsonl"), parent_pid: .Some(3u64) }]
+}
+
+test "isolated child config clears the session path" {
+    provide { std.sys.MemFs } {
+        let config = Config { session_path: "/parent/session.json", ..Config.default() }
+        let .Ok(path) = write_isolated_child_config(mut config, "", "t1") else {
+            fail std.Malformed { at: 0 }
+        }
+        assert path == ".subagent-t1-config.json"
+        let bytes: std.Option<std.bytes.Bytes> = try {
+            std.Option.Some(std.sys.Fs.read_regular_bounded(path, SUBAGENT_TRACKER_MAX_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        let .Some(bytes) = bytes else {
+            fail std.Malformed { at: 0 }
+        }
+        let text = bytes.into_str_lossy()
+        assert !text.contains("/parent/session.json")
+        let decoded: std.Option<Config> = try {
+            std.Option.Some(std.json.decode<Config>(text)?)
+        } catch {
+            std.json.Bad { .. } => std.Option.None,
+        }
+        let .Some(decoded) = decoded else {
+            fail std.Malformed { at: 0 }
+        }
+        assert decoded.session_path.len() == 0u64
+    }
+}
+
+test "isolated child config creates a missing artifact directory" {
+    provide { std.sys.MemFs } {
+        let config = Config { session_path: "/parent/session.json", ..Config.default() }
+        let dir = "/tmp/subagent-artifacts/deep"
+        let .Ok(path) = write_isolated_child_config(mut config, dir, "call_bg_1") else {
+            fail std.Malformed { at: 0 }
+        }
+        assert path == "/tmp/subagent-artifacts/deep/subagent-call_bg_1-config.json"
+        let bytes: std.Option<std.bytes.Bytes> = try {
+            std.Option.Some(std.sys.Fs.read_regular_bounded(path, SUBAGENT_TRACKER_MAX_BYTES)?)
+        } catch {
+            std.sys.IoError { .. } => std.Option.None,
+        }
+        assert bytes is .Some(_)
+    }
+}
+
+test "wait reports no pending tasks when the tracker is empty" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let result = wait_run_with_probe("wait-1", std.json.Value.parse("{}")?, RunConfig {}, "", { (pid: u64) -> SubagentPeek => SubagentPeek.Running })
+        assert result.ok && result.output == "no pending background tasks" && result.error.len() == 0u64
+    }
+}
+
+test "wait settles tracked tasks, reads output, and prunes delivered records" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "subagent-t1.out", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "t2", prompt: "p2", description: "", model: "", profile: "", pid: 102u64, output_path: "subagent-t2.out", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        std.sys.Fs.write_atomic("subagent-t1.out", "hello from t1")?
+        let result = wait_run_with_probe("wait-2", std.json.Value.parse("{}")?, RunConfig {}, "", { (pid: u64) -> SubagentPeek =>
+            if pid == 101u64 {
+                SubagentPeek.Exited { code: 0 }
+            } else {
+                SubagentPeek.Signaled { number: 9 }
+            }
+        })
+        assert !result.ok
+        assert result.output.contains("checked 2 background task(s): 1 completed, 1 failed, 0 still running, 0 unknown")
+        assert result.output.contains("background task t1: completed (exit 0)\noutput:\nhello from t1")
+        assert result.output.contains("background task t2: failed (signal 9)")
+        assert result.error.contains("1 background task(s) failed")
+        let again = wait_run_with_probe("wait-3", std.json.Value.parse("{}")?, RunConfig {}, "", { (pid: u64) -> SubagentPeek => SubagentPeek.Running })
+        assert again.ok && again.output == "no pending background tasks"
+    }
+}
+
+test "wait prunes running records and reports still-running tasks honestly" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let result = wait_run_with_probe("wait-4", std.json.Value.parse("{}")?, RunConfig {}, "", { (pid: u64) -> SubagentPeek => SubagentPeek.Running })
+        assert result.ok
+        assert result.output.contains("0 completed, 0 failed, 1 still running, 0 unknown")
+        assert result.output.contains("background task t1: still running (pid 101)")
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64 && loaded[0].status is SubagentStatus.Running
+    }
+}
+
+test "wait polls until the timeout and keeps still-running records" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let result = wait_run_with_probe("wait-5", std.json.Value.parse("{\"timeout_ms\":5}")?, RunConfig {}, "", { (pid: u64) -> SubagentPeek => SubagentPeek.Running })
+        assert result.ok
+        assert result.output.contains("1 still running")
+        assert result.output.contains("(wait limited to 5 ms)")
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64 && loaded[0].status is SubagentStatus.Running
+    }
+}
+
+test "task refuses to nest past the subagent depth limit" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let env = std.sys.EnvMap.from([("HARNESS_SUBAGENT_DEPTH", "1")])?
+        let args: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\"}")?
+        let result = task_run("task-1", args, RunConfig {}, "", env)?
+        assert !result.ok && result.error.starts_with("subagent nesting limit reached")
+    }
+}
+
+test "task fails clearly without a harness binary or config path" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let args: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\"}")?
+        let env = std.sys.EnvMap.empty()
+        let no_binary = task_run("task-2", args, RunConfig {}, "", env)?
+        assert !no_binary.ok && no_binary.error.starts_with("task requires a harness binary")
+        let with_binary = std.sys.EnvMap.from([("HARNESS_BIN", "/bin/true")])?
+        let no_config = task_run("task-3", args, RunConfig {}, "", with_binary)?
+        assert !no_config.ok && no_config.error.starts_with("task requires HARNESS_CONFIG_PATH")
+    }
+}
+
+test "task fails clearly when the child config is unreadable or invalid" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let args: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\"}")?
+        let env = std.sys.EnvMap.from([("HARNESS_BIN", "/bin/true"), ("HARNESS_CONFIG_PATH", "missing.json")])?
+        let missing = task_run("task-4", args, RunConfig {}, "", env)?
+        assert !missing.ok && missing.error.starts_with("task child config: child config file is unreadable")
+        std.sys.Fs.write_atomic("bad.json", "not json")?
+        let bad_env = std.sys.EnvMap.from([("HARNESS_BIN", "/bin/true"), ("HARNESS_CONFIG_PATH", "bad.json")])?
+        let bad = task_run("task-5", args, RunConfig {}, "", bad_env)?
+        assert !bad.ok && bad.error.contains("not valid harness config JSON")
+    }
+}
+
+test "task background spawn failure is reported honestly" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.Fs.write_atomic("cfg.json", std.json.encode(Config.default()))?
+        let env = std.sys.EnvMap.from([("HARNESS_BIN", "/bin/true"), ("HARNESS_CONFIG_PATH", "cfg.json")])?
+        let args: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"background\":true}")?
+        let result = task_run("task-6", args, RunConfig {}, "", env)?
+        assert !result.ok && result.error.starts_with("could not start the background subagent")
+        assert load_subagent_records(subagent_tracker_path("")).len() == 0u64
+    }
+}
+
+test "subagent_records_for loads the bounded tracker and reads corruption as empty" {
+    provide { std.sys.MemFs } {
+        assert subagent_records_for("").len() == 0u64
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "d", model: "m", profile: "", pid: 42u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "t2", prompt: "p2", description: "", model: "", profile: "", pid: 43u64, output_path: "o2", status: SubagentStatus.Completed, exit_code: 0 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let loaded = subagent_records_for("")
+        assert loaded.len() == 2u64
+        assert loaded[0].id == "t1" && loaded[0].status is SubagentStatus.Running && loaded[0].pid == 42u64
+        assert loaded[1].status is SubagentStatus.Completed && loaded[1].exit_code == 0
+        std.sys.Fs.write_atomic(subagent_tracker_path(""), "{ this is not json")?
+        assert subagent_records_for("").len() == 0u64
+    }
+}
+
+test "cancel removes exactly the cancelled running record when the injected kill succeeds" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "m", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "t2", prompt: "p2", description: "", model: "", profile: "", pid: 102u64, output_path: "o2", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        // The fake kill only succeeds for t1's pid, so only t1 may be removed.
+        let result = cancel_subagent_with_kill("", "t1", { (pid: u64) -> bool => pid == 101u64 })
+        assert result
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64
+        assert loaded[0].id == "t2" && loaded[0].status is SubagentStatus.Running
+    }
+}
+
+test "cancel leaves the tracker untouched when the injected kill fails" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        std.sys.Fs.write_atomic(".subagent-t1-config.json", "{}")?
+        let result = cancel_subagent_with_kill("", "t1", { (pid: u64) -> bool => false })
+        assert !result
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64 && loaded[0].status is SubagentStatus.Running && loaded[0].pid == 101u64
+        // A failed cancel leaves the config copy in place for a later retry.
+        assert std.sys.Fs.exists(".subagent-t1-config.json")?
+    }
+}
+
+test "cancel removes the isolated child config of the cancelled task" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        std.sys.Fs.write_atomic(".subagent-t1-config.json", "{}")?
+        assert cancel_subagent_with_kill("", "t1", { (pid: u64) -> bool => true })
+        assert !std.sys.Fs.exists(".subagent-t1-config.json")?
+    }
+}
+
+test "cancel reports no fake success for unknown ids and settled records" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Completed, exit_code: 0 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        // Unknown id: nothing matches, even though the kill would "succeed".
+        assert !cancel_subagent_with_kill("", "missing", { (pid: u64) -> bool => true })
+        // Settled record: its pid may belong to a reused process, so it is never signalled.
+        assert !cancel_subagent_with_kill("", "t1", { (pid: u64) -> bool => true })
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64 && loaded[0].id == "t1" && loaded[0].status is SubagentStatus.Completed
+    }
+}
+
+test "cancel_subagent reports false for an unknown id under the test process layer" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        assert !cancel_subagent("", "missing")
+    }
+}
+
+test "subagent_status_lines reports status, model, and task with honest unknowns" {
+    provide { std.sys.MemFs } {
+        assert subagent_status_lines("").len() == 0u64
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "fix the bug now", description: "fix bug", model: "m1", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "t2", prompt: "investigate", description: "", model: "", profile: "", pid: 102u64, output_path: "o", status: SubagentStatus.Unknown, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let lines = subagent_status_lines("")
+        assert lines.len() == 2u64
+        assert lines[0].contains("t1") && lines[0].contains("running") && lines[0].contains("101") && lines[0].contains("m1") && lines[0].contains("fix bug")
+        assert lines[1].contains("t2") && lines[1].contains("state unknown") && lines[1].contains("unknown") && lines[1].contains("investigate")
+    }
+}
+
+test "status lines report the parent linkage when the tracker carries it" {
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "d", model: "m", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1, parent_session: .Some("/parent/session.jsonl"), parent_pid: .Some(7u64) },
+            SubagentRecord { id: "t2", prompt: "p", description: "d", model: "m", profile: "", pid: 102u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let lines = subagent_status_lines("")
+        assert lines.len() == 2u64
+        assert lines[0].contains("parent pid: 7") && lines[0].contains("parent session: /parent/session.jsonl")
+        // The unlinked record reports no linkage rather than a fabricated one.
+        assert !lines[1].contains("parent")
+    }
+}
+
+/// Test helper: tuple equality for the counts summary.
+priv fn counts_eq(counts: (u64, u64, u64, u64), expected: (u64, u64, u64, u64)) -> bool {
+    counts.0 == expected.0 && counts.1 == expected.1 && counts.2 == expected.2 && counts.3 == expected.3
+}
+
+test "subagent_counts_for summarizes the tracker without settling it" {
+    provide { std.sys.MemFs } {
+        assert counts_eq(subagent_counts_for(""), (0u64, 0u64, 0u64, 0u64))
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Completed, exit_code: 0 },
+            SubagentRecord { id: "t2", prompt: "p", description: "", model: "", profile: "", pid: 2u64, output_path: "o", status: SubagentStatus.Failed, exit_code: 1 },
+            SubagentRecord { id: "t3", prompt: "p", description: "", model: "", profile: "", pid: 3u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "t4", prompt: "p", description: "", model: "", profile: "", pid: 4u64, output_path: "o", status: SubagentStatus.Unknown, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        assert counts_eq(subagent_counts_for(""), (1u64, 1u64, 1u64, 1u64))
+        // A pure read: the tracker is untouched, Running records still Running.
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 4u64 && loaded[2].status is SubagentStatus.Running
+        std.sys.Fs.write_atomic(subagent_tracker_path(""), "{ not json")?
+        assert counts_eq(subagent_counts_for(""), (0u64, 0u64, 0u64, 0u64))
+    }
+}
+
+test "wait removes the isolated child config of delivered tasks and keeps running ones" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 101u64, output_path: "subagent-t1.out", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "t2", prompt: "p", description: "", model: "", profile: "", pid: 102u64, output_path: "subagent-t2.out", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        // Simulate the configs spawn wrote for both tasks.
+        std.sys.Fs.write_atomic(".subagent-t1-config.json", "{}")?
+        std.sys.Fs.write_atomic(".subagent-t2-config.json", "{}")?
+        let result = wait_run_with_probe("wait-cfg", std.json.Value.parse("{}")?, RunConfig {}, "", { (pid: u64) -> SubagentPeek =>
+            if pid == 101u64 {
+                SubagentPeek.Exited { code: 0 }
+            } else {
+                SubagentPeek.Running
+            }
+        })
+        assert result.ok
+        // The delivered task's config copy is gone; the still-running task's stays.
+        let t1_config_gone = !std.sys.Fs.exists(".subagent-t1-config.json")?
+        let t2_config_kept = std.sys.Fs.exists(".subagent-t2-config.json")?
+        assert t1_config_gone && t2_config_kept
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64 && loaded[0].id == "t2" && loaded[0].status is SubagentStatus.Running
+    }
+}
+
+test "default profile env overrides the config default profile for subagents" {
+    let config = Config {
+        default_profile: "cfg-profile",
+        task_profiles: [
+            TaskProfile { name: "cfg-profile", model: .Some("cfg-model") },
+            TaskProfile { name: "env-profile", model: .Some("env-model") },
+        ],
+        ..Config.default()
+    }
+    let plain = SubagentRequest { prompt: "p", description: "", model: "", profile: "", background: false }
+    let env = std.sys.EnvMap.from([("HARNESS_DEFAULT_PROFILE", "env-profile")])?
+    let resolved = resolve_subagent_model(config, env, plain)
+    assert resolved.model == "env-model"
+    assert resolved.origin is ModelOrigin.Profile
+    // A blank env value falls back to the config default profile.
+    let blank = std.sys.EnvMap.from([("HARNESS_DEFAULT_PROFILE", "   ")])?
+    let resolved_blank = resolve_subagent_model(config, blank, plain)
+    assert resolved_blank.model == "cfg-model"
+}
+
+test "subagent_status_lines clips an oversized task summary" {
+    provide { std.sys.MemFs } {
+        let long_prompt = "x".repeat(200u64)
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: long_prompt.clone(), description: "", model: "m", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        let lines = subagent_status_lines("")
+        assert lines.len() == 1u64
+        // The task summary is capped at SUBAGENT_STATUS_TASK_CLIP bytes, so the
+        // full 200-byte prompt never appears on the line.
+        assert lines[0].contains("xxxxxxxx")
+        assert !lines[0].contains(long_prompt)
+    }
+}

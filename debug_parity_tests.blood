@@ -1,0 +1,169 @@
+namespace bloodpi
+
+// End-to-end debug tool verification: the Blood tool starts the project DAP
+// broker, drives a real gdb DAP session through launch, inspection,
+// breakpoints, stepping, evaluation, disassembly, modules, output, sessions,
+// and termination, then tears the broker down.
+
+priv fn debug_test_env(root: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("PWD", root.clone()),
+        ("HOME", root.clone()),
+    ])?
+}
+
+priv fn debug_test_call(move args: str, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    execute_tool_with_artifact_dir_env_notify(
+        ToolCall { id: "debug-test", name: "debug".clone(), arguments: args },
+        RunConfig {},
+        "",
+        env,
+        { (move _: str) -> std.Result<(), AgentError> => .Ok(()) },
+    )
+}
+
+test "debug tool drives a real gdb DAP session end to end" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let actual_env = std.sys.Env.snapshot()
+        let actual_pwd: str = match actual_env.get("PWD") {
+            .Some(value) => value,
+            .None => return,
+        }
+        let source_broker = std.path.join(actual_pwd, "debug_broker.py")
+        if !(try { std.sys.Fs.exists(source_broker.clone())? } catch { _ => false }) {
+            return
+        }
+        let gdb_path: Option<str> = find_binary("gdb", actual_env)
+        let gcc_path: Option<str> = find_binary("gcc", actual_env)
+        let python_path: Option<str> = match find_binary("python3", actual_env) {
+            .Some(path) => .Some(path),
+            .None => find_binary("python", actual_env),
+        }
+        if gdb_path is .None || gcc_path is .None || python_path is .None {
+            return
+        }
+        if gdb_path is .Some(path) && !path.contains("gdb") {
+            return
+        }
+        let dir = std.r#test.TempDir.new_in("/tmp", "blood-debug-e2e")?
+        let root = std.r#test.TempDir.keep(dir)
+        defer {
+            let pid_path = std.path.join(std.path.join(std.path.join(root.clone(), ".blood"), "debug"), "broker.pid")
+            let pid_exists = try { std.sys.Fs.exists(pid_path.clone())? } catch { _ => false }
+            if pid_exists {
+                let text = try { std.sys.Fs.read_regular_bounded(pid_path, 64u64)?.into_str_lossy() } catch { _ => "" }
+                let parsed: Option<u64> = try { .Some(std.text.parse_u64(std.text.trim(text))?) } catch { _ => .None }
+                match parsed {
+                    .Some(pid) => {
+                        let _ = try { std.sys.Process.kill(pid, 15i32)?; true } catch { _ => false }
+                    },
+                    .None => {},
+                }
+            }
+            let _ = try { std.sys.Fs.remove_tree(root.clone())?; true } catch { _ => false }
+        }
+        let broker_copy = std.path.join(root.clone(), "debug_broker.py")
+        let broker_text = try { std.sys.Fs.read_regular_bounded(source_broker, 4_194_304u64)?.into_str_lossy() } catch { _ => "" }
+        if broker_text.is_empty() {
+            return
+        }
+        std.sys.Fs.write_atomic(broker_copy, broker_text)?
+        let source_path = std.path.join(root.clone(), "prog.c")
+        let program_source = "#include <stdio.h>\nint add(int a, int b) { int s = a + b; return s; }\nint main(void) { int x = add(2, 3); printf(\"x=%d\\n\", x); return 0; }\n"
+        std.sys.Fs.write_atomic(source_path.clone(), program_source)?
+        let binary_path = std.path.join(root.clone(), "prog")
+        let compile_cmd = std.sys.command(gcc_path ?? "")
+        std.sys.arg(mut compile_cmd, "-g")
+        std.sys.arg(mut compile_cmd, "-O0")
+        std.sys.arg(mut compile_cmd, source_path.clone())
+        std.sys.arg(mut compile_cmd, "-o")
+        std.sys.arg(mut compile_cmd, binary_path.clone())
+        std.sys.in_dir(mut compile_cmd, root.clone())
+        let compiled: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run_status(compile_cmd)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(compiled_out) = compiled else {
+            return
+        }
+        match compiled_out.status {
+            .Code { code } => if code != 0u8 { return },
+            _ => return,
+        }
+        let env = debug_test_env(root.clone())?
+        let launch = debug_test_call(r#"{"action":"launch","program":"./prog","cwd":".","timeout":10}"#.clone(), env)
+        assert launch.ok && launch.output.contains("Session dbg-1") && launch.output.contains("Adapter: gdb")
+        assert launch.output.contains("Status: stopped") && launch.output.contains("Frame: main")
+        let threads = debug_test_call(r#"{"action":"threads"}"#.clone(), env)
+        assert threads.ok && threads.output.contains("Threads:") && threads.output.contains("- 1:")
+        let stack = debug_test_call(r#"{"action":"stack_trace"}"#.clone(), env)
+        assert stack.ok && stack.output.contains("Stack trace:") && stack.output.contains("#0 main")
+        let scopes = debug_test_call(r#"{"action":"scopes"}"#.clone(), env)
+        assert scopes.ok && scopes.output.contains("Scopes:") && scopes.output.contains("ref=1")
+        let fnbp = debug_test_call(r#"{"action":"set_breakpoint","function":"main"}"#.clone(), env)
+        assert fnbp.ok && fnbp.output.contains("Function breakpoints:") && fnbp.output.contains("main: verified")
+        let fnrm = debug_test_call(r#"{"action":"remove_breakpoint","function":"main"}"#.clone(), env)
+        assert fnrm.ok && fnrm.output.contains("Function breakpoints:") && fnrm.output.contains("(none)")
+        let setbp = debug_test_call(r#"{"action":"set_breakpoint","file":"prog.c","line":2}"#.clone(), env)
+        assert setbp.ok && setbp.output.contains("Breakpoints for") && setbp.output.contains("line 2: verified")
+        let continued = debug_test_call(r#"{"action":"continue","timeout":10}"#.clone(), env)
+        assert continued.ok && continued.output.contains("Status: stopped") && continued.output.contains("Frame: add")
+        assert continued.output.contains("Continue stopped at")
+        let scopes2 = debug_test_call(r#"{"action":"scopes"}"#.clone(), env)
+        assert scopes2.ok && scopes2.output.contains("Arguments: ref=1")
+        let vars = debug_test_call(r#"{"action":"variables","variable_ref":1}"#.clone(), env)
+        assert vars.ok && vars.output.contains("Variables:") && vars.output.contains("a = 2") && vars.output.contains("b = 3")
+        let evaluated = debug_test_call(r#"{"action":"evaluate","expression":"a + b","context":"watch"}"#.clone(), env)
+        assert evaluated.ok && evaluated.output.contains("Result: 5")
+        let stepped = debug_test_call(r#"{"action":"step_over","timeout":10}"#.clone(), env)
+        assert stepped.ok && (stepped.output.contains("Step over stopped") || stepped.output.contains("Program terminated"))
+        let disassembly = debug_test_call(r#"{"action":"disassemble","instruction_count":3}"#.clone(), env)
+        assert disassembly.ok && disassembly.output.contains("Disassembly:") && disassembly.output.contains("0x")
+        let modules = debug_test_call(r#"{"action":"modules","module_count":2}"#.clone(), env)
+        assert modules.ok && modules.output.contains("Modules:") && modules.output.contains("prog")
+        let sources = debug_test_call(r#"{"action":"loaded_sources"}"#.clone(), env)
+        assert sources.ok && sources.output.contains("Loaded sources:")
+        let custom = debug_test_call(r#"{"action":"custom_request","command":"threads"}"#.clone(), env)
+        assert custom.ok && custom.output.contains("threads response:") && custom.output.contains("\"threads\"")
+        let no_data = debug_test_call(r#"{"action":"data_breakpoint_info","name":"a"}"#.clone(), env)
+        assert !no_data.ok && no_data.error.contains("does not support data breakpoints")
+        let finished = debug_test_call(r#"{"action":"continue","timeout":10}"#.clone(), env)
+        assert finished.ok && finished.output.contains("Program terminated")
+        let output = debug_test_call(r#"{"action":"output"}"#.clone(), env)
+        assert output.ok && output.output.contains("x=5")
+        let sessions = debug_test_call(r#"{"action":"sessions"}"#.clone(), env)
+        assert sessions.ok && sessions.output.contains("dbg-1: terminated")
+        let terminated = debug_test_call(r#"{"action":"terminate"}"#.clone(), env)
+        assert terminated.ok && terminated.output.contains("Debug session terminated.")
+    }
+}
+
+test "debug tool obeys enabled gate, approval tiers, and plan mode" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        let disabled = execute_tool(ToolCall { id: "d1", name: "debug", arguments: r#"{"action":"threads"}"# }, RunConfig { debug_enabled: false })
+        assert !disabled.ok && disabled.error == DEBUG_DISABLED_MESSAGE
+        let missing_action = execute_tool(ToolCall { id: "d2", name: "debug", arguments: "{}" }, RunConfig { debug_enabled: true })
+        assert !missing_action.ok && missing_action.error == "missing required argument: action"
+        let invalid = execute_tool(ToolCall { id: "d3", name: "debug", arguments: r#"{"action":"launch"}"# }, RunConfig { debug_enabled: true })
+        assert !invalid.ok && invalid.error == "program is required for launch"
+        // Read tier passes always-ask and reaches the gate; exec tier prompts and
+        // denies fail-closed without an interactive channel.
+        let read_approved = execute_tool(
+            ToolCall { id: "d4", name: "debug", arguments: r#"{"action":"threads"}"# },
+            RunConfig { debug_enabled: false, tool_approval: "{\"mode\":\"always-ask\"}" },
+        )
+        assert !read_approved.ok && read_approved.error == DEBUG_DISABLED_MESSAGE
+        let exec_prompt = execute_tool(
+            ToolCall { id: "d5", name: "debug", arguments: r#"{"action":"launch","program":"./missing"}"# },
+            RunConfig { debug_enabled: true, tool_approval: "{\"mode\":\"always-ask\"}" },
+        )
+        assert !exec_prompt.ok && exec_prompt.error == prompt_unavailable_error("debug")
+        let plan_exec = execute_tool(
+            ToolCall { id: "d6", name: "debug", arguments: r#"{"action":"launch","program":"./missing"}"# },
+            RunConfig { debug_enabled: true, plan_mode: true },
+        )
+        assert !plan_exec.ok && plan_exec.error.contains("plan mode")
+    }
+}

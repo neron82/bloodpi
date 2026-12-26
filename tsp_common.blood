@@ -1,0 +1,418 @@
+namespace bloodpi
+
+// Common TSP property shapes from oh-my-pi/packages/wire/src/tsp.ts (lines 121-263):
+// size extents, flex basis, min/max bounds, pointer-gesture actions, and the props
+// every node accepts. The vocabulary enums (TspTone, TspMark, TspChatPart) and the
+// menu entry union come from tsp_wire.blood. TspAction is an open string here, as in
+// the reference protocol. Kind-specific node props stay opaque std.json.Value at
+// the recursive node boundary; node children and hovercards use typed codecs.
+
+// ----- size -----
+
+/// Size bound: `"40ch"`/`"10lines"`, or a fraction of the available extent (`0.4`).
+/// Never pixels or cells. `Ch`/`Lines` carry the extent's numeric text so the exact
+/// wire form round-trips; `Fraction` is a bare JSON number.
+@derive(std.Eq, std.Show)
+pub enum TspExtent {
+    Ch(str)
+    Lines(str)
+    Fraction(f64)
+}
+
+/// Parses extent/basis numeric text; rejects text that is not a JSON number.
+priv fn tsp_parse_f64(text: str) -> f64 fails { std.json.Bad } {
+    let number: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail std.json.Bad { at: 0, field: .None, expected: "a JSON number", found: std.json.Token.Other }
+    }
+    number
+}
+
+/// Splits `"40ch"`/`"10lines"` wire text into its variants; the numeric part must parse.
+priv fn tsp_extent_from_text(text: str) -> TspExtent fails { std.json.Bad } {
+    if text.ends_with("ch") {
+        let number: str = text[0..text.len() - 2].clone()
+        let _validated: f64 = tsp_parse_f64(number)?
+        return TspExtent.Ch(number)
+    }
+    if text.ends_with("lines") {
+        let number: str = text[0..text.len() - 5].clone()
+        let _validated: f64 = tsp_parse_f64(number)?
+        return TspExtent.Lines(number)
+    }
+    fail std.json.Bad { at: 0, field: .None, expected: r#""<number>ch" or "<number>lines" extent"#, found: std.json.Token.Other }
+}
+
+impl std.Json for TspExtent {
+    fn absent() -> TspExtent fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a TspExtent", found: std.json.Token.Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TspExtent fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TspExtent fails { std.json.Bad } {
+        let start: u64 = at
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        match value {
+            .Str { value } => tsp_extent_from_text(value)?,
+            .Number { value } => TspExtent.Fraction(tsp_parse_f64(value.text)?),
+            _ => fail std.json.Bad { at: start, field: .None, expected: "a TspExtent string or fraction", found: std.json.Token.Other }
+        }
+    }
+    fn to_json(x: TspExtent, mut out: [u8], mut at: u64) {
+        match x {
+            .Ch(number) => std.json.put_str(mut out, mut at, "${number}ch"),
+            .Lines(number) => std.json.put_str(mut out, mut at, "${number}lines"),
+            .Fraction(fraction) => std.Json.to_json(fraction, mut out, mut at)
+        }
+    }
+}
+
+/// Flex basis for a node: `"auto"`, `"content"`, or a numeric value.
+@derive(std.Eq, std.Show)
+pub enum TspBasis {
+    Auto
+    Content
+    Value(f64)
+}
+
+impl std.Json for TspBasis {
+    fn absent() -> TspBasis fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a TspBasis", found: std.json.Token.Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TspBasis fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TspBasis fails { std.json.Bad } {
+        let start: u64 = at
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        match value {
+            .Str { value } => {
+                if value == "auto" {
+                    TspBasis.Auto
+                } else if value == "content" {
+                    TspBasis.Content
+                } else {
+                    fail std.json.Bad { at: start, field: .None, expected: r#""auto", "content", or a number"#, found: std.json.Token.Other }
+                }
+            },
+            .Number { value } => TspBasis.Value(tsp_parse_f64(value.text)?),
+            _ => fail std.json.Bad { at: start, field: .None, expected: "a TspBasis string or number", found: std.json.Token.Other }
+        }
+    }
+    fn to_json(x: TspBasis, mut out: [u8], mut at: u64) {
+        match x {
+            .Auto => std.json.put_str(mut out, mut at, "auto"),
+            .Content => std.json.put_str(mut out, mut at, "content"),
+            .Value(fraction) => std.Json.to_json(fraction, mut out, mut at)
+        }
+    }
+}
+
+/// A `min`/`max` size bound: optional width and height extents.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspSizeBound {
+    @std.Json(omit_empty: true) pub w: Option<TspExtent> = .None
+    @std.Json(omit_empty: true) pub h: Option<TspExtent> = .None
+}
+
+// ----- actions -----
+
+// TspMenuEntry is the reference's untagged `TspAction | { header } | row` union from
+// tsp_wire.blood, so the codec dispatches on the JSON shape: a bare string is an
+// action, `{ header }` a dim header, and anything else a row.
+impl std.Json for TspMenuEntry {
+    fn absent() -> TspMenuEntry fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a TSP menu entry", found: std.json.Token.Missing }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TspMenuEntry fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TspMenuEntry fails { std.json.Bad } {
+        let start: u64 = at
+        let peeked: u64 = std.json.skip_ws(bytes, at)
+        if peeked < bytes.len && bytes[peeked] == 34 {
+            at = peeked
+            let action: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return TspMenuEntry.Action(action)
+        }
+        if peeked < bytes.len && bytes[peeked] == 123 {
+            at = peeked
+            let header: Option<TspMenuHeader> = try { .Some(std.Json.from_json_at(bytes, mut at, depth)?) } catch {
+                std.json.Bad { .. } => .None
+            }
+            if header is .Some(found) {
+                return TspMenuEntry.Header(found)
+            }
+            at = start
+            let row: Option<TspMenuRow> = try { .Some(std.Json.from_json_at(bytes, mut at, depth)?) } catch {
+                std.json.Bad { .. } => .None
+            }
+            if row is .Some(found) {
+                return TspMenuEntry.Row(found)
+            }
+        }
+        fail std.json.Bad { at: start, field: .None, expected: "a TSP menu action, header, or row", found: std.json.Token.Other }
+    }
+    fn to_json(x: TspMenuEntry, mut out: [u8], mut at: u64) {
+        match x {
+            .Action(action) => std.Json.to_json(action, mut out, mut at),
+            .Header(header) => std.Json.to_json(header, mut out, mut at),
+            .Row(row) => std.Json.to_json(row, mut out, mut at)
+        }
+    }
+}
+
+/// What throwing the node does: a pointer drags it, following and tilting with the
+/// drag; released past the threshold toward a side with an action, it flies off that
+/// way and the action runs; short of it, it springs back.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspSwipe {
+    @std.Json(omit_empty: true) pub left: Option<str> = .None
+    @std.Json(omit_empty: true) pub right: Option<str> = .None
+    @std.Json(omit_empty: true) pub up: Option<str> = .None
+    @std.Json(omit_empty: true) pub down: Option<str> = .None
+}
+
+/// What a pointer gesture on a node does. `menu` lists what a right-click offers;
+/// `hold` what a long press on a touch screen offers, which a desktop ignores.
+/// `outside` runs on a press outside the node and the dock composer.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspActions {
+    @std.Json(omit_empty: true) pub click: Option<str> = .None
+    @std.Json(omit_empty: true) pub dblclick: Option<str> = .None
+    @std.Json(omit_empty: true) pub menu: Option<Vec<TspMenuEntry>> = .None
+    @std.Json(omit_empty: true) pub hold: Option<Vec<TspMenuEntry>> = .None
+    @std.Json(omit_empty: true) pub outside: Option<str> = .None
+    @std.Json(omit_empty: true) pub swipe: Option<TspSwipe> = .None
+}
+
+// ----- common props -----
+
+/// `transition` container kinds: `"layout"` makes descendants carrying a motionKey
+/// glide to their new place and size when an update moves, resizes, adds or removes
+/// them. Reduced motion turns it off.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum TspTransition {
+    Layout
+}
+
+/// Props every node accepts.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TspCommonProps {
+    @std.Json(omit_empty: true) pub role: Option<str> = .None
+    @std.Json(omit_empty: true) pub key: Option<str> = .None
+    @std.Json(omit_empty: true) pub tone: Option<TspTone> = .None
+    @std.Json(omit_empty: true) pub hidden: Option<bool> = .None
+    @std.Json(omit_empty: true) pub grow: Option<f64> = .None
+    @std.Json(omit_empty: true) pub shrink: Option<f64> = .None
+    @std.Json(omit_empty: true) pub basis: Option<TspBasis> = .None
+    @std.Json(omit_empty: true) pub min: Option<TspSizeBound> = .None
+    @std.Json(omit_empty: true) pub max: Option<TspSizeBound> = .None
+    @std.Json(omit_empty: true) pub actions: Option<TspActions> = .None
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub aria: Option<str> = .None
+    @std.Json(omit_empty: true) pub href: Option<str> = .None
+    @std.Json(omit_empty: true) pub mark: Option<TspMark> = .None
+    @std.Json(omit_empty: true) pub hovercard: Option<TspPropNode> = .None
+    @std.Json(omit_empty: true) pub transition: Option<TspTransition> = .None
+    @std.Json(omit_empty: true) pub transition_ms: Option<f64> = .None
+    @std.Json(omit_empty: true) pub motion_key: Option<str> = .None
+    @std.Json(omit_empty: true) pub chat_part: Option<TspChatPart> = .None
+}
+
+// ----- tests -----
+
+test "TSP extent round-trips string and numeric extents" {
+    let ch: TspExtent = std.json.decode(r#""40ch""#)?
+    assert ch == TspExtent.Ch("40".clone())
+    assert std.json.encode(ch) == r#""40ch""#
+    let lines: TspExtent = std.json.decode(r#""10lines""#)?
+    assert lines == TspExtent.Lines("10".clone())
+    assert std.json.encode(lines) == r#""10lines""#
+    let fraction: TspExtent = std.json.decode("0.4")?
+    assert fraction == TspExtent.Fraction(0.4)
+    assert std.json.encode(fraction) == "0.4"
+    let whole: TspExtent = std.json.decode("40")?
+    assert whole == TspExtent.Fraction(40.0)
+    assert std.json.encode(whole) == "40.0"
+    let decimal: TspExtent = std.json.decode(r#""40.5ch""#)?
+    assert decimal == TspExtent.Ch("40.5".clone())
+    assert std.json.encode(decimal) == r#""40.5ch""#
+    let bad_unit: Option<TspExtent> = try { .Some(std.json.decode(r#""40em""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_unit is .None
+    let bad_number: Option<TspExtent> = try { .Some(std.json.decode(r#""abcch""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_number is .None
+    let empty_number: Option<TspExtent> = try { .Some(std.json.decode(r#""ch""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert empty_number is .None
+    let bad_kind: Option<TspExtent> = try { .Some(std.json.decode("true")?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_kind is .None
+}
+
+test "TSP basis round-trips auto, content, and numeric values" {
+    assert std.json.encode(TspBasis.Auto) == r#""auto""#
+    assert std.json.encode(TspBasis.Content) == r#""content""#
+    assert std.json.encode(TspBasis.Value(0.4)) == "0.4"
+    let auto: TspBasis = std.json.decode(r#""auto""#)?
+    assert auto == TspBasis.Auto
+    let content: TspBasis = std.json.decode(r#""content""#)?
+    assert content == TspBasis.Content
+    let value: TspBasis = std.json.decode("0.4")?
+    assert value == TspBasis.Value(0.4)
+    let bad_word: Option<TspBasis> = try { .Some(std.json.decode(r#""stretch""#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_word is .None
+    let bad_kind: Option<TspBasis> = try { .Some(std.json.decode("true")?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_kind is .None
+}
+
+test "TSP size bounds omit absent extents and round-trip both axes" {
+    let bound = TspSizeBound { w: .Some(TspExtent.Ch("40".clone())) }
+    assert std.json.encode(bound) == r#"{"w":"40ch"}"#
+    let decoded: TspSizeBound = std.json.decode(r#"{"w":"40ch"}"#)?
+    assert decoded == bound
+    let both = TspSizeBound { w: .Some(TspExtent.Fraction(0.4)), h: .Some(TspExtent.Lines("10".clone())) }
+    let encoded = std.json.encode(both)
+    assert encoded == r#"{"w":0.4,"h":"10lines"}"#
+    let decoded_both: TspSizeBound = std.json.decode(encoded)?
+    assert decoded_both == both
+    let empty = TspSizeBound {}
+    assert std.json.encode(empty) == "{}"
+    let decoded_empty: TspSizeBound = std.json.decode("{}")?
+    assert decoded_empty == empty
+    let bad_extent: Option<TspSizeBound> = try { .Some(std.json.decode(r#"{"w":"px"}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_extent is .None
+}
+
+test "TSP swipe and actions preserve gesture JSON" {
+    let swipe = TspSwipe { left: .Some("open".clone()), right: .Some("activate".clone()) }
+    assert std.json.encode(swipe) == r#"{"left":"open","right":"activate"}"#
+    let swipe_decoded: TspSwipe = std.json.decode(r#"{"left":"open","right":"activate"}"#)?
+    assert swipe_decoded == swipe
+    let empty_swipe = TspSwipe {}
+    assert std.json.encode(empty_swipe) == "{}"
+    let actions = TspActions {
+        click: .Some("toggle".clone()),
+        menu: .Some([
+            TspMenuEntry.Action("copy".clone()),
+            TspMenuEntry.Header(TspMenuHeader { header: "More".clone() }),
+            TspMenuEntry.Row(TspMenuRow {
+                id: "copy".clone(),
+                label: .Some("Copy".clone()),
+                disabled: .Some(std.json.Value.parse(r#""locked""#)?),
+                danger: .Some(true),
+                hidden: .Some(false),
+            }),
+        ]),
+        swipe: .Some(swipe),
+    }
+    let encoded = std.json.encode(actions)
+    assert encoded == r#"{"click":"toggle","menu":["copy",{"header":"More"},{"id":"copy","label":"Copy","disabled":"locked","danger":true,"hidden":false}],"swipe":{"left":"open","right":"activate"}}"#
+    let decoded: TspActions = std.json.decode(encoded)?
+    assert decoded == actions
+    let empty_actions = TspActions {}
+    assert std.json.encode(empty_actions) == "{}"
+    let decoded_empty: TspActions = std.json.decode("{}")?
+    assert decoded_empty == empty_actions
+    let bad_entry: Option<TspActions> = try { .Some(std.json.decode(r#"{"menu":[42]}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_entry is .None
+}
+
+test "TSP common props round-trip the full reference shape" {
+    let props = TspCommonProps {
+        role: .Some("main".clone()),
+        key: .Some("row-1".clone()),
+        tone: .Some(TspTone.Accent),
+        hidden: .Some(false),
+        grow: .Some(1.0),
+        shrink: .Some(0.0),
+        basis: .Some(TspBasis.Content),
+        min: .Some(TspSizeBound { w: .Some(TspExtent.Ch("40".clone())) }),
+        max: .Some(TspSizeBound { h: .Some(TspExtent.Lines("10".clone())) }),
+        actions: .Some(TspActions {
+            click: .Some("toggle".clone()),
+            menu: .Some([TspMenuEntry.Action("copy".clone())]),
+            outside: .Some("activate".clone()),
+            swipe: .Some(TspSwipe { left: .Some("open".clone()) }),
+        }),
+        title: .Some("Main column".clone()),
+        aria: .Some("main".clone()),
+        href: .Some("https://example.test".clone()),
+        mark: .Some(TspMark.Pick),
+        hovercard: .Some(TspPropNode { k: TspKind.Card }),
+        transition: .Some(TspTransition.Layout),
+        transition_ms: .Some(200.0),
+        motion_key: .Some("row-1".clone()),
+        chat_part: .Some(TspChatPart.Reply),
+    }
+    let encoded = std.json.encode(props)
+    assert encoded == r#"{"role":"main","key":"row-1","tone":"accent","hidden":false,"grow":1.0,"shrink":0.0,"basis":"content","min":{"w":"40ch"},"max":{"h":"10lines"},"actions":{"click":"toggle","menu":["copy"],"outside":"activate","swipe":{"left":"open"}},"title":"Main column","aria":"main","href":"https://example.test","mark":"pick","hovercard":{"k":"card"},"transition":"layout","transitionMs":200.0,"motionKey":"row-1","chatPart":"reply"}"#
+    let decoded: TspCommonProps = std.json.decode(encoded)?
+    assert decoded == props
+}
+
+test "TSP common props omit absent fields and decode reference wire text" {
+    let empty = TspCommonProps {}
+    assert std.json.encode(empty) == "{}"
+    let decoded_empty: TspCommonProps = std.json.decode("{}")?
+    assert decoded_empty == empty
+    let minimal = TspCommonProps { role: .Some("col".clone()), grow: .Some(2.0) }
+    assert std.json.encode(minimal) == r#"{"role":"col","grow":2.0}"#
+    let wire = r#"{"role":"col","grow":2,"min":{"w":"12ch","h":0.5},"basis":0.4,"actions":{"dblclick":"zoom","hold":[{"id":"copy","detail":"locked"}],"swipe":{"up":"activate"}},"chatPart":"note","transitionMs":0}"#
+    let decoded: TspCommonProps = std.json.decode(wire)?
+    assert decoded.role == .Some("col".clone())
+    assert decoded.grow == .Some(2.0)
+    assert decoded.min == .Some(TspSizeBound { w: .Some(TspExtent.Ch("12".clone())), h: .Some(TspExtent.Fraction(0.5)) })
+    assert decoded.basis == .Some(TspBasis.Value(0.4))
+    assert decoded.actions == .Some(TspActions {
+        dblclick: .Some("zoom".clone()),
+        hold: .Some([TspMenuEntry.Row(TspMenuRow { id: "copy".clone(), detail: .Some("locked".clone()) })]),
+        swipe: .Some(TspSwipe { up: .Some("activate".clone()) }),
+    })
+    assert decoded.chat_part == .Some(TspChatPart.Note)
+    assert decoded.transition_ms == .Some(0.0)
+    assert decoded.title is .None
+    let bad_grow: Option<TspCommonProps> = try { .Some(std.json.decode(r#"{"grow":"x"}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_grow is .None
+    let bad_basis: Option<TspCommonProps> = try { .Some(std.json.decode(r#"{"basis":"stretch"}"#)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    assert bad_basis is .None
+}
+
+test "TSP common props accept fractional numeric fields" {
+    let props = TspCommonProps {
+        grow: .Some(0.5),
+        shrink: .Some(-1.25),
+        transition_ms: .Some(12.5),
+    }
+    let encoded = std.json.encode(props.clone())
+    let decoded: TspCommonProps = std.json.decode(encoded)?
+    assert decoded == props
+    assert decoded.grow == .Some(0.5)
+    assert decoded.shrink == .Some(-1.25)
+    assert decoded.transition_ms == .Some(12.5)
+}

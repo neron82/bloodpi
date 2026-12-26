@@ -1,0 +1,200 @@
+namespace bloodpi
+
+// Central state layout for Bloodpi:
+//
+//   ~/.bloodpi/config.json                         global configuration
+//   ~/.bloodpi/projects/<cwd-slug>/config.json    optional project layer
+//   ~/.bloodpi/sessions/<timestamp>/session.jsonl per-session folder
+//
+// All default configuration and session state lives under the home
+// directory, mirroring OMP's ~/.omp convention. Explicit `--config` /
+// `HARNESS_CONFIG_PATH` / `HARNESS_SESSION_PATH` overrides still work for
+// automation and tests; nothing is created inside the project directory by
+// default.
+
+/// The Bloodpi state directory in the user's home (`$HOME/.bloodpi`), or
+/// `""` when HOME is unset/empty. Never consults XDG variables.
+pub fn bloodpi_home_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let trimmed = home.trim()
+    if trimmed.is_empty() {
+        return "".clone()
+    }
+    std.path.join(trimmed.clone(), ".bloodpi")
+}
+
+/// Global config file: `$HOME/.bloodpi/config.json`.
+pub fn bloodpi_config_path() -> str needs { std.sys.Env } {
+    let root = bloodpi_home_dir()
+    if root.is_empty() {
+        return "".clone()
+    }
+    std.path.join(root, "config.json")
+}
+
+/// Path slug for a project directory used in the home-owned project layer.
+/// Leading `/` is dropped and remaining path separators become `__`; this is
+/// deterministic, human-readable, and rooted under `~/.bloodpi/projects`.
+pub fn bloodpi_project_slug(cwd: str) -> str {
+    let raw = cwd.trim()
+    let without_root = if raw.starts_with("/") { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    let slashes = std.text.replace(without_root, "/", "__")
+    let slashes = std.text.replace(slashes, "\\", "__")
+    let cleaned = std.text.trim_matches(slashes, " \t\n\r")
+    if cleaned.is_empty() || cleaned == "." {
+        "root".clone()
+    } else {
+        cleaned
+    }
+}
+
+/// Project-scoped config layer stored centrally in the home state directory:
+/// `$HOME/.bloodpi/projects/<cwd-slug>/config.json`. No file is written into
+/// the project itself by default.
+pub fn bloodpi_project_config_path() -> str needs { std.sys.Env } {
+    let root = bloodpi_home_dir()
+    if root.is_empty() {
+        return "".clone()
+    }
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    let cwd = if pwd.is_empty() { ".".clone() } else { pwd.clone() }
+    std.path.join(std.path.join(std.path.join(root, "projects"), bloodpi_project_slug(cwd)), "config.json")
+}
+
+/// Root directory holding timestamped session folders.
+pub fn bloodpi_sessions_root() -> str needs { std.sys.Env } {
+    let root = bloodpi_home_dir()
+    if root.is_empty() {
+        return "".clone()
+    }
+    std.path.join(root, "sessions")
+}
+
+/// Global prompt history shared by all interactive sessions:
+/// `$HOME/.bloodpi/history.jsonl` (newest entries appended by the composer).
+pub fn bloodpi_history_path() -> str needs { std.sys.Env } {
+    let root = bloodpi_home_dir()
+    if root.is_empty() {
+        return "".clone()
+    }
+    std.path.join(root, "history.jsonl")
+}
+
+/// True when `part` is usable as a single timestamp folder component.
+priv fn session_folder_part_ok(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." {
+        return false
+    }
+    !part.contains("/") && !part.contains("\\")
+}
+
+/// Allocates a unique session path in its own timestamped folder:
+/// `<root>/<timestamp>/session.jsonl`, appending `-2`, `-3`, ... to the
+/// folder name if a prior session started in the same timestamp slot.
+/// The directory itself is created lazily by the journal writer.
+pub fn bloodpi_timestamped_session_path(root: str, timestamp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base_raw = timestamp.trim()
+    let base = if session_folder_part_ok(base_raw.clone()) { base_raw } else { "session".clone() }
+    let folder = if root.is_empty() { base.clone() } else { std.path.join(root, base.clone()) }
+    if !(std.sys.Fs.exists(folder.clone())?) {
+        return std.path.join(folder.clone(), "session.jsonl")
+    }
+    let n = 2u64
+    while n <= 1000u64 {
+        let candidate_name = "${base}-${n}"
+        let candidate = if root.is_empty() { candidate_name.clone() } else { std.path.join(root, candidate_name.clone()) }
+        if !(std.sys.Fs.exists(candidate.clone())?) {
+            return std.path.join(candidate, "session.jsonl")
+        }
+        n += 1u64
+    }
+    std.path.join(folder, "session.jsonl")
+}
+
+/// Current wall-clock timestamp formatted as a filesystem-safe ISO-8601
+/// fragment (`: ` replaced with `-`), e.g. `2026-12-26T14-38-00.123Z`.
+pub fn bloodpi_session_timestamp() -> str needs { std.sys.Clock } {
+    let raw = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    std.text.replace(raw, ":", "-")
+}
+
+/// Allocates the default fresh session for this process:
+/// `~/.bloodpi/sessions/<timestamp>/session.jsonl`. Returns `""` when HOME is
+/// unavailable.
+pub fn bloodpi_fresh_session_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let root = bloodpi_sessions_root()
+    if root.is_empty() {
+        return "".clone()
+    }
+    let allocated: str = try {
+        bloodpi_timestamped_session_path(root, bloodpi_session_timestamp())?
+    } catch {
+        std.sys.IoError { .. } => "".clone(),
+    }
+    allocated
+}
+
+/// Parent directory of a path (without trailing slash), or `""`.
+pub fn bloodpi_parent_dir(path: str) -> str {
+    let last: Option<u64> = .None
+    let cursor = 0u64
+    while cursor < path.len() {
+        match std.text.find_sub_in(path.clone(), cursor, path.len(), "/") {
+            .Some(at) => {
+                last = .Some(at)
+                cursor = at + 1u64
+            },
+            .None => break(),
+        }
+    }
+    match last {
+        .Some(at) => {
+            if at == 0u64 {
+                "/".clone()
+            } else {
+                path[0..at].clone()
+            }
+        },
+        .None => "".clone(),
+    }
+}
+
+/// Ensures the parent directory of a session/journal path exists. Root paths
+/// and bare filenames are no-ops.
+pub fn bloodpi_ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = bloodpi_parent_dir(path)
+    if parent.is_empty() || parent == "/" || parent == "." {
+        return
+    }
+    std.sys.Fs.make_dir_all(parent)?
+}
+
+test "bloodpi home config, project layer, and session folders live under HOME" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work/proj")
+        assert bloodpi_home_dir() == "/home/u/.bloodpi"
+        assert bloodpi_config_path() == "/home/u/.bloodpi/config.json"
+        assert bloodpi_project_slug("/work/proj") == "work__proj"
+        assert bloodpi_project_config_path() == "/home/u/.bloodpi/projects/work__proj/config.json"
+        assert bloodpi_sessions_root() == "/home/u/.bloodpi/sessions"
+        assert bloodpi_history_path() == "/home/u/.bloodpi/history.jsonl"
+        let path = bloodpi_timestamped_session_path("/home/u/.bloodpi/sessions", "2026-12-26T14-38-00Z")?
+        assert path == "/home/u/.bloodpi/sessions/2026-12-26T14-38-00Z/session.jsonl"
+        // Existing timestamp folder forces a unique sibling folder.
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/sessions/2026-12-26T14-38-00Z")?
+        let second = bloodpi_timestamped_session_path("/home/u/.bloodpi/sessions", "2026-12-26T14-38-00Z")?
+        assert second == "/home/u/.bloodpi/sessions/2026-12-26T14-38-00Z-2/session.jsonl"
+    }
+}
+
+test "bloodpi home paths are empty without HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("HOME")
+        assert bloodpi_home_dir() == ""
+        assert bloodpi_config_path() == ""
+        assert bloodpi_project_config_path() == ""
+        assert bloodpi_sessions_root() == ""
+        assert bloodpi_history_path() == ""
+    }
+}

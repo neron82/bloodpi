@@ -1,0 +1,654 @@
+namespace bloodpi
+
+// DAP debugger tool. OMP keeps a DAP session manager in-process; Blood is a
+// stateless one-shot harness between model requests, so this tool speaks to a
+// persistent, stdlib-only Python broker process (`debug_broker.py`) stored in
+// the project `.blood/debug` state directory. The broker owns adapter
+// processes, implements the OMP debug action surface, and returns formatted
+// output through atomic request/response JSON files. The Blood side performs
+// schema validation, approval tiering, config gating, broker lifecycle, and
+// bounded response polling; no debugger state lives in the harness process.
+
+pub const DEBUG_DISABLED_MESSAGE: str = "debug is disabled in this run; enable debug_enabled (or HARNESS_DEBUG_ENABLED=1) to use it"
+
+const DEBUG_ACTIONS: [str; 28] = [
+    "launch", "attach", "set_breakpoint", "remove_breakpoint",
+    "set_instruction_breakpoint", "remove_instruction_breakpoint",
+    "data_breakpoint_info", "set_data_breakpoint", "remove_data_breakpoint",
+    "continue", "step_over", "step_in", "step_out", "pause", "evaluate",
+    "stack_trace", "threads", "scopes", "variables", "disassemble",
+    "read_memory", "write_memory", "modules", "loaded_sources", "custom_request",
+    "output", "terminate", "sessions",
+]
+
+const DEBUG_READ_ACTIONS: [str; 9] = [
+    "output", "threads", "stack_trace", "scopes", "variables",
+    "disassemble", "read_memory", "loaded_sources", "modules",
+]
+
+pub fn debug_tool_description() -> str {
+    "Debug a running process or launch one under a debug adapter (DAP). Supports breakpoints, stepping, stack/threads/scopes/variables, evaluation, disassembly, memory, modules, loaded sources, custom DAP requests, output, terminate, and sessions."
+}
+
+pub fn debug_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"action":{"type":"string","enum":["launch","attach","set_breakpoint","remove_breakpoint","set_instruction_breakpoint","remove_instruction_breakpoint","data_breakpoint_info","set_data_breakpoint","remove_data_breakpoint","continue","step_over","step_in","step_out","pause","evaluate","stack_trace","threads","scopes","variables","disassemble","read_memory","write_memory","modules","loaded_sources","custom_request","output","terminate","sessions"]},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"adapter":{"type":"string"},"cwd":{"type":"string"},"file":{"type":"string"},"line":{"type":"number"},"function":{"type":"string"},"name":{"type":"string"},"condition":{"type":"string"},"hit_condition":{"type":"string"},"expression":{"type":"string"},"context":{"type":"string"},"frame_id":{"type":"number"},"scope_id":{"type":"number"},"variable_ref":{"type":"number"},"pid":{"type":"number"},"port":{"type":"number"},"host":{"type":"string"},"levels":{"type":"number"},"memory_reference":{"type":"string"},"instruction_reference":{"type":"string"},"instruction_count":{"type":"number"},"instruction_offset":{"type":"number"},"count":{"type":"number"},"data":{"type":"string"},"data_id":{"type":"string"},"access_type":{"type":"string"},"command":{"type":"string"},"arguments":{"type":"object"},"offset":{"type":"number"},"resolve_symbols":{"type":"boolean"},"allow_partial":{"type":"boolean"},"start_module":{"type":"number"},"module_count":{"type":"number"},"timeout":{"type":"number"}},"required":["action"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+priv fn debug_action_index(action: str) -> Option<u64> {
+    let i = 0u64
+    while i < DEBUG_ACTIONS.len() {
+        if action == DEBUG_ACTIONS[i] {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn debug_action_is_read(action: str) -> bool {
+    let lowered = std.text.lower(action)
+    let i = 0u64
+    while i < DEBUG_READ_ACTIONS.len() {
+        if lowered == DEBUG_READ_ACTIONS[i] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Argument-aware approval tier: OMP classifies only the pure inspection
+/// actions as read tier; launch/attach/breakpoint/step/evaluate/memory-write/
+/// terminate/custom_request are exec tier.
+pub fn debug_action_tier(args: view std.json.Value) -> ToolTier {
+    match args.get_view("action") {
+        .Some(value) => match value.as_str() {
+            .Some(action) => if debug_action_is_read(action) { ToolTier.Read } else { ToolTier.Exec },
+            .None => ToolTier.Exec,
+        },
+        .None => ToolTier.Exec,
+    }
+}
+
+/// Approval-gate helper for raw call arguments: malformed JSON fails closed to
+/// exec tier. Used before the normal JSON-validated dispatch path.
+pub fn debug_action_tier_from_json(raw: str) -> ToolTier {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(value) => debug_action_tier(value),
+        .None => ToolTier.Exec,
+    }
+}
+
+priv fn debug_reject_type(args: view std.json.Value, key: str, kind: str) -> Option<str> {
+    match args.get_view(key) {
+        .Some(value) => {
+            let ok = if kind == "string" {
+                value.is_str()
+            } else if kind == "number" {
+                value.is_number()
+            } else if kind == "boolean" {
+                value.is_bool()
+            } else {
+                true
+            }
+            if ok { .None } else { .Some("argument '${key}' must be a ${kind}") }
+        },
+        .None => .None,
+    }
+}
+
+pub fn debug_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let action: str = match args.get_view("action") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => std.text.lower(text),
+            .None => return .Some("argument 'action' must be a string"),
+        },
+        .None => return .Some("missing required argument: action"),
+    }
+    if debug_action_index(action.clone()).is_none() {
+        return .Some("argument 'action' must be one of the debug actions")
+    }
+    let string_fields: [str; 16] = [
+        "program", "adapter", "cwd", "file", "function", "name", "condition",
+        "hit_condition", "expression", "context", "host", "memory_reference",
+        "instruction_reference", "data", "data_id", "command",
+    ]
+    for field in string_fields {
+        if debug_reject_type(args, field, "string") is .Some(message) {
+            return .Some(message)
+        }
+    }
+    let number_fields: [str; 14] = [
+        "line", "frame_id", "scope_id", "variable_ref", "pid", "port", "levels",
+        "instruction_count", "instruction_offset", "count", "offset",
+        "start_module", "module_count", "timeout",
+    ]
+    for field in number_fields {
+        if debug_reject_type(args, field, "number") is .Some(message) {
+            return .Some(message)
+        }
+    }
+    if debug_reject_type(args, "access_type", "string") is .Some(message) {
+        return .Some(message)
+    }
+    if debug_reject_type(args, "resolve_symbols", "boolean") is .Some(message) {
+        return .Some(message)
+    }
+    if debug_reject_type(args, "allow_partial", "boolean") is .Some(message) {
+        return .Some(message)
+    }
+    if args.get_view("args") is .Some(value) {
+        if !value.is_array() {
+            return .Some("argument 'args' must be an array of strings")
+        }
+        let i = 0u64
+        while i < value.len() {
+            match value.at_view(i) {
+                .Some(item) => if !item.is_str() {
+                    return .Some("argument 'args' items must be strings")
+                },
+                .None => return .Some("argument 'args' items must be strings"),
+            }
+            i += 1u64
+        }
+    }
+    if args.get_view("arguments") is .Some(value) {
+        if !value.is_object() && !value.is_array() {
+            return .Some("argument 'arguments' must be an object")
+        }
+    }
+    if args.get_view("access_type") is .Some(value) {
+        let text = value.as_str() ?? ""
+        if text != "read" && text != "write" && text != "readWrite" {
+            return .Some("argument 'access_type' must be read, write, or readWrite")
+        }
+    }
+    if args.get_view("pid") is .Some(value) {
+        let pid = value.as_f64() ?? 0.0
+        if pid <= 0.0 || std.f64.round(pid) != pid {
+            return .Some("argument 'pid' must be a positive integer")
+        }
+    }
+    if args.get_view("port") is .Some(value) {
+        let port = value.as_f64() ?? 0.0
+        if port <= 0.0 || std.f64.round(port) != port || port > 65535.0 {
+            return .Some("argument 'port' must be an integer from 1 to 65535")
+        }
+    }
+    if action == "launch" {
+        let has_program = match args.get_view("program") {
+            .Some(value) => !(value.as_str() ?? "").trim().is_empty(),
+            .None => false,
+        }
+        if !has_program {
+            return .Some("program is required for launch")
+        }
+    }
+    if action == "attach" {
+        if args.get_view("pid").is_none() && args.get_view("port").is_none() && args.get_view("adapter").is_none() {
+            return .Some("attach requires pid or port")
+        }
+    }
+    if action == "set_breakpoint" || action == "remove_breakpoint" {
+        let has_function = match args.get_view("function") {
+            .Some(value) => !(value.as_str() ?? "").trim().is_empty(),
+            .None => false,
+        }
+        if !has_function {
+            if args.get_view("file").is_none() || args.get_view("line").is_none() {
+                return .Some("${action} requires file+line or function")
+            }
+        }
+    }
+    if action == "set_instruction_breakpoint" || action == "remove_instruction_breakpoint" {
+        let present = match args.get_view("instruction_reference") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !present {
+            return .Some("instruction_reference is required for ${action}")
+        }
+    }
+    if action == "data_breakpoint_info" {
+        let present = match args.get_view("name") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !present {
+            return .Some("name is required for data_breakpoint_info")
+        }
+    }
+    if action == "set_data_breakpoint" || action == "remove_data_breakpoint" {
+        let present = match args.get_view("data_id") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !present {
+            return .Some("data_id is required for ${action}")
+        }
+    }
+    if action == "evaluate" {
+        let present = match args.get_view("expression") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !present {
+            return .Some("expression is required for evaluate")
+        }
+    }
+    if action == "variables" && args.get_view("variable_ref").is_none() && args.get_view("scope_id").is_none() {
+        return .Some("variables requires variable_ref or scope_id")
+    }
+    if action == "disassemble" && args.get_view("instruction_count").is_none() {
+        return .Some("instruction_count is required for disassemble")
+    }
+    if action == "read_memory" {
+        let has_ref = match args.get_view("memory_reference") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !has_ref {
+            return .Some("memory_reference is required for read_memory")
+        }
+        if args.get_view("count").is_none() {
+            return .Some("count is required for read_memory")
+        }
+    }
+    if action == "write_memory" {
+        let has_ref = match args.get_view("memory_reference") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !has_ref {
+            return .Some("memory_reference is required for write_memory")
+        }
+        let has_data = match args.get_view("data") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !has_data {
+            return .Some("data is required for write_memory")
+        }
+    }
+    if action == "custom_request" {
+        let present = match args.get_view("command") {
+            .Some(value) => !(value.as_str() ?? "").is_empty(),
+            .None => false,
+        }
+        if !present {
+            return .Some("command is required for custom_request")
+        }
+    }
+    .None
+}
+
+pub fn debug_state_dir(env: view std.sys.EnvMap) -> str {
+    let pwd: str = match env.get("PWD") {
+        .Some(value) => if value.is_empty() { ".".clone() } else { value },
+        .None => ".".clone(),
+    }
+    std.path.join(std.path.join(pwd, ".blood"), "debug")
+}
+
+pub fn debug_broker_script_path(env: view std.sys.EnvMap) -> str needs { std.sys.Fs, std.sys.Process } {
+    let self_path: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        _ => .None,
+    }
+    match self_path {
+        .Some(path) => {
+            match std.path.parent_view(path) {
+                .Some(parent) => {
+                    let sibling = std.path.join(parent.to_owned(), "debug_broker.py")
+                    let exists = try { std.sys.Fs.exists(sibling.clone())? } catch { _ => false }
+                    if exists {
+                        return sibling
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let pwd: str = match env.get("PWD") {
+        .Some(value) => if value.is_empty() { ".".clone() } else { value },
+        .None => ".".clone(),
+    }
+    let cwd_candidate = std.path.join(pwd, "debug_broker.py")
+    let present = try { std.sys.Fs.exists(cwd_candidate.clone())? } catch { _ => false }
+    if present { cwd_candidate } else { "" }
+}
+
+priv fn debug_read_pid(pid_path: str) -> Option<u64> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(pid_path.clone())? } catch { _ => false }
+    if !exists {
+        return .None
+    }
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(pid_path.clone(), 64u64)?
+        .Some(bytes.into_str_lossy())
+    } catch {
+        _ => .None,
+    }
+    match text {
+        .Some(raw) => try { .Some(std.text.parse_u64(std.text.trim(raw))?) } catch { _ => .None },
+        .None => .None,
+    }
+}
+
+priv fn debug_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 {
+        return false
+    }
+    try {
+        let _ = std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+}
+
+priv fn debug_broker_running(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid_path = std.path.join(state_dir.clone(), "broker.pid")
+    match debug_read_pid(pid_path) {
+        .Some(pid) => debug_pid_alive(pid),
+        .None => false,
+    }
+}
+
+/// Ensures the project broker is alive. Returns "" on success or an explicit
+/// error string (spawn failure, missing python, or a broker that did not write
+/// its pid file).
+priv fn debug_ensure_broker(state_dir: str, script_path: str, env: view std.sys.EnvMap) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if debug_broker_running(state_dir.clone()) {
+        return ""
+    }
+    let prepared: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.join(state_dir.clone(), "requests"))?
+        std.sys.Fs.make_dir_all(std.path.join(state_dir.clone(), "responses"))?
+        std.sys.Fs.make_dir_all(std.path.join(state_dir.clone(), "logs"))?
+        .None
+    } catch {
+        _ => .Some(()),
+    }
+    if prepared is .Some(_) {
+        return "failed to create debug broker state directory"
+    }
+    let pid_path = std.path.join(state_dir.clone(), "broker.pid")
+    let _ = try { std.sys.Fs.remove(pid_path.clone())?; true } catch { _ => false }
+    let python: Option<str> = match find_binary("python3", env) {
+        .Some(path) => .Some(path),
+        .None => find_binary("python", env),
+    }
+    let .Some(python_path) = python else {
+        return "debug tool requires python3 (or python) on PATH to host the local DAP broker"
+    }
+    let log_path = std.path.join(std.path.join(state_dir.clone(), "logs"), "broker.stderr.log")
+    let out_path = std.path.join(std.path.join(state_dir.clone(), "logs"), "broker.stdout.log")
+    let cmd = std.sys.command(python_path)
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, script_path)
+    std.sys.arg(mut cmd, state_dir.clone())
+    std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    cmd.env = .Some(filter_child_shell_env(env, configured_secret))
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: out_path.clone(), append: true },
+        stderr: .File { path: log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(child) = spawned else {
+        return "failed to start debug broker process"
+    }
+    let detached = std.sys.IoChild.detach(move child)
+    match detached {
+        .Ok { value: _ } => {},
+        .Err { error: detach_error } => {
+            let std.sys.IoDetachError { child: failed_child, error: _ } = detach_error
+            std.sys.IoChild.abort(move failed_child)
+            return "failed to detach debug broker process"
+        },
+    }
+    let deadline = std.sys.Clock.now() + 3_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if debug_broker_running(state_dir.clone()) {
+            return ""
+        }
+        if std.tasks.scope_cancelled() {
+            return "cancelled"
+        }
+        std.tasks.fiber_sleep(20_000_000u64)
+    }
+    let detail: Option<str> = try {
+        let exists = std.sys.Fs.exists(log_path.clone())?
+        if exists {
+            let bytes = std.sys.Fs.read_regular_bounded(log_path.clone(), 4096u64)?
+            .Some(bytes.into_str_lossy())
+        } else {
+            .None
+        }
+    } catch {
+        _ => .None,
+    }
+    match detail {
+        .Some(text) => {
+            let trimmed = std.text.trim(text)
+            if trimmed.is_empty() {
+                "debug broker did not become ready".clone()
+            } else {
+                "debug broker did not become ready: ${trimmed}"
+            }
+        },
+        .None => "debug broker did not become ready".clone(),
+    }
+}
+
+priv fn debug_timeout_seconds(args: view std.json.Value) -> f64 {
+    match args.get_view("timeout") {
+        .Some(value) => match value.as_f64() {
+            .Some(raw) => std.num.clamp(raw, 5.0, 300.0),
+            .None => 30.0,
+        },
+        .None => 30.0,
+    }
+}
+
+/// Runs one debug action through the persistent broker. `script_override` is
+/// used by tests; production resolves `debug_broker.py` beside the executable.
+pub fn debug_run_with_broker_script(
+    move call_id: str,
+    args: view std.json.Value,
+    config: RunConfig,
+    env: view std.sys.EnvMap,
+    script_override: str
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if debug_validate_arguments(args) is .Some(message) {
+        return failure(call_id, message)
+    }
+    let state_dir = debug_state_dir(env)
+    let script_path: str = if script_override.is_empty() {
+        debug_broker_script_path(env)
+    } else {
+        script_override.clone()
+    }
+    if script_path.is_empty() {
+        return failure(call_id, "debug_broker.py was not found beside the Blood executable or in the project directory")
+    }
+    let script_exists = try { std.sys.Fs.exists(script_path.clone())? } catch { _ => false }
+    if !script_exists {
+        return failure(call_id, "debug broker script not found: ${script_path}")
+    }
+    let broker_error = debug_ensure_broker(state_dir.clone(), script_path, env)
+    if !broker_error.is_empty() {
+        return failure(call_id, broker_error)
+    }
+    let base_cwd: str = match env.get("PWD") {
+        .Some(value) => if value.is_empty() { ".".clone() } else { value },
+        .None => ".".clone(),
+    }
+    let request_id = debug_unique_request_id(state_dir.clone())
+    let req_dir = std.path.join(state_dir.clone(), "requests")
+    let resp_dir = std.path.join(state_dir.clone(), "responses")
+    let req_path = std.path.join(req_dir, "req-${request_id}.json")
+    let resp_path = std.path.join(resp_dir, "resp-${request_id}.json")
+    let params_json = std.json.Value.encode(args)
+    let cwd_json = std.json.Value.encode(std.json.Value.Str { value: base_cwd })
+    let request_json = "{\"id\":\"${request_id}\",\"cwd_base\":${cwd_json},\"params\":${params_json}}"
+    let written: Option<()> = try {
+        std.sys.Fs.write_atomic(req_path.clone(), request_json)?
+        .None
+    } catch {
+        _ => .Some(()),
+    }
+    if written is .Some(_) {
+        return failure(call_id, "failed to write debug broker request")
+    }
+    let timeout_s = debug_timeout_seconds(args)
+    let wait_deadline = std.sys.Clock.now() + (timeout_s + 15.0).to_u64() * 1_000_000_000u64
+    let response_text: Option<str> = .None
+    while response_text is .None && std.sys.Clock.now() < wait_deadline {
+        if std.tasks.scope_cancelled() {
+            let _ = try { std.sys.Fs.remove(req_path.clone())?; true } catch { _ => false }
+            return failure(call_id, "cancelled")
+        }
+        let ready = try { std.sys.Fs.exists(resp_path.clone())? } catch { _ => false }
+        if ready {
+            let content: Option<str> = try {
+                let bytes = std.sys.Fs.read_regular_bounded(resp_path.clone(), 16_777_216u64)?
+                .Some(bytes.into_str_lossy())
+            } catch {
+                _ => .None,
+            }
+            match content {
+                .Some(text) => response_text = .Some(text),
+                .None => return failure(call_id, "failed to read debug broker response"),
+            }
+        } else {
+            std.tasks.fiber_sleep(20_000_000u64)
+        }
+    }
+    let _ = try { std.sys.Fs.remove(resp_path.clone())?; true } catch { _ => false }
+    let .Some(response_raw) = response_text else {
+        let _ = try { std.sys.Fs.remove(req_path.clone())?; true } catch { _ => false }
+        return failure(call_id, "debug operation timed out waiting for the local broker")
+    }
+    let parsed_resp: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(response_raw)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(response) = parsed_resp else {
+        return failure(call_id, "debug broker returned malformed JSON")
+    }
+    let ok = match response.get_view("ok") {
+        .Some(value) => value.as_bool() ?? false,
+        .None => false,
+    }
+    let output: str = match response.get_view("output") {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+    if ok {
+        let capped = cap_output_text(output, config.max_output_bytes)
+        make_result(call_id, true, move capped, "")
+    } else {
+        let error_text: str = match response.get_view("error") {
+            .Some(value) => value.as_str() ?? "debug broker action failed",
+            .None => "debug broker action failed",
+        }
+        failure(call_id, error_text)
+    }
+}
+
+priv fn debug_unique_request_id(state_dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base = "${std.time.wall_ns()}_${std.sys.Process.pid()}"
+    let req_dir = std.path.join(state_dir.clone(), "requests")
+    let candidate = base.clone()
+    let index = 0u64
+    let searching = true
+    while searching {
+        let path = std.path.join(req_dir.clone(), "req-${candidate}.json")
+        let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+        if !exists {
+            searching = false
+        } else {
+            index += 1u64
+            candidate = "${base}_${index}"
+        }
+    }
+    candidate
+}
+
+pub fn debug_run(
+    move call_id: str,
+    args: view std.json.Value,
+    config: RunConfig,
+    env: view std.sys.EnvMap
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    debug_run_with_broker_script(call_id, args, config, env, "")
+}
+
+test "debug validation enforces action enum, types, and action-specific required fields" {
+    let good: std.json.Value = std.json.Value.parse(r#"{"action":"launch","program":"./app","args":["--flag"]}"#)?
+    assert debug_validate_arguments(good) is .None
+    let missing: std.json.Value = std.json.Value.parse(r#"{"action":"launch"}"#)?
+    assert debug_validate_arguments(missing) == .Some("program is required for launch")
+    let bad_action: std.json.Value = std.json.Value.parse(r#"{"action":"fly"}"#)?
+    assert debug_validate_arguments(bad_action) == .Some("argument 'action' must be one of the debug actions")
+    let bad_type: std.json.Value = std.json.Value.parse(r#"{"action":"threads","frame_id":"x"}"#)?
+    assert debug_validate_arguments(bad_type) == .Some("argument 'frame_id' must be a number")
+    let attach_missing: std.json.Value = std.json.Value.parse(r#"{"action":"attach"}"#)?
+    assert debug_validate_arguments(attach_missing) == .Some("attach requires pid or port")
+    let bp_missing: std.json.Value = std.json.Value.parse(r#"{"action":"set_breakpoint","file":"a.c"}"#)?
+    assert debug_validate_arguments(bp_missing) == .Some("set_breakpoint requires file+line or function")
+    let vars_missing: std.json.Value = std.json.Value.parse(r#"{"action":"variables"}"#)?
+    assert debug_validate_arguments(vars_missing) == .Some("variables requires variable_ref or scope_id")
+    let mem_missing: std.json.Value = std.json.Value.parse(r#"{"action":"read_memory","memory_reference":"0x10"}"#)?
+    assert debug_validate_arguments(mem_missing) == .Some("count is required for read_memory")
+}
+
+test "debug action tiering splits read-only inspection from execution" {
+    assert debug_action_is_read("output")
+    assert debug_action_is_read("threads")
+    assert debug_action_is_read("stack_trace")
+    assert debug_action_is_read("scopes")
+    assert debug_action_is_read("variables")
+    assert debug_action_is_read("disassemble")
+    assert debug_action_is_read("read_memory")
+    assert debug_action_is_read("loaded_sources")
+    assert debug_action_is_read("modules")
+    assert !debug_action_is_read("launch")
+    assert !debug_action_is_read("continue")
+    assert !debug_action_is_read("set_breakpoint")
+    let read_call: std.json.Value = std.json.Value.parse(r#"{"action":"threads"}"#)?
+    assert debug_action_tier(read_call) == ToolTier.Read
+    let exec_call: std.json.Value = std.json.Value.parse(r#"{"action":"step_over"}"#)?
+    assert debug_action_tier(exec_call) == ToolTier.Exec
+    assert debug_action_tier_from_json("{\"action\":\"modules\"}") == ToolTier.Read
+    assert debug_action_tier_from_json("{broken") == ToolTier.Exec
+}

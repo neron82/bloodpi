@@ -1,0 +1,3787 @@
+namespace bloodpi
+
+// GitHub tool ported from oh-my-pi/packages/coding-agent/src/tools/gh.ts.
+// A `gh` CLI adapter: the operation is selected by `op`, arguments are
+// validated up front, and each command runs as a bounded child process.
+//
+// Implemented read-only ops (OMP GITHUB_OPS readonly set):
+//   - repo_view:      `gh repo view [repo] [--branch] --json ...`
+//   - file_read:      `gh api /repos/<slug>/contents/<path>` with the OMP
+//                     `:start-end` / `:start-` / `:-N` path suffix parsing,
+//                     base64 decoding, directory listings, numbered line
+//                     slices, and a literal-path retry when a range-shaped
+//                     suffix names a real file.
+//   - search_issues / search_prs / search_code / search_commits /
+//     search_repos:   `gh api -X GET /search/<endpoint>` with the OMP query
+//                     composition, relative/ISO date bounds, repo scoping
+//                     (`repo:` qualifier and `--hostname` for enterprise
+//                     refs), and Markdown result formatting.
+//   - run_watch:      polls `gh api /repos/<slug>/actions/runs/<id>` and
+//                     `/jobs` every 3s (first minute) then 15s, fast-fails on
+//                     the first failed job, and reports the run summary. When
+//                     `run` is omitted the repository's latest run is watched.
+//
+// Write ops: pr_create and pr_update execute through gh (argv-only, no shell).
+// Deferred exec ops: pr_checkout, pr_push. They are validated (so schema errors
+// still surface) and return an explicit unsupported error: no fake success.
+//
+// Availability: `gh` is resolved from the dispatch env snapshot's PATH
+// (bin_find.find_binary); when absent the tool returns the OMP install
+// message. The child env is the filtered dispatch env (provider secrets and
+// git repo-location pins stripped; GH_TOKEN / GITHUB_TOKEN preserved) with
+// non-interactive overrides: GH_PROMPT_DISABLED=1, GIT_TERMINAL_PROMPT=0,
+// GIT_ASKPASS=true, GIT_EDITOR=true, GH_PAGER=cat, PAGER=cat, LC_ALL=C.
+//
+// Sandboxing: no shell is ever used; argv is built as a plain list. Output is
+// captured to stdout/stderr separately, capped at max_output_bytes, bounded by
+// a deadline (max(RunConfig.timeout_ms, tool_timeout_ms)), and aborted on
+// scope cancellation with the same own-process-group discipline as eval.
+//
+// Deviations from the reference (intentional, local-first):
+//   - pr_checkout/pr_push and pr_update draft/state transitions are deferred.
+//   - run_watch watches a single run (no commit/HEAD run collection), has no
+//     5s failure grace window, does not fetch failed-job logs/artifacts, and
+//     returns on the tool deadline as `timed out` with the last snapshot.
+//   - search date bounds accept relative durations, ISO dates and RFC 3339
+//     datetimes (not arbitrary Date.parse inputs); `limit`/`tail` must be
+//     non-negative integers.
+//   - file_read does not attach images or save artifacts; binary/non-UTF-8
+//     content yields the reference's "Cannot read binary file" notice.
+//   - repo_view/search results omit the reference's out-of-band sourceUrl
+//     envelope (URLs remain in the body text).
+//   - `GhToolDetails` payloads are not emitted (Blood's ToolResult has no
+//     details contract consumed by the TUI).
+//
+// Wiring (owned by the parent, following the eval/todo precedents):
+//   - wire.blood: add "github" to ADVERTISED_TOOL_NAMES; add a tool_fields
+//     entry (registry membership for is_known_tool/suggestions; the schema is
+//     hand-built in github_tool_parameters() like todo/eval); extend
+//     validate_tool_arguments with `if resolved == "github" { return
+//     github_validate_arguments(arguments) }` (arrays/`pr` anyOf need it);
+//     extend tool_schema_for with `if name == "github" { return
+//     github_tool_parameters() }`; add a spec in build_default_tool_specs_for
+//     using github_tool_description().
+//   - tools.blood: dispatch arm `else if name == "github" { github_run(call,
+//     parsed, config, env)? }`.
+//   - config.blood / settings_schema.blood: `github_enabled` gate, default
+//     false (OMP parity; gate the spec/arm when disabled), following the
+//     edit_mode precedent.
+
+pub const GITHUB_OP_NAMES: [str; 12] = [
+    "repo_view",
+    "file_read",
+    "pr_create",
+    "pr_update",
+    "pr_checkout",
+    "pr_push",
+    "search_issues",
+    "search_prs",
+    "search_code",
+    "search_commits",
+    "search_repos",
+    "run_watch",
+]
+
+priv const GITHUB_READ_ONLY_OPS: [str; 8] = [
+    "repo_view",
+    "file_read",
+    "search_issues",
+    "search_prs",
+    "search_code",
+    "search_commits",
+    "search_repos",
+    "run_watch",
+]
+
+pub const GITHUB_INSTALL_MESSAGE: str = "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/."
+
+priv const GITHUB_REPO_FIELDS: str = "nameWithOwner,description,url,defaultBranchRef,homepageUrl,forkCount,isArchived,isFork,primaryLanguage,repositoryTopics,stargazerCount,updatedAt,viewerPermission,visibility"
+
+priv const GITHUB_CONTENTS_DIR_LIMIT: u64 = 1000
+priv const GITHUB_SEARCH_LIMIT_DEFAULT: u64 = 10
+priv const GITHUB_SEARCH_LIMIT_MAX: u64 = 50
+
+priv const GITHUB_WATCH_INTERVAL_DEFAULT_NS: u64 = 3_000_000_000
+priv const GITHUB_WATCH_INTERVAL_SLOW_NS: u64 = 15_000_000_000
+priv const GITHUB_WATCH_FAST_WINDOW_NS: u64 = 60_000_000_000
+priv const GITHUB_WATCH_MAX_POLL_FAILURES: u64 = 5
+priv const GITHUB_RUN_JOBS_PAGE_SIZE: u64 = 100
+
+// ── op registry ────────────────────────────────────────────────────────────
+
+/// True when `op` names one of the twelve reference github operations.
+pub fn github_is_known_op(op: view str) -> bool {
+    for name in GITHUB_OP_NAMES {
+        if op == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True for ops that only read GitHub state (the reference approval tier is
+/// "read" for these and "exec" for the rest).
+pub fn github_op_readonly(op: view str) -> bool {
+    for name in GITHUB_READ_ONLY_OPS {
+        if op == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True for the deferred pull-request write ops.
+pub fn github_is_exec_op(op: view str) -> bool {
+    github_is_known_op(op) && !github_op_readonly(op)
+}
+
+/// Honest unsupported message for the deferred pull-request write ops.
+pub fn github_exec_unsupported_message(op: view str) -> str {
+    "op '${op}' is not supported by this harness yet: github tool pr_checkout and pr_push are deferred (pr_create and pr_update are available). Read-only ops (repo_view, file_read, search_issues, search_prs, search_code, search_commits, search_repos, run_watch) are available; for checkout/push, use the bash tool with the gh/git CLI directly."
+}
+
+// ── schema, description, declared fields ───────────────────────────────────
+
+/// The github tool's wire schema (JSON Schema object, matching the reference
+/// githubSchema field names and enums).
+pub fn github_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["repo_view","file_read","pr_create","pr_update","pr_checkout","pr_push","search_issues","search_prs","search_code","search_commits","search_repos","run_watch"]},"repo":{"type":"string"},"branch":{"type":"string"},"path":{"type":"string"},"pr":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"force":{"type":"boolean"},"forceWithLease":{"type":"boolean"},"title":{"type":"string"},"body":{"type":"string"},"base":{"type":"string"},"head":{"type":"string"},"draft":{"type":"boolean"},"fill":{"type":"boolean"},"reviewer":{"type":"array","items":{"type":"string"}},"assignee":{"type":"array","items":{"type":"string"}},"label":{"type":"array","items":{"type":"string"}},"state":{"type":"string","enum":["open","closed"]},"query":{"type":"string"},"since":{"type":"string"},"until":{"type":"string"},"dateField":{"type":"string","enum":["created","updated"]},"limit":{"type":"number"},"run":{"type":"string"},"tail":{"type":"number"}},"required":["op"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Model-facing github tool description, condensed from the reference prompt.
+pub fn github_tool_description() -> str {
+    "Run GitHub CLI (gh) operations: repos/files, pull requests, search, and Actions runs. Select the operation via `op`.\n- `repo`: `[host/]owner/repo`; qualify the host for a repo outside the checkout's own GitHub instance. Omit it to use the current checkout.\n- `repo_view`: repository metadata.\n- `file_read`: read `path` (optional `:start-end`/`:start-`/`:-N` line range) or list a directory; omit `path` for the root tree; `branch` selects the revision.\n- `search_issues`/`search_prs`/`search_commits`/`search_repos`: `query` optional with `since`/`until` (relative `3d`/`2w`, ISO date, or ISO datetime); omit for a date-only filter. `search_code`: `query` required; rejects `since`/`until`; treats OR as a literal word.\n- `search_*`: `repo` defaults to the current checkout; search elsewhere with `repo:`/`org:`/`user:` in `query`.\n- `run_watch`: watch an Actions run (`run`: numeric ID or run URL); omit `run` to watch the repository's latest run; fast-fails on the first failed job.\n- `pr_create`/`pr_update`/`pr_checkout`/`pr_push` are not supported by this harness; use the bash tool with the gh CLI directly.\nGitHub-hosted repository file: MUST use `file_read`; NEVER curl/wget or raw.githubusercontent.com URLs."
+}
+
+/// Declared github arguments (name, JSON type, required) for registry wiring.
+/// The full schema (arrays, `pr` anyOf) lives in github_tool_parameters().
+pub fn github_declared_fields() -> Vec<(str, str, bool)> {
+    [
+        ("op", "string", true),
+        ("repo", "string", false),
+        ("branch", "string", false),
+        ("path", "string", false),
+        ("pr", "string|string[]", false),
+        ("force", "boolean", false),
+        ("forceWithLease", "boolean", false),
+        ("title", "string", false),
+        ("body", "string", false),
+        ("base", "string", false),
+        ("head", "string", false),
+        ("draft", "boolean", false),
+        ("fill", "boolean", false),
+        ("reviewer", "string[]", false),
+        ("assignee", "string[]", false),
+        ("label", "string[]", false),
+        ("state", "string", false),
+        ("query", "string", false),
+        ("since", "string", false),
+        ("until", "string", false),
+        ("dateField", "string", false),
+        ("limit", "number", false),
+        ("run", "string", false),
+        ("tail", "number", false),
+    ]
+}
+
+// ── repository reference ───────────────────────────────────────────────────
+
+/// Splits `[HOST/]OWNER/REPO` into `(host, slug)`; a ref with any other shape
+/// is taken as a slug with an empty host (matches the reference parseRepoRef).
+pub fn github_parse_repo_ref(repo: view str) -> (str, str) {
+    let text = repo.to_owned()
+    let parts = text.split("/")
+    if parts.len() == 3u64 {
+        let host = match parts.get_view(0u64) {
+            .Some(value) => value.to_owned(),
+            .None => "",
+        }
+        let owner = match parts.get_view(1u64) {
+            .Some(value) => value.to_owned(),
+            .None => "",
+        }
+        let name = match parts.get_view(2u64) {
+            .Some(value) => value.to_owned(),
+            .None => "",
+        }
+        return (host, "${owner}/${name}")
+    }
+    ("", text)
+}
+
+pub fn github_repo_host(repo: view str) -> str {
+    let pair = github_parse_repo_ref(repo)
+    pair.0
+}
+
+pub fn github_repo_slug(repo: view str) -> str {
+    let pair = github_parse_repo_ref(repo)
+    pair.1
+}
+
+/// The host `gh` falls back to when a ref names none.
+pub fn github_default_host(env: view std.sys.EnvMap) -> str {
+    let host: str = match env.get("GH_HOST") {
+        .Some(value) => value,
+        .None => "github.com",
+    }
+    std.text.ascii_lower_str(host)
+}
+
+// ── file_read path and line ranges ─────────────────────────────────────────
+
+/// 1-indexed inclusive line window: `start`/`end` for `:start-end` and
+/// `:start-`; `tail` for `:-N`.
+pub struct GithubFileRange {
+    pub start: u64,
+    pub has_end: bool,
+    pub end: u64,
+    pub tail: u64,
+    pub has_tail: bool,
+}
+
+pub struct GithubFileReadPath {
+    pub file_path: str,
+    pub range: Option<GithubFileRange>,
+}
+
+priv fn github_is_digit(byte: u8) -> bool {
+    byte >= 48u8 && byte <= 57u8
+}
+
+priv fn github_is_space(byte: u8) -> bool {
+    byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 || byte == 12u8 || byte == 11u8
+}
+
+priv fn github_parse_u64_digits(text: view str) -> Option<u64> {
+    let owned = text.to_owned()
+    try {
+        .Some(std.num.parse_u64(owned)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// GitHub's contents API returns base64 with embedded newlines; the decoder
+/// rejects them, so strip all whitespace before decoding.
+priv fn github_strip_base64_whitespace(text: view str) -> str {
+    let owned = text.to_owned()
+    let out = std.bytes.Bytes.new()
+    for c in owned.chars() {
+        if c >= 256u32 {
+            continue
+        }
+        let byte = c.to_u8()
+        if !github_is_space(byte) {
+            out.push_byte(byte)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn github_strip_trailing_slashes(path: view str) -> str {
+    let text = path.to_owned()
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end < text.len() {
+        return text[0u64..end].clone()
+    }
+    text
+}
+
+/// Splits `raw` into the repository path and an optional `:start-end` /
+/// `:start-` / `:-N` suffix. A bare `:N` is not a range, so a literal name
+/// like `notes:80` stays whole; omitted or `.` names the root tree. A suffix
+/// starting at byte 0 is never a range (`match.index === 0` in the reference).
+pub fn github_parse_file_read_path(raw: view str) -> Result<GithubFileReadPath, str> {
+    let trimmed = std.text.trim(raw.to_owned())
+    if trimmed.len() == 0u64 || trimmed == "." {
+        return .Ok(GithubFileReadPath { file_path: "", range: .None })
+    }
+    let len = trimmed.len()
+    let run_start = len
+    while run_start > 0u64 && github_is_digit(trimmed.byte(run_start - 1u64)) {
+        run_start -= 1u64
+    }
+    if run_start == len {
+        // Trailing byte is not a digit: only `:start-` can match (`-` at end).
+        if len > 0u64 && trimmed.byte(len - 1u64) == 45u8 {
+            let d_start = len - 1u64
+            while d_start > 0u64 && github_is_digit(trimmed.byte(d_start - 1u64)) {
+                d_start -= 1u64
+            }
+            if d_start == len - 1u64 || d_start == 0u64 || trimmed.byte(d_start - 1u64) != 58u8 {
+                return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+            }
+            let cut = d_start - 1u64
+            if cut == 0u64 {
+                return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+            }
+            let start_text = trimmed[cut + 1u64..len - 1u64]
+            let start = match github_parse_u64_digits(start_text) {
+                .Some(value) => value,
+                .None => return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None }),
+            }
+            let suffix = trimmed[cut..len]
+            if start == 0u64 {
+                return .Err("Invalid line range '${suffix}': expected 1-indexed start <= end.")
+            }
+            return .Ok(GithubFileReadPath {
+                file_path: trimmed[0u64..cut].clone(),
+                range: .Some(GithubFileRange { start, has_end: false, end: 0u64, tail: 0u64, has_tail: false }),
+            })
+        }
+        return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+    }
+    if run_start == 0u64 {
+        return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+    }
+    let dash = run_start - 1u64
+    if trimmed.byte(dash) != 45u8 {
+        return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+    }
+    // Range form: ':' digits+ '-' digits*
+    let d_start = dash
+    while d_start > 0u64 && github_is_digit(trimmed.byte(d_start - 1u64)) {
+        d_start -= 1u64
+    }
+    if d_start < dash && d_start > 0u64 && trimmed.byte(d_start - 1u64) == 58u8 {
+        let cut = d_start - 1u64
+        if cut == 0u64 {
+            return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+        }
+        let start_text = trimmed[cut + 1u64..dash]
+        let end_text = trimmed[run_start..len]
+        let start = match github_parse_u64_digits(start_text) {
+            .Some(value) => value,
+            .None => return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None }),
+        }
+        let end = match github_parse_u64_digits(end_text) {
+            .Some(value) => value,
+            .None => return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None }),
+        }
+        let suffix = trimmed[cut..len]
+        if start == 0u64 || end < start {
+            return .Err("Invalid line range '${suffix}': expected 1-indexed start <= end.")
+        }
+        return .Ok(GithubFileReadPath {
+            file_path: trimmed[0u64..cut].clone(),
+            range: .Some(GithubFileRange { start, has_end: true, end, tail: 0u64, has_tail: false }),
+        })
+    }
+    // Tail form: ':' '-' digits+
+    if dash > 0u64 && trimmed.byte(dash - 1u64) == 58u8 {
+        let cut = dash - 1u64
+        if cut == 0u64 {
+            return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None })
+        }
+        let tail_text = trimmed[run_start..len]
+        let tail = match github_parse_u64_digits(tail_text) {
+            .Some(value) => value,
+            .None => return .Ok(GithubFileReadPath { file_path: trimmed.clone(), range: .None }),
+        }
+        let suffix = trimmed[cut..len]
+        if tail == 0u64 {
+            return .Err("Invalid line range '${suffix}': tail line count must be positive.")
+        }
+        return .Ok(GithubFileReadPath {
+            file_path: trimmed[0u64..cut].clone(),
+            range: .Some(GithubFileRange { start: 1u64, has_end: false, end: 0u64, tail, has_tail: true }),
+        })
+    }
+    .Ok(GithubFileReadPath { file_path: trimmed, range: .None })
+}
+
+/// Numbers the lines of `text` inside `range` (`N|line`), noting the window
+/// when it is not the whole file. `None` returns `text` unchanged.
+pub fn github_slice_file_lines(text: view str, range: Option<GithubFileRange>) -> str {
+    let owned = text.to_owned()
+    if range is .None {
+        return owned
+    }
+    if owned.len() == 0u64 {
+        return "[File is empty.]"
+    }
+    let body: str = if owned.ends_with("\n") {
+        owned[0u64..owned.len() - 1u64].clone()
+    } else {
+        owned
+    }
+    let lines = body.split("\n")
+    let line_count = lines.len()
+    if line_count == 0u64 {
+        return "[File is empty.]"
+    }
+    let start_idx = 0u64
+    let end_idx = line_count - 1u64
+    match range {
+        .Some(r) => {
+            if r.has_tail {
+                start_idx = if line_count > r.tail { line_count - r.tail } else { 0u64 }
+            } else {
+                if r.start > line_count {
+                    return "[Line ${r.start} is beyond end of file (${line_count} lines total).]"
+                }
+                start_idx = r.start - 1u64
+            }
+            if r.has_end && r.end > 0u64 {
+                let bounded = if r.end < line_count { r.end } else { line_count }
+                end_idx = bounded - 1u64
+            }
+        },
+        .None => {},
+    }
+    let out: Vec<str> = []
+    let i = start_idx
+    while i <= end_idx {
+        match lines.get_view(i) {
+            .Some(line) => {
+                let cleaned = if line.ends_with("\r") {
+                    line[0u64..line.len() - 1u64].clone()
+                } else {
+                    line.to_owned()
+                }
+                out.push("${i + 1u64}|${cleaned}")
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if start_idx > 0u64 || end_idx + 1u64 < line_count {
+        out.push("")
+        out.push("[Showing lines ${start_idx + 1u64}-${end_idx + 1u64} of ${line_count}]")
+    }
+    std.text.join(out, "\n")
+}
+
+// ── validation ─────────────────────────────────────────────────────────────
+
+/// Validates parsed github tool arguments with specific messages: the root
+/// must be an object, `op` is required and must be one of the twelve ops,
+/// each present field must match its declared type, `dateField`/`state` must
+/// be valid enums, and `search_code` rejects `since`/`until`.
+pub fn github_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(op_value) = args.get_view("op") else {
+        return .Some("missing required argument: op")
+    }
+    if !op_value.is_str() {
+        return .Some("argument 'op' must be a string")
+    }
+    let op = op_value.as_str() ?? ""
+    if !github_is_known_op(op) {
+        return .Some("argument 'op' must be one of: repo_view, file_read, pr_create, pr_update, pr_checkout, pr_push, search_issues, search_prs, search_code, search_commits, search_repos, run_watch")
+    }
+    let string_fields: [str; 11] = ["repo", "branch", "path", "title", "body", "base", "head", "query", "since", "until", "run"]
+    for name in string_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_str() {
+                return .Some("argument '${name}' must be a string")
+            }
+        }
+    }
+    if args.get_view("pr") is .Some(value) {
+        if value.is_array() {
+            let i = 0u64
+            while i < value.len() {
+                let .Some(item) = value.at_view(i) else {
+                    return .Some("argument 'pr' must be a string or an array of strings")
+                }
+                if !item.is_str() {
+                    return .Some("argument 'pr' must be a string or an array of strings")
+                }
+                i += 1u64
+            }
+        } else if !value.is_str() {
+            return .Some("argument 'pr' must be a string or an array of strings")
+        }
+    }
+    let bool_fields: [str; 4] = ["force", "forceWithLease", "draft", "fill"]
+    for name in bool_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_bool() {
+                return .Some("argument '${name}' must be a boolean")
+            }
+        }
+    }
+    let array_fields: [str; 3] = ["reviewer", "assignee", "label"]
+    for name in array_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_array() {
+                return .Some("argument '${name}' must be an array of strings")
+            }
+            let i = 0u64
+            while i < value.len() {
+                let .Some(item) = value.at_view(i) else {
+                    return .Some("argument '${name}' must be an array of strings")
+                }
+                if !item.is_str() {
+                    return .Some("argument '${name}' must be an array of strings")
+                }
+                i += 1u64
+            }
+        }
+    }
+    let number_fields: [str; 2] = ["limit", "tail"]
+    for name in number_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_number() {
+                return .Some("argument '${name}' must be a number")
+            }
+        }
+    }
+    if args.get_view("dateField") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'dateField' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if text != "created" && text != "updated" {
+            return .Some("argument 'dateField' must be one of: created, updated")
+        }
+    }
+    if args.get_view("state") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'state' must be a string")
+        }
+        let text = value.as_str() ?? ""
+        if text != "open" && text != "closed" {
+            return .Some("argument 'state' must be one of: open, closed")
+        }
+    }
+    if op == "search_code" && (args.get_view("since").is_some() || args.get_view("until").is_some()) {
+        return .Some("search_code does not support since/until; GitHub code search has no date qualifier.")
+    }
+    .None
+}
+
+// ── PR write ops (pr_create / pr_update) ──────────────────────────────────
+
+priv fn gh_opt_bool_arg(args: view std.json.Value, key: str) -> Option<bool> {
+    match args.get_view(key) {
+        .Some(value) => value.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn gh_string_list_arg(args: view std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if args.get_view(key) is .Some(value) {
+        match value {
+            .List { .. } => {
+                let i = 0u64
+                while i < value.len() {
+                    let .Some(item) = value.at_view(i) else { break }
+                    if item.is_str() {
+                        let text: str = (item.as_str() ?? "").clone()
+                        if !text.is_empty() {
+                            out.push(text)
+                        }
+                    }
+                    i += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn gh_pr_single_identifier(args: view std.json.Value) -> Option<str> {
+    let found: Option<str> = .None
+    if args.get_view("pr") is .Some(value) {
+        if value.is_str() {
+            found = value.as_str()
+        } else if value.is_array() && value.len() == 1u64 {
+            if value.at_view(0u64) is .Some(item) {
+                if item.is_str() {
+                    found = item.as_str()
+                }
+            }
+        }
+    }
+    match found {
+        .Some(text) => {
+            let trimmed = std.text.trim(text)
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+}
+
+/// Build `gh pr create` argv from validated github tool args. Title is
+/// required unless `fill:true`; fill is mutually exclusive with title/body.
+pub fn github_pr_create_argv(args: view std.json.Value) -> Result<Vec<str>, str> {
+    let title = gh_arg_text(args, "title")
+    let body = gh_arg_text(args, "body")
+    let base = gh_arg_text(args, "base")
+    let head = gh_arg_text(args, "head")
+    let repo = gh_arg_text(args, "repo")
+    let fill = gh_opt_bool_arg(args, "fill") ?? false
+    let draft = gh_opt_bool_arg(args, "draft") ?? false
+    if !fill && std.text.trim(title).is_empty() {
+        return Result.Err { error: "pr_create requires a non-empty title unless fill is true" }
+    }
+    if fill && (!std.text.trim(title).is_empty() || args.get_view("body").is_some()) {
+        return Result.Err { error: "fill is mutually exclusive with title and body" }
+    }
+    let argv: Vec<str> = ["pr".clone(), "create".clone()]
+    if !repo.is_empty() {
+        argv.push("--repo".clone()); argv.push(repo.clone())
+    }
+    if !title.is_empty() {
+        argv.push("--title".clone()); argv.push(title.clone())
+    }
+    if !base.is_empty() {
+        argv.push("--base".clone()); argv.push(base.clone())
+    }
+    if !head.is_empty() {
+        argv.push("--head".clone()); argv.push(head.clone())
+    }
+    if draft { argv.push("--draft".clone()) }
+    if fill { argv.push("--fill".clone()) }
+    for item in gh_string_list_arg(args, "reviewer") {
+        argv.push("--reviewer".clone()); argv.push(item.clone())
+    }
+    for item in gh_string_list_arg(args, "assignee") {
+        argv.push("--assignee".clone()); argv.push(item.clone())
+    }
+    for item in gh_string_list_arg(args, "label") {
+        argv.push("--label".clone()); argv.push(item.clone())
+    }
+    if !fill {
+        if args.get_view("body") is .Some(_) && !body.is_empty() {
+            argv.push("--body".clone()); argv.push(body)
+        } else {
+            argv.push("--body".clone()); argv.push("".clone())
+        }
+    }
+    Result.Ok { value: argv }
+}
+
+/// Build `gh pr edit` argv from validated github tool args. Draft/state
+/// transitions are rejected honestly here (deferred).
+pub fn github_pr_update_argv(args: view std.json.Value) -> Result<Vec<str>, str> {
+    let .Some(pr) = gh_pr_single_identifier(args) else {
+        return Result.Err { error: "pr_update requires a single non-empty 'pr' identifier" }
+    }
+    let title = gh_arg_text(args, "title")
+    let body = gh_arg_text(args, "body")
+    let base = gh_arg_text(args, "base")
+    let repo = gh_arg_text(args, "repo")
+    let reviewers = gh_string_list_arg(args, "reviewer")
+    let assignees = gh_string_list_arg(args, "assignee")
+    let labels = gh_string_list_arg(args, "label")
+    let has_edit = !std.text.trim(title).is_empty() || !body.is_empty() || !std.text.trim(base).is_empty() || reviewers.len() > 0u64 || assignees.len() > 0u64 || labels.len() > 0u64
+    if !has_edit && gh_opt_bool_arg(args, "draft") is .None && gh_arg_text(args, "state").is_empty() {
+        return Result.Err { error: "pr_update requires at least one field to update" }
+    }
+    if gh_opt_bool_arg(args, "draft") is .Some(_) || !gh_arg_text(args, "state").is_empty() {
+        return Result.Err { error: "pr_update draft/state transitions are not supported yet (title/body/base/reviewer/assignee/label are supported)" }
+    }
+    if !has_edit {
+        return Result.Err { error: "pr_update requires at least one field to update" }
+    }
+    let argv: Vec<str> = ["pr".clone(), "edit".clone(), pr.clone()]
+    if !repo.is_empty() {
+        argv.push("--repo".clone()); argv.push(repo.clone())
+    }
+    if !std.text.trim(title).is_empty() {
+        argv.push("--title".clone()); argv.push(title.clone())
+    }
+    if !body.is_empty() {
+        argv.push("--body".clone()); argv.push(body.clone())
+    }
+    if !std.text.trim(base).is_empty() {
+        argv.push("--base".clone()); argv.push(base.clone())
+    }
+    for item in reviewers {
+        argv.push("--add-reviewer".clone()); argv.push(item.clone())
+    }
+    for item in assignees {
+        argv.push("--add-assignee".clone()); argv.push(item.clone())
+    }
+    for item in labels {
+        argv.push("--add-label".clone()); argv.push(item.clone())
+    }
+    Result.Ok { value: argv }
+}
+
+// ── argv builders (pure) ───────────────────────────────────────────────────
+
+/// `encodeURIComponent` for one repository path segment: unreserved ASCII
+/// (`A-Z a-z 0-9 - _ . ! ~ * ' ( )`) stays literal, everything else `%XX`.
+pub fn github_uri_encode_segment(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 46u8
+            || b == 95u8
+            || b == 126u8
+            || b == 33u8
+            || b == 39u8
+            || b == 40u8
+            || b == 41u8
+            || b == 42u8
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            let hi = b / 16u8
+            let lo = b % 16u8
+            out.push_byte(hex.byte(hi.to_u64()))
+            out.push_byte(hex.byte(lo.to_u64()))
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn github_encode_repo_path(path: view str) -> str {
+    if path.len() == 0u64 {
+        return ""
+    }
+    let parts = path.to_owned().split("/")
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < parts.len() {
+        match parts.get_view(i) {
+            .Some(part) => out.push(github_uri_encode_segment(part)),
+            .None => {},
+        }
+        i += 1u64
+    }
+    std.text.join(out, "/")
+}
+
+/// `gh repo view [repo] [--branch BRANCH] --json <fields>`.
+pub fn github_repo_view_argv(repo: view str, branch: view str) -> Vec<str> {
+    let argv: Vec<str> = ["repo", "view"]
+    if repo.len() > 0u64 {
+        argv.push(repo.to_owned())
+    }
+    if branch.len() > 0u64 {
+        argv.push("--branch")
+        argv.push(branch.to_owned())
+    }
+    argv.push("--json")
+    argv.push(GITHUB_REPO_FIELDS.clone())
+    argv
+}
+
+/// `gh api [--hostname H] /repos/<slug>/contents[/<path>] --method GET ...`
+/// with the reference headers and optional `-f ref=<branch>`.
+pub fn github_file_read_argv(repo: view str, path: view str, branch: view str) -> Vec<str> {
+    let pair = github_parse_repo_ref(repo)
+    let argv: Vec<str> = ["api"]
+    if pair.0.len() > 0u64 {
+        argv.push("--hostname")
+        argv.push(pair.0)
+    }
+    let encoded = github_encode_repo_path(path)
+    if encoded.len() > 0u64 {
+        argv.push("/repos/${pair.1}/contents/${encoded}")
+    } else {
+        argv.push("/repos/${pair.1}/contents")
+    }
+    argv.push("--method")
+    argv.push("GET")
+    argv.push("-H")
+    argv.push("Accept: application/vnd.github+json")
+    argv.push("-H")
+    argv.push("Accept-Encoding: identity")
+    if branch.len() > 0u64 {
+        argv.push("-f")
+        argv.push("ref=${branch}")
+    }
+    argv
+}
+
+/// `gh api [--hostname H] -X GET /search/<endpoint> -f q=<query> -F per_page=N`
+/// plus the text-match Accept header for code search.
+pub fn github_search_argv(endpoint: view str, query: view str, limit: u64, host: view str, text_match: bool) -> Vec<str> {
+    let argv: Vec<str> = ["api"]
+    if host.len() > 0u64 {
+        argv.push("--hostname")
+        argv.push(host.to_owned())
+    }
+    argv.push("-X")
+    argv.push("GET")
+    argv.push("/search/${endpoint}")
+    argv.push("-f")
+    argv.push("q=${query}")
+    argv.push("-F")
+    argv.push("per_page=${limit}")
+    if text_match {
+        argv.push("-H")
+        argv.push("Accept: application/vnd.github.text-match+json")
+    }
+    argv
+}
+
+/// `gh repo view --json nameWithOwner` for resolving the current checkout.
+pub fn github_current_repo_argv() -> Vec<str> {
+    let argv: Vec<str> = ["repo", "view"]
+    argv.push("--json")
+    argv.push("nameWithOwner")
+    argv
+}
+
+/// `gh run list --limit 1 [--repo slug] [--branch BRANCH] --json databaseId`.
+pub fn github_run_list_argv(repo: view str, branch: view str) -> Vec<str> {
+    let argv: Vec<str> = ["run", "list"]
+    argv.push("--limit")
+    argv.push("1")
+    if repo.len() > 0u64 {
+        argv.push("--repo")
+        argv.push(github_repo_slug(repo))
+    }
+    if branch.len() > 0u64 {
+        argv.push("--branch")
+        argv.push(branch.to_owned())
+    }
+    argv.push("--json")
+    argv.push("databaseId")
+    argv
+}
+
+/// `gh api [--hostname H] --method GET /repos/<slug>/actions/runs/<id>`.
+pub fn github_run_snapshot_argv(repo: view str, run_id: u64) -> Vec<str> {
+    let pair = github_parse_repo_ref(repo)
+    let argv: Vec<str> = ["api"]
+    if pair.0.len() > 0u64 {
+        argv.push("--hostname")
+        argv.push(pair.0)
+    }
+    argv.push("--method")
+    argv.push("GET")
+    argv.push("/repos/${pair.1}/actions/runs/${run_id}")
+    argv
+}
+
+/// `gh api [--hostname H] --method GET /repos/<slug>/actions/runs/<id>/jobs
+/// -F per_page=100 -F page=1`.
+pub fn github_run_jobs_argv(repo: view str, run_id: u64) -> Vec<str> {
+    let pair = github_parse_repo_ref(repo)
+    let argv: Vec<str> = ["api"]
+    if pair.0.len() > 0u64 {
+        argv.push("--hostname")
+        argv.push(pair.0)
+    }
+    argv.push("--method")
+    argv.push("GET")
+    argv.push("/repos/${pair.1}/actions/runs/${run_id}/jobs")
+    argv.push("-F")
+    argv.push("per_page=${GITHUB_RUN_JOBS_PAGE_SIZE}")
+    argv.push("-F")
+    argv.push("page=1")
+    argv
+}
+
+/// Builds a `std.sys.Command` for one `gh` invocation: argv as plain
+/// arguments (never through a shell), the resolved deadline, and the
+/// pre-filtered child environment.
+pub fn github_build_command(program: view str, argv: view Vec<str>, timeout_ms: u64, move env: Option<Vec<str>>) -> std.sys.Command {
+    let cmd = std.sys.command(program.to_owned())
+    for arg in argv.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    cmd.timeout_ns = timeout_ms * 1000000u64
+    cmd.env = env
+    cmd
+}
+
+/// Per-invocation deadline: the same tool ceiling the eval/bash tools use
+/// (`max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms)`).
+pub fn github_timeout_ceiling_ms(config: RunConfig) -> u64 {
+    std.num.max<u64>(config.timeout_ms, config.tool_timeout_ms)
+}
+
+// ── run reference ──────────────────────────────────────────────────────────
+
+/// Parsed `run` argument: `repo` is empty unless the reference carried a URL
+/// host, `run_id` is 0 when `run` was absent.
+pub struct GithubRunReference {
+    pub repo: str,
+    pub run_id: u64,
+}
+
+/// Parses `run` as a numeric workflow run ID or `https://HOST/OWNER/REPO/
+/// actions/runs/<id>` (trailing segments allowed); empty means no reference.
+pub fn github_parse_run_reference(run: view str) -> Result<GithubRunReference, str> {
+    let trimmed = std.text.trim(run.to_owned())
+    let invalid = "run must be a numeric workflow run ID or a full GitHub Actions run URL"
+    if trimmed.len() == 0u64 {
+        return .Ok(GithubRunReference { repo: "", run_id: 0u64 })
+    }
+    let all_digits = true
+    let i = 0u64
+    while i < trimmed.len() {
+        if !github_is_digit(trimmed.byte(i)) {
+            all_digits = false
+        }
+        i += 1u64
+    }
+    if all_digits {
+        let id = match github_parse_u64_digits(trimmed) {
+            .Some(value) => value,
+            .None => return .Err(invalid.clone()),
+        }
+        if id == 0u64 {
+            return .Err(invalid.clone())
+        }
+        return .Ok(GithubRunReference { repo: "", run_id: id })
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !lower.starts_with("https://") {
+        return .Err(invalid.clone())
+    }
+    let rest = trimmed[8u64..trimmed.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() < 6u64 {
+        return .Err(invalid.clone())
+    }
+    let host = match parts.get_view(0u64) { .Some(v) => v.to_owned(), .None => "" }
+    let owner = match parts.get_view(1u64) { .Some(v) => v.to_owned(), .None => "" }
+    let name = match parts.get_view(2u64) { .Some(v) => v.to_owned(), .None => "" }
+    let actions = match parts.get_view(3u64) { .Some(v) => v.to_owned(), .None => "" }
+    let runs = match parts.get_view(4u64) { .Some(v) => v.to_owned(), .None => "" }
+    let id_text = match parts.get_view(5u64) { .Some(v) => v.to_owned(), .None => "" }
+    if host.len() == 0u64 || owner.len() == 0u64 || name.len() == 0u64 || actions != "actions" || runs != "runs" || id_text.len() == 0u64 {
+        return .Err(invalid.clone())
+    }
+    let id_digits = true
+    let k = 0u64
+    while k < id_text.len() {
+        if !github_is_digit(id_text.byte(k)) {
+            id_digits = false
+        }
+        k += 1u64
+    }
+    if !id_digits {
+        return .Err(invalid.clone())
+    }
+    let id = match github_parse_u64_digits(id_text) {
+        .Some(value) => value,
+        .None => return .Err(invalid.clone()),
+    }
+    if id == 0u64 {
+        return .Err(invalid.clone())
+    }
+    .Ok(GithubRunReference { repo: "${host}/${owner}/${name}", run_id: id })
+}
+
+// ── child environment ──────────────────────────────────────────────────────
+
+priv fn github_env_overrides() -> Vec<(str, str)> {
+    [
+        ("GH_PROMPT_DISABLED", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", "true"),
+        ("GIT_EDITOR", "true"),
+        ("GH_PAGER", "cat"),
+        ("PAGER", "cat"),
+        ("LC_ALL", "C"),
+    ]
+}
+
+/// Replaces or appends one `NAME=VALUE` entry in a child env list.
+pub fn github_env_set(entries: Vec<str>, name: view str, value: view str) -> Vec<str> {
+    let prefix = "${name}="
+    let out: Vec<str> = []
+    for entry in entries {
+        if !entry.starts_with(prefix) {
+            out.push(entry.clone())
+        }
+    }
+    out.push("${name}=${value}")
+    out
+}
+
+/// The child environment for `gh`: the dispatch env filtered through
+/// `filter_child_shell_env` (provider secrets and git repo-location pins
+/// stripped; GH_TOKEN / GITHUB_TOKEN preserved) plus non-interactive
+/// overrides. Never leaks harness secrets into `gh` children.
+pub fn github_child_env(env: view std.sys.EnvMap) -> Vec<str> {
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let out = filter_child_shell_env(env, configured_secret)
+    for pair in github_env_overrides() {
+        let (pair_name, pair_value) = pair
+        out = github_env_set(out, pair_name.clone(), pair_value.clone())
+    }
+    out
+}
+
+// ── search query helpers ───────────────────────────────────────────────────
+
+/// `limit`: absent or 0 defaults/caps like resolveSearchLimit (default 10,
+/// max 50); a present value must be positive.
+pub fn github_resolve_search_limit(value: Option<u64>) -> Result<u64, str> {
+    match value {
+        .None => .Ok(GITHUB_SEARCH_LIMIT_DEFAULT),
+        .Some(limit) => {
+            if limit == 0u64 {
+                return .Err("limit must be a positive number")
+            }
+            if limit > GITHUB_SEARCH_LIMIT_MAX {
+                .Ok(GITHUB_SEARCH_LIMIT_MAX)
+            } else {
+                .Ok(limit)
+            }
+        },
+    }
+}
+
+/// `tail`: positive, default 15, clamped to 200 (parity validation; logs are
+/// not fetched in this harness).
+pub fn github_resolve_tail_limit(value: Option<u64>) -> Result<u64, str> {
+    match value {
+        .None => .Ok(15u64),
+        .Some(tail) => {
+            if tail == 0u64 {
+                return .Err("tail must be a positive number")
+            }
+            if tail > 200u64 {
+                .Ok(200u64)
+            } else {
+                .Ok(tail)
+            }
+        },
+    }
+}
+
+/// Joins the trimmed non-empty query parts with a space; errors when nothing
+/// remains (the reference composeSearchQuery).
+pub fn github_compose_search_query(parts: Vec<Option<str>>) -> Result<str, str> {
+    let cleaned: Vec<str> = []
+    for part in parts {
+        match part {
+            .Some(value) => {
+                let trimmed = std.text.trim(value)
+                if trimmed.len() > 0u64 {
+                    cleaned.push(trimmed)
+                }
+            },
+            .None => {},
+        }
+    }
+    if cleaned.len() == 0u64 {
+        return .Err("query is required (or pass since/until to filter by date)")
+    }
+    .Ok(std.text.join(cleaned, " "))
+}
+
+/// The date field each search command filters on: commits always use
+/// `committer-date`; repos map `updated` to `pushed`; issues/PRs use
+/// `created` unless `updated` was requested.
+pub fn github_resolve_search_date_field(command: view str, requested: view str) -> str {
+    if command == "commits" {
+        return "committer-date"
+    }
+    let date_field: view str = if requested.len() > 0u64 { requested } else { "created" }
+    if command == "repos" && date_field == "updated" {
+        return "pushed"
+    }
+    date_field.to_owned()
+}
+
+priv fn github_utc_date_text(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let iso = std.time.format_rfc3339(ts)
+    if iso.len() >= 10u64 {
+        return iso[0u64..10u64].clone()
+    }
+    iso
+}
+
+/// Resolves a search date bound to a GitHub-search literal: relative
+/// durations (`3d`, `12h`, `2w`, `1mo`, `1y`) become `YYYY-MM-DD`, ISO dates
+/// pass through, RFC 3339 datetimes are normalized to UTC seconds precision.
+pub fn github_parse_search_date_bound(raw: view str, now_ns: i64) -> Result<str, str> {
+    let text = raw.to_owned()
+    let trimmed = std.text.trim(text.clone())
+    if trimmed.len() == 0u64 {
+        return .Err("date bound must not be empty")
+    }
+    let lower = std.text.ascii_lower_str(trimmed.clone())
+    let i = 0u64
+    while i < lower.len() && github_is_digit(lower.byte(i)) {
+        i += 1u64
+    }
+    let invalid_message = "invalid date bound: ${text}. Expected a relative duration like \"3d\", \"12h\", \"2w\", an ISO date \"YYYY-MM-DD\", or an ISO datetime."
+    if i > 0u64 {
+        let j = i
+        while j < lower.len() && (lower.byte(j) == 32u8 || lower.byte(j) == 9u8) {
+            j += 1u64
+        }
+        let unit = if j < lower.len() {
+            lower[j..lower.len()]
+        } else {
+            ""
+        }
+        let is_relative = unit == "m" || unit == "h" || unit == "d" || unit == "w" || unit == "mo" || unit == "y"
+        if is_relative {
+            let count = match github_parse_u64_digits(lower[0u64..i]) {
+                .Some(value) => value,
+                .None => 0u64,
+            }
+            if count > 100_000u64 {
+                return .Err(invalid_message)
+            }
+            let today_text = github_utc_date_text(now_ns)
+            if unit == "mo" || unit == "y" {
+                let parsed_date: Result<std.time.Date, str> = try {
+                    .Ok(std.time.parse_date(today_text)?)
+                } catch {
+                    std.Malformed { .. } => .Err("bad"),
+                }
+                match parsed_date {
+                    .Ok(today) => {
+                        let months: i64 = if unit == "mo" { count.to_i64() } else { count.to_i64() * 12i64 }
+                        return .Ok(std.time.format_date(std.time.add_months(today, -months)))
+                    },
+                    .Err(_) => {
+                        return .Err(invalid_message)
+                    },
+                }
+            }
+            let unit_seconds: u64 = if unit == "m" {
+                60u64
+            } else if unit == "h" {
+                3600u64
+            } else if unit == "d" {
+                86400u64
+            } else {
+                604800u64
+            }
+            if count > 3_000_000u64 / unit_seconds {
+                return .Err(invalid_message)
+            }
+            let total_seconds = count * unit_seconds
+            let delta_ns: i64 = (total_seconds * 1_000_000_000u64).to_i64()
+            return .Ok(github_utc_date_text(now_ns - delta_ns))
+        }
+    }
+    let parsed_date: Result<std.time.Date, str> = try {
+        .Ok(std.time.parse_date(trimmed.clone())?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    match parsed_date {
+        .Ok(_) => {
+            return .Ok(trimmed)
+        },
+        .Err(_) => {},
+    }
+    let parsed_ts: Result<std.time.Timestamp, str> = try {
+        .Ok(std.time.parse_rfc3339(trimmed.clone())?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    match parsed_ts {
+        .Ok(ts) => {
+            let iso = std.time.format_rfc3339(ts)
+            let dot = iso.find(".") ?? iso.len()
+            if dot < iso.len() {
+                return .Ok("${iso[0u64..dot]}Z")
+            }
+            .Ok(iso)
+        },
+        .Err(_) => .Err(invalid_message),
+    }
+}
+
+/// Builds the GitHub search date qualifier (`created:>=2026-05-09`,
+/// `created:2026-05-01..2026-05-09`, `created:<=...`); `.Ok(.None)` when
+/// neither bound is set.
+pub fn github_build_search_date_qualifier(field: view str, since: view str, until: view str, now_ns: i64) -> Result<Option<str>, str> {
+    let since_value = ""
+    if since.len() > 0u64 {
+        match github_parse_search_date_bound(since, now_ns) {
+            .Ok(value) => {
+                since_value = value
+            },
+            .Err(message) => {
+                return .Err(message)
+            },
+        }
+    }
+    let until_value = ""
+    if until.len() > 0u64 {
+        match github_parse_search_date_bound(until, now_ns) {
+            .Ok(value) => {
+                until_value = value
+            },
+            .Err(message) => {
+                return .Err(message)
+            },
+        }
+    }
+    if since_value.len() > 0u64 && until_value.len() > 0u64 {
+        return .Ok(.Some("${field}:${since_value}..${until_value}"))
+    }
+    if since_value.len() > 0u64 {
+        return .Ok(.Some("${field}:>=${since_value}"))
+    }
+    if until_value.len() > 0u64 {
+        return .Ok(.Some("${field}:<=${until_value}"))
+    }
+    .Ok(.None)
+}
+
+/// Matches the reference `REPO_SCOPE_QUALIFIER_PATTERN`: a whitespace-split
+/// token (optionally `-`-negated) beginning with `repo:`/`org:`/`user:`/
+/// `owner:` and followed by at least one character.
+pub fn github_query_has_scope_qualifier(query: view str) -> bool {
+    let text = query.to_owned()
+    let len = text.len()
+    let i = 0u64
+    while i < len {
+        while i < len && github_is_space(text.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < len && !github_is_space(text.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let token: str = text[start..i].clone()
+            if token.len() > 0u64 && token.byte(0u64) == 45u8 {
+                token = token[1u64..token.len()].clone()
+            }
+            let lowered = std.text.ascii_lower_str(token)
+            let prefixes: [str; 4] = ["repo:", "org:", "user:", "owner:"]
+            for prefix in prefixes {
+                if lowered.starts_with(prefix) {
+                    if lowered.len() > prefix.len() {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when `query` carries an unquoted, non-negated `repo:<slug>` token
+/// (case-insensitive, quoted spans ignored).
+pub fn github_has_unquoted_positive_repo_qualifier(query: view str, slug: view str) -> bool {
+    let text = query.to_owned()
+    let masked_bytes = std.bytes.Bytes.new()
+    let in_quote = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34u8 {
+            in_quote = !in_quote
+            masked_bytes.push_byte(32u8)
+        } else if in_quote {
+            masked_bytes.push_byte(32u8)
+        } else {
+            masked_bytes.push_byte(b)
+        }
+        i += 1u64
+    }
+    let masked = try {
+        masked_bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let target = "repo:${slug}"
+    let j = 0u64
+    while j < masked.len() {
+        while j < masked.len() && github_is_space(masked.byte(j)) {
+            j += 1u64
+        }
+        let start = j
+        while j < masked.len() && !github_is_space(masked.byte(j)) {
+            j += 1u64
+        }
+        if j > start {
+            let token = masked[start..j]
+            if std.text.eq_ignore_ascii_case(token, target) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Effective `repo:` qualifier and enterprise host for a search scope.
+/// Empty strings mean "absent".
+pub struct GithubSearchScope {
+    pub qualifier: str,
+    pub host: str,
+}
+
+pub fn github_search_scope(repo: view str, query: view str) -> GithubSearchScope {
+    if repo.len() == 0u64 {
+        return GithubSearchScope { qualifier: "", host: "" }
+    }
+    let pair = github_parse_repo_ref(repo)
+    if github_has_unquoted_positive_repo_qualifier(query, pair.1) {
+        return GithubSearchScope { qualifier: "", host: pair.0 }
+    }
+    GithubSearchScope { qualifier: "repo:${pair.1}", host: pair.0 }
+}
+
+// ── failure messages ───────────────────────────────────────────────────────
+
+/// Maps a failed `gh` run to the reference message: authentication and
+/// checkout-context hints first, else the trimmed stderr/stdout, else the
+/// generic `GitHub CLI command failed: gh …` text.
+pub fn github_failure_message(argv: view Vec<str>, stdout: view str, stderr: view str, repo_provided: bool) -> str {
+    let picked = if stderr.len() > 0u64 {
+        stderr.to_owned()
+    } else {
+        stdout.to_owned()
+    }
+    let message = std.text.trim(picked)
+    if message.contains("gh auth login") || message.contains("not logged into any GitHub hosts") {
+        return "GitHub CLI is not authenticated. Run `gh auth login`."
+    }
+    if !repo_provided
+        && (message.contains("not a git repository")
+            || message.contains("no git remotes found")
+            || message.contains("unable to determine current repository"))
+    {
+        return "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout."
+    }
+    if message.len() > 0u64 {
+        return message
+    }
+    let joined = "gh"
+    for arg in argv.view_of() {
+        joined.push(" ")
+        joined.push(arg.clone())
+    }
+    "GitHub CLI command failed: ${joined}"
+}
+
+priv fn gh_describe_api_error(value: view std.json.Value) -> Option<str> {
+    if value.is_str() {
+        let text = std.text.trim((value.as_str() ?? ""))
+        if text.len() > 0u64 {
+            return .Some(text)
+        }
+        return .None
+    }
+    if value.is_object() {
+        let resource = std.text.trim(gh_json_str(value, "resource") ?? "")
+        let field = std.text.trim(gh_json_str(value, "field") ?? "")
+        let code = std.text.trim(gh_json_str(value, "code") ?? "")
+        let target = ""
+        if resource.len() > 0u64 {
+            if field.len() > 0u64 {
+                target = "${resource}.${field}"
+            } else {
+                target = resource
+            }
+        } else {
+            target = field
+        }
+        if target.len() > 0u64 && code.len() > 0u64 {
+            return .Some("${target}: ${code}")
+        }
+        if target.len() > 0u64 {
+            return .Some(target)
+        }
+        if code.len() > 0u64 {
+            return .Some(code)
+        }
+    }
+    .None
+}
+
+/// Extracts `message`/`errors[]` descriptions from a `gh api` JSON error body.
+pub fn github_api_error_messages(stdout: view str) -> Vec<str> {
+    let messages: Vec<str> = []
+    let parsed: Result<std.json.Value, str> = try {
+        .Ok(std.json.Value.parse(stdout.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .Err("bad"),
+    }
+    let payload = match parsed {
+        .Ok(value) => value,
+        .Err(_) => return messages,
+    }
+    if !payload.is_object() {
+        return messages
+    }
+    match payload.get_view("message") {
+        .Some(field) => {
+            match gh_describe_api_error(field) {
+                .Some(text) => gh_push_unique(mut messages, text),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match payload.get_view("errors") {
+        .Some(errors) => {
+            if errors.is_array() {
+                let i = 0u64
+                while i < errors.len() {
+                    match errors.at_view(i) {
+                        .Some(item) => {
+                            match gh_describe_api_error(item) {
+                                .Some(text) => gh_push_unique(mut messages, text),
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    messages
+}
+
+/// JSON-aware failure text: the generic mapping, plus GitHub API detail
+/// bullets when the raw trimmed message equals the fallback (the reference
+/// formatGhJsonFailure).
+pub fn github_json_failure_message(argv: view Vec<str>, stdout: view str, stderr: view str, repo_provided: bool) -> str {
+    let fallback = github_failure_message(argv, stdout, stderr, repo_provided)
+    let picked = if stderr.len() > 0u64 {
+        stderr.to_owned()
+    } else {
+        stdout.to_owned()
+    }
+    let raw = std.text.trim(picked)
+    if fallback != raw {
+        return fallback
+    }
+    let details = github_api_error_messages(stdout)
+    if details.len() == 0u64 {
+        return fallback
+    }
+    let out = fallback
+    out.push("\nGitHub details:")
+    for detail in details {
+        out.push("\n- ")
+        out.push(detail)
+    }
+    out
+}
+
+// ── JSON access helpers ────────────────────────────────────────────────────
+
+priv fn gh_json_str(value: view std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = value.get_view(key) else {
+        return .None
+    }
+    if field.is_null() {
+        return .None
+    }
+    field.as_str()
+}
+
+priv fn gh_json_u64(value: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(field) = value.get_view(key) else {
+        return .None
+    }
+    field.as_u64()
+}
+
+priv fn gh_json_array(value: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(field) = value.get_view(key) else {
+        return .None
+    }
+    if !field.is_array() {
+        return .None
+    }
+    .Some(field)
+}
+
+priv fn gh_json_bool_text(value: view std.json.Value, key: str) -> str {
+    let .Some(field) = value.get_view(key) else {
+        return ""
+    }
+    match field.as_bool() {
+        .Some(true) => "true",
+        .Some(false) => "false",
+        .None => "",
+    }
+}
+
+priv fn gh_json_u64_text(value: view std.json.Value, key: str) -> str {
+    match gh_json_u64(value, key) {
+        .Some(number) => "${number}",
+        .None => "",
+    }
+}
+
+priv fn gh_json_nested_str(value: view std.json.Value, key: str, nested: str) -> str {
+    let .Some(inner) = value.get_view(key) else {
+        return ""
+    }
+    if !inner.is_object() {
+        return ""
+    }
+    match gh_json_str(inner, nested) {
+        .Some(text) => text,
+        .None => "",
+    }
+}
+
+// ── output formatting helpers ──────────────────────────────────────────────
+
+/// Reference `normalizeText`: CRLF/CR to LF, tabs to four spaces, trimmed.
+pub fn gh_normalize_text(value: view str) -> str {
+    let text = value.to_owned()
+    let normalized = text.replace("\r\n", "\n")
+    let lf = normalized.replace("\r", "\n")
+    let spaces = lf.replace("\t", "    ")
+    std.text.trim(spaces)
+}
+
+/// Appends `Label: value` when `value` is non-empty (reference pushLine).
+priv fn gh_push_line(mut lines: Vec<str>, label: view str, value: view str) {
+    if value.len() > 0u64 {
+        lines.push("${label}: ${value}")
+    }
+}
+
+priv fn gh_push_unique(mut list: Vec<str>, value: str) {
+    let i = 0u64
+    while i < list.len() {
+        match list.get_view(i) {
+            .Some(existing) => {
+                if existing == value {
+                    return
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    list.push(value.clone())
+}
+
+/// First 12 bytes of a commit SHA.
+pub fn gh_format_short_sha(value: view str) -> str {
+    if value.len() == 0u64 {
+        return ""
+    }
+    if value.len() <= 12u64 {
+        return value.to_owned()
+    }
+    value[0u64..12u64]
+}
+
+/// Human-readable byte count (`512B`, `1.5KB`, `2.3MB`, `1.2GB`), matching
+/// the reference formatBytes.
+pub fn gh_format_bytes(n: u64) -> str {
+    if n < 1024u64 {
+        return "${n}B"
+    }
+    let units = 0u64
+    let val100 = n * 100u64 / 1024u64
+    while units < 2u64 {
+        let deci = (val100 + 5u64) / 10u64
+        if deci < 10240u64 {
+            break
+        }
+        units += 1u64
+        val100 = val100 / 1024u64
+    }
+    let deci = (val100 + 5u64) / 10u64
+    let int_part = deci / 10u64
+    let frac = deci % 10u64
+    let unit_name = if units == 0u64 {
+        "KB"
+    } else if units == 1u64 {
+        "MB"
+    } else {
+        "GB"
+    }
+    if frac == 0u64 {
+        return "${int_part}${unit_name}"
+    }
+    "${int_part}.${frac}${unit_name}"
+}
+
+priv fn gh_format_author(user: view std.json.Value) -> str {
+    if !user.is_object() {
+        return ""
+    }
+    match gh_json_str(user, "login") {
+        .Some(login) => {
+            if login.len() > 0u64 {
+                return "@${login}"
+            }
+        },
+        .None => {},
+    }
+    match gh_json_str(user, "name") {
+        .Some(name) => name,
+        .None => "",
+    }
+}
+
+priv fn gh_format_labels(labels: view std.json.Value) -> str {
+    if !labels.is_array() {
+        return ""
+    }
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < labels.len() {
+        match labels.at_view(i) {
+            .Some(label) => {
+                match gh_json_str(label, "name") {
+                    .Some(name) => {
+                        if name.len() > 0u64 {
+                            out.push(name)
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn gh_display_path(path: view str) -> str {
+    if path.len() > 0u64 {
+        path.to_owned()
+    } else {
+        "/"
+    }
+}
+
+/// `repo` name from a GitHub `repository_url` (`…/repos/OWNER/NAME`).
+pub fn gh_repo_from_repository_url(url: view str) -> str {
+    let text = url.to_owned()
+    let parts = text.split("/")
+    let n = parts.len()
+    if n >= 3u64 {
+        match parts.get_view(n - 3u64) {
+            .Some(segment) => {
+                if segment == "repos" {
+                    let owner = match parts.get_view(n - 2u64) { .Some(v) => v.to_owned(), .None => "" }
+                    let name = match parts.get_view(n - 1u64) { .Some(v) => v.to_owned(), .None => "" }
+                    return "${owner}/${name}"
+                }
+            },
+            .None => {},
+        }
+    }
+    ""
+}
+
+// ── formatting: repo_view ──────────────────────────────────────────────────
+
+/// Formats `gh repo view --json` data like the reference formatRepoView.
+pub fn gh_format_repo_view(data: view std.json.Value, repo: view str, branch: view str) -> str {
+    let lines: Vec<str> = []
+    let name = match gh_json_str(data, "nameWithOwner") {
+        .Some(value) => value,
+        .None => {
+            if repo.len() > 0u64 {
+                repo.to_owned()
+            } else {
+                "GitHub Repository"
+            }
+        },
+    }
+    lines.push("# ${name}")
+    lines.push("")
+    let description = gh_normalize_text(gh_json_str(data, "description") ?? "")
+    if description.len() > 0u64 {
+        lines.push(description)
+    } else {
+        lines.push("No description provided.")
+    }
+    lines.push("")
+    gh_push_line(mut lines, "URL", gh_json_str(data, "url") ?? "")
+    gh_push_line(mut lines, "Default branch", gh_json_nested_str(data, "defaultBranchRef", "name"))
+    gh_push_line(mut lines, "Branch", branch)
+    gh_push_line(mut lines, "Visibility", gh_json_str(data, "visibility") ?? "")
+    gh_push_line(mut lines, "Viewer permission", gh_json_str(data, "viewerPermission") ?? "")
+    gh_push_line(mut lines, "Primary language", gh_json_nested_str(data, "primaryLanguage", "name"))
+    gh_push_line(mut lines, "Stars", gh_json_u64_text(data, "stargazerCount"))
+    gh_push_line(mut lines, "Forks", gh_json_u64_text(data, "forkCount"))
+    gh_push_line(mut lines, "Archived", gh_json_bool_text(data, "isArchived"))
+    gh_push_line(mut lines, "Fork", gh_json_bool_text(data, "isFork"))
+    gh_push_line(mut lines, "Updated", gh_json_str(data, "updatedAt") ?? "")
+    gh_push_line(mut lines, "Homepage", gh_json_str(data, "homepageUrl") ?? "")
+    let topics: Vec<str> = []
+    match gh_json_array(data, "repositoryTopics") {
+        .Some(list) => {
+            let i = 0u64
+            while i < list.len() {
+                match list.at_view(i) {
+                    .Some(topic) => {
+                        let topic_name = gh_json_str(topic, "name") ?? ""
+                        if topic_name.len() == 0u64 {
+                            match topic.get_view("topic") {
+                                .Some(inner) => {
+                                    topic_name = gh_json_str(inner, "name") ?? ""
+                                },
+                                .None => {},
+                            }
+                        }
+                        if topic_name.len() > 0u64 {
+                            topics.push(topic_name)
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    gh_push_line(mut lines, "Topics", std.text.join(topics, ", "))
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+// ── formatting: directory listing ──────────────────────────────────────────
+
+/// Formats a GitHub Contents API directory listing like the reference.
+pub fn gh_format_directory_listing(repo: view str, dir_path: view str, branch: view str, entries: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    let dir_label = if dir_path.len() > 0u64 {
+        "${dir_path}/"
+    } else {
+        "/"
+    }
+    lines.push("# Directory ${dir_label} in ${repo}")
+    lines.push("")
+    gh_push_line(mut lines, "Branch", branch)
+    let count: u64 = if entries.is_array() { entries.len() } else { 0u64 }
+    let truncated = count >= GITHUB_CONTENTS_DIR_LIMIT
+    if truncated {
+        gh_push_line(mut lines, "Entries", "${count}+ (may be truncated)")
+    } else {
+        gh_push_line(mut lines, "Entries", "${count}")
+    }
+    lines.push("")
+    if count == 0u64 {
+        lines.push("_Empty directory._")
+        return std.text.trim(std.text.join(lines, "\n"))
+    }
+    let i = 0u64
+    while i < count {
+        match entries.at_view(i) {
+            .Some(entry) => {
+                let entry_type = gh_json_str(entry, "type") ?? ""
+                let kind = if entry_type == "dir" || entry_type == "submodule" || entry_type == "symlink" {
+                    entry_type
+                } else {
+                    "file"
+                }
+                let name = gh_json_str(entry, "name") ?? ""
+                if name.len() == 0u64 {
+                    name = gh_json_str(entry, "path") ?? ""
+                }
+                if name.len() == 0u64 {
+                    name = "(unknown)"
+                }
+                if kind == "dir" {
+                    lines.push("- [${kind}] ${name}/")
+                } else {
+                    lines.push("- [${kind}] ${name}")
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    if truncated {
+        lines.push("")
+        lines.push("_Directory listing may be incomplete (GitHub Contents API caps directory responses at 1,000 entries)._")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+// ── formatting: search results ─────────────────────────────────────────────
+
+priv fn gh_optional_array_len(items: Option<view std.json.Value>) -> u64 {
+    match items {
+        .Some(list) => {
+            if list.is_array() {
+                list.len()
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+}
+
+/// Formats issue/PR search results like the reference formatSearchResults.
+pub fn gh_format_search_results(kind: view str, query: view str, repo: view str, items: Option<view std.json.Value>) -> str {
+    let count = gh_optional_array_len(items)
+    let lines: Vec<str> = ["# GitHub ${kind} search", "", "Query: ${query}"]
+    gh_push_line(mut lines, "Repository", repo)
+    gh_push_line(mut lines, "Results", "${count}")
+    if count == 0u64 {
+        lines.push("")
+        lines.push("No ${kind} found.")
+        return std.text.trim(std.text.join(lines, "\n"))
+    }
+    let list = match items {
+        .Some(value) => value,
+        .None => return std.text.trim(std.text.join(lines, "\n")),
+    }
+    let i = 0u64
+    while i < count {
+        match list.at_view(i) {
+            .Some(item) => {
+                let number_text = match gh_json_u64(item, "number") {
+                    .Some(number) => "${number}",
+                    .None => "?",
+                }
+                let title = match gh_json_str(item, "title") {
+                    .Some(value) => value,
+                    .None => "Untitled",
+                }
+                lines.push("")
+                lines.push("- #${number_text} ${title}")
+                let repo_name = gh_repo_from_repository_url(gh_json_str(item, "repository_url") ?? "")
+                gh_push_line(mut lines, "  Repo", repo_name)
+                let state = gh_json_str(item, "state") ?? ""
+                match item.get_view("pull_request") {
+                    .Some(pr) => {
+                        if pr.is_object() {
+                            match pr.get_view("merged_at") {
+                                .Some(merged) => {
+                                    if merged.is_str() {
+                                        state = "merged"
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                gh_push_line(mut lines, "  State", state)
+                let author = match item.get_view("author") {
+                    .Some(user) => gh_format_author(user),
+                    .None => "",
+                }
+                gh_push_line(mut lines, "  Author", author)
+                let labels = match item.get_view("labels") {
+                    .Some(value) => gh_format_labels(value),
+                    .None => "",
+                }
+                gh_push_line(mut lines, "  Labels", labels)
+                gh_push_line(mut lines, "  Created", gh_json_str(item, "created_at") ?? "")
+                gh_push_line(mut lines, "  Updated", gh_json_str(item, "updated_at") ?? "")
+                gh_push_line(mut lines, "  URL", gh_json_str(item, "html_url") ?? "")
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+priv fn gh_code_query_mentions_or(query: view str) -> bool {
+    let text = query.to_owned()
+    let parts = text.split(" ")
+    let i = 0u64
+    while i < parts.len() {
+        match parts.get_view(i) {
+            .Some(token) => {
+                if token == "OR" {
+                    return true
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn gh_code_query_has_single_quoted_phrase(query: view str) -> bool {
+    let text = query.to_owned()
+    let parts = text.split(" ")
+    let i = 0u64
+    while i < parts.len() {
+        match parts.get_view(i) {
+            .Some(token) => {
+                if token.len() >= 3u64 && token.byte(0u64) == 39u8 && token.byte(token.len() - 1u64) == 39u8 {
+                    return true
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The fragment line holding the first reported match, falling back to the
+/// first non-blank fragment line (reference extractCodeMatchLine).
+pub fn gh_extract_code_match_line(match_value: view std.json.Value) -> str {
+    if !match_value.is_object() {
+        return ""
+    }
+    let fragment = gh_json_str(match_value, "fragment") ?? ""
+    if fragment.len() == 0u64 {
+        return ""
+    }
+    let start_index: Option<u64> = .None
+    match gh_json_array(match_value, "matches") {
+        .Some(matches) => {
+            if matches.len() > 0u64 {
+                match matches.at_view(0u64) {
+                    .Some(first) => {
+                        match gh_json_array(first, "indices") {
+                            .Some(indices) => {
+                                if indices.len() > 0u64 {
+                                    match indices.at_view(0u64) {
+                                        .Some(index_value) => {
+                                            start_index = index_value.as_u64()
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match start_index {
+        .Some(pos) => {
+            if pos <= fragment.len() {
+                let lines = fragment.split("\n")
+                let offset = 0u64
+                let found = false
+                let i = 0u64
+                while i < lines.len() && !found {
+                    let line_len = match lines.get_view(i) {
+                        .Some(line) => line.len(),
+                        .None => 0u64,
+                    }
+                    if pos >= offset && pos <= offset + line_len {
+                        found = true
+                        let matched = match lines.get_view(i) {
+                            .Some(line) => gh_normalize_text(line),
+                            .None => "",
+                        }
+                        if matched.len() > 0u64 {
+                            return matched
+                        }
+                    }
+                    offset = offset + line_len + 1u64
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    let normalized = gh_normalize_text(fragment)
+    let fallback_lines = normalized.split("\n")
+    let j = 0u64
+    while j < fallback_lines.len() {
+        match fallback_lines.get_view(j) {
+            .Some(line) => {
+                let trimmed = std.text.trim(line.to_owned())
+                if trimmed.len() > 0u64 {
+                    return trimmed
+                }
+            },
+            .None => {},
+        }
+        j += 1u64
+    }
+    ""
+}
+
+/// Formats code search results like the reference formatSearchCodeResults.
+pub fn gh_format_search_code_results(query: view str, repo: view str, items: Option<view std.json.Value>) -> str {
+    let count = gh_optional_array_len(items)
+    let lines: Vec<str> = ["# GitHub code search", "", "Query: ${query}"]
+    gh_push_line(mut lines, "Repository", repo)
+    gh_push_line(mut lines, "Results", "${count}")
+    if count == 0u64 {
+        lines.push("")
+        lines.push("No code matches found.")
+        if gh_code_query_mentions_or(query) || gh_code_query_has_single_quoted_phrase(query) {
+            lines.push("Note: GitHub REST /search/code treats OR as a literal word (run separate queries) and requires double quotes for phrases.")
+        }
+        return std.text.trim(std.text.join(lines, "\n"))
+    }
+    let list = match items {
+        .Some(value) => value,
+        .None => return std.text.trim(std.text.join(lines, "\n")),
+    }
+    let i = 0u64
+    while i < count {
+        match list.at_view(i) {
+            .Some(item) => {
+                let path = match gh_json_str(item, "path") {
+                    .Some(value) => value,
+                    .None => "(unknown path)",
+                }
+                lines.push("")
+                lines.push("- ${path}")
+                let repo_name = gh_json_nested_str(item, "repository", "full_name")
+                gh_push_line(mut lines, "  Repo", repo_name)
+                gh_push_line(mut lines, "  Blob SHA", gh_format_short_sha(gh_json_str(item, "sha") ?? ""))
+                gh_push_line(mut lines, "  URL", gh_json_str(item, "html_url") ?? "")
+                let match_line = ""
+                match gh_json_array(item, "text_matches") {
+                    .Some(matches) => {
+                        let k = 0u64
+                        let found = false
+                        while k < matches.len() && !found {
+                            match matches.at_view(k) {
+                                .Some(candidate) => {
+                                    let fragment = gh_json_str(candidate, "fragment") ?? ""
+                                    if fragment.len() > 0u64 {
+                                        match_line = gh_extract_code_match_line(candidate)
+                                        found = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                            k += 1u64
+                        }
+                    },
+                    .None => {},
+                }
+                gh_push_line(mut lines, "  Match", match_line)
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Formats commit search results like the reference formatSearchCommitsResults.
+pub fn gh_format_search_commits_results(query: view str, repo: view str, items: Option<view std.json.Value>) -> str {
+    let count = gh_optional_array_len(items)
+    let lines: Vec<str> = ["# GitHub commits search", "", "Query: ${query}"]
+    gh_push_line(mut lines, "Repository", repo)
+    gh_push_line(mut lines, "Results", "${count}")
+    if count == 0u64 {
+        lines.push("")
+        lines.push("No commits found.")
+        return std.text.trim(std.text.join(lines, "\n"))
+    }
+    let list = match items {
+        .Some(value) => value,
+        .None => return std.text.trim(std.text.join(lines, "\n")),
+    }
+    let i = 0u64
+    while i < count {
+        match list.at_view(i) {
+            .Some(item) => {
+                let sha = gh_format_short_sha(gh_json_str(item, "sha") ?? "")
+                let sha_text = if sha.len() > 0u64 { sha } else { "(unknown sha)" }
+                let subject = ""
+                let commit_author_name = ""
+                let commit_date = ""
+                match item.get_view("commit") {
+                    .Some(commit) => {
+                        if commit.is_object() {
+                            let message = gh_json_str(commit, "message") ?? ""
+                            let normalized = gh_normalize_text(message)
+                            let message_lines = normalized.split("\n")
+                            match message_lines.get_view(0u64) {
+                                .Some(line) => {
+                                    subject = line.to_owned()
+                                },
+                                .None => {},
+                            }
+                            match commit.get_view("author") {
+                                .Some(author_info) => {
+                                    commit_author_name = gh_json_str(author_info, "name") ?? ""
+                                    commit_date = gh_json_str(author_info, "date") ?? ""
+                                },
+                                .None => {},
+                            }
+                            if commit_date.len() == 0u64 {
+                                match commit.get_view("committer") {
+                                    .Some(committer_info) => {
+                                        commit_date = gh_json_str(committer_info, "date") ?? ""
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                if subject.len() == 0u64 {
+                    subject = "(no commit message)"
+                }
+                lines.push("")
+                lines.push("- ${sha_text} ${subject}")
+                let repo_name = gh_json_nested_str(item, "repository", "full_name")
+                gh_push_line(mut lines, "  Repo", repo_name)
+                let author = match item.get_view("author") {
+                    .Some(user) => gh_format_author(user),
+                    .None => "",
+                }
+                if author.len() == 0u64 {
+                    author = commit_author_name
+                }
+                gh_push_line(mut lines, "  Author", author)
+                gh_push_line(mut lines, "  Date", commit_date)
+                gh_push_line(mut lines, "  URL", gh_json_str(item, "html_url") ?? "")
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Formats repository search results like the reference formatSearchReposResults.
+pub fn gh_format_search_repos_results(query: view str, items: Option<view std.json.Value>) -> str {
+    let count = gh_optional_array_len(items)
+    let lines: Vec<str> = ["# GitHub repositories search", "", "Query: ${query}"]
+    gh_push_line(mut lines, "Results", "${count}")
+    if count == 0u64 {
+        lines.push("")
+        lines.push("No repositories found.")
+        return std.text.trim(std.text.join(lines, "\n"))
+    }
+    let list = match items {
+        .Some(value) => value,
+        .None => return std.text.trim(std.text.join(lines, "\n")),
+    }
+    let i = 0u64
+    while i < count {
+        match list.at_view(i) {
+            .Some(item) => {
+                let full_name = match gh_json_str(item, "full_name") {
+                    .Some(value) => value,
+                    .None => "(unknown repository)",
+                }
+                lines.push("")
+                lines.push("- ${full_name}")
+                let normalized_description = gh_normalize_text(gh_json_str(item, "description") ?? "")
+                let description_lines = normalized_description.split("\n")
+                match description_lines.get_view(0u64) {
+                    .Some(line) => {
+                        gh_push_line(mut lines, "  Description", line)
+                    },
+                    .None => {},
+                }
+                gh_push_line(mut lines, "  Language", gh_json_str(item, "language") ?? "")
+                gh_push_line(mut lines, "  Stars", gh_json_u64_text(item, "stargazers_count"))
+                gh_push_line(mut lines, "  Forks", gh_json_u64_text(item, "forks_count"))
+                gh_push_line(mut lines, "  Open issues", gh_json_u64_text(item, "open_issues_count"))
+                gh_push_line(mut lines, "  Visibility", gh_json_str(item, "visibility") ?? "")
+                gh_push_line(mut lines, "  Archived", gh_json_bool_text(item, "archived"))
+                gh_push_line(mut lines, "  Fork", gh_json_bool_text(item, "fork"))
+                gh_push_line(mut lines, "  Updated", gh_json_str(item, "updated_at") ?? "")
+                gh_push_line(mut lines, "  URL", gh_json_str(item, "html_url") ?? "")
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+// ── formatting: run_watch ──────────────────────────────────────────────────
+
+/// Job-level failure conclusions (reference JOB_FAILURE_CONCLUSIONS).
+pub fn gh_is_failed_job_conclusion(conclusion: view str) -> bool {
+    conclusion == "failure" || conclusion == "timed_out" || conclusion == "cancelled" || conclusion == "action_required"
+}
+
+/// Run/step-level failure conclusions (reference FAILURE_CONCLUSIONS).
+pub fn gh_is_failure_conclusion(conclusion: view str) -> bool {
+    gh_is_failed_job_conclusion(conclusion) || conclusion == "startup_failure"
+}
+
+/// Reference getRunOutcome: success | failure | pending.
+pub fn gh_run_outcome(conclusion: view str) -> str {
+    if conclusion.len() == 0u64 {
+        return "pending"
+    }
+    if conclusion == "success" || conclusion == "neutral" || conclusion == "skipped" {
+        return "success"
+    }
+    if gh_is_failure_conclusion(conclusion) {
+        return "failure"
+    }
+    "pending"
+}
+
+priv fn gh_count_failed_jobs(jobs: view std.json.Value) -> u64 {
+    let count = 0u64
+    if !jobs.is_array() {
+        return count
+    }
+    let i = 0u64
+    while i < jobs.len() {
+        match jobs.at_view(i) {
+            .Some(job) => {
+                let conclusion = gh_json_str(job, "conclusion") ?? ""
+                if gh_is_failed_job_conclusion(conclusion) {
+                    count += 1u64
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Formats a run snapshot (`include_outcome == false`) or the final result
+/// (`include_outcome == true`) like the reference formatRunWatchSnapshot /
+/// formatRunWatchResult (minus failed-job log sections, which are not fetched).
+pub fn gh_format_run_watch_result(
+    repo: view str,
+    run: view std.json.Value,
+    jobs: view std.json.Value,
+    include_outcome: bool,
+    poll_count: u64,
+) -> str {
+    let failed_jobs = gh_count_failed_jobs(jobs)
+    let lines: Vec<str> = []
+    let run_id_text = match gh_json_u64(run, "id") {
+        .Some(number) => "${number}",
+        .None => "?",
+    }
+    lines.push("# GitHub Actions Run #${run_id_text}")
+    lines.push("")
+    gh_push_line(mut lines, "Repository", repo)
+    gh_push_line(mut lines, "Workflow", gh_json_str(run, "name") ?? "")
+    gh_push_line(mut lines, "Title", gh_json_str(run, "display_title") ?? "")
+    gh_push_line(mut lines, "Branch", gh_json_str(run, "head_branch") ?? "")
+    gh_push_line(mut lines, "Status", gh_json_str(run, "status") ?? "")
+    gh_push_line(mut lines, "Conclusion", gh_json_str(run, "conclusion") ?? "")
+    gh_push_line(mut lines, "Created", gh_json_str(run, "created_at") ?? "")
+    gh_push_line(mut lines, "Updated", gh_json_str(run, "updated_at") ?? "")
+    gh_push_line(mut lines, "URL", gh_json_str(run, "html_url") ?? "")
+    if !include_outcome && poll_count > 0u64 {
+        gh_push_line(mut lines, "Poll", "${poll_count}")
+    }
+    if failed_jobs > 0u64 {
+        gh_push_line(mut lines, "Failed jobs", "${failed_jobs}")
+    }
+    lines.push("")
+    let jobs_len: u64 = if jobs.is_array() { jobs.len() } else { 0u64 }
+    if jobs_len == 0u64 {
+        lines.push("## Jobs")
+        lines.push("")
+        lines.push("No jobs reported yet.")
+    } else {
+        lines.push("## Jobs (${jobs_len})")
+        lines.push("")
+        let i = 0u64
+        while i < jobs_len {
+            match jobs.at_view(i) {
+                .Some(job) => {
+                    let state = match gh_json_str(job, "conclusion") {
+                        .Some(value) => value,
+                        .None => match gh_json_str(job, "status") {
+                            .Some(value) => value,
+                            .None => "unknown",
+                        },
+                    }
+                    let job_name = gh_json_str(job, "name") ?? ""
+                    lines.push("- [${state}] ${job_name}")
+                    match gh_json_array(job, "steps") {
+                        .Some(steps) => {
+                            let s = 0u64
+                            let emitted = false
+                            while s < steps.len() && !emitted {
+                                match steps.at_view(s) {
+                                    .Some(step) => {
+                                        let step_conclusion = gh_json_str(step, "conclusion") ?? ""
+                                        if gh_is_failure_conclusion(step_conclusion) {
+                                            let number_text = match gh_json_u64(step, "number") {
+                                                .Some(number) => "${number}",
+                                                .None => "?",
+                                            }
+                                            let step_name = gh_json_str(step, "name") ?? ""
+                                            gh_push_line(mut lines, "  Failed step", "#${number_text} ${step_name}")
+                                            emitted = true
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                s += 1u64
+                            }
+                        },
+                        .None => {},
+                    }
+                    gh_push_line(mut lines, "  Started", gh_json_str(job, "started_at") ?? "")
+                    gh_push_line(mut lines, "  Completed", gh_json_str(job, "completed_at") ?? "")
+                    gh_push_line(mut lines, "  URL", gh_json_str(job, "url") ?? "")
+                },
+                .None => {},
+            }
+            i += 1u64
+        }
+    }
+    if include_outcome {
+        lines.push("")
+        if failed_jobs > 0u64 {
+            lines.push("Run failed.")
+        } else {
+            let conclusion = gh_json_str(run, "conclusion") ?? ""
+            if gh_run_outcome(conclusion) == "success" {
+                lines.push("All jobs passed.")
+            } else {
+                lines.push("Run completed without successful jobs, but no failed job logs were available.")
+            }
+        }
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+// ── process execution ──────────────────────────────────────────────────────
+
+priv struct GithubProcOutcome {
+    pub ok: bool,
+    pub message: str,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Runs one bounded `gh` child: own process group, deadline from
+/// `cmd.timeout_ns`, output captured separately and capped, aborted on scope
+/// cancellation or the output limit. `ok == false` with a non-empty `message`
+/// is a transport failure (cancelled/timed out/limit/spawn); with an empty
+/// message it is a normal non-zero exit the caller maps with
+/// github_failure_message.
+priv fn github_exec(cmd: std.sys.Command, config: RunConfig) -> GithubProcOutcome needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return GithubProcOutcome { ok: false, message: "could not start the GitHub CLI: ${message}", stdout: "", stderr: "" }
+        },
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return GithubProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return GithubProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 {
+                    stdout_eof = true
+                }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 {
+                    stderr_eof = true
+                }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return GithubProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return GithubProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return GithubProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return GithubProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return GithubProcOutcome { ok: false, message: "output limit reached", stdout: "", stderr: "" }
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof {
+            break
+        }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return GithubProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+    }
+    let exit = child.close_exit()?
+    let exit_ok = match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    GithubProcOutcome { ok: exit_ok, message: "", stdout: stdout.into_str_lossy(), stderr: stderr.into_str_lossy() }
+}
+
+/// Runs `gh` and parses stdout as JSON. Failure text follows the reference
+/// (transport errors verbatim; non-zero exits mapped through
+/// github_json_failure_message; empty/invalid JSON reported explicitly).
+priv fn github_exec_json(argv: view Vec<str>, cmd: std.sys.Command, config: RunConfig, repo_provided: bool) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let outcome = github_exec(cmd, config)?
+    if !outcome.ok {
+        if outcome.message.len() > 0u64 {
+            return .Err(outcome.message)
+        }
+        return .Err(github_json_failure_message(argv, outcome.stdout, outcome.stderr, repo_provided))
+    }
+    if std.text.trim(outcome.stdout).len() == 0u64 {
+        return .Err("GitHub CLI returned empty output.")
+    }
+    let parsed: Result<std.json.Value, str> = try {
+        .Ok(std.json.Value.parse(outcome.stdout)?)
+    } catch {
+        std.json.Bad { .. } => .Err("GitHub CLI returned invalid JSON output."),
+    }
+    parsed
+}
+
+priv fn github_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id: call_id, ok: false, output: "", error: message }
+}
+
+priv fn github_text_result(call_id: view str, ok: bool, text: str, error: view str, config: RunConfig) -> ToolResult {
+    let capped = cap_output_text(text.clone(), config.max_output_bytes)
+    ToolResult { call_id: call_id.to_owned(), ok: ok, output: capped, error: error.to_owned() }
+}
+
+// ── argument extraction ────────────────────────────────────────────────────
+
+/// Optional string argument, trimmed; blank values are absent (reference
+/// normalizeOptionalString).
+priv fn gh_opt_str(args: view std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = args.get_view(key) else {
+        return .None
+    }
+    if field.is_null() {
+        return .None
+    }
+    let text = std.text.trim((field.as_str() ?? ""))
+    if text.len() == 0u64 {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+/// String argument with an empty-string absent sentinel.
+priv fn gh_arg_text(args: view std.json.Value, key: str) -> str {
+    match gh_opt_str(args, key) {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn gh_opt_u64(args: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(field) = args.get_view(key) else {
+        return .None
+    }
+    field.as_u64()
+}
+
+priv fn github_limit_arg(args: view std.json.Value) -> Result<u64, str> {
+    match gh_opt_u64(args, "limit") {
+        .Some(limit) => github_resolve_search_limit(.Some(limit)),
+        .None => {
+            if args.get_view("limit").is_some() {
+                .Err("limit must be a positive number")
+            } else {
+                github_resolve_search_limit(.None)
+            }
+        },
+    }
+}
+
+priv fn github_tail_arg(args: view std.json.Value) -> Result<u64, str> {
+    match gh_opt_u64(args, "tail") {
+        .Some(tail) => github_resolve_tail_limit(.Some(tail)),
+        .None => {
+            if args.get_view("tail").is_some() {
+                .Err("tail must be a positive number")
+            } else {
+                github_resolve_tail_limit(.None)
+            }
+        },
+    }
+}
+
+// ── op handlers ────────────────────────────────────────────────────────────
+
+priv fn github_current_repo(gh_path: view str, config: RunConfig, env: view std.sys.EnvMap) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let argv = github_current_repo_argv()
+    let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
+    let value = match github_exec_json(argv, cmd, config, false)? {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    match gh_json_str(value, "nameWithOwner") {
+        .Some(name) => {
+            if name.len() > 0u64 {
+                .Ok(name)
+            } else {
+                .Err("GitHub CLI returned no repository name.")
+            }
+        },
+        .None => .Err("GitHub CLI returned no repository name."),
+    }
+}
+
+priv fn github_try_current_repo(gh_path: view str, config: RunConfig, env: view std.sys.EnvMap) -> Option<str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    match github_current_repo(gh_path, config, env)? {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn github_fetch_contents(gh_path: view str, repo: view str, path: view str, branch: view str, config: RunConfig, env: view std.sys.EnvMap) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let argv = github_file_read_argv(repo, path, branch)
+    let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
+    github_exec_json(argv, cmd, config, true)?
+}
+
+priv fn github_execute_file_read(call_id: view str, gh_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let raw_path = gh_arg_text(args, "path")
+    let parsed_path = match github_parse_file_read_path(raw_path) {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let GithubFileReadPath { file_path, range } = parsed_path
+    if file_path.starts_with("/") {
+        return github_failure(call_id.to_owned(), "path must be repository-relative")
+    }
+    let file_path = github_strip_trailing_slashes(file_path)
+    let range = range
+    let branch = gh_arg_text(args, "branch")
+    let repo_param = gh_arg_text(args, "repo")
+    let repo = repo_param.clone()
+    if repo.len() == 0u64 {
+        match github_current_repo(gh_path, config, env)? {
+            .Ok(value) => {
+                repo = value
+            },
+            .Err(_) => {
+                return github_failure(call_id.to_owned(), "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.")
+            },
+        }
+    }
+    let base_ref = if branch.len() > 0u64 { branch.clone() } else { "HEAD" }
+    let response: std.json.Value = std.json.Value.Null
+    let first = github_fetch_contents(gh_path, repo, file_path, branch, config, env)?
+    match first {
+        .Ok(value) => {
+            response = value
+        },
+        .Err(message) => {
+            let retried = false
+            if range.is_some() {
+                let literal = github_strip_trailing_slashes(raw_path)
+                if literal != file_path && literal.len() > 0u64 {
+                    let second = github_fetch_contents(gh_path, repo, literal, branch, config, env)?
+                    match second {
+                        .Ok(value) => {
+                            response = value
+                            file_path = literal
+                            range = .None
+                            retried = true
+                        },
+                        .Err(_) => {},
+                    }
+                }
+            }
+            if !retried {
+                return github_failure(call_id.to_owned(), "GitHub file read failed for '${repo}@${base_ref}:${gh_display_path(file_path)}': ${message}")
+            }
+        },
+    }
+    let host = github_repo_host(repo)
+    let web_host = if host.len() > 0u64 { host } else { github_default_host(env) }
+    let slug = github_repo_slug(repo)
+    if response.is_array() {
+        if range.is_some() {
+            return github_failure(call_id.to_owned(), "Line range is not supported for directory '${gh_display_path(file_path)}'.")
+        }
+        let text = gh_format_directory_listing(repo, file_path, branch, response)
+        return github_text_result(call_id, true, text, "", config)
+    }
+    let entry_type = gh_json_str(response, "type") ?? ""
+    if entry_type != "file" {
+        return github_failure(call_id.to_owned(), "GitHub path '${file_path}' is not a file.")
+    }
+    let encoded_path = github_encode_repo_path(file_path)
+    let branch_segment = github_uri_encode_segment(if branch.len() > 0u64 { branch } else { "HEAD" })
+    let source_url = gh_json_str(response, "html_url") ?? ""
+    if source_url.len() == 0u64 {
+        if encoded_path.len() > 0u64 {
+            source_url = "https://${web_host}/${slug}/blob/${branch_segment}/${encoded_path}"
+        } else {
+            source_url = "https://${web_host}/${slug}/blob/${branch_segment}"
+        }
+    }
+    let encoding = gh_json_str(response, "encoding") ?? ""
+    let content = gh_json_str(response, "content") ?? ""
+    if encoding != "base64" || content.len() == 0u64 {
+        let size_text = match gh_json_u64(response, "size") {
+            .Some(size) => gh_format_bytes(size),
+            .None => "unknown size",
+        }
+        let text = "[GitHub did not return file bytes for '${file_path}' (${size_text}). Open ${source_url} to view it.]"
+        return github_text_result(call_id, true, text, "", config)
+    }
+    let cleaned = github_strip_base64_whitespace(content)
+    let encoded_bytes = std.bytes.of_str(cleaned)
+    let decode_result: Result<Vec<u8>, str> = try {
+        .Ok(std.enc.base64_decode_vec(encoded_bytes, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    let decoded = match decode_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            let text = "[Cannot read binary file '${file_path}' (unknown size); not valid UTF-8 text. Open ${source_url} to view it.]"
+            return github_text_result(call_id, true, text, "", config)
+        },
+    }
+    let size_text = gh_format_bytes(decoded.len())
+    let has_nul = false
+    let decoded_view = decoded.view_of()
+    let i = 0u64
+    while i < decoded_view.len() {
+        if decoded_view[i] == 0u8 {
+            has_nul = true
+        }
+        i += 1u64
+    }
+    let binary_text = "[Cannot read binary file '${file_path}' (${size_text}); not valid UTF-8 text. Open ${source_url} to view it.]"
+    if has_nul {
+        return github_text_result(call_id, true, binary_text, "", config)
+    }
+    let utf8_result: Result<str, str> = try {
+        .Ok(std.text.from_utf8(decoded)?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    let text = match utf8_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return github_text_result(call_id, true, binary_text, "", config)
+        },
+    }
+    let final_text = match range {
+        .Some(r) => github_slice_file_lines(text, .Some(r)),
+        .None => text,
+    }
+    github_text_result(call_id, true, final_text, "", config)
+}
+
+priv fn github_execute_search(call_id: view str, gh_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap, op: view str) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let is_code = op == "search_code"
+    let is_repos = op == "search_repos"
+    let endpoint = if is_code {
+        "code"
+    } else if op == "search_commits" {
+        "commits"
+    } else if is_repos {
+        "repositories"
+    } else {
+        "issues"
+    }
+    let command_name = if op == "search_issues" {
+        "issues"
+    } else if op == "search_prs" {
+        "prs"
+    } else if op == "search_commits" {
+        "commits"
+    } else if is_repos {
+        "repos"
+    } else {
+        "code"
+    }
+    let query_text = gh_arg_text(args, "query")
+    if is_code && std.text.trim(query_text).len() == 0u64 {
+        return github_failure(call_id.to_owned(), "query must not be empty")
+    }
+    let limit = match github_limit_arg(args) {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let date_qualifier = ""
+    if !is_code {
+        let date_field_arg = gh_arg_text(args, "dateField")
+        let since = gh_arg_text(args, "since")
+        let until = gh_arg_text(args, "until")
+        let field = github_resolve_search_date_field(command_name, date_field_arg)
+        let now_ns = std.time.wall_ns()
+        match github_build_search_date_qualifier(field, since, until, now_ns) {
+            .Ok(value) => {
+                match value {
+                    .Some(text) => {
+                        date_qualifier = text
+                    },
+                    .None => {},
+                }
+            },
+            .Err(message) => return github_failure(call_id.to_owned(), message),
+        }
+    }
+    let query_parts: Vec<Option<str>> = []
+    query_parts.push(.Some(query_text))
+    query_parts.push(.Some(date_qualifier))
+    let display_query = match github_compose_search_query(query_parts) {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let repo_scope = ""
+    if !is_repos {
+        let explicit = gh_arg_text(args, "repo")
+        if explicit.len() > 0u64 {
+            repo_scope = explicit
+        } else if !github_query_has_scope_qualifier(display_query) {
+            match github_try_current_repo(gh_path, config, env)? {
+                .Some(value) => {
+                    repo_scope = value
+                },
+                .None => {},
+            }
+        }
+    }
+    let scope = github_search_scope(repo_scope, display_query)
+    let api_parts: Vec<Option<str>> = []
+    api_parts.push(.Some(display_query.clone()))
+    api_parts.push(.Some(scope.qualifier))
+    if op == "search_issues" {
+        api_parts.push(.Some("is:issue"))
+    } else if op == "search_prs" {
+        api_parts.push(.Some("is:pr"))
+    }
+    let api_query = match github_compose_search_query(api_parts) {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let argv = github_search_argv(endpoint, api_query, limit, scope.host, is_code)
+    let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
+    let response = match github_exec_json(argv, cmd, config, false)? {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let items: Option<view std.json.Value> = match response.get_view("items") {
+        .Some(value) => {
+            if value.is_array() {
+                .Some(value)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let count = gh_optional_array_len(items)
+    let text = if is_code {
+        gh_format_search_code_results(display_query, repo_scope, items)
+    } else if op == "search_commits" {
+        gh_format_search_commits_results(display_query, repo_scope, items)
+    } else if is_repos {
+        gh_format_search_repos_results(display_query, items)
+    } else if op == "search_prs" {
+        gh_format_search_results("pull requests", display_query, repo_scope, items)
+    } else {
+        gh_format_search_results("issues", display_query, repo_scope, items)
+    }
+    let capped = cap_output_text(text, config.max_output_bytes)
+    let result = ToolResult { call_id: call_id.to_owned(), ok: true, output: capped, error: "" }
+    if count == 0u64 {
+        result.useless = .Some(true)
+    }
+    result
+}
+
+priv fn github_watch_interval_ns(started_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= started_ns && now - started_ns < GITHUB_WATCH_FAST_WINDOW_NS {
+        GITHUB_WATCH_INTERVAL_DEFAULT_NS
+    } else {
+        GITHUB_WATCH_INTERVAL_SLOW_NS
+    }
+}
+
+priv fn github_execute_run_watch(call_id: view str, gh_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    match github_tail_arg(args) {
+        .Ok(_) => {},
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let run_param = gh_arg_text(args, "run")
+    let reference = match github_parse_run_reference(run_param) {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let branch = gh_arg_text(args, "branch")
+    let repo_param = gh_arg_text(args, "repo")
+    let repo = repo_param.clone()
+    if repo.len() == 0u64 {
+        if reference.repo.len() > 0u64 {
+            repo = reference.repo
+        } else {
+            match github_current_repo(gh_path, config, env)? {
+                .Ok(value) => {
+                    repo = value
+                },
+                .Err(_) => {
+                    return github_failure(call_id.to_owned(), "GitHub repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitHub checkout.")
+                },
+            }
+        }
+    }
+    let run_id = reference.run_id
+    if run_id == 0u64 {
+        let argv = github_run_list_argv(repo, branch)
+        let list_env = github_child_env(env)
+        let host = github_repo_host(repo)
+        if host.len() > 0u64 {
+            list_env = github_env_set(list_env, "GH_HOST", host)
+        }
+        let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(list_env))
+        let listing = match github_exec_json(argv, cmd, config, true)? {
+            .Ok(value) => value,
+            .Err(message) => return github_failure(call_id.to_owned(), message),
+        }
+        let first_id = 0u64
+        let listing_len = if listing.is_array() { listing.len() } else { 0u64 }
+        if listing_len > 0u64 {
+            match listing.at_view(0u64) {
+                .Some(first) => {
+                    first_id = gh_json_u64(first, "databaseId") ?? 0u64
+                },
+                .None => {},
+            }
+        }
+        if first_id == 0u64 {
+            return github_failure(call_id.to_owned(), "No workflow runs found for '${repo}'; pass `run` explicitly to watch a specific run.")
+        }
+        run_id = first_id
+    }
+    let ceiling = github_timeout_ceiling_ms(config)
+    let budget_ns = ceiling * 1000000u64
+    let started_ns = std.sys.Clock.now()
+    let poll_count = 0u64
+    let consecutive_failures = 0u64
+    let last_error = ""
+    let last_snapshot = ""
+    loop {
+        if std.tasks.scope_cancelled() {
+            return github_failure(call_id.to_owned(), "cancelled")
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                if last_snapshot.len() > 0u64 {
+                    let text = last_snapshot
+                    text.push("\n\nNote: deadline reached while the run was still in progress.")
+                    let capped = cap_output_text(text, config.max_output_bytes)
+                    return ToolResult { call_id: call_id.to_owned(), ok: false, output: capped, error: "timed out" }
+                }
+                return github_failure(call_id.to_owned(), "timed out")
+            }
+        }
+        poll_count += 1u64
+        let snapshot_argv = github_run_snapshot_argv(repo, run_id)
+        let snapshot_cmd = github_build_command(gh_path, snapshot_argv, ceiling, .Some(github_child_env(env)))
+        let poll_failed = false
+        let poll_error = ""
+        let poll_run: Option<std.json.Value> = .None
+        match github_exec_json(snapshot_argv, snapshot_cmd, config, true)? {
+            .Ok(value) => {
+                poll_run = .Some(value)
+            },
+            .Err(message) => {
+                poll_failed = true
+                poll_error = message
+            },
+        }
+        let poll_jobs: Option<std.json.Value> = .None
+        if !poll_failed {
+            let jobs_argv = github_run_jobs_argv(repo, run_id)
+            let jobs_cmd = github_build_command(gh_path, jobs_argv, ceiling, .Some(github_child_env(env)))
+            match github_exec_json(jobs_argv, jobs_cmd, config, true)? {
+                .Ok(value) => {
+                    poll_jobs = .Some(value)
+                },
+                .Err(message) => {
+                    poll_failed = true
+                    poll_error = message
+                },
+            }
+        }
+        if poll_failed {
+            consecutive_failures += 1u64
+            last_error = poll_error
+            if consecutive_failures >= GITHUB_WATCH_MAX_POLL_FAILURES {
+                return github_failure(call_id.to_owned(), "run_watch poll failed: ${last_error}")
+            }
+        } else {
+            consecutive_failures = 0u64
+            match poll_run {
+                .Some(run_value) => {
+                    let jobs_value: std.json.Value = match poll_jobs {
+                        .Some(value) => value,
+                        .None => std.json.Value.Null,
+                    }
+                    let failed_jobs = gh_count_failed_jobs(jobs_value)
+                    let status = gh_json_str(run_value, "status") ?? ""
+                    if failed_jobs > 0u64 || status == "completed" {
+                        let final_text = gh_format_run_watch_result(repo, run_value, jobs_value, true, poll_count)
+                        let capped = cap_output_text(final_text, config.max_output_bytes)
+                        return ToolResult { call_id: call_id.to_owned(), ok: true, output: capped, error: "" }
+                    }
+                    last_snapshot = gh_format_run_watch_result(repo, run_value, jobs_value, false, poll_count)
+                },
+                .None => {},
+            }
+        }
+        let interval_ns = github_watch_interval_ns(started_ns)
+        std.tasks.fiber_sleep(interval_ns)
+    }
+}
+
+/// Runs one github tool call: validates arguments, rejects the deferred exec
+/// ops honestly, resolves `gh` from the env PATH, and dispatches the op.
+priv fn github_execute_pr_write(call_id: view str, gh_path: view str, argv: view Vec<str>, config: RunConfig, env: view std.sys.EnvMap, repo_provided: bool) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
+    let outcome = github_exec(cmd, config)?
+    if !outcome.ok {
+        if outcome.message.len() > 0u64 {
+            return github_failure(call_id.to_owned(), outcome.message)
+        }
+        return github_failure(call_id.to_owned(), github_failure_message(argv, outcome.stdout, outcome.stderr, repo_provided))
+    }
+    let text = std.text.trim(std.text.join([outcome.stdout, outcome.stderr], ""))
+    if text.len() == 0u64 {
+        github_text_result(call_id, true, "PR operation completed.".clone(), "", config)
+    } else {
+        github_text_result(call_id, true, text, "", config)
+    }
+}
+
+pub fn github_run(call: view ToolCall, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let call_id = call.id.clone()
+    if std.tasks.scope_cancelled() {
+        return github_failure(call_id, "cancelled")
+    }
+    if github_validate_arguments(args) is .Some(message) {
+        return github_failure(call_id, message)
+    }
+    let op = match args.get_view("op") {
+        .Some(value) => (value.as_str() ?? ""),
+        .None => "",
+    }
+    if github_is_exec_op(op) && op != "pr_create" && op != "pr_update" {
+        return github_failure(call_id, github_exec_unsupported_message(op))
+    }
+    let .Some(gh_path) = find_binary("gh", env) else {
+        return github_failure(call_id, GITHUB_INSTALL_MESSAGE.clone())
+    }
+    if std.tasks.scope_cancelled() {
+        return github_failure(call_id, "cancelled")
+    }
+    if op == "pr_create" {
+        let argv = match github_pr_create_argv(args) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return github_failure(call_id, error),
+        }
+        let repo_provided = gh_arg_text(args, "repo").len() > 0u64
+        return github_execute_pr_write(call_id, gh_path, argv, config, env, repo_provided)?
+    }
+    if op == "pr_update" {
+        let argv = match github_pr_update_argv(args) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return github_failure(call_id, error),
+        }
+        let repo_provided = gh_arg_text(args, "repo").len() > 0u64
+        return github_execute_pr_write(call_id, gh_path, argv, config, env, repo_provided)?
+    }
+    if op == "repo_view" {
+        return github_execute_repo_view_with_id(call_id, gh_path, args, config, env)?
+    }
+    if op == "file_read" {
+        return github_execute_file_read(call_id, gh_path, args, config, env)?
+    }
+    if op == "run_watch" {
+        return github_execute_run_watch(call_id, gh_path, args, config, env)?
+    }
+    github_execute_search(call_id, gh_path, args, config, env, op)?
+}
+
+// repo_view needs the call id; keep the handler signature uniform through a
+// thin wrapper that threads it without mutating args.
+priv fn github_execute_repo_view_with_id(call_id: view str, gh_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let repo = gh_arg_text(args, "repo")
+    let branch = gh_arg_text(args, "branch")
+    let argv = github_repo_view_argv(repo, branch)
+    let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
+    let value = match github_exec_json(argv, cmd, config, repo.len() > 0u64)? {
+        .Ok(value) => value,
+        .Err(message) => return github_failure(call_id.to_owned(), message),
+    }
+    let text = gh_format_repo_view(value, repo, branch)
+    github_text_result(call_id, true, text, "", config)
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "github op registry classifies the twelve reference ops" {
+    assert github_is_known_op("repo_view")
+    assert github_is_known_op("run_watch")
+    assert !github_is_known_op("repo_delete")
+    assert !github_is_known_op("")
+    assert github_op_readonly("file_read")
+    assert github_op_readonly("search_code")
+    assert !github_op_readonly("pr_create")
+    assert github_is_exec_op("pr_update")
+    assert github_is_exec_op("pr_push")
+    assert !github_is_exec_op("repo_view")
+    assert !github_is_exec_op("bogus")
+    assert github_exec_unsupported_message("pr_checkout").contains("pr_checkout and pr_push are deferred")
+    assert GITHUB_OP_NAMES.len() == 12u64
+}
+
+test "github schema advertises every op and requires op" {
+    let schema = github_tool_parameters()
+    assert schema.is_object()
+    let .Some(props) = schema.get_view("properties") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Some(op_schema) = props.get_view("op") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Some(enum_values) = gh_json_array(op_schema, "enum") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert enum_values.len() == 12u64
+    let .Some(required) = gh_json_array(schema, "required") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert required.len() == 1u64
+    let .Some(first_required) = required.at_view(0u64) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert first_required.as_str() == .Some("op")
+    let fields = github_declared_fields()
+    let saw_op = false
+    for field in fields.view_of() {
+        if field.0 == "op" {
+            saw_op = field.2
+        }
+    }
+    assert saw_op
+    assert github_tool_description().contains("file_read")
+}
+
+test "github repo refs split host and slug with a github.com default" {
+    let pair = github_parse_repo_ref("owner/repo")
+    assert pair.0 == ""
+    assert pair.1 == "owner/repo"
+    let ent = github_parse_repo_ref("ghe.example.com/owner/repo")
+    assert ent.0 == "ghe.example.com"
+    assert ent.1 == "owner/repo"
+    let bare = github_parse_repo_ref("weird")
+    assert bare.0 == ""
+    assert bare.1 == "weird"
+    assert github_repo_host("ghe.example.com/o/r") == "ghe.example.com"
+    assert github_repo_slug("ghe.example.com/o/r") == "o/r"
+    let env = std.sys.EnvMap.from([("GH_HOST", "GH.Enterprise.example")])?
+    assert github_default_host(env) == "gh.enterprise.example"
+    let empty = std.sys.EnvMap.empty()
+    assert github_default_host(empty) == "github.com"
+}
+
+test "github file_read paths split line-range suffixes exactly like the reference" {
+    let plain = github_parse_file_read_path("src/main.rs")
+    match plain {
+        .Ok(value) => {
+            assert value.file_path == "src/main.rs"
+            assert value.range is .None
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let window = github_parse_file_read_path("src/main.rs:10-20")
+    match window {
+        .Ok(value) => {
+            assert value.file_path == "src/main.rs"
+            let .Some(r) = value.range else { fail std.Malformed { at: 0u64 } }
+            assert r.start == 10u64 && r.has_end && r.end == 20u64 && !r.has_tail
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let open = github_parse_file_read_path("src/main.rs:10-")
+    match open {
+        .Ok(value) => {
+            let .Some(r) = value.range else { fail std.Malformed { at: 0u64 } }
+            assert r.start == 10u64 && !r.has_end
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let tail = github_parse_file_read_path("src/main.rs:-5")
+    match tail {
+        .Ok(value) => {
+            let .Some(r) = value.range else { fail std.Malformed { at: 0u64 } }
+            assert r.has_tail && r.tail == 5u64 && r.start == 1u64
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    // A bare `:N` is not a range: literal names with colons stay whole.
+    let literal = github_parse_file_read_path("notes:80")
+    match literal {
+        .Ok(value) => {
+            assert value.file_path == "notes:80"
+            assert value.range is .None
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    // A suffix at byte 0 is never a range (reference `match.index === 0`).
+    let leading = github_parse_file_read_path(":10-20")
+    match leading {
+        .Ok(value) => {
+            assert value.file_path == ":10-20"
+            assert value.range is .None
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let root = github_parse_file_read_path("")
+    match root {
+        .Ok(value) => {
+            assert value.file_path == ""
+            assert value.range is .None
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let dot = github_parse_file_read_path(".")
+    match dot {
+        .Ok(value) => assert value.file_path == "",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let trimmed = github_parse_file_read_path("  a/b.rs  ")
+    match trimmed {
+        .Ok(value) => assert value.file_path == "a/b.rs",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    // Invalid ranges surface the reference messages.
+    match github_parse_file_read_path("a.rs:0-5") {
+        .Err(message) => assert message.contains("expected 1-indexed start <= end"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_file_read_path("a.rs:5-2") {
+        .Err(message) => assert message.contains("expected 1-indexed start <= end"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_file_read_path("a.rs:-0") {
+        .Err(message) => assert message.contains("tail line count must be positive"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    assert github_strip_trailing_slashes("src/dir///") == "src/dir"
+    assert github_strip_trailing_slashes("src/dir") == "src/dir"
+}
+
+test "github slices file lines with numbering and window notes" {
+    assert github_slice_file_lines("a\nb\nc\n", .None) == "a\nb\nc\n"
+    assert github_slice_file_lines("", .Some(GithubFileRange { start: 1u64, has_end: false, end: 0u64, tail: 0u64, has_tail: false })) == "[File is empty.]"
+    let tail = github_slice_file_lines("a\nb\nc\n", .Some(GithubFileRange { start: 1u64, has_end: false, end: 0u64, tail: 2u64, has_tail: true }))
+    assert tail == "2|b\n3|c\n\n[Showing lines 2-3 of 3]"
+    let window = github_slice_file_lines("a\nb\nc\nd\n", .Some(GithubFileRange { start: 2u64, has_end: true, end: 3u64, tail: 0u64, has_tail: false }))
+    assert window == "2|b\n3|c\n\n[Showing lines 2-3 of 4]"
+    let open = github_slice_file_lines("a\nb\nc\nd\n", .Some(GithubFileRange { start: 3u64, has_end: false, end: 0u64, tail: 0u64, has_tail: false }))
+    assert open == "3|c\n4|d\n\n[Showing lines 3-4 of 4]"
+    let beyond = github_slice_file_lines("a\nb\n", .Some(GithubFileRange { start: 5u64, has_end: false, end: 0u64, tail: 0u64, has_tail: false }))
+    assert beyond == "[Line 5 is beyond end of file (2 lines total).]"
+    // CRLF lines are cleaned and a full window carries no note.
+    let crlf = github_slice_file_lines("a\r\nb\r\n", .Some(GithubFileRange { start: 1u64, has_end: true, end: 2u64, tail: 0u64, has_tail: false }))
+    assert crlf == "1|a\n2|b"
+}
+
+test "github strips base64 whitespace before decoding" {
+    assert github_strip_base64_whitespace("aGk=\n") == "aGk="
+    assert github_strip_base64_whitespace("a b\tc\r\nd") == "abcd"
+    assert github_strip_base64_whitespace("") == ""
+}
+
+test "github validation rejects malformed arguments with specific messages" {
+    let .Some(not_object) = parse_tool_arguments("[1]") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(not_object) == .Some("tool arguments must be a JSON object")
+    let .Some(missing) = parse_tool_arguments("{}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(missing) == .Some("missing required argument: op")
+    let .Some(bad_op) = parse_tool_arguments("{\"op\":42}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_op) == .Some("argument 'op' must be a string")
+    let .Some(unknown) = parse_tool_arguments("{\"op\":\"repo_delete\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    if github_validate_arguments(unknown) is .Some(message) {
+        assert message.contains("must be one of")
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Some(bad_repo) = parse_tool_arguments("{\"op\":\"repo_view\",\"repo\":42}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_repo) == .Some("argument 'repo' must be a string")
+    let .Some(bad_pr) = parse_tool_arguments("{\"op\":\"pr_create\",\"pr\":[1,2]}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_pr) == .Some("argument 'pr' must be a string or an array of strings")
+    let .Some(string_pr) = parse_tool_arguments("{\"op\":\"pr_create\",\"pr\":\"12\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(string_pr) is .None
+    let .Some(bad_force) = parse_tool_arguments("{\"op\":\"repo_view\",\"force\":\"yes\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_force) == .Some("argument 'force' must be a boolean")
+    let .Some(bad_label) = parse_tool_arguments("{\"op\":\"repo_view\",\"label\":\"x\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_label) == .Some("argument 'label' must be an array of strings")
+    let .Some(bad_limit) = parse_tool_arguments("{\"op\":\"search_issues\",\"limit\":\"x\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_limit) == .Some("argument 'limit' must be a number")
+    let .Some(bad_date) = parse_tool_arguments("{\"op\":\"search_issues\",\"dateField\":\"bogus\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_date) == .Some("argument 'dateField' must be one of: created, updated")
+    let .Some(bad_state) = parse_tool_arguments("{\"op\":\"search_issues\",\"state\":\"bogus\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(bad_state) == .Some("argument 'state' must be one of: open, closed")
+    let .Some(code_dates) = parse_tool_arguments("{\"op\":\"search_code\",\"query\":\"x\",\"since\":\"1d\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(code_dates) == .Some("search_code does not support since/until; GitHub code search has no date qualifier.")
+    let .Some(valid) = parse_tool_arguments("{\"op\":\"repo_view\",\"repo\":\"o/r\",\"branch\":\"main\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert github_validate_arguments(valid) is .None
+}
+
+test "github argv builders match the reference gh invocations" {
+    let view = github_repo_view_argv("", "")
+    assert view == ["repo", "view", "--json", GITHUB_REPO_FIELDS]
+    let branch_view = github_repo_view_argv("owner/repo", "main")
+    assert branch_view == ["repo", "view", "owner/repo", "--branch", "main", "--json", GITHUB_REPO_FIELDS]
+    let contents = github_file_read_argv("ghe.example.com/o/r", "src/my file.rs", "dev")
+    assert contents == [
+        "api",
+        "--hostname", "ghe.example.com",
+        "/repos/o/r/contents/src/my%20file.rs",
+        "--method", "GET",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", "Accept-Encoding: identity",
+        "-f", "ref=dev",
+    ]
+    let root_contents = github_file_read_argv("o/r", "", "")
+    assert root_contents[1] == "/repos/o/r/contents"
+    assert root_contents.len() == 8u64
+    let search = github_search_argv("issues", "q repo:o/r", 10u64, "", false)
+    assert search == ["api", "-X", "GET", "/search/issues", "-f", "q=q repo:o/r", "-F", "per_page=10"]
+    let code_search = github_search_argv("code", "q", 5u64, "ghe.example.com", true)
+    assert code_search == [
+        "api", "--hostname", "ghe.example.com", "-X", "GET", "/search/code",
+        "-f", "q=q", "-F", "per_page=5",
+        "-H", "Accept: application/vnd.github.text-match+json",
+    ]
+    assert github_current_repo_argv() == ["repo", "view", "--json", "nameWithOwner"]
+    assert github_run_list_argv("o/r", "main") == ["run", "list", "--limit", "1", "--repo", "o/r", "--branch", "main", "--json", "databaseId"]
+    assert github_run_list_argv("o/r", "") == ["run", "list", "--limit", "1", "--repo", "o/r", "--json", "databaseId"]
+    assert github_run_snapshot_argv("o/r", 42u64) == ["api", "--method", "GET", "/repos/o/r/actions/runs/42"]
+    assert github_run_jobs_argv("o/r", 42u64) == [
+        "api", "--method", "GET", "/repos/o/r/actions/runs/42/jobs",
+        "-F", "per_page=100", "-F", "page=1",
+    ]
+    assert github_uri_encode_segment("a b/c") == "a%20b%2Fc"
+    assert github_uri_encode_segment("plain-_.!~*'()") == "plain-_.!~*'()"
+    assert github_timeout_ceiling_ms(RunConfig { timeout_ms: 5000u64, tool_timeout_ms: 9000u64 }) == 9000u64
+    assert github_timeout_ceiling_ms(RunConfig {}) == 30000u64
+}
+
+test "github run references parse ids and Actions URLs" {
+    let empty = github_parse_run_reference("")
+    match empty {
+        .Ok(value) => {
+            assert value.repo == ""
+            assert value.run_id == 0u64
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let numeric = github_parse_run_reference(" 123 ")
+    match numeric {
+        .Ok(value) => {
+            assert value.repo == ""
+            assert value.run_id == 123u64
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let url = github_parse_run_reference("https://github.com/o/r/actions/runs/42")
+    match url {
+        .Ok(value) => {
+            // The reference keeps the URL host in `repo` so later slug
+            // parsing can split it again.
+            assert value.repo == "github.com/o/r"
+            assert value.run_id == 42u64
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let trailing = github_parse_run_reference("https://github.com/o/r/actions/runs/42/jobs/9")
+    match trailing {
+        .Ok(value) => assert value.run_id == 42u64,
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_run_reference("0") {
+        .Err(message) => assert message.contains("numeric workflow run ID"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_run_reference("https://github.com/o/r/pulls/5") {
+        .Err(message) => assert message.contains("numeric workflow run ID"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_run_reference("https://github.com/o/r/actions/runs/abc") {
+        .Err(message) => assert message.contains("numeric workflow run ID"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "github child env filters secrets and forces non-interactive gh" {
+    let replaced = github_env_set(["A=1", "B=2"], "A", "3")
+    assert replaced == ["B=2", "A=3"]
+    let appended = github_env_set(["A=1"], "C", "4")
+    assert appended == ["A=1", "C=4"]
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "secret-value"),
+        ("GIT_DIR", "/repo/.git"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/dev"),
+        ("GH_TOKEN", "keep-me"),
+    ])?
+    let child = github_child_env(env)
+    let has_path = false
+    let has_home = false
+    let has_token = false
+    let leaked = false
+    let has_git_dir = false
+    let has_overrides = false
+    for entry in child.view_of() {
+        if entry.starts_with("PATH=") {
+            has_path = true
+        } else if entry.starts_with("HOME=") {
+            has_home = true
+        } else if entry.starts_with("GH_TOKEN=keep-me") {
+            has_token = true
+        } else if entry.starts_with("API_KEY=") || entry.starts_with("GIT_DIR=") {
+            leaked = true
+        } else if entry == "GH_PROMPT_DISABLED=1" || entry == "LC_ALL=C" || entry == "GIT_TERMINAL_PROMPT=0" {
+            has_overrides = true
+        }
+    }
+    assert has_path && has_home && has_token
+    assert !leaked && !has_git_dir
+    assert has_overrides
+}
+
+test "github search limits, tails, and query composition match the reference" {
+    match github_resolve_search_limit(.None) {
+        .Ok(value) => assert value == 10u64,
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_resolve_search_limit(.Some(0u64)) {
+        .Err(message) => assert message == "limit must be a positive number",
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_resolve_search_limit(.Some(7u64)) {
+        .Ok(value) => assert value == 7u64,
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_resolve_search_limit(.Some(500u64)) {
+        .Ok(value) => assert value == 50u64,
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_resolve_tail_limit(.None) {
+        .Ok(value) => assert value == 15u64,
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_resolve_tail_limit(.Some(0u64)) {
+        .Err(message) => assert message == "tail must be a positive number",
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_resolve_tail_limit(.Some(500u64)) {
+        .Ok(value) => assert value == 200u64,
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let parts: Vec<Option<str>> = [.Some(" a "), .None, .Some("b  ")]
+    match github_compose_search_query(parts) {
+        .Ok(value) => assert value == "a b",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let empty_parts: Vec<Option<str>> = [.None, .Some("   ")]
+    match github_compose_search_query(empty_parts) {
+        .Err(message) => assert message == "query is required (or pass since/until to filter by date)",
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    assert github_resolve_search_date_field("commits", "created") == "committer-date"
+    assert github_resolve_search_date_field("repos", "updated") == "pushed"
+    assert github_resolve_search_date_field("issues", "") == "created"
+    assert github_resolve_search_date_field("issues", "updated") == "updated"
+}
+
+test "github search date bounds resolve relative, ISO, and RFC 3339 forms" {
+    // 2026-05-09T00:00:00Z.
+    let now_ns: i64 = 1_778_284_800_000_000_000
+    match github_parse_search_date_bound("3d", now_ns) {
+        .Ok(value) => assert value == "2026-05-06",
+        .Err(message) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("12h", now_ns) {
+        .Ok(value) => assert value == "2026-05-08",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("2w", now_ns) {
+        .Ok(value) => assert value == "2026-04-25",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("1mo", now_ns) {
+        .Ok(value) => assert value == "2026-04-09",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("1y", now_ns) {
+        .Ok(value) => assert value == "2025-05-09",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("2026-01-02", now_ns) {
+        .Ok(value) => assert value == "2026-01-02",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("2026-01-02T03:04:05.678Z", now_ns) {
+        .Ok(value) => assert value == "2026-01-02T03:04:05Z",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("", now_ns) {
+        .Err(message) => assert message.contains("date bound must not be empty"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("not-a-date", now_ns) {
+        .Err(message) => assert message.contains("invalid date bound"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match github_parse_search_date_bound("100000d", now_ns) {
+        .Err(message) => assert message.contains("invalid date bound"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    let both = github_build_search_date_qualifier("created", "2026-01-01", "2026-01-02", now_ns)
+    match both {
+        .Ok(.Some(value)) => assert value == "created:2026-01-01..2026-01-02",
+        _ => fail std.Malformed { at: 0u64 },
+    }
+    let since_only = github_build_search_date_qualifier("created", "2026-01-01", "", now_ns)
+    match since_only {
+        .Ok(.Some(value)) => assert value == "created:>=2026-01-01",
+        _ => fail std.Malformed { at: 0u64 },
+    }
+    let until_only = github_build_search_date_qualifier("created", "", "2026-01-02", now_ns)
+    match until_only {
+        .Ok(.Some(value)) => assert value == "created:<=2026-01-02",
+        _ => fail std.Malformed { at: 0u64 },
+    }
+    let none = github_build_search_date_qualifier("created", "", "", now_ns)
+    match none {
+        .Ok(.None) => {},
+        _ => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "github search scope honours repo qualifiers and enterprise hosts" {
+    assert github_query_has_scope_qualifier("x repo:o/r")
+    assert github_query_has_scope_qualifier("org:o")
+    assert github_query_has_scope_qualifier("-repo:o/r")
+    assert !github_query_has_scope_qualifier("repo:")
+    assert !github_query_has_scope_qualifier("x")
+    assert !github_query_has_scope_qualifier("\"repo:o/r\" x")
+    assert github_has_unquoted_positive_repo_qualifier("x repo:Owner/Repo", "owner/repo")
+    assert !github_has_unquoted_positive_repo_qualifier("\"repo:o/r\" x", "o/r")
+    assert !github_has_unquoted_positive_repo_qualifier("-repo:o/r", "o/r")
+    let empty = github_search_scope("", "x")
+    assert empty.qualifier == "" && empty.host == ""
+    let qualified = github_search_scope("ghe.example.com/o/r", "repo:o/r x")
+    assert qualified.qualifier == "" && qualified.host == "ghe.example.com"
+    let plain = github_search_scope("o/r", "x")
+    assert plain.qualifier == "repo:o/r" && plain.host == ""
+}
+
+test "github failure messages map auth, checkout context, and API details" {
+    let argv: Vec<str> = ["api", "-X", "GET", "/search/issues"]
+    assert github_failure_message(argv, "", "gh: To get started, run gh auth login", false) == "GitHub CLI is not authenticated. Run `gh auth login`."
+    assert github_failure_message(argv, "", "fatal: not a git repository", false).contains("GitHub repository context is unavailable")
+    assert github_failure_message(argv, "", "fatal: not a git repository", true) == "fatal: not a git repository"
+    assert github_failure_message(argv, "", "", false) == "GitHub CLI command failed: gh api -X GET /search/issues"
+    let bad_creds = github_api_error_messages("{\"message\":\"Bad credentials\"}")
+    assert bad_creds == ["Bad credentials"]
+    let validation = github_api_error_messages("{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Issue\",\"field\":\"title\",\"code\":\"missing_field\"}]}")
+    assert validation == ["Validation Failed", "Issue.title: missing_field"]
+    assert github_api_error_messages("not json").len() == 0u64
+    let detailed = github_json_failure_message(argv, "{\"message\":\"Bad credentials\"}", "", false)
+    assert detailed.contains("Bad credentials")
+    assert detailed.contains("GitHub details:")
+}
+
+test "github output helpers normalize text, sizes, and SHAs" {
+    assert gh_normalize_text("a\r\nb\tc\r\n") == "a\nb    c"
+    assert gh_format_short_sha("abcdef1234567890") == "abcdef123456"
+    assert gh_format_short_sha("abc") == "abc"
+    assert gh_format_short_sha("") == ""
+    assert gh_format_bytes(512u64) == "512B"
+    assert gh_format_bytes(1536u64) == "1.5KB"
+    assert gh_format_bytes(2048u64) == "2KB"
+    assert gh_format_bytes(1_048_576u64) == "1MB"
+    assert gh_format_bytes(1_073_741_824u64) == "1GB"
+    assert gh_repo_from_repository_url("https://api.github.com/repos/o/r") == "o/r"
+    assert gh_repo_from_repository_url("https://example.com/x") == ""
+}
+
+test "github formats repo view, directories, and search results like the reference" {
+    let repo_data: std.json.Value = try {
+        std.json.Value.parse("{\"nameWithOwner\":\"o/r\",\"description\":\"d\",\"url\":\"https://github.com/o/r\",\"defaultBranchRef\":{\"name\":\"main\"},\"stargazerCount\":5,\"visibility\":\"public\",\"repositoryTopics\":[{\"name\":\"t1\"},{\"name\":\"t2\"}]}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let view_text = gh_format_repo_view(repo_data, "", "")
+    assert view_text.contains("# o/r")
+    assert view_text.contains("URL: https://github.com/o/r")
+    assert view_text.contains("Default branch: main")
+    assert view_text.contains("Stars: 5")
+    assert view_text.contains("Topics: t1, t2")
+    let entries: std.json.Value = try {
+        std.json.Value.parse("[{\"type\":\"file\",\"name\":\"a.rs\"},{\"type\":\"dir\",\"name\":\"sub\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let listing = gh_format_directory_listing("o/r", "src", "main", entries)
+    assert listing.contains("# Directory src/ in o/r")
+    assert listing.contains("- [file] a.rs")
+    assert listing.contains("- [dir] sub/")
+    assert listing.contains("Entries: 2")
+    let issues: std.json.Value = try {
+        std.json.Value.parse("[{\"number\":3,\"title\":\"T\",\"state\":\"open\",\"html_url\":\"u\",\"repository_url\":\"https://api.github.com/repos/o/r\",\"pull_request\":{\"merged_at\":\"2026-01-01T00:00:00Z\"}}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let issue_items: Option<view std.json.Value> = .Some(issues)
+    let issue_text = gh_format_search_results("issues", "q", "", issue_items)
+    assert issue_text.contains("- #3 T")
+    assert issue_text.contains("State: merged")
+    let empty_issues: std.json.Value = try {
+        std.json.Value.parse("[]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let empty_text = gh_format_search_results("issues", "q", "", .Some(empty_issues))
+    assert empty_text.contains("No issues found.")
+    let code_items: std.json.Value = try {
+        std.json.Value.parse("[{\"path\":\"p\",\"sha\":\"abcdef1234567890\",\"text_matches\":[{\"fragment\":\"line1\\nline2\",\"matches\":[{\"indices\":[6]}]}]}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let code_text = gh_format_search_code_results("q", "", .Some(code_items))
+    assert code_text.contains("- p")
+    assert code_text.contains("Match: line2")
+    let or_text = gh_format_search_code_results("OR x", "", .None)
+    assert or_text.contains("No code matches found.")
+    assert or_text.contains("treats OR as a literal word")
+    let commits: std.json.Value = try {
+        std.json.Value.parse("[{\"sha\":\"abc123def456789\",\"commit\":{\"message\":\"subject\\nbody\",\"author\":{\"name\":\"A\",\"date\":\"D\"}},\"html_url\":\"u\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let commit_text = gh_format_search_commits_results("q", "", .Some(commits))
+    assert commit_text.contains("- abc123def456 subject")
+    assert commit_text.contains("Author: A")
+    assert commit_text.contains("Date: D")
+    let repos: std.json.Value = try {
+        std.json.Value.parse("[{\"full_name\":\"o/r\",\"description\":\"d\",\"language\":\"Blood\",\"stargazers_count\":3}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let repo_text = gh_format_search_repos_results("q", .Some(repos))
+    assert repo_text.contains("- o/r")
+    assert repo_text.contains("Stars: 3")
+}
+
+test "github run watch conclusions and snapshots match the reference" {
+    assert gh_is_failed_job_conclusion("failure")
+    assert gh_is_failed_job_conclusion("action_required")
+    assert !gh_is_failed_job_conclusion("success")
+    assert !gh_is_failed_job_conclusion("startup_failure")
+    assert gh_is_failure_conclusion("startup_failure")
+    assert gh_run_outcome("") == "pending"
+    assert gh_run_outcome("success") == "success"
+    assert gh_run_outcome("skipped") == "success"
+    assert gh_run_outcome("failure") == "failure"
+    assert gh_run_outcome("in_progress") == "pending"
+    let jobs: std.json.Value = try {
+        std.json.Value.parse("[{\"name\":\"build\",\"conclusion\":\"failure\",\"steps\":[{\"number\":2,\"name\":\"test\",\"conclusion\":\"failure\"}]}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let run: std.json.Value = try {
+        std.json.Value.parse("{\"id\":7,\"name\":\"CI\",\"status\":\"completed\",\"conclusion\":\"failure\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let snapshot = gh_format_run_watch_result("o/r", run, jobs, false, 2u64)
+    assert snapshot.contains("# GitHub Actions Run #7")
+    assert snapshot.contains("Poll: 2")
+    assert snapshot.contains("Failed jobs: 1")
+    assert snapshot.contains("Failed step: #2 test")
+    let final_text = gh_format_run_watch_result("o/r", run, jobs, true, 2u64)
+    assert final_text.contains("Run failed.")
+    let success_run: std.json.Value = try {
+        std.json.Value.parse("{\"id\":8,\"status\":\"completed\",\"conclusion\":\"success\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let success_text = gh_format_run_watch_result("o/r", success_run, std.json.Value.Null, true, 1u64)
+    assert success_text.contains("All jobs passed.")
+    assert success_text.contains("No jobs reported yet.")
+}
+
+
+test "pr create and update argv builders cover flags and validation" {
+    let .Some(create_args) = parse_tool_arguments(r#"{"op":"pr_create","repo":"o/r","title":"T","body":"B","base":"main","head":"feat","draft":true,"reviewer":["alice"],"assignee":["bob"],"label":["bug","ui"]}"#) else { fail std.Malformed { at: 0u64 } }
+    let .Ok { value: create_argv } = github_pr_create_argv(create_args) else { fail std.Malformed { at: 0u64 } }
+    assert create_argv == ["pr", "create", "--repo", "o/r", "--title", "T", "--base", "main", "--head", "feat", "--draft", "--reviewer", "alice", "--assignee", "bob", "--label", "bug", "--label", "ui", "--body", "B"]
+    let .Some(fill_args) = parse_tool_arguments(r#"{"op":"pr_create","fill":true}"#) else { fail std.Malformed { at: 0u64 } }
+    let .Ok { value: fill_argv } = github_pr_create_argv(fill_args) else { fail std.Malformed { at: 0u64 } }
+    assert fill_argv == ["pr", "create", "--fill"]
+    let .Some(no_title) = parse_tool_arguments(r#"{"op":"pr_create","body":"B"}"#) else { fail std.Malformed { at: 0u64 } }
+    assert github_pr_create_argv(no_title) is .Err { .. }
+    let .Some(fill_conflict) = parse_tool_arguments(r#"{"op":"pr_create","fill":true,"title":"T"}"#) else { fail std.Malformed { at: 0u64 } }
+    assert github_pr_create_argv(fill_conflict) is .Err { .. }
+    let .Some(update_args) = parse_tool_arguments(r#"{"op":"pr_update","pr":"12","repo":"o/r","title":"T2","body":"B2","base":"dev","reviewer":["alice"],"assignee":["bob"],"label":["bug"]}"#) else { fail std.Malformed { at: 0u64 } }
+    let .Ok { value: update_argv } = github_pr_update_argv(update_args) else { fail std.Malformed { at: 0u64 } }
+    assert update_argv == ["pr", "edit", "12", "--repo", "o/r", "--title", "T2", "--body", "B2", "--base", "dev", "--add-reviewer", "alice", "--add-assignee", "bob", "--add-label", "bug"]
+    let .Some(no_change) = parse_tool_arguments(r#"{"op":"pr_update","pr":"12"}"#) else { fail std.Malformed { at: 0u64 } }
+    assert github_pr_update_argv(no_change) is .Err { .. }
+    let .Some(multi_pr) = parse_tool_arguments(r#"{"op":"pr_update","pr":["1","2"],"title":"x"}"#) else { fail std.Malformed { at: 0u64 } }
+    assert github_pr_update_argv(multi_pr) is .Err { .. }
+}
+
+test "github run rejects deferred exec ops and missing gh honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([("PATH", "/nonexistent-dir")])?
+        let .Some(pr_args) = parse_tool_arguments("{\"op\":\"pr_checkout\",\"pr\":\"12\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let pr_result = github_run(ToolCall { id: "gh-pr", name: "github", arguments: "" }, pr_args, RunConfig {}, env)?
+        assert !pr_result.ok
+        assert pr_result.error.contains("not supported by this harness")
+        let .Some(view_args) = parse_tool_arguments("{\"op\":\"repo_view\",\"repo\":\"o/r\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let view_result = github_run(ToolCall { id: "gh-view", name: "github", arguments: "" }, view_args, RunConfig {}, env)?
+        assert !view_result.ok
+        assert view_result.error == GITHUB_INSTALL_MESSAGE
+        let .Some(bad_args) = parse_tool_arguments("{\"op\":\"nope\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let bad_result = github_run(ToolCall { id: "gh-bad", name: "github", arguments: "" }, bad_args, RunConfig {}, env)?
+        assert !bad_result.ok
+        assert bad_result.error.contains("must be one of")
+    }
+}
+
+test "github runs the installed gh CLI when available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+        let .Some(gh_path) = find_binary("gh", env) else {
+            return
+        }
+        let argv: Vec<str> = ["--version"]
+        let cmd = github_build_command(gh_path, argv, 10_000u64, .None)
+        let outcome = github_exec(cmd, RunConfig {})?
+        assert outcome.ok
+        assert outcome.message == ""
+        assert outcome.stdout.contains("gh version")
+    }
+}

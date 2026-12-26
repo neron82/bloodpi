@@ -1,0 +1,272 @@
+namespace bloodpi
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToolResult {
+    pub call_id: str
+    pub ok: bool
+    pub output: str
+    pub error: str
+    @std.Json(omit_empty: true)
+    pub details: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub useless: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Message {
+    pub role: str
+    pub content: str
+    pub tool_calls: Vec<ToolCall>
+    pub tool_call_id: Option<str>
+    @std.Json(omit_empty: true)
+    pub stop_reason: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub error_message: Option<str> = .None
+    // Reasoning accumulated on the dedicated reasoning channel: native provider
+    // reasoning fields (reasoning_content / reasoning / reasoning_text) plus
+    // reasoning idioms a model leaked into visible text, kept separate from
+    // `content`. Omitted from JSON when empty, so legacy messages and journals
+    // round-trip unchanged. Not replayed to the provider on the wire.
+    @std.Json(omit_empty: true)
+    pub reasoning: Option<str> = .None
+}
+
+pub struct RunConfig {
+    pub max_turns: u64 = 0
+    pub max_output_bytes: u64 = 1048576
+    pub timeout_ms: u64 = 30000
+    pub tool_timeout_ms: u64 = 30000
+    pub workers: u64 = 4
+    pub retry_attempts: u64 = 5
+    pub retry_max_delay_ms: u64 = 60000
+    pub grep_context_before: u64 = 0
+    pub grep_context_after: u64 = 0
+    pub read_line_numbers: bool = false
+    pub read_default_limit: u64 = 3000
+    pub edit_hashline: bool = false
+    pub edit_patch: bool = false
+    /// Web-search toggle: when false the `web_search` spec is not advertised
+    /// and dispatch refuses the call with an explicit disabled error.
+    pub web_search_enabled: bool = false
+    /// SearXNG base URL for `web_search`; empty means the Hacker News
+    /// fallback provider is used.
+    pub web_search_searxng_url: str = ""
+    /// Staged per-request timeouts handed to the `web_search` HTTP client.
+    pub web_search_timeout: http.ClientTimeout = http.ClientTimeout.default()
+    /// Tool-approval settings document; the empty string is the documented
+    /// default (Yolo: every tool allowed).
+    pub tool_approval: str = ""
+    /// GitHub toggle: gates the `github` spec and dispatch, mirroring OMP's
+    /// `github.enabled` (default off).
+    pub github_enabled: bool = false
+    /// AST-grep toggle: gates the `ast_grep` spec and dispatch, mirroring
+    /// OMP's `astGrep.enabled` (default off). The tool adapts the external
+    /// ast-grep CLI; see ast_grep_tool.blood.
+    pub ast_grep_enabled: bool = false
+    pub lsp_enabled: bool = false
+    /// DAP debug tool toggle: gates the `debug` spec and dispatch (default on,
+    /// matching OMP debug.enabled). The tool manages a project-local DAP
+    /// broker plus gdb/debugpy/lldb-dap style adapters.
+    pub debug_enabled: bool = true
+    /// Ask toggle: gates the `ask` spec and dispatch (default on). The ask tool
+    /// questions the user through the interactive broker; a run without an
+    /// interactive channel fails the call honestly instead of waiting.
+    pub ask_enabled: bool = true
+    /// Memory toggle: gates the `retain`/`recall` specs and dispatch and the
+    /// system-prompt `<memory_recall>` injection (default off). The tools read
+    /// and append the project memory store `<project>/.blood/memory.jsonl`
+    /// (memory_store.blood); the project directory is `PWD` from the run env,
+    /// falling back to "." (the process working directory).
+    pub memory_enabled: bool = false
+    /// User-defined local tools carried from Config (custom_tools.blood):
+    /// spec advertising, exact-name dispatch, and suggestion candidates all
+    /// consult this list. The empty default keeps every current behavior
+    /// unchanged.
+    pub custom_tools: Vec<CustomToolDef> = []
+    /// Configured tool allow/deny lists (canonical tool names). An empty
+    /// allowlist permits every enabled tool; `tools_disabled` always wins.
+    pub tools_enabled: Vec<str> = []
+    pub tools_disabled: Vec<str> = []
+    /// Additional skill roots and optional skill allow/deny filters.
+    pub skills_dirs: Vec<str> = []
+    pub skills_enabled: Vec<str> = []
+    pub skills_disabled: Vec<str> = []
+    /// Read-only plan mode: mutating/exec tools are refused at dispatch even
+    /// if a caller invokes them directly. TUI `/plan` toggles this per run.
+    pub plan_mode: bool = false
+}
+
+pub enum Event {
+    Text { delta: str }
+    ToolCall { call: ToolCall }
+    ToolResult { result: ToolResult }
+    ToolCallStarted { call_id: str, name: str }
+    ToolCallEnded { call_id: str, name: str, ok: bool, duration_ms: u64 }
+    Status { text: str }
+    Error { message: str }
+    Done,
+}
+
+// Bounded slice of provider token accounting: prompt/completion totals and
+// cache-read tokens. Cost and premium accounting stay out of scope.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct StreamUsage {
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    @std.Json(omit_empty: true)
+    pub total_tokens: Option<u64> = .None
+    pub cached_tokens: u64 = 0
+}
+
+pub enum StreamEvent {
+    Text { delta: str }
+    // Native reasoning channel: an OpenAI-compatible host streamed plain
+    // reasoning text (reasoning_content / reasoning / reasoning_text delta
+    // fields) instead of leaking reasoning idioms into visible text.
+    Reasoning { delta: str }
+    ToolCallDelta { index: u64, id: str, name: str, arguments: str }
+    // Encoded JSON object; parsed only by the object-argument assembly path.
+    ToolCallObjectDelta { index: u64, id: str, name: str, arguments: str }
+    ToolCallEnd { index: u64, call: ToolCall }
+    // Provider finish_reason mapped to a harness stop reason: "stop", "length",
+    // "toolUse", or "error". Error-class reasons carry provider wording in
+    // `error_message` so assembly surfaces them like stream errors.
+    Finish { stop_reason: str, error_message: Option<str> }
+    // Token usage decoded from a chunk `usage` payload, including trailing
+    // usage-only chunks that carry no choices.
+    Usage { usage: StreamUsage }
+    Done,
+    Error { message: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum AgentError {
+    Provider { message: str },
+    Cancelled,
+}
+
+// A batch keeps events decoded before a terminal transport or observer error.
+// This lets the agent loop synthesize an aborted partial assistant message
+// without changing the legacy Result-based stream API.
+pub struct StreamBatch {
+    pub events: Vec<StreamEvent>
+    pub error: Option<AgentError>
+}
+
+pub struct ToolBatch {
+    pub results: Vec<ToolResult>
+    pub error: Option<AgentError>
+}
+
+test "tool calls round trip through JSON" {
+    let call = ToolCall { id: "call-1", name: "bash", arguments: "{\"command\":\"pwd\"}" }
+    let encoded = std.json.encode(call)
+    let decoded: ToolCall = std.json.decode(encoded)?
+    assert decoded == call
+}
+
+test "messages retain tool calls and correlation ids" {
+    let call = ToolCall { id: "call-1", name: "read", arguments: "{\"path\":\"README.md\"}" }
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [call],
+        tool_call_id: .Some("call-1"),
+    }
+    let decoded: Message = std.json.decode(std.json.encode(message))?
+    assert decoded.tool_calls.len() == 1
+    assert decoded.tool_calls[0].id == "call-1"
+    assert decoded.tool_call_id == .Some("call-1")
+}
+
+test "message abort metadata is optional and JSON compatible" {
+    let legacy: Message = std.json.decode(r#"{"role":"assistant","content":"","tool_calls":[]}"#)?
+    assert legacy.stop_reason is .None
+    let normal = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [],
+        tool_call_id: .None,
+    }
+    assert !std.json.encode(normal).contains("stop_reason")
+    let aborted = Message {
+        role: "assistant",
+        content: "partial",
+        tool_calls: [],
+        tool_call_id: .None,
+        stop_reason: .Some("aborted"),
+    }
+    let encoded = std.json.encode(aborted)
+    assert encoded.contains(r#""stop_reason":"aborted""#)
+    let decoded: Message = std.json.decode(encoded)?
+    assert decoded.stop_reason == .Some("aborted")
+}
+
+test "reasoning field is backward-compatible JSON" {
+    // A legacy message (no reasoning key) decodes to .None.
+    let legacy: Message = std.json.decode(r#"{"role":"assistant","content":"hi","tool_calls":[]}"#)?
+    assert legacy.reasoning is .None
+    // Encoding without reasoning omits the key entirely.
+    let plain = Message {
+        role: "assistant",
+        content: "hi",
+        tool_calls: [],
+        tool_call_id: .None,
+    }
+    let encoded = std.json.encode(plain)
+    assert !encoded.contains("reasoning")
+    // A message with reasoning round-trips.
+    let with_reasoning = Message {
+        role: "assistant",
+        content: "answer",
+        tool_calls: [],
+        tool_call_id: .None,
+        reasoning: .Some("thought".clone()),
+    }
+    let encoded = std.json.encode(with_reasoning)
+    assert encoded.contains(r#""reasoning":"thought""#)
+    let decoded: Message = std.json.decode(encoded)?
+    assert decoded.reasoning == .Some("thought".clone())
+    assert decoded.content == "answer"
+}
+
+test "stream reasoning event carries a delta" {
+    let events: Vec<StreamEvent> = [
+        StreamEvent.Reasoning { delta: "hmm".clone() },
+        StreamEvent.Text { delta: "hi" },
+    ]
+    let reasoning = ""
+    let text = ""
+    for event in events {
+        match event {
+            .Reasoning { delta } => reasoning = delta.clone(),
+            .Text { delta } => text = delta.clone(),
+            _ => {},
+        }
+    }
+    assert reasoning == "hmm"
+    assert text == "hi"
+}
+
+test "run config read default limit matches the reference default" {
+    let config = RunConfig {}
+    assert config.read_default_limit == 3000u64
+}
+
+test "stream usage metadata is optional and JSON compatible" {
+    let usage = StreamUsage { prompt_tokens: 10, completion_tokens: 5, cached_tokens: 3 }
+    let encoded = std.json.encode(usage)
+    assert !encoded.contains("total_tokens")
+    let decoded: StreamUsage = std.json.decode(encoded)?
+    assert decoded == usage
+    let with_total = StreamUsage { prompt_tokens: 1, completion_tokens: 2, total_tokens: .Some(3), cached_tokens: 0 }
+    let round: StreamUsage = std.json.decode(std.json.encode(with_total))?
+    assert round == with_total
+}

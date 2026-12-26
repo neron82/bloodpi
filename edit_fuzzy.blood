@@ -1,0 +1,1037 @@
+namespace bloodpi
+
+// Port of the fuzzy block matcher and indentation adjustment used by the
+// reference replace edit engine (`oh-my-pi/crates/edit/src/fuzzy.rs` and
+// `text.rs`). Matching is exact first; when an exact hit is absent, a fuzzy
+// line-window pass finds the closest block at or above the configured
+// threshold. The full character-level sequence fallback is not needed for the
+// replace tool and remains a later slice.
+
+pub const FUZZY_DEFAULT_THRESHOLD: f64 = 0.95
+priv const FALLBACK_THRESHOLD: f64 = 0.8
+priv const DOMINANT_FUZZY_MIN_CONFIDENCE: f64 = 0.97
+priv const DOMINANT_FUZZY_DELTA: f64 = 0.08
+
+@derive(std.Show)
+pub struct FuzzyMatch {
+    pub actual_text: str
+    pub start_index: u64
+    pub start_line: u64
+    pub confidence: f64
+}
+
+@derive(std.Show)
+pub struct MatchOutcome {
+    pub matched: Option<FuzzyMatch>
+    pub closest: Option<FuzzyMatch>
+    pub occurrences: Option<u64>
+    pub fuzzy_matches: Option<u64>
+    pub dominant_fuzzy: Option<bool>
+}
+
+@derive(std.Show)
+priv struct BestFuzzyResult {
+    pub best: Option<FuzzyMatch>
+    pub best_score: f64
+    pub above_threshold_count: u64
+    pub second_best_score: f64
+}
+
+@derive(Copy)
+priv struct ExcludedRange {
+    pub start_index: u64
+    pub end_index: u64
+}
+
+priv struct IndentProfile {
+    pub lines: Vec<str>
+    pub indent_char: Option<u8>
+    pub space_only: bool
+    pub tab_only: bool
+    pub mixed: bool
+    pub unit: u64
+    pub non_empty_count: u64
+}
+
+priv struct FuzzyReplacement {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+pub enum FuzzyReplaceOutcome {
+    Replaced { content: str, count: u64 }
+    Missed { outcome: MatchOutcome }
+}
+
+// ----- character distance -----
+
+priv fn fuzzy_chars(s: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn fuzzy_levenshtein(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_len == 0u64 {
+        return b_len
+    }
+    if b_len == 0u64 {
+        return a_len
+    }
+    let row = Vec.new<u64>()
+    let j0 = 0u64
+    while j0 <= b_len {
+        row.push(j0)
+        j0 += 1u64
+    }
+    let i = 1u64
+    while i <= a_len {
+        let diag = row[0u64]
+        row[0u64] = i
+        let j = 1u64
+        while j <= b_len {
+            let above = row[j]
+            let cost = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            let left = row[j - 1u64] + 1u64
+            let up = above + 1u64
+            let best = if left < up { left } else { up }
+            let replacement = diag + cost
+            if replacement < best {
+                best = replacement
+            }
+            row[j] = best
+            diag = above
+            j += 1u64
+        }
+        i += 1u64
+    }
+    row[b_len]
+}
+
+pub fn fuzzy_similarity(a: str, b: str) -> f64 {
+    if a == b {
+        return 1.0
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0
+    }
+    let ac = fuzzy_chars(a)
+    let bc = fuzzy_chars(b)
+    let max_len = if ac.len() > bc.len() { ac.len() } else { bc.len() }
+    let distance = fuzzy_levenshtein(ac, bc)
+    1.0 - distance.to_f64() / max_len.to_f64()
+}
+
+// ----- line normalization -----
+
+priv fn fuzzy_map_scalar(c: u32) -> u32 {
+    if c == 34u32 || c == 0x201Eu32 || c == 0x201Fu32 || c == 0xABu32 || c == 0xBBu32 {
+        return 34u32
+    }
+    if c == 39u32 || c == 0x201Au32 || c == 0x201Bu32 || c == 0x60u32 || c == 0xB4u32 {
+        return 39u32
+    }
+    if c == 0x2010u32 || c == 0x2011u32 || c == 0x2012u32 || c == 0x2013u32 || c == 0x2014u32 || c == 0x2212u32 {
+        return 45u32
+    }
+    if c == 32u32 || c == 9u32 {
+        return 32u32
+    }
+    c
+}
+
+pub fn fuzzy_normalize_for_fuzzy(line: str) -> str {
+    let trimmed = js_trim(line)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.text.with_capacity(trimmed.len())
+    let in_space = false
+    for c: u32 in trimmed.chars() {
+        let mapped = fuzzy_map_scalar(c)
+        if mapped == 32u32 {
+            if in_space {
+                continue
+            }
+            in_space = true
+        } else {
+            in_space = false
+        }
+        out.push_scalar(mapped)
+    }
+    out
+}
+
+priv fn fuzzy_leading_whitespace_count(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b != 32u8 && b != 9u8 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn fuzzy_prefix_has_space(line: str, count: u64) -> bool {
+    let i = 0u64
+    while i < count {
+        if line.byte(i) == 32u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fuzzy_prefix_has_tab(line: str, count: u64) -> bool {
+    let i = 0u64
+    while i < count {
+        if line.byte(i) == 9u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fuzzy_gcd(left: u64, right: u64) -> u64 {
+    let high = left
+    let low = right
+    while low != 0u64 {
+        let remainder = high % low
+        high = low
+        low = remainder
+    }
+    high
+}
+
+priv fn fuzzy_relative_indent_depths(lines: [str]) -> Vec<u64> {
+    let indents = Vec.new<u64>()
+    let i = 0u64
+    while i < lines.len() {
+        indents.push(fuzzy_leading_whitespace_count(lines[i]))
+        i += 1u64
+    }
+    let non_empty = Vec.new<u64>()
+    let i = 0u64
+    while i < lines.len() {
+        if !js_trim(lines[i]).is_empty() {
+            non_empty.push(indents[i])
+        }
+        i += 1u64
+    }
+    let min_indent = if non_empty.is_empty() {
+        0u64
+    } else {
+        let min = non_empty[0u64]
+        for value in non_empty {
+            if value < min {
+                min = value
+            }
+        }
+        min
+    }
+    let unit = 1u64
+    let found_unit = false
+    for value in non_empty {
+        let diff = value - min_indent
+        if diff > 0u64 && (!found_unit || diff < unit) {
+            unit = diff
+            found_unit = true
+        }
+    }
+    let depths = Vec.new<u64>()
+    let i = 0u64
+    while i < lines.len() {
+        if js_trim(lines[i]).is_empty() {
+            depths.push(0u64)
+        } else {
+            let diff = indents[i] - min_indent
+            depths.push((diff + unit / 2u64) / unit)
+        }
+        i += 1u64
+    }
+    depths
+}
+
+priv fn fuzzy_normalize_lines(lines: [str], include_depth: bool) -> Vec<str> {
+    let depths = if include_depth {
+        fuzzy_relative_indent_depths(lines)
+    } else {
+        Vec.new<u64>()
+    }
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < lines.len() {
+        let trimmed = js_trim(lines[i])
+        let prefix = std.text.with_capacity(32u64)
+        if include_depth {
+            prefix.push_u64(depths[i])
+            prefix.push("|")
+        } else {
+            prefix.push("|")
+        }
+        if trimmed.is_empty() {
+            out.push(prefix)
+        } else {
+            prefix.push(fuzzy_normalize_for_fuzzy(trimmed))
+            out.push(prefix)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn fuzzy_line_offsets(lines: [str]) -> Vec<u64> {
+    let offsets = Vec.new<u64>()
+    let offset = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        offsets.push(offset)
+        offset += lines[i].len()
+        if i + 1u64 < lines.len() {
+            offset += 1u64
+        }
+        i += 1u64
+    }
+    offsets
+}
+
+priv fn fuzzy_normalize_window(lines: [str], start: u64, count: u64, include_depth: bool) -> Vec<str> {
+    let window = Vec.new<str>()
+    let i = 0u64
+    while i < count {
+        window.push(lines[start + i].clone())
+        i += 1u64
+    }
+    fuzzy_normalize_lines(window, include_depth)
+}
+
+priv fn fuzzy_overlaps_excluded(start: u64, end: u64, excluded: [ExcludedRange]) -> bool {
+    for range in excluded {
+        if start < range.end_index && end > range.start_index {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fuzzy_best_core(
+    content_lines: [str],
+    target_lines: [str],
+    offsets: [u64],
+    threshold: f64,
+    include_depth: bool,
+    excluded: [ExcludedRange]
+) -> BestFuzzyResult {
+    let target_count = target_lines.len()
+    let content_count = content_lines.len()
+    if target_count == 0u64 || target_count > content_count {
+        return BestFuzzyResult {
+            best: .None,
+            best_score: -1.0f64,
+            above_threshold_count: 0u64,
+            second_best_score: -1.0f64,
+        }
+    }
+    let target_normalized = fuzzy_normalize_lines(target_lines, include_depth)
+    let best_score = -1.0f64
+    let second_best_score = -1.0f64
+    let above_threshold_count = 0u64
+    let best_actual: str = ""
+    let best_start = 0u64
+    let best_line = 0u64
+    let max_start = content_count - target_count
+    let start = 0u64
+    while start <= max_start {
+        let start_index = offsets[start]
+        let end_line = start + target_count - 1u64
+        let end_index = offsets[end_line] + content_lines[end_line].len()
+        let floor = start_index + 1u64
+        if end_index < floor {
+            end_index = floor
+        }
+        if fuzzy_overlaps_excluded(start_index, end_index, excluded) {
+            start += 1u64
+            continue
+        }
+        let window_normalized = fuzzy_normalize_window(content_lines, start, target_count, include_depth)
+        let total = 0.0f64
+        let i = 0u64
+        while i < target_count {
+            total += fuzzy_similarity(target_normalized[i], window_normalized[i])
+            i += 1u64
+        }
+        let score = total / target_count.to_f64()
+        if score >= threshold {
+            above_threshold_count += 1u64
+        }
+        if score > best_score {
+            second_best_score = best_score
+            best_score = score
+            best_start = start_index
+            best_line = start + 1u64
+            let window = Vec.new<str>()
+            let j = 0u64
+            while j < target_count {
+                window.push(content_lines[start + j].clone())
+                j += 1u64
+            }
+            best_actual = std.text.join(window, "\n")
+        } else if score > second_best_score {
+            second_best_score = score
+        }
+        start += 1u64
+    }
+    let best: Option<FuzzyMatch> = if best_score >= 0.0f64 {
+        .Some(FuzzyMatch {
+            actual_text: best_actual,
+            start_index: best_start,
+            start_line: best_line,
+            confidence: best_score,
+        })
+    } else {
+        .None
+    }
+    BestFuzzyResult {
+        best,
+        best_score,
+        above_threshold_count,
+        second_best_score,
+    }
+}
+
+priv fn fuzzy_best_match(
+    content: str,
+    target: str,
+    threshold: f64,
+    excluded: [ExcludedRange]
+) -> BestFuzzyResult {
+    let content_lines = content.split("\n")
+    let target_lines = target.split("\n")
+    if target.is_empty() || target_lines.len() > content_lines.len() {
+        return BestFuzzyResult {
+            best: .None,
+            best_score: -1.0f64,
+            above_threshold_count: 0u64,
+            second_best_score: -1.0f64,
+        }
+    }
+    let offsets = fuzzy_line_offsets(content_lines.view_of())
+    let result = fuzzy_best_core(
+        content_lines.view_of(),
+        target_lines.view_of(),
+        offsets.view_of(),
+        threshold,
+        true,
+        excluded,
+    )
+    if result.best_score >= 0.0f64 && result.best_score < threshold && result.best_score >= FALLBACK_THRESHOLD {
+        let without_depth = fuzzy_best_core(
+            content_lines.view_of(),
+            target_lines.view_of(),
+            offsets.view_of(),
+            threshold,
+            false,
+            excluded,
+        )
+        if without_depth.best_score > result.best_score {
+            return without_depth
+        }
+    }
+    result
+}
+
+priv fn fuzzy_line_number(content: str, index: u64) -> u64 {
+    let line = 1u64
+    let i = 0u64
+    while i < index && i < content.len() {
+        if content.byte(i) == 10u8 {
+            line += 1u64
+        }
+        i += 1u64
+    }
+    line
+}
+
+priv fn fuzzy_empty_outcome() -> MatchOutcome {
+    MatchOutcome {
+        matched: .None,
+        closest: .None,
+        occurrences: .None,
+        fuzzy_matches: .None,
+        dominant_fuzzy: .None,
+    }
+}
+
+pub fn find_match_with_excluded(
+    content: str,
+    target: str,
+    allow_fuzzy: bool,
+    threshold: f64,
+    excluded: Vec<ExcludedRange>
+) -> MatchOutcome {
+    if target.is_empty() {
+        return fuzzy_empty_outcome()
+    }
+    let occurrences = 0u64
+    let first_index = 0u64
+    let found = false
+    let at = 0u64
+    while at <= content.len() {
+        let .Some(index) = std.text.find_sub_in(content, at, content.len(), target) else {
+            break
+        }
+        let end = index + target.len()
+        if !fuzzy_overlaps_excluded(index, end, excluded.view_of()) {
+            if !found {
+                first_index = index
+                found = true
+            }
+            occurrences += 1u64
+        }
+        at = index + target.len()
+        if at > content.len() {
+            break
+        }
+    }
+    if occurrences > 1u64 {
+        return MatchOutcome {
+            matched: .None,
+            closest: .None,
+            occurrences: .Some(occurrences),
+            fuzzy_matches: .None,
+            dominant_fuzzy: .None,
+        }
+    }
+    if occurrences == 1u64 {
+        let matched = FuzzyMatch {
+            actual_text: target.clone(),
+            start_index: first_index,
+            start_line: fuzzy_line_number(content, first_index),
+            confidence: 1.0,
+        }
+        return MatchOutcome {
+            matched: .Some(matched),
+            closest: .None,
+            occurrences: .None,
+            fuzzy_matches: .None,
+            dominant_fuzzy: .None,
+        }
+    }
+    let result = fuzzy_best_match(content, target, threshold, excluded.view_of())
+    let above = result.above_threshold_count
+    let second = result.second_best_score
+    let .Some(best) = result.best else {
+        return fuzzy_empty_outcome()
+    }
+    if allow_fuzzy && best.confidence >= threshold {
+        if above == 1u64 {
+            return MatchOutcome {
+                matched: .Some(best.clone()),
+                closest: .Some(best),
+                occurrences: .None,
+                fuzzy_matches: .None,
+                dominant_fuzzy: .None,
+            }
+        }
+        if above > 1u64 && best.confidence >= DOMINANT_FUZZY_MIN_CONFIDENCE && best.confidence - second >= DOMINANT_FUZZY_DELTA {
+            return MatchOutcome {
+                matched: .Some(best.clone()),
+                closest: .Some(best),
+                occurrences: .None,
+                fuzzy_matches: .Some(above),
+                dominant_fuzzy: .Some(true),
+            }
+        }
+    }
+    MatchOutcome {
+        matched: .None,
+        closest: .Some(best),
+        occurrences: .None,
+        fuzzy_matches: .Some(above),
+        dominant_fuzzy: .None,
+    }
+}
+
+priv fn find_match(content: str, target: str, allow_fuzzy: bool, threshold: f64) -> MatchOutcome {
+    let excluded: Vec<ExcludedRange> = []
+    find_match_with_excluded(content, target, allow_fuzzy, threshold, excluded)
+}
+
+pub fn fuzzy_find_match(content: str, target: str, allow_fuzzy: bool, threshold: f64) -> MatchOutcome {
+    let excluded: Vec<ExcludedRange> = []
+    find_match_with_excluded(content, target, allow_fuzzy, threshold, excluded)
+}
+
+// ----- indentation adjustment -----
+
+priv fn fuzzy_build_indent_profile(text: str) -> IndentProfile {
+    let lines = text.split("\n")
+    let indent_counts = Vec.new<u64>()
+    let indent_char: Option<u8> = .None
+    let space_only = true
+    let tab_only = true
+    let mixed = false
+    let non_empty_count = 0u64
+    let unit = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if js_trim(line).is_empty() {
+            i += 1u64
+            continue
+        }
+        non_empty_count += 1u64
+        let count = fuzzy_leading_whitespace_count(line)
+        indent_counts.push(count)
+        let has_space = fuzzy_prefix_has_space(line, count)
+        let has_tab = fuzzy_prefix_has_tab(line, count)
+        if has_space {
+            tab_only = false
+        }
+        if has_tab {
+            space_only = false
+        }
+        if has_space && has_tab {
+            mixed = true
+        }
+        if count > 0u64 {
+            let first = line.byte(0u64)
+            if indent_char is .None {
+                indent_char = .Some(first)
+            } else if indent_char is .Some(existing) && existing != first {
+                mixed = true
+            }
+        }
+        i += 1u64
+    }
+    if space_only && non_empty_count > 0u64 {
+        let current = 0u64
+        for count in indent_counts {
+            if count == 0u64 {
+                continue
+            }
+            current = if current == 0u64 { count } else { fuzzy_gcd(current, count) }
+        }
+        unit = current
+    }
+    if tab_only && non_empty_count > 0u64 {
+        unit = 1u64
+    }
+    IndentProfile {
+        lines,
+        indent_char,
+        space_only,
+        tab_only,
+        mixed,
+        unit,
+        non_empty_count,
+    }
+}
+
+priv fn fuzzy_is_indentation_only_rewrite(old_text: str, new_text: str) -> bool {
+    let old_lines = old_text.split("\n")
+    let new_lines = new_text.split("\n")
+    if old_lines.len() != new_lines.len() {
+        return false
+    }
+    let i = 0u64
+    while i < old_lines.len() {
+        if js_trim(old_lines[i]) != js_trim(new_lines[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fuzzy_js_trim_start(s: str) -> str {
+    let i = 0u64
+    while i < s.len() {
+        let decoded = s.decode_char(i)
+        if !js_whitespace(decoded.c) {
+            break
+        }
+        i += decoded.len
+    }
+    s[i..].clone()
+}
+
+priv fn fuzzy_convert_leading_tabs_to_spaces(text: str, spaces_per_tab: u64) -> str {
+    if spaces_per_tab == 0u64 {
+        return text.clone()
+    }
+    let lines = text.split("\n")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        let count = fuzzy_leading_whitespace_count(line)
+        let trimmed = fuzzy_js_trim_start(line)
+        let has_tab = fuzzy_prefix_has_tab(line, count)
+        let has_space = fuzzy_prefix_has_space(line, count)
+        if !trimmed.is_empty() && has_tab && !has_space {
+            let converted = std.text.with_capacity(count * spaces_per_tab + trimmed.len())
+            let j = 0u64
+            while j < count * spaces_per_tab {
+                converted.push_byte(32u8)
+                j += 1u64
+            }
+            converted.push(trimmed)
+            out.push(converted)
+        } else {
+            out.push(line.clone())
+        }
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn fuzzy_maybe_convert_tab_indentation(
+    old: IndentProfile,
+    actual: IndentProfile,
+    new: IndentProfile,
+    new_text: str
+) -> Option<str> {
+    if !actual.space_only || !old.tab_only || !new.tab_only || actual.unit == 0u64 {
+        return .None
+    }
+    let count = if old.lines.len() < actual.lines.len() { old.lines.len() } else { actual.lines.len() }
+    let i = 0u64
+    while i < count {
+        let old_line = old.lines[i]
+        let actual_line = actual.lines[i]
+        if js_trim(old_line).is_empty() || js_trim(actual_line).is_empty() {
+            i += 1u64
+            continue
+        }
+        let old_indent = fuzzy_leading_whitespace_count(old_line)
+        if old_indent == 0u64 {
+            i += 1u64
+            continue
+        }
+        let actual_indent = fuzzy_leading_whitespace_count(actual_line)
+        if actual_indent != old_indent * actual.unit {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(fuzzy_convert_leading_tabs_to_spaces(new_text, actual.unit))
+}
+
+priv fn fuzzy_compute_uniform_indent_delta(old: IndentProfile, actual: IndentProfile) -> Option<i64> {
+    let delta: Option<i64> = .None
+    let count = if old.lines.len() < actual.lines.len() { old.lines.len() } else { actual.lines.len() }
+    let i = 0u64
+    while i < count {
+        let old_line = old.lines[i]
+        let actual_line = actual.lines[i]
+        if js_trim(old_line).is_empty() || js_trim(actual_line).is_empty() {
+            i += 1u64
+            continue
+        }
+        let current = std.u64.to_i64(fuzzy_leading_whitespace_count(actual_line)) - std.u64.to_i64(fuzzy_leading_whitespace_count(old_line))
+        if delta is .None {
+            delta = .Some(current)
+        } else if delta is .Some(existing) && existing != current {
+            return .None
+        }
+        i += 1u64
+    }
+    delta
+}
+
+priv fn fuzzy_detect_indent_char(text: str) -> u8 {
+    let lines = text.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let count = fuzzy_leading_whitespace_count(lines[i])
+        if count > 0u64 {
+            return lines[i].byte(0u64)
+        }
+        i += 1u64
+    }
+    32u8
+}
+
+priv fn fuzzy_apply_indent_delta(text: str, delta: i64, indent_char: u8) -> str {
+    let lines = text.split("\n")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if js_trim(line).is_empty() {
+            out.push(line.clone())
+            i += 1u64
+            continue
+        }
+        if delta > 0 {
+            let count = std.i64.to_u64(delta)
+            let adjusted = std.text.with_capacity(count + line.len())
+            let j = 0u64
+            while j < count {
+                adjusted.push_byte(indent_char & 127u8)
+                j += 1u64
+            }
+            adjusted.push(line)
+            out.push(adjusted)
+        } else {
+            let remove = std.i64.to_u64(-delta)
+            let leading = fuzzy_leading_whitespace_count(line)
+            let cut = if remove < leading { remove } else { leading }
+            out.push(line[cut..].clone())
+        }
+        i += 1u64
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn fuzzy_adjust_indentation(old_text: str, actual_text: str, new_text: str) -> str {
+    if old_text == actual_text || fuzzy_is_indentation_only_rewrite(old_text, new_text) {
+        return new_text.clone()
+    }
+    let old = fuzzy_build_indent_profile(old_text)
+    let actual = fuzzy_build_indent_profile(actual_text)
+    let new = fuzzy_build_indent_profile(new_text)
+    if old.non_empty_count == 0u64 || actual.non_empty_count == 0u64 || new.non_empty_count == 0u64 {
+        return new_text.clone()
+    }
+    if old.mixed || actual.mixed || new.mixed {
+        return new_text.clone()
+    }
+    if old.indent_char is .Some(old_char) {
+        if actual.indent_char is .Some(actual_char) && old_char != actual_char {
+            let converted = fuzzy_maybe_convert_tab_indentation(old, actual, new, new_text)
+            return converted ?? new_text.clone()
+        }
+    }
+    let .Some(delta) = fuzzy_compute_uniform_indent_delta(old, actual) else {
+        return new_text.clone()
+    }
+    if delta == 0 {
+        return new_text.clone()
+    }
+    if new.indent_char is .Some(new_char) {
+        if actual.indent_char is .Some(actual_char) && new_char != actual_char {
+            return new_text.clone()
+        }
+    }
+    let indent_char = actual.indent_char ?? old.indent_char ?? fuzzy_detect_indent_char(actual_text)
+    fuzzy_apply_indent_delta(new_text, delta, indent_char)
+}
+
+// ----- replacement -----
+
+pub fn fuzzy_replace_text(
+    content: str,
+    old_text: str,
+    new_text: str,
+    fuzzy: bool,
+    all: bool,
+    threshold: f64
+) -> FuzzyReplaceOutcome {
+    if all {
+        let exact_count = std.text.count(content, old_text)
+        if exact_count > 0u64 {
+            return FuzzyReplaceOutcome.Replaced {
+                content: std.text.replace(content, old_text, new_text),
+                count: exact_count,
+            }
+        }
+        let replacements = Vec.new<FuzzyReplacement>()
+        loop {
+            let excluded = Vec.new<ExcludedRange>()
+            for replacement in replacements {
+                excluded.push(ExcludedRange {
+                    start_index: replacement.start,
+                    end_index: replacement.end,
+                })
+            }
+            let outcome = find_match_with_excluded(content, old_text, fuzzy, threshold, excluded)
+            let use_closest = fuzzy
+                && outcome.closest is .Some(closest)
+                && closest.confidence >= threshold
+                && (outcome.fuzzy_matches is .None || (outcome.fuzzy_matches is .Some(count) && count <= 1u64))
+            let matched: Option<FuzzyMatch> = if outcome.matched is .Some(matched) {
+                outcome.matched
+            } else if use_closest {
+                outcome.closest.clone()
+            } else {
+                .None
+            }
+            let .Some(matched) = matched else {
+                if replacements.is_empty() {
+                    return FuzzyReplaceOutcome.Missed { outcome }
+                }
+                break
+            }
+            let adjusted = fuzzy_adjust_indentation(old_text, matched.actual_text, new_text)
+            if adjusted == matched.actual_text {
+                if replacements.is_empty() {
+                    return FuzzyReplaceOutcome.Missed { outcome }
+                }
+                break
+            }
+            let actual_len = matched.actual_text.len()
+            let end = matched.start_index + if actual_len > 0u64 { actual_len } else { 1u64 }
+            replacements.push(FuzzyReplacement {
+                start: matched.start_index,
+                end,
+                text: adjusted,
+            })
+        }
+        replacements.sort_by(|a: FuzzyReplacement, b: FuzzyReplacement| -> std.Ordering { a.start.cmp(b.start) })
+        let output = std.text.with_capacity(content.len())
+        let source_index = 0u64
+        for replacement in replacements {
+            output.push(content[source_index..replacement.start].clone())
+            let end = replacement.end
+            output.push(replacement.text)
+            source_index = end
+        }
+        let tail_start = if source_index < content.len() { source_index } else { content.len() }
+        output.push(content[tail_start..].clone())
+        return FuzzyReplaceOutcome.Replaced { content: output, count: replacements.len() }
+    }
+    let excluded: Vec<ExcludedRange> = []
+    let outcome = find_match_with_excluded(content, old_text, fuzzy, threshold, excluded)
+    let .Some(matched) = outcome.matched else {
+        return FuzzyReplaceOutcome.Missed { outcome }
+    }
+    if outcome.occurrences is .Some(count) && count > 1u64 {
+        return FuzzyReplaceOutcome.Missed { outcome }
+    }
+    let adjusted = fuzzy_adjust_indentation(old_text, matched.actual_text, new_text)
+    let output = std.text.with_capacity(content.len())
+    output.push(content[0u64..matched.start_index].clone())
+    output.push(adjusted)
+    output.push(content[matched.start_index + matched.actual_text.len()..].clone())
+    FuzzyReplaceOutcome.Replaced { content: output, count: 1u64 }
+}
+
+// ----- tests -----
+
+test "fuzzy similarity counts unicode scalars and handles edge cases" {
+    assert fuzzy_similarity("", "") == 1.0
+    assert fuzzy_similarity("abc", "") == 0.0
+    assert fuzzy_similarity("kitten", "sitting") > 0.5
+    assert fuzzy_similarity("café", "cafe") == 0.75
+    assert fuzzy_similarity("世界", "世間") == 0.5
+}
+
+test "fuzzy block match normalizes whitespace and indentation" {
+    let tabbed = "\tfoo\n\t\tbar\n\tbaz"
+    let spaced = "  foo\n    bar\n  baz"
+    let outcome = find_match(tabbed, spaced, true, FUZZY_DEFAULT_THRESHOLD)
+    assert outcome.matched is .Some
+    if outcome.matched is .Some(matched) {
+        assert matched.confidence >= FUZZY_DEFAULT_THRESHOLD
+        assert matched.start_line == 1u64
+    }
+    let collapsed = find_match("foo   bar    baz", "foo bar baz", true, FUZZY_DEFAULT_THRESHOLD)
+    assert collapsed.matched is .Some
+    let trailing = find_match("line1  \nline2\t", "line1\nline2", true, FUZZY_DEFAULT_THRESHOLD)
+    assert trailing.matched is .Some
+    let empty = find_match("some content", "", true, FUZZY_DEFAULT_THRESHOLD)
+    assert empty.matched is .None
+    let short = find_match("short", "this is much longer than the content", true, FUZZY_DEFAULT_THRESHOLD)
+    assert short.matched is .None
+}
+
+test "fuzzy block match threshold fallback and dominance" {
+    let strict = find_match("function foo() {}", "function bar() {}", true, 0.99)
+    assert strict.matched is .None
+    let lenient = find_match("function foo() {}", "function bar() {}", true, 0.7)
+    assert lenient.matched is .Some
+    let target = ""
+    let i = 0u64
+    while i < 50u64 {
+        target.push("a")
+        i += 1u64
+    }
+    let first = ""
+    let i = 0u64
+    while i < 49u64 {
+        first.push("a")
+        i += 1u64
+    }
+    first.push("b")
+    let second = ""
+    let i = 0u64
+    while i < 44u64 {
+        second.push("a")
+        i += 1u64
+    }
+    second.push("cccccc")
+    let content = "${first}\n${second}"
+    let dominant = find_match(content, target, true, 0.8)
+    assert dominant.dominant_fuzzy == .Some(true)
+    assert dominant.fuzzy_matches == .Some(2u64)
+    let fallback = find_match(
+        "\t\t\tline1\n\t\t\tline2\n\t\tline3\n\t\t\tline4",
+        "      line1\n      line2\n      line3\n      line4",
+        true,
+        FUZZY_DEFAULT_THRESHOLD,
+    )
+    assert fallback.matched is .Some
+}
+
+test "fuzzy exact matches report single and ambiguous occurrences" {
+    let single = find_match("line1\nline2\nline3", "line2", false, FUZZY_DEFAULT_THRESHOLD)
+    assert single.matched is .Some
+    if single.matched is .Some(matched) {
+        assert matched.start_line == 2u64
+        assert matched.confidence == 1.0
+    }
+    let multiple = find_match("foo\nbar\nfoo", "foo", false, FUZZY_DEFAULT_THRESHOLD)
+    assert multiple.matched is .None
+    assert multiple.occurrences == .Some(2u64)
+}
+
+test "fuzzy adjust indentation preserves relative layout and tabs" {
+    let adjusted = fuzzy_adjust_indentation("foo\nbar", "    foo\n    bar", "foo\nbaz\nbar")
+    assert adjusted == "    foo\n    baz\n    bar"
+    let deindented = fuzzy_adjust_indentation("        foo\n        bar", "    foo\n    bar", "        foo\n        baz")
+    assert deindented == "    foo\n    baz"
+    let tabs = fuzzy_adjust_indentation("foo", "\t\tfoo", "bar")
+    assert tabs == "\t\tbar"
+    let mixed = fuzzy_adjust_indentation("if (x) {\n  return y;\n}", "    if (x) {\n      return y;\n    }", "if (x) {\n  return z;\n}")
+    assert mixed == "    if (x) {\n      return z;\n    }"
+    let negative = fuzzy_adjust_indentation("    foo", "foo", "  bar")
+    assert negative == "bar"
+}
+
+test "fuzzy replace single and all preserves indentation" {
+    let replaced = fuzzy_replace_text("    foo\n    bar", "foo\nbar", "foo\nbaz\nbar", true, false, FUZZY_DEFAULT_THRESHOLD)
+    match replaced {
+        .Replaced { content, count } => {
+            assert content == "    foo\n    baz\n    bar"
+            assert count == 1u64
+        }
+        .Missed { .. } => assert false
+    }
+    let all = fuzzy_replace_text("foo foo", "foo", "bar", true, true, FUZZY_DEFAULT_THRESHOLD)
+    match all {
+        .Replaced { content, count } => {
+            assert content == "bar bar"
+            assert count == 2u64
+        }
+        .Missed { .. } => assert false
+    }
+    let empty_lines = fuzzy_replace_text("\n🦀", "\t", "x", true, true, FUZZY_DEFAULT_THRESHOLD)
+    match empty_lines {
+        .Replaced { content, count } => {
+            assert content == "x🦀"
+            assert count == 1u64
+        }
+        .Missed { .. } => assert false
+    }
+}

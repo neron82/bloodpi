@@ -1,0 +1,1002 @@
+// mcp_protocol.blood — pure Model Context Protocol wire layer.
+//
+// MCP over stdio is newline-delimited JSON (NDJSON): every message is one
+// JSON-RPC 2.0 object terminated by `\n`. This module provides:
+//   * `McpFramer` — a bounded NDJSON framer mirroring `lsp_protocol.LspFramer`
+//     (buffer/start/scan + compaction), with a 4 MiB per-line cap and blank
+//     line skipping.
+//   * JSON-RPC 2.0 builders (`mcp_build_request`/`mcp_build_notification`) and
+//     a lenient inbound classifier (`mcp_parse_inbound`).
+//   * Codecs: `mcp_build_initialize_params`, `mcp_parse_tools_result`
+//     (tools/list), `mcp_parse_tool_result` (tools/call), and
+//     `mcp_parse_resources_result` (resources/read).
+//   * A `.mcp.json` stdio server-config parser with bounds
+//     (`mcp_parse_server_config`).
+//
+// Deliberate deviations from the reference (documented for Main):
+//   * Protocol version defaults to `2026-07-28`; `2025-11-25` is accepted as
+//     legacy. Servers negotiate, we only stamp the default on initialize.
+//   * `McpMessage` deliberately carries no owned `std.json.Value` (params /
+//     result are not deep-copied); callers pass the raw parsed value into the
+//     codecs, which extract owned scalars only. `McpTool` carries `inputSchema`
+//     as encoded JSON text (`.None` when absent or null) so a client can
+//     advertise the server's declared input schema without re-parsing.
+//   * Tool-result text is concatenated and capped at `MCP_RESULT_TEXT_MAX_CHARS`
+//     with a `...[truncated]` marker.
+//   * This is the pure layer only; the spawn_io session client
+//     (`mcp_client.blood`) is a separate concern and is not included here.
+//
+// Wiring contract for Main: read `<project>/.mcp.json` via
+// `mcp_default_config_path`, parse with `mcp_parse_server_config`, frame server
+// stdout with `McpFramer`, classify lines with `mcp_parse_inbound`, and drive
+// the initialize/tools/resources codecs around a `spawn_io` child.
+
+// ---------------------------------------------------------------------------
+// Bounds and protocol constants
+// ---------------------------------------------------------------------------
+
+pub const MCP_PROTOCOL_VERSION: str = "2026-07-28"
+pub const MCP_LEGACY_PROTOCOL_VERSION: str = "2025-11-25"
+pub const MCP_MAX_LINE_BYTES: u64 = 4_194_304
+pub const MCP_MAX_TOOLS: u64 = 256
+pub const MCP_MAX_RESOURCES: u64 = 256
+pub const MCP_TOOL_NAME_MAX_CHARS: u64 = 128
+pub const MCP_RESULT_TEXT_MAX_CHARS: u64 = 262_144
+pub const MCP_STDERR_TAIL_BYTES: u64 = 4096
+pub const MCP_SERVERS_MAX: u64 = 32
+pub const MCP_COMMAND_MAX_CHARS: u64 = 4096
+pub const MCP_ARGS_MAX: u64 = 64
+pub const MCP_ENV_MAX: u64 = 64
+pub const MCP_TIMEOUT_MAX_MS: u64 = 86_400_000
+pub const MCP_DEFAULT_TIMEOUT_MS: u64 = 30_000
+pub const MCP_COMPACT_THRESHOLD: u64 = 65_536
+
+// ---------------------------------------------------------------------------
+// NDJSON framer
+// ---------------------------------------------------------------------------
+
+pub struct McpFramer {
+    priv buffer: std.bytes.Bytes
+    priv start: u64
+    priv scan: u64
+}
+
+pub fn mcp_framer_new() -> McpFramer {
+    McpFramer { buffer: std.bytes.Bytes.new(), start: 0u64, scan: 0u64 }
+}
+
+/// Append received bytes to the framing buffer.
+pub fn McpFramer.feed(mut f: McpFramer, chunk: [u8]) {
+    f.buffer.push_bytes(chunk)
+}
+
+/// Bytes buffered but not yet consumed into messages.
+pub fn McpFramer.pending(f: McpFramer) -> u64 {
+    f.buffer.len() - f.start
+}
+
+/// Decode the next complete newline-terminated line, or `.None` when more
+/// bytes are needed. Blank lines are skipped. Fails `std.Malformed` when a
+/// single line exceeds `MCP_MAX_LINE_BYTES` or is not valid UTF-8.
+pub fn McpFramer.next(mut f: McpFramer) -> std.Option<str> fails { std.Malformed } {
+    loop {
+        let nl = mcp_find_newline(f.buffer.view_of(), f.scan)
+        let .Some(nl_pos) = nl else {
+            if f.buffer.len() - f.start > MCP_MAX_LINE_BYTES {
+                fail std.Malformed { at: f.start }
+            }
+            f.scan = if f.buffer.len() >= 1u64 { f.buffer.len() - 1u64 } else { 0u64 }
+            return .None
+        }
+        let line = std.text.from_utf8_slice(f.buffer.view_range(f.start, nl_pos))?
+        f.start = nl_pos + 1u64
+        if f.scan < f.start {
+            f.scan = f.start
+        }
+        if std.text.trim(line).len() == 0u64 {
+            if f.pending() == 0u64 {
+                f.buffer.clear()
+                f.start = 0u64
+                f.scan = 0u64
+            }
+        } else {
+            if f.pending() == 0u64 {
+                f.buffer.clear()
+                f.start = 0u64
+                f.scan = 0u64
+            } else if f.start >= MCP_COMPACT_THRESHOLD {
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(f.buffer.view_range(f.start, f.buffer.len()))
+                f.buffer = rest
+                f.start = 0u64
+                f.scan = 0u64
+            }
+            return .Some(line)
+        }
+    }
+}
+
+/// Index of the first `\n` at or after `from`, else `.None`.
+priv fn mcp_find_newline(bytes: [u8], from: u64) -> std.Option<u64> {
+    let i = from
+    let total = bytes.len()
+    while i < total {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 inbound classification
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum McpMessageKind {
+    Response,
+    Notification,
+    Request,
+    Invalid,
+}
+
+/// A classified inbound message. Carries only owned scalars — params/result
+/// are left in the raw parsed value for the codecs (see module header).
+@derive(std.Eq, std.Show)
+pub struct McpMessage {
+    pub kind: McpMessageKind,
+    pub id: Option<str>,
+    pub method: Option<str>,
+    pub error_code: Option<i64>,
+    pub error_message: Option<str>,
+}
+
+priv fn mcp_invalid() -> McpMessage {
+    McpMessage { kind: McpMessageKind.Invalid, id: .None, method: .None, error_code: .None, error_message: .None }
+}
+
+/// Render a JSON-RPC id (string or integer) as text for correlation.
+priv fn mcp_id_text(id: view std.json.Value) -> Option<str> {
+    if id.is_str() {
+        return id.as_str()
+    }
+    if id.as_u64() is .Some(n) {
+        return .Some("${n}")
+    }
+    .None
+}
+
+/// Classify one inbound line. Anything that is not a `jsonrpc: "2.0"` object
+/// with a recognizable shape is `Invalid`.
+pub fn mcp_parse_inbound(line: view str) -> McpMessage {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .None {
+        return mcp_invalid()
+    }
+    let .Some(root) = parsed else {
+        return mcp_invalid()
+    }
+    if !root.is_object() {
+        return mcp_invalid()
+    }
+    let jsonrpc_field: Option<view std.json.Value> = root.get_view("jsonrpc")
+    if jsonrpc_field is .None {
+        return mcp_invalid()
+    }
+    let .Some(jf) = jsonrpc_field else {
+        return mcp_invalid()
+    }
+    if jf.as_str() is .None {
+        return mcp_invalid()
+    }
+    if (jf.as_str() ?? "") != "2.0" {
+        return mcp_invalid()
+    }
+    let method_field: Option<view std.json.Value> = root.get_view("method")
+    let id_field: Option<view std.json.Value> = root.get_view("id")
+    let result_field: Option<view std.json.Value> = root.get_view("result")
+    let error_field: Option<view std.json.Value> = root.get_view("error")
+    let method: Option<str> = .None
+    if method_field is .Some(mf) {
+        method = mf.as_str()
+    }
+    let id_text: Option<str> = .None
+    if id_field is .Some(idv) {
+        id_text = mcp_id_text(idv)
+    }
+    let error_code: Option<i64> = .None
+    let error_message: Option<str> = .None
+    if error_field is .Some(ev) {
+        match ev {
+            .Object { .. } => {
+                let code_field: Option<view std.json.Value> = ev.get_view("code")
+                if code_field is .Some(cfv) {
+                    error_code = cfv.as_i64()
+                }
+                let msg_field: Option<view std.json.Value> = ev.get_view("message")
+                if msg_field is .Some(mfv) {
+                    error_message = mfv.as_str()
+                }
+            }
+            _ => (),
+        }
+    }
+    if method is .Some(_) {
+        if id_text is .Some(_) {
+            return McpMessage { kind: McpMessageKind.Request, id: id_text, method: method, error_code: .None, error_message: .None }
+        }
+        return McpMessage { kind: McpMessageKind.Notification, id: .None, method: method, error_code: .None, error_message: .None }
+    }
+    if id_text is .Some(_) && (result_field is .Some(_) || error_field is .Some(_)) {
+        return McpMessage { kind: McpMessageKind.Response, id: id_text, method: .None, error_code: error_code, error_message: error_message }
+    }
+    mcp_invalid()
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 builders
+// ---------------------------------------------------------------------------
+
+/// Encode a JSON-RPC 2.0 request line (id is sent as a string).
+pub fn mcp_build_request(id: view str, method: view str, params: Option<std.json.Value>) -> str {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("jsonrpc", .Str { value: "2.0" })
+    b.push("id", .Str { value: id.to_owned() })
+    b.push("method", .Str { value: method.to_owned() })
+    if params is .Some(p) {
+        b.push("params", p)
+    }
+    std.json.ObjectBuilder.finish(b).encode()
+}
+
+/// Encode a JSON-RPC 2.0 notification line (no id).
+pub fn mcp_build_notification(method: view str, params: Option<std.json.Value>) -> str {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("jsonrpc", .Str { value: "2.0" })
+    b.push("method", .Str { value: method.to_owned() })
+    if params is .Some(p) {
+        b.push("params", p)
+    }
+    std.json.ObjectBuilder.finish(b).encode()
+}
+
+/// Encode a JSON-RPC 2.0 success response line (echoes the request id).
+pub fn mcp_build_response(id: view str, result: std.json.Value) -> str {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("jsonrpc", .Str { value: "2.0" })
+    b.push("id", .Str { value: id.to_owned() })
+    b.push("result", result)
+    std.json.ObjectBuilder.finish(b).encode()
+}
+
+/// Encode a JSON-RPC 2.0 error response line (echoes the request id).
+pub fn mcp_build_error_response(id: view str, code: i64, message: view str) -> str {
+    let err = std.json.object()
+    err.push("code", std.json.Value.from_i64(code))
+    err.push("message", .Str { value: message.to_owned() })
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("jsonrpc", .Str { value: "2.0" })
+    b.push("id", .Str { value: id.to_owned() })
+    b.push("error", std.json.ObjectBuilder.finish(err))
+    std.json.ObjectBuilder.finish(b).encode()
+}
+
+/// The `initialize` request params: protocol version, empty capabilities, and
+/// client info.
+pub fn mcp_build_initialize_params(client_name: view str, client_version: view str) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.object()
+    b.push("protocolVersion", .Str { value: MCP_PROTOCOL_VERSION })
+    b.push("capabilities", std.json.ObjectBuilder.finish(std.json.object()))
+    let info: std.json.ObjectBuilder = std.json.object()
+    info.push("name", .Str { value: client_name.to_owned() })
+    info.push("version", .Str { value: client_version.to_owned() })
+    b.push("clientInfo", std.json.ObjectBuilder.finish(info))
+    std.json.ObjectBuilder.finish(b)
+}
+
+// ---------------------------------------------------------------------------
+// tools/list, tools/call, resources/read codecs
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct McpTool {
+    pub name: str,
+    pub description: Option<str>,
+    /// The tool's `inputSchema` as encoded JSON text, or `.None` when the
+    /// server omitted it (or sent null). Clients advertise it verbatim.
+    pub input_schema: Option<str>,
+}
+
+/// Parse a `tools/list` result into bounded tools.
+pub fn mcp_parse_tools_result(result: view std.json.Value) -> std.Result<Vec<McpTool>, str> {
+    if !result.is_object() {
+        return .Err { error: "tools result is not an object" }
+    }
+    let tools_field: Option<view std.json.Value> = result.get_view("tools")
+    if tools_field is .None {
+        return .Err { error: "tools result missing \"tools\"" }
+    }
+    let .Some(tv) = tools_field else {
+        return .Err { error: "tools result missing \"tools\"" }
+    }
+    let out: Vec<McpTool> = []
+    match tv {
+        .List { items } => {
+            if items.len() > MCP_MAX_TOOLS {
+                return .Err { error: "too many tools" }
+            }
+            let i: u64 = 0
+            while i < items.len() {
+                let item: std.json.Value = items.get(i)
+                if !item.is_object() {
+                    return .Err { error: "tool entry must be an object" }
+                }
+                let name_field: Option<view std.json.Value> = item.get_view("name")
+                if name_field is .None {
+                    return .Err { error: "tool missing name" }
+                }
+                let .Some(nf) = name_field else {
+                    return .Err { error: "tool missing name" }
+                }
+                if nf.as_str() is .None {
+                    return .Err { error: "tool name must be a string" }
+                }
+                let name: str = nf.as_str() ?? ""
+                if name.len() == 0u64 || name.len() > MCP_TOOL_NAME_MAX_CHARS {
+                    return .Err { error: "tool name out of bounds" }
+                }
+                let desc: Option<str> = .None
+                let desc_field: Option<view std.json.Value> = item.get_view("description")
+                if desc_field is .Some(df) {
+                    desc = df.as_str()
+                }
+                let schema: Option<str> = .None
+                let schema_val: Option<std.json.Value> = try {
+                    .Some(std.json.Value.get(item, "inputSchema")?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                if schema_val is .Some(sv) {
+                    if !sv.is_null() {
+                        schema = .Some(sv.encode())
+                    }
+                }
+                out.push(McpTool { name: name, description: desc, input_schema: schema })
+                i += 1u64
+            }
+        }
+        _ => return .Err { error: "tools is not an array" },
+    }
+    .Ok { value: out }
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpToolResult {
+    pub text: str,
+    pub is_error: bool,
+}
+
+/// Parse a `tools/call` result: concatenate `text` content blocks (capped) and
+/// surface `isError`.
+pub fn mcp_parse_tool_result(result: view std.json.Value) -> std.Result<McpToolResult, str> {
+    if !result.is_object() {
+        return .Err { error: "tool result is not an object" }
+    }
+    let is_error: bool = false
+    let err_field: Option<view std.json.Value> = result.get_view("isError")
+    if err_field is .Some(ev) {
+        if ev.as_bool() is .Some(b) {
+            is_error = b
+        }
+    }
+    let text_acc: str = ""
+    let content_field: Option<view std.json.Value> = result.get_view("content")
+    if content_field is .Some(cv) {
+        match cv {
+            .List { items } => {
+                let i: u64 = 0
+                while i < items.len() {
+                    let item: std.json.Value = items.get(i)
+                    if item.is_object() {
+                        let type_field: Option<view std.json.Value> = item.get_view("type")
+                        let is_text: bool = false
+                        if type_field is .Some(tf) {
+                            if tf.as_str() is .Some(t) {
+                                is_text = t == "text"
+                            }
+                        }
+                        if is_text {
+                            let text_field: Option<view std.json.Value> = item.get_view("text")
+                            if text_field is .Some(tfv) {
+                                if tfv.as_str() is .Some(t) {
+                                    if text_acc.len() > 0u64 {
+                                        text_acc = "${text_acc}\n${t}"
+                                    } else {
+                                        text_acc = t
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+            _ => (),
+        }
+    }
+    let bounded: str = bloodpi.memory_bound_chars(text_acc, MCP_RESULT_TEXT_MAX_CHARS)
+    let final_text: str = if bounded.len() == text_acc.len() {
+        bounded
+    } else {
+        "${bounded}\n...[truncated]"
+    }
+    .Ok { value: McpToolResult { text: final_text, is_error: is_error } }
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpResourceContent {
+    pub uri: str,
+    pub mime_type: Option<str>,
+    pub text: Option<str>,
+}
+
+/// Parse a `resources/read` result into bounded resource contents.
+pub fn mcp_parse_resources_result(result: view std.json.Value) -> std.Result<Vec<McpResourceContent>, str> {
+    if !result.is_object() {
+        return .Err { error: "resources result is not an object" }
+    }
+    let contents_field: Option<view std.json.Value> = result.get_view("contents")
+    if contents_field is .None {
+        return .Err { error: "resources result missing \"contents\"" }
+    }
+    let .Some(cv) = contents_field else {
+        return .Err { error: "resources result missing \"contents\"" }
+    }
+    let out: Vec<McpResourceContent> = []
+    match cv {
+        .List { items } => {
+            if items.len() > MCP_MAX_RESOURCES {
+                return .Err { error: "too many resources" }
+            }
+            let i: u64 = 0
+            while i < items.len() {
+                let item: std.json.Value = items.get(i)
+                if !item.is_object() {
+                    return .Err { error: "resource entry must be an object" }
+                }
+                let uri_field: Option<view std.json.Value> = item.get_view("uri")
+                if uri_field is .None {
+                    return .Err { error: "resource missing uri" }
+                }
+                let .Some(uf) = uri_field else {
+                    return .Err { error: "resource missing uri" }
+                }
+                if uf.as_str() is .None {
+                    return .Err { error: "resource uri must be a string" }
+                }
+                let uri: str = uf.as_str() ?? ""
+                let mime: Option<str> = .None
+                let mime_field: Option<view std.json.Value> = item.get_view("mimeType")
+                if mime_field is .Some(mf) {
+                    mime = mf.as_str()
+                }
+                let text: Option<str> = .None
+                let text_field: Option<view std.json.Value> = item.get_view("text")
+                if text_field is .Some(tf) {
+                    text = tf.as_str()
+                }
+                out.push(McpResourceContent { uri: uri, mime_type: mime, text: text })
+                i += 1u64
+            }
+        }
+        _ => return .Err { error: "contents is not an array" },
+    }
+    .Ok { value: out }
+}
+
+// ---------------------------------------------------------------------------
+// .mcp.json server config
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct McpServerConfig {
+    pub name: str,
+    pub command: str,
+    pub args: Vec<str>,
+    pub env: Vec<(str, str)>,
+    pub cwd: Option<str>,
+    pub enabled: bool,
+    pub timeout_ms: u64,
+}
+
+/// Default `.mcp.json` location for a project directory.
+pub fn mcp_default_config_path(project_dir: view str) -> str {
+    std.path.join(project_dir.to_owned(), ".mcp.json")
+}
+
+/// Parse `.mcp.json` `{ "mcpServers": { name: { type?, command, args?, env?,
+/// cwd?, enabled?, timeout? } } }`. `type` must be `"stdio"` or absent;
+/// `enabled` defaults to true; `timeout` is milliseconds (0 disables) defaulting
+/// to `MCP_DEFAULT_TIMEOUT_MS`. Collects every per-server diagnostic at once.
+pub fn mcp_parse_server_config(text: view str) -> std.Result<Vec<McpServerConfig>, Vec<str>> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(root) = parsed else {
+        return .Err { error: ["server config is not valid JSON"] }
+    }
+    if !root.is_object() {
+        return .Err { error: ["server config root must be an object"] }
+    }
+    let servers_field: Option<view std.json.Value> = root.get_view("mcpServers")
+    if servers_field is .None {
+        return .Err { error: ["server config missing \"mcpServers\""] }
+    }
+    let .Some(sv) = servers_field else {
+        return .Err { error: ["server config missing \"mcpServers\""] }
+    }
+    if !sv.is_object() {
+        return .Err { error: ["\"mcpServers\" must be an object"] }
+    }
+    let out: Vec<McpServerConfig> = []
+    let errors: Vec<str> = []
+    match sv {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n > MCP_SERVERS_MAX {
+                return .Err { error: ["too many MCP servers"] }
+            }
+            let i: u64 = 0
+            while i < n {
+                let name: str = keys.get(i).clone()
+                let cfg: std.json.Value = values.get(i)
+                let errors_before: u64 = errors.len()
+                if cfg.is_object() {
+                    let type_field: Option<view std.json.Value> = cfg.get_view("type")
+                    if type_field is .Some(tf) {
+                        if tf.as_str() is .None {
+                            errors.push("server \"${name}\" type must be a string")
+                        } else {
+                            if (tf.as_str() ?? "") != "stdio" {
+                                errors.push("server \"${name}\" type must be \"stdio\"")
+                            }
+                        }
+                    }
+                    let command_slot: Option<str> = .None
+                    let cmd_field: Option<view std.json.Value> = cfg.get_view("command")
+                    if cmd_field is .Some(cf) {
+                        if cf.as_str() is .None {
+                            errors.push("server \"${name}\" command must be a string")
+                        } else {
+                            let c: str = cf.as_str() ?? ""
+                            if c.len() == 0u64 || c.len() > MCP_COMMAND_MAX_CHARS {
+                                errors.push("server \"${name}\" command out of bounds")
+                            } else {
+                                command_slot = .Some(c)
+                            }
+                        }
+                    } else {
+                        errors.push("server \"${name}\" missing command")
+                    }
+                    let args: Vec<str> = []
+                    let args_field: Option<view std.json.Value> = cfg.get_view("args")
+                    if args_field is .Some(av) {
+                        match av {
+                            .List { items } => {
+                                if items.len() > MCP_ARGS_MAX {
+                                    errors.push("server \"${name}\" has too many args")
+                                }
+                                let ai: u64 = 0
+                                while ai < items.len() {
+                                    let arg: std.json.Value = items.get(ai)
+                                    if arg.as_str() is .Some(a) {
+                                        args.push(a)
+                                    } else {
+                                        errors.push("server \"${name}\" arg must be a string")
+                                    }
+                                    ai += 1u64
+                                }
+                            }
+                            _ => errors.push("server \"${name}\" args must be an array"),
+                        }
+                    }
+                    let env_pairs: Vec<(str, str)> = []
+                    let env_field: Option<view std.json.Value> = cfg.get_view("env")
+                    if env_field is .Some(ev) {
+                        if ev.is_object() {
+                            match ev {
+                                .Object { keys: ekeys, values: evalues } => {
+                                    let en: u64 = std.num.min<u64>(ekeys.len(), evalues.len())
+                                    if en > MCP_ENV_MAX {
+                                        errors.push("server \"${name}\" has too many env entries")
+                                    }
+                                    let ei: u64 = 0
+                                    while ei < en {
+                                        let ekey: str = ekeys.get(ei).clone()
+                                        let eval: std.json.Value = evalues.get(ei)
+                                        if eval.as_str() is .Some(v) {
+                                            env_pairs.push((ekey, v))
+                                        } else {
+                                            errors.push("server \"${name}\" env value must be a string")
+                                        }
+                                        ei += 1u64
+                                    }
+                                }
+                                _ => errors.push("server \"${name}\" env must be an object"),
+                            }
+                        } else {
+                            errors.push("server \"${name}\" env must be an object")
+                        }
+                    }
+                    let cwd_slot: Option<str> = .None
+                    let cwd_field: Option<view std.json.Value> = cfg.get_view("cwd")
+                    if cwd_field is .Some(cwf) {
+                        if cwf.as_str() is .None {
+                            errors.push("server \"${name}\" cwd must be a string")
+                        } else {
+                            cwd_slot = cwf.as_str()
+                        }
+                    }
+                    let enabled_slot: bool = true
+                    let enabled_field: Option<view std.json.Value> = cfg.get_view("enabled")
+                    if enabled_field is .Some(edf) {
+                        if edf.as_bool() is .Some(b) {
+                            enabled_slot = b
+                        } else {
+                            errors.push("server \"${name}\" enabled must be a boolean")
+                        }
+                    }
+                    let timeout_slot: u64 = MCP_DEFAULT_TIMEOUT_MS
+                    let timeout_field: Option<view std.json.Value> = cfg.get_view("timeout")
+                    if timeout_field is .Some(tmf) {
+                        if tmf.as_u64() is .Some(ms) {
+                            if ms > MCP_TIMEOUT_MAX_MS {
+                                errors.push("server \"${name}\" timeout out of range")
+                            } else {
+                                timeout_slot = ms
+                            }
+                        } else {
+                            errors.push("server \"${name}\" timeout must be an integer")
+                        }
+                    }
+                    if (command_slot is .Some(_)) && (errors.len() == errors_before) {
+                        out.push(McpServerConfig {
+                            name: name,
+                            command: command_slot ?? "",
+                            args: args,
+                            env: env_pairs,
+                            cwd: cwd_slot,
+                            enabled: enabled_slot,
+                            timeout_ms: timeout_slot,
+                        })
+                    }
+                } else {
+                    errors.push("server \"${name}\" must be an object")
+                }
+                i += 1u64
+            }
+        }
+        _ => return .Err { error: ["\"mcpServers\" must be an object"] },
+    }
+    if errors.len() > 0u64 {
+        return .Err { error: errors }
+    }
+    .Ok { value: out }
+}
+// ---------------------------------------------------------------------------
+// Tests (pure; no services required)
+// ---------------------------------------------------------------------------
+
+test "mcp framer decodes newline-delimited messages" {
+    let framer = mcp_framer_new()
+    framer.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"))
+    match framer.next()? {
+        .Some(text) => assert text == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(std.bytes.of_str("{\"a\":1}\n"))
+    both.push_bytes(std.bytes.of_str("{\"b\":2}\n"))
+    framer.feed(both.view_of())
+    match framer.next()? {
+        .Some(text) => assert text == "{\"a\":1}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    match framer.next()? {
+        .Some(text) => assert text == "{\"b\":2}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert framer.pending() == 0u64
+}
+
+test "mcp framer buffers partial lines across feeds" {
+    let framer = mcp_framer_new()
+    framer.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\","))
+    match framer.next()? {
+        .Some(_) => fail std.Malformed { at: 0u64 },
+        .None => (),
+    }
+    framer.feed(std.bytes.of_str("\"method\":\"x\"}\n"))
+    match framer.next()? {
+        .Some(text) => assert text == "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert framer.pending() == 0u64
+}
+
+test "mcp framer feeds byte-by-byte" {
+    let frame = std.bytes.of_str("{\"ok\":true}\n")
+    let framer = mcp_framer_new()
+    let total = frame.len()
+    let i = 0u64
+    while i < total {
+        framer.feed(frame.view_range(i, i + 1u64))
+        i += 1u64
+    }
+    match framer.next()? {
+        .Some(text) => assert text == "{\"ok\":true}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    assert framer.pending() == 0u64
+}
+
+test "mcp framer skips blank lines" {
+    let framer = mcp_framer_new()
+    framer.feed(std.bytes.of_str("\n\n{\"a\":1}\n\n"))
+    match framer.next()? {
+        .Some(text) => assert text == "{\"a\":1}",
+        .None => fail std.Malformed { at: 0u64 },
+    }
+    match framer.next()? {
+        .Some(_) => fail std.Malformed { at: 0u64 },
+        .None => (),
+    }
+    assert framer.pending() == 0u64
+}
+
+test "mcp framer rejects oversize lines" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_bytes(std.bytes.of_str("xxxxxxxxxx"))
+    while buf.len() <= MCP_MAX_LINE_BYTES {
+        let snap: std.bytes.Bytes = std.bytes.Bytes.new()
+        snap.push_bytes(buf.view_of())
+        buf.push_bytes(snap.view_of())
+    }
+    let framer = mcp_framer_new()
+    framer.feed(buf.view_of())
+    let oversize: bool = try {
+        let _msg = framer.next()?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    assert oversize
+}
+
+test "mcp parse inbound classifies json-rpc messages" {
+    let req = mcp_parse_inbound("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/list\"}")
+    assert req.kind == McpMessageKind.Request
+    assert (req.id ?? "") == "1"
+    assert (req.method ?? "") == "tools/list"
+    let note = mcp_parse_inbound("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert note.kind == McpMessageKind.Notification
+    assert note.id is .None
+    let resp = mcp_parse_inbound("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}")
+    assert resp.kind == McpMessageKind.Response
+    assert (resp.id ?? "") == "7"
+    let err = mcp_parse_inbound("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32600,\"message\":\"bad request\"}}")
+    assert err.kind == McpMessageKind.Response
+    assert (err.error_code ?? 0i64) == -32600i64
+    assert (err.error_message ?? "") == "bad request"
+    assert mcp_parse_inbound("{\"id\":1,\"method\":\"x\"}").kind == McpMessageKind.Invalid
+    assert mcp_parse_inbound("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}").kind == McpMessageKind.Invalid
+    assert mcp_parse_inbound("not json").kind == McpMessageKind.Invalid
+    assert mcp_parse_inbound("[1,2,3]").kind == McpMessageKind.Invalid
+}
+
+test "mcp builds requests and notifications that round-trip" {
+    let req_line = mcp_build_request("42", "tools/call", .None)
+    let req = mcp_parse_inbound(req_line)
+    assert req.kind == McpMessageKind.Request
+    assert (req.id ?? "") == "42"
+    assert (req.method ?? "") == "tools/call"
+    let note_line = mcp_build_notification("notifications/cancelled", .None)
+    let note = mcp_parse_inbound(note_line)
+    assert note.kind == McpMessageKind.Notification
+    assert (note.method ?? "") == "notifications/cancelled"
+    let resp_line = mcp_build_response("42", std.json.Value.from_u64(7u64))
+    let resp = mcp_parse_inbound(resp_line)
+    assert resp.kind == McpMessageKind.Response
+    assert (resp.id ?? "") == "42"
+    let err_line = mcp_build_error_response("42", -32601i64, "nope")
+    let err_resp = mcp_parse_inbound(err_line)
+    assert err_resp.kind == McpMessageKind.Response
+    assert (err_resp.error_code ?? 0i64) == -32601i64
+    assert (err_resp.error_message ?? "") == "nope"
+}
+
+test "mcp initialize params carry protocol version and client info" {
+    let params = mcp_build_initialize_params("harness", "1.2.3")
+    let text = params.encode()
+    let parsed: std.json.Value = std.json.Value.parse(text)?
+    assert parsed.is_object()
+    let pv_val: str = ""
+    let pv: Option<view std.json.Value> = parsed.get_view("protocolVersion")
+    if pv is .Some(pvf) {
+        pv_val = pvf.as_str() ?? ""
+    }
+    assert pv_val == MCP_PROTOCOL_VERSION
+    let name_val: str = ""
+    let version_val: str = ""
+    let info: Option<view std.json.Value> = parsed.get_view("clientInfo")
+    if info is .Some(if_) {
+        let name_field: Option<view std.json.Value> = if_.get_view("name")
+        if name_field is .Some(nf) {
+            name_val = nf.as_str() ?? ""
+        }
+        let version_field: Option<view std.json.Value> = if_.get_view("version")
+        if version_field is .Some(vf) {
+            version_val = vf.as_str() ?? ""
+        }
+    }
+    assert name_val == "harness"
+    assert version_val == "1.2.3"
+}
+
+test "mcp parses tools list result" {
+    let v: std.json.Value = std.json.Value.parse("{\"tools\":[{\"name\":\"read\",\"description\":\"read a file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},{\"name\":\"write\"}]}")?
+    match mcp_parse_tools_result(v) {
+        .Ok { value: tools } => {
+            assert tools.len() == 2u64
+            assert tools[0].name == "read"
+            if tools[0].description is .Some(d) {
+                assert d == "read a file"
+            } else {
+                assert false
+            }
+            assert tools[1].description is .None
+            if tools[0].input_schema is .Some(s) {
+                assert s.contains("\"type\":\"object\"") && s.contains("\"path\"")
+            } else {
+                assert false
+            }
+            assert tools[1].input_schema is .None
+        }
+        .Err { .. } => assert false,
+    }
+    let schema_doc = "{\"tools\":[{\"name\":\"s\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}]}"
+    let sv: std.json.Value = std.json.Value.parse(schema_doc)?
+    match mcp_parse_tools_result(sv) {
+        .Ok { value: tools } => {
+            if tools[0].input_schema is .Some(s) {
+                assert s.contains("\"q\"")
+            } else {
+                assert false
+            }
+        }
+        .Err { .. } => assert false,
+    }
+    let bad: std.json.Value = std.json.Value.parse("{\"tools\":[{\"description\":\"no name\"}]}")?
+    match mcp_parse_tools_result(bad) {
+        .Err { .. } => (),
+        .Ok { .. } => assert false,
+    }
+}
+
+test "mcp parses tool call result text and isError" {
+    let v: std.json.Value = std.json.Value.parse("{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"text\",\"text\":\"world\"}],\"isError\":true}")?
+    match mcp_parse_tool_result(v) {
+        .Ok { value: res } => {
+            assert res.text == "hello\nworld"
+            assert res.is_error == true
+        }
+        .Err { .. } => assert false,
+    }
+    let plain: std.json.Value = std.json.Value.parse("{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}")?
+    match mcp_parse_tool_result(plain) {
+        .Ok { value: res } => {
+            assert res.text == "ok"
+            assert res.is_error == false
+        }
+        .Err { .. } => assert false,
+    }
+}
+
+test "mcp tool result text is truncated with a marker" {
+    let acc: str = "ab"
+    while acc.len() < 300_000u64 {
+        acc = "${acc}${acc}"
+    }
+    let doc = "{\"content\":[{\"type\":\"text\",\"text\":\"${acc}\"}]}"
+    let v: std.json.Value = std.json.Value.parse(doc)?
+    match mcp_parse_tool_result(v) {
+        .Ok { value: res } => {
+            assert res.text.len() <= MCP_RESULT_TEXT_MAX_CHARS + 32u64
+            assert res.text.contains("[truncated]")
+        }
+        .Err { .. } => assert false,
+    }
+}
+
+test "mcp parses resources read contents" {
+    let v: std.json.Value = std.json.Value.parse("{\"contents\":[{\"uri\":\"file:///a.txt\",\"mimeType\":\"text/plain\",\"text\":\"hi\"},{\"uri\":\"file:///b.txt\"}]}")?
+    match mcp_parse_resources_result(v) {
+        .Ok { value: contents } => {
+            assert contents.len() == 2u64
+            assert contents[0].uri == "file:///a.txt"
+            assert (contents[0].mime_type ?? "") == "text/plain"
+            assert (contents[0].text ?? "") == "hi"
+            assert contents[1].text is .None
+        }
+        .Err { .. } => assert false,
+    }
+    let bad: std.json.Value = std.json.Value.parse("{\"contents\":[{\"mimeType\":\"text/plain\"}]}")?
+    match mcp_parse_resources_result(bad) {
+        .Err { .. } => (),
+        .Ok { .. } => assert false,
+    }
+}
+
+test "mcp server config applies defaults and parses fields" {
+    let doc: str = "{\"mcpServers\":{\"files\":{\"command\":\"npx\",\"args\":[\"-y\",\"server\"],\"env\":{\"KEY\":\"val\"},\"cwd\":\"/tmp\",\"timeout\":5000}}}"
+    match mcp_parse_server_config(doc) {
+        .Ok { value: servers } => {
+            assert servers.len() == 1u64
+            let s = servers[0]
+            assert s.name == "files"
+            assert s.command == "npx"
+            assert s.args.len() == 2u64
+            assert s.args[0] == "-y"
+            assert s.args[1] == "server"
+            assert s.env.len() == 1u64
+            assert (s.cwd ?? "") == "/tmp"
+            assert s.enabled == true
+            assert s.timeout_ms == 5000u64
+        }
+        .Err { .. } => assert false,
+    }
+}
+
+test "mcp server config rejects bad type and out-of-range timeout" {
+    let bad_type: str = "{\"mcpServers\":{\"s\":{\"type\":\"http\",\"command\":\"x\"}}}"
+    match mcp_parse_server_config(bad_type) {
+        .Err { .. } => (),
+        .Ok { .. } => assert false,
+    }
+    let bad_timeout: str = "{\"mcpServers\":{\"s\":{\"command\":\"x\",\"timeout\":999999999}}}"
+    match mcp_parse_server_config(bad_timeout) {
+        .Err { .. } => (),
+        .Ok { .. } => assert false,
+    }
+    let missing_cmd: str = "{\"mcpServers\":{\"s\":{\"args\":[]}}}"
+    match mcp_parse_server_config(missing_cmd) {
+        .Err { .. } => (),
+        .Ok { .. } => assert false,
+    }
+    let no_servers: str = "{\"other\":1}"
+    match mcp_parse_server_config(no_servers) {
+        .Err { .. } => (),
+        .Ok { .. } => assert false,
+    }
+}
+
+test "mcp server config default timeout and enabled" {
+    let doc: str = "{\"mcpServers\":{\"s\":{\"command\":\"python\",\"args\":[\"-m\",\"srv\"]}}}"
+    match mcp_parse_server_config(doc) {
+        .Ok { value: servers } => {
+            let s = servers[0]
+            assert s.timeout_ms == MCP_DEFAULT_TIMEOUT_MS
+            assert s.enabled == true
+            assert s.cwd is .None
+            assert s.env.len() == 0u64
+        }
+        .Err { .. } => assert false,
+    }
+}

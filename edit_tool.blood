@@ -1,0 +1,714 @@
+namespace bloodpi
+
+priv fn edit_detect_crlf(content: str) -> bool {
+    let .Some(crlf) = std.text.find_sub_in(content, 0u64, content.len(), "\r\n") else {
+        return false
+    }
+    let .Some(lf) = std.text.find_sub_in(content, 0u64, content.len(), "\n") else {
+        return true
+    }
+    crlf < lf
+}
+
+/// True when `s` contains a NUL byte, which the reference edit tool rejects.
+priv fn edit_contains_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Number of UTF-16 code units in `s`; the reference success summary counts
+/// characters with JavaScript's `String.prototype.length`.
+priv fn edit_utf16_len(s: str) -> u64 {
+    let units = 0u64
+    for c: u32 in s.chars() {
+        units += if c < 65536u32 { 1u64 } else { 2u64 }
+    }
+    units
+}
+
+/// Number of `\n` bytes before byte `at` in `content`.
+priv fn edit_newlines_before(content: str, at: u64) -> u64 {
+    let lines = 0u64
+    let i = 0u64
+    while i < at {
+        if content.byte(i) == 10u8 {
+            lines += 1u64
+        }
+        i += 1u64
+    }
+    lines
+}
+
+/// 1-based line numbers of up to `limit` exact (non-overlapping, left-to-right)
+/// occurrences of `needle` in `content`.
+priv fn edit_occurrence_lines(content: str, needle: str, limit: u64) -> Vec<u64> {
+    let lines = Vec.new<u64>()
+    let at = 0u64
+    while lines.len() < limit {
+        let .Some(index) = std.text.find_sub_in(content, at, content.len(), needle) else {
+            break
+        }
+        lines.push(edit_newlines_before(content, index) + 1u64)
+        at = index + needle.len()
+    }
+    lines
+}
+
+/// Truncate one preview line to the reference's 80 UTF-16 units: whole
+/// characters only, with an ellipsis appended when the line is longer.
+priv fn edit_truncate_preview_line(line: str) -> str {
+    if edit_utf16_len(line) <= 80u64 {
+        return line.clone()
+    }
+    let out = std.text.with_capacity(line.len())
+    let units = 0u64
+    let at = 0u64
+    while at < line.len() && units < 79u64 {
+        let decoded = line.decode_char(at)
+        out.push_char(decoded.c)
+        units += if decoded.c < 65536u32 { 1u64 } else { 2u64 }
+        at += decoded.len
+    }
+    out.push("…")
+    out
+}
+
+/// The reference `format_preview_window`: up to 11 lines around `center`
+/// (0-based), each shown as `  {1-based number} | {text}`, newline-joined.
+priv fn edit_preview_window(lines: [str], center: u64) -> str {
+    let start = if center > 5u64 { center - 5u64 } else { 0u64 }
+    let end = if center + 6u64 < lines.len() { center + 6u64 } else { lines.len() }
+    let out = std.text.with_capacity((end - start) * 96u64)
+    let number = start
+    while number < end {
+        if number > start {
+            out.push("\n")
+        }
+        out.push("  ")
+        out.push_u64(number + 1u64)
+        out.push(" | ")
+        out.push(edit_truncate_preview_line(lines[number]))
+        number += 1u64
+    }
+    out
+}
+
+/// Reference `format_occurrence_error`: count, capped previews, and the
+/// disambiguation hint.
+priv fn edit_occurrence_error(path: str, content: str, needle: str, count: u64) -> str {
+    let more = if count > 5u64 { " (showing first 5 of ${count})" } else { "" }
+    let lines = content.split("\n")
+    let recorded = edit_occurrence_lines(content, needle, 5u64)
+    let previews = std.text.with_capacity(content.len())
+    let first = true
+    for line in recorded {
+        if !first {
+            previews.push("\n\n")
+        }
+        first = false
+        previews.push(edit_preview_window(lines.view_of(), line - 1u64))
+    }
+    "Found ${count} occurrences in ${path}${more}:\n\n${previews}\n\nAdd more context lines to disambiguate."
+}
+
+/// Reference `format_match_error` for the replace tool's fuzzy-enabled path:
+/// heading, closest-match context with similarity and the first differing
+/// line, and a hint.
+priv fn edit_match_error(path: str, search_text: str, outcome: MatchOutcome) -> str {
+    match outcome.closest {
+        .None => "Could not find a close enough match in ${path}."
+        .Some(closest) => {
+            let similarity = std.f64.round(closest.confidence * 100.0).to_u64()
+            let threshold_percent = std.f64.round(FUZZY_DEFAULT_THRESHOLD * 100.0).to_u64()
+            let search_lines = search_text.split("\n")
+            let actual_lines = closest.actual_text.split("\n")
+            let total = if search_lines.len() > actual_lines.len() { search_lines.len() } else { actual_lines.len() }
+            let old_line: str = ""
+            let new_line: str = ""
+            let differing = false
+            let index = 0u64
+            while index < total {
+                let old: str = if index < search_lines.len() { search_lines[index] } else { "" }
+                let new: str = if index < actual_lines.len() { actual_lines[index] } else { "" }
+                if old != new {
+                    old_line = old
+                    new_line = new
+                    differing = true
+                    break
+                }
+                index += 1u64
+            }
+            let old_final: str = if differing { old_line } else { search_lines[0u64] }
+            let new_final: str = if differing { new_line } else { actual_lines[0u64] }
+            let hint = if outcome.fuzzy_matches is .Some(n) && n > 1u64 {
+                "Found ${n} high-confidence matches. Provide more context to make it unique."
+            } else {
+                "Closest match was below the ${threshold_percent}% similarity threshold."
+            }
+            "Could not find a close enough match in ${path}.\n\nClosest match (${similarity}% similar) at line ${closest.start_line}:\n  - ${old_final}\n  + ${new_final}\n${hint}"
+        }
+    }
+}
+
+priv fn edit_patch_warnings_text(warnings: Vec<str>) -> str {
+    let out = std.text.with_capacity(64u64)
+    for warning in warnings {
+        out.push("\nNote: ${warning}")
+    }
+    out
+}
+
+/// Structured `patch` edit mode: parse one path + edits[] plan, apply it in
+/// memory with the pure edit_patch engine, then persist the final result
+/// atomically (delete, create, update, optional move). No partial write occurs
+/// when parsing or applying fails.
+priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let plan = match parse_edit_patch_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return failure(call_id.clone(), message),
+    }
+    let path = plan.path.clone()
+    let source_exists = std.sys.Fs.exists(path.clone())?
+    let destination_path = "".clone()
+    let idx = 0u64
+    while idx < plan.entries.len() {
+        let entry = plan.entries[idx]
+        if entry.rename is .Some(name) {
+            destination_path = name.clone()
+        }
+        idx += 1u64
+    }
+    let destination_exists = if destination_path.is_empty() {
+        false
+    } else {
+        std.sys.Fs.exists(destination_path.clone())?
+    }
+    let raw: str = if source_exists {
+        let bytes = std.sys.Fs.read_regular_bounded(path.clone(), FILE_READ_MAX_BYTES)?
+        bytes.to_str()?
+    } else {
+        "".clone()
+    }
+    let bom = raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8
+    let crlf = edit_detect_crlf(raw)
+    let body: str = if bom { raw[3u64..raw.len()].clone() } else { raw }
+    let content = std.text.replace(body, "\r\n", "\n")
+    let applied = match apply_edit_patch(plan, content, source_exists, destination_exists, edit_patch_default_options()) {
+        .Ok(value) => value,
+        .Err(message) => return failure(call_id.clone(), message),
+    }
+    let warnings = edit_patch_warnings_text(applied.warnings)
+    if applied.op is .Delete {
+        if source_exists {
+            std.sys.Fs.remove(path.clone())?
+        }
+        return make_result(call_id.clone(), true, "Deleted ${path}.${warnings}", "")
+    }
+    let updated = match applied.content {
+        .Some(value) => value,
+        .None => return failure(call_id.clone(), "patch produced no file content"),
+    }
+    if updated.len() > FILE_READ_MAX_BYTES {
+        return failure(call_id.clone(), "edited content exceeds limit")
+    }
+    let restored_body: str = if crlf {
+        std.text.replace(updated, "\n", "\r\n")
+    } else {
+        updated
+    }
+    let persisted: str = if bom {
+        let prefix = std.text.from_utf8_lossy(b"\xEF\xBB\xBF")
+        let combined = std.text.with_capacity(prefix.len() + restored_body.len())
+        combined.push(prefix)
+        combined.push(restored_body)
+        combined
+    } else {
+        restored_body
+    }
+    let target_path = match applied.move_to {
+        .Some(value) => value,
+        .None => path.clone(),
+    }
+    std.sys.Fs.write_atomic(target_path.clone(), persisted)?
+    if target_path != path && source_exists {
+        std.sys.Fs.remove(path.clone())?
+    }
+    let verb = if applied.op is .Create { "Created" } else if target_path != path { "Moved" } else { "Updated" }
+    make_result(call_id.clone(), true, "${verb} ${target_path}.${warnings}", "")
+}
+
+/// Applies a validated edit to `path`. Arguments arrive already parsed and
+/// schema-checked by the dispatcher or by {@link execute_edit}.
+priv fn edit_run(call_id: str, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if args.get_view("edits") is .Some(_) || config.edit_patch {
+        return edit_patch_run(call_id, args, config)?
+    }
+    if args.get_view("input") is .Some(_) {
+        if config.edit_hashline {
+            return execute_hashline(call_id, arg_str(args, "input"), config)
+        }
+        return execute_sloppy(call_id, arg_str(args, "input"), config)
+    }
+    let path = arg_str(args, "path")
+    let old_string = arg_str(args, "old_string")
+    let new_string = arg_str(args, "new_string")
+    let replace_all = opt_arg_bool(args, "replace_all") ?? false
+    if old_string.is_empty() {
+        return failure(call_id.clone(), "old_string must not be empty")
+    }
+    if edit_contains_nul(old_string) || edit_contains_nul(new_string) {
+        return failure(call_id.clone(), "NUL bytes are not allowed in text edits.")
+    }
+    if replace_all && js_trim(old_string).is_empty() {
+        return failure(call_id.clone(), "replace_all cannot be used on whitespace-only old_string.")
+    }
+    let old_norm = std.text.replace(old_string, "\r\n", "\n")
+    let new_norm = std.text.replace(new_string, "\r\n", "\n")
+    if old_norm == new_norm {
+        return failure(call_id.clone(), "old_string and new_string are identical.")
+    }
+    // Whole-file edit reads use the documented safe bound (FILE_READ_MAX_BYTES in
+    // tools.blood), not the output cap: a file may be far larger than `max_output_bytes`
+    // and still be editable. Output capping does not apply to edit summaries.
+    let bytes = std.sys.Fs.read_regular_bounded(path, FILE_READ_MAX_BYTES)?
+    let raw = bytes.to_str()?
+    let bom = raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8
+    let crlf = edit_detect_crlf(raw)
+    let body: str = if bom {
+        raw[3u64..raw.len()].clone()
+    } else {
+        raw
+    }
+    let content = std.text.replace(body, "\r\n", "\n")
+    let (updated, matches): (str, u64) = match fuzzy_replace_text(
+        content,
+        old_norm,
+        new_norm,
+        true,
+        replace_all,
+        FUZZY_DEFAULT_THRESHOLD,
+    ) {
+        .Replaced { content, count } => (content, count),
+        .Missed { outcome } => {
+            if outcome.occurrences is .Some(count) && count > 1u64 {
+                let message = edit_occurrence_error(path, content, old_norm, count)
+                return failure(call_id.clone(), message)
+            }
+            let message = edit_match_error(path, old_norm, outcome)
+            return failure(call_id.clone(), message)
+        }
+    }
+    if updated == content {
+        return failure(call_id.clone(), "Edits to ${path} resulted in no changes being made.")
+    }
+    if updated.len() > FILE_READ_MAX_BYTES {
+        return failure(call_id.clone(), "edited content exceeds limit")
+    }
+    let restored: str = if crlf {
+        std.text.replace(updated, "\n", "\r\n")
+    } else {
+        updated
+    }
+    let persisted: str = if bom {
+        let prefix = std.text.from_utf8_lossy(b"\xEF\xBB\xBF")
+        let combined: str = std.text.with_capacity(prefix.len() + restored.len())
+        combined.push(prefix)
+        combined.push(restored)
+        combined
+    } else {
+        restored
+    }
+    std.sys.Fs.write_atomic(path, persisted)?
+    let old_len = edit_utf16_len(old_string)
+    let new_len = edit_utf16_len(new_string)
+    let summary = "Successfully replaced text in ${path}. Changed ${old_len} characters to ${new_len} characters."
+    make_result(call_id.clone(), true, move summary, "")
+}
+
+priv fn execute_edit(call: ToolCall, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let .Some(args) = parse_tool_arguments(call.arguments) else {
+        return failure(call.id.clone(), "tool arguments are not valid JSON")
+    }
+    if validate_tool_arguments(call.name, args) is .Some(error) {
+        return failure(call.id.clone(), error)
+    }
+    let result = try {
+        edit_run(call.id, args, config)?
+    } catch {
+        std.sys.IoError { kind, .. } => io_kind_failure(call.id.clone(), kind),
+        std.Malformed { .. } => failure(call.id.clone(), "file content is not valid UTF-8"),
+    }
+    result
+}
+
+test "edit replaces a single occurrence" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/note.txt", "foo bar baz")?
+        let result = execute_edit(ToolCall {
+            id: "e1",
+            name: "edit",
+            arguments: "{\"path\":\"/note.txt\",\"old_string\":\"bar\",\"new_string\":\"BAR\"}",
+        }, RunConfig {})
+        assert result.ok && result.error == ""
+        assert std.sys.Fs.read_text("/note.txt")? == "foo BAR baz"
+    }
+}
+
+test "edit replace_all replaces every occurrence" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/multi.txt", "a b a c a")?
+        let result = execute_edit(ToolCall {
+            id: "e2",
+            name: "edit",
+            arguments: "{\"path\":\"/multi.txt\",\"old_string\":\"a\",\"new_string\":\"z\",\"replace_all\":true}",
+        }, RunConfig {})
+        assert result.ok
+        assert std.sys.Fs.read_text("/multi.txt")? == "z b z c z"
+    }
+}
+
+test "edit fails on ambiguous match without replace_all" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/dup.txt", "aa aa")?
+        let result = execute_edit(ToolCall {
+            id: "e3",
+            name: "edit",
+            arguments: "{\"path\":\"/dup.txt\",\"old_string\":\"aa\",\"new_string\":\"b\"}",
+        }, RunConfig {})
+        assert !result.ok && result.output == ""
+        assert result.error.contains("Found 2 occurrences in /dup.txt:")
+        assert result.error.contains("  1 | aa aa")
+        assert result.error.contains("Add more context lines to disambiguate.")
+        assert std.sys.Fs.read_text("/dup.txt")? == "aa aa"
+    }
+}
+
+test "edit fails when old_string is missing or empty" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/x.txt", "hello")?
+        let missing = execute_edit(ToolCall {
+            id: "e4",
+            name: "edit",
+            arguments: "{\"path\":\"/x.txt\",\"old_string\":\"nope\",\"new_string\":\"y\"}",
+        }, RunConfig {})
+        assert !missing.ok
+        assert std.text.starts_with(missing.error, "Could not find a close enough match in /x.txt.")
+        assert missing.error.contains("Closest match (")
+        assert missing.error.contains("% similar) at line 1:")
+        assert missing.error.contains("  - nope")
+        assert missing.error.contains("  + hello")
+        assert missing.error.contains("Closest match was below the 95% similarity threshold.")
+        let empty = execute_edit(ToolCall {
+            id: "e5",
+            name: "edit",
+            arguments: "{\"path\":\"/x.txt\",\"old_string\":\"\",\"new_string\":\"y\"}",
+        }, RunConfig {})
+        assert !empty.ok && empty.error == "old_string must not be empty"
+    }
+}
+
+test "edit preserves BOM and CRLF while matching normalized text" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/windows.txt", b"\xEF\xBB\xBFalpha\r\nbeta\r\n")?
+        let result = execute_edit(ToolCall {
+            id: "e11",
+            name: "edit",
+            arguments: "{\"path\":\"/windows.txt\",\"old_string\":\"alpha\\nbeta\",\"new_string\":\"ALPHA\\nBETA\"}",
+        }, RunConfig {})
+        assert result.ok
+        let expected = std.text.from_utf8_lossy(b"\xEF\xBB\xBFALPHA\r\nBETA\r\n")
+        assert std.sys.Fs.read_text("/windows.txt")? == expected
+    }
+}
+
+test "edit fuzzy matches indented blocks and preserves BOM and CRLF" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/fuzzy.ts", b"\xEF\xBB\xBF    if (x) {\r\n      return y;\r\n    }\r\n")?
+        let result = execute_edit(ToolCall {
+            id: "e13",
+            name: "edit",
+            arguments: "{\"path\":\"/fuzzy.ts\",\"old_string\":\"if (x) {\\n  return y;\\n}\",\"new_string\":\"if (x) {\\n  return z;\\n}\"}",
+        }, RunConfig {})
+        assert result.ok
+        let expected = std.text.from_utf8_lossy(b"\xEF\xBB\xBF    if (x) {\r\n      return z;\r\n    }\r\n")
+        assert std.sys.Fs.read_text("/fuzzy.ts")? == expected
+    }
+}
+
+test "edit rejects identical old and new strings before editing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/noop.txt", "alpha\n")?
+        let identical = execute_edit(ToolCall {
+            id: "e12",
+            name: "edit",
+            arguments: "{\"path\":\"/noop.txt\",\"old_string\":\"alpha\",\"new_string\":\"alpha\"}",
+        }, RunConfig {})
+        assert !identical.ok
+        assert identical.error == "old_string and new_string are identical."
+        assert std.sys.Fs.read_text("/noop.txt")? == "alpha\n"
+        std.sys.Fs.write_atomic("/indent.txt", "x")?
+        let no_op = execute_edit(ToolCall {
+            id: "e12b",
+            name: "edit",
+            arguments: "{\"path\":\"/indent.txt\",\"old_string\":\" x\",\"new_string\":\"x\"}",
+        }, RunConfig {})
+        assert !no_op.ok
+        assert no_op.error == "Edits to /indent.txt resulted in no changes being made."
+        assert std.sys.Fs.read_text("/indent.txt")? == "x"
+    }
+}
+
+test "edit rejects NUL bytes in old and new strings" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/nul.txt", "alpha\n")?
+        let old_nul = execute_edit(ToolCall {
+            id: "e16",
+            name: "edit",
+            arguments: "{\"path\":\"/nul.txt\",\"old_string\":\"al\\u0000pha\",\"new_string\":\"beta\"}",
+        }, RunConfig {})
+        assert !old_nul.ok && old_nul.error == "NUL bytes are not allowed in text edits."
+        let new_nul = execute_edit(ToolCall {
+            id: "e17",
+            name: "edit",
+            arguments: "{\"path\":\"/nul.txt\",\"old_string\":\"alpha\",\"new_string\":\"bet\\u0000a\"}",
+        }, RunConfig {})
+        assert !new_nul.ok && new_nul.error == "NUL bytes are not allowed in text edits."
+        assert std.sys.Fs.read_text("/nul.txt")? == "alpha\n"
+    }
+}
+
+test "edit rejects whitespace-only old_string with replace_all" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/ws.txt", "a  b\n")?
+        let result = execute_edit(ToolCall {
+            id: "e18",
+            name: "edit",
+            arguments: "{\"path\":\"/ws.txt\",\"old_string\":\"  \",\"new_string\":\"-\",\"replace_all\":true}",
+        }, RunConfig {})
+        assert !result.ok && result.error == "replace_all cannot be used on whitespace-only old_string."
+        assert std.sys.Fs.read_text("/ws.txt")? == "a  b\n"
+    }
+}
+
+test "edit multi-match error reports occurrence previews with line numbers" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/dup2.txt", "head\nline2\nline3\naa\nmid\naa\n")?
+        let result = execute_edit(ToolCall {
+            id: "e19",
+            name: "edit",
+            arguments: "{\"path\":\"/dup2.txt\",\"old_string\":\"aa\",\"new_string\":\"b\"}",
+        }, RunConfig {})
+        assert !result.ok
+        assert result.error.contains("Found 2 occurrences in /dup2.txt:")
+        assert result.error.contains("  4 | aa")
+        assert result.error.contains("  6 | aa")
+        assert result.error.contains("Add more context lines to disambiguate.")
+        assert std.sys.Fs.read_text("/dup2.txt")? == "head\nline2\nline3\naa\nmid\naa\n"
+    }
+}
+
+test "edit success summary reports reference character counts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/summary.txt", "foo bar baz")?
+        let result = execute_edit(ToolCall {
+            id: "e20",
+            name: "edit",
+            arguments: "{\"path\":\"/summary.txt\",\"old_string\":\"bar\",\"new_string\":\"BAR\"}",
+        }, RunConfig {})
+        assert result.ok && result.error == ""
+        assert result.output == "Successfully replaced text in /summary.txt. Changed 3 characters to 3 characters."
+    }
+}
+
+test "edit success summary counts UTF-16 code units not bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/uni.txt", "a🎉b")?
+        let result = execute_edit(ToolCall {
+            id: "e21",
+            name: "edit",
+            arguments: "{\"path\":\"/uni.txt\",\"old_string\":\"🎉\",\"new_string\":\"z\"}",
+        }, RunConfig {})
+        assert result.ok && result.error == ""
+        assert result.output == "Successfully replaced text in /uni.txt. Changed 2 characters to 1 characters."
+        assert std.sys.Fs.read_text("/uni.txt")? == "azb"
+    }
+}
+
+test "edit multi-match error caps previews at five occurrences" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/many.txt", "aa\naa\naa\naa\naa\naa\naa\n")?
+        let result = execute_edit(ToolCall {
+            id: "e22",
+            name: "edit",
+            arguments: "{\"path\":\"/many.txt\",\"old_string\":\"aa\",\"new_string\":\"b\"}",
+        }, RunConfig {})
+        assert !result.ok
+        assert result.error.contains("Found 7 occurrences in /many.txt (showing first 5 of 7):")
+        assert result.error.contains("  1 | aa")
+        assert result.error.contains("  5 | aa")
+        assert result.error.contains("Add more context lines to disambiguate.")
+    }
+}
+
+test "edit multi-match preview truncates long lines with an ellipsis" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/long.txt", "NEEDLE${std.text.repeat("f", 90u64)}\nNEEDLE${std.text.repeat("f", 90u64)}\n")?
+        let result = execute_edit(ToolCall {
+            id: "e23",
+            name: "edit",
+            arguments: "{\"path\":\"/long.txt\",\"old_string\":\"NEEDLE\",\"new_string\":\"b\"}",
+        }, RunConfig {})
+        assert !result.ok
+        let truncated: str = std.text.with_capacity(81u64)
+        truncated.push("NEEDLE")
+        let i = 0u64
+        while i < 73u64 {
+            truncated.push("f")
+            i += 1u64
+        }
+        truncated.push("…")
+        assert result.error.contains("  1 | ${truncated}")
+        assert !result.error.contains("${std.text.repeat("f", 74u64)}…")
+    }
+}
+
+test "edit accepts sloppy input scripts through the dispatcher" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/sloppy-dispatch.txt", "old\n")?
+        let result = execute_edit(ToolCall {
+            id: "e14",
+            name: "edit",
+            arguments: r#"{"input":"@@:open /sloppy-dispatch.txt\n@@:find\nold\n@@:rep\nnew\n"}"#,
+        }, RunConfig {})
+        assert result.ok && result.error == ""
+        assert std.sys.Fs.read_text("/sloppy-dispatch.txt")? == "new\n"
+    }
+}
+
+test "edit reports malformed arguments and missing files as structured failures" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        let bad = execute_edit(ToolCall { id: "e6", name: "edit", arguments: "not json" }, RunConfig {})
+        assert !bad.ok && bad.error == "tool arguments are not valid JSON"
+        let absent = execute_edit(ToolCall {
+            id: "e7",
+            name: "edit",
+            arguments: "{\"path\":\"/gone.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+        }, RunConfig {})
+        assert !absent.ok && absent.error != ""
+    }
+}
+
+test "edit validation reports missing fields and wrong types" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/x.txt", "hello")?
+        let missing = execute_edit(ToolCall { id: "e8", name: "edit", arguments: "{\"path\":\"/x.txt\"}" }, RunConfig {})
+        assert !missing.ok && missing.error == "missing required argument: old_string"
+        let wrong_type = execute_edit(ToolCall {
+            id: "e9",
+            name: "edit",
+            arguments: "{\"path\":\"/x.txt\",\"old_string\":\"hello\",\"new_string\":\"b\",\"replace_all\":1}",
+        }, RunConfig {})
+        assert !wrong_type.ok && wrong_type.error == "argument 'replace_all' must be a boolean"
+        let valid = execute_edit(ToolCall {
+            id: "e10",
+            name: "edit",
+            arguments: "{\"path\":\"/x.txt\",\"old_string\":\"hello\",\"new_string\":\"h\",\"replace_all\":false}",
+        }, RunConfig {})
+        assert valid.ok && std.sys.Fs.read_text("/x.txt")? == "h"
+    }
+}
+test "edit handles files above the output cap" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        let source = std.text.with_capacity(8192u64)
+        let i = 1u64
+        while i <= 400u64 {
+            if i > 1u64 {
+                source.push("\n")
+            }
+            if i == 200u64 {
+                source.push("needle line")
+            } else {
+                source.push("filler line ${i}")
+            }
+            i = i + 1u64
+        }
+        std.sys.Fs.write_atomic("/large.txt", source.clone())?
+        // The file is well above the small output cap; editing must still work
+        // because whole-file reads use FILE_READ_MAX_BYTES, not the cap.
+        let result = execute_edit(ToolCall {
+            id: "e24",
+            name: "edit",
+            arguments: "{\"path\":\"/large.txt\",\"old_string\":\"needle line\",\"new_string\":\"NEEDLE line\"}",
+        }, RunConfig { max_output_bytes: 1024u64 })
+        assert result.ok && result.error == ""
+        let updated = std.sys.Fs.read_text("/large.txt")?
+        assert updated.contains("NEEDLE line") && !updated.contains("needle line")
+        assert updated.len() > 1024u64
+    }
+}
+
+test "edit patch mode updates, renames, creates and deletes files atomically" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/patch.txt", "one\ntwo\n")?
+        let updated = execute_edit(ToolCall {
+            id: "p1",
+            name: "edit",
+            arguments: "{\"path\":\"/patch.txt\",\"edits\":[{\"op\":\"update\",\"diff\":\"@@\\n one\\n-two\\n+three\\n\"}]}",
+        }, RunConfig { edit_patch: true })
+        assert updated.ok && std.sys.Fs.read_text("/patch.txt")? == "one\nthree\n"
+
+        let moved = execute_edit(ToolCall {
+            id: "p2",
+            name: "edit",
+            arguments: "{\"path\":\"/patch.txt\",\"edits\":[{\"op\":\"update\",\"rename\":\"/moved-patch.txt\",\"diff\":\"@@\\n one\\n-three\\n+four\\n\"}]}",
+        }, RunConfig { edit_patch: true })
+        assert moved.ok && !std.sys.Fs.exists("/patch.txt")? && std.sys.Fs.read_text("/moved-patch.txt")? == "one\nfour\n"
+
+        let created = execute_edit(ToolCall {
+            id: "p3",
+            name: "edit",
+            arguments: "{\"path\":\"/created-patch.txt\",\"edits\":[{\"op\":\"create\",\"diff\":\"+hello\\n\"}]}",
+        }, RunConfig { edit_patch: true })
+        assert created.ok && std.sys.Fs.read_text("/created-patch.txt")? == "hello\n"
+
+        let deleted = execute_edit(ToolCall {
+            id: "p4",
+            name: "edit",
+            arguments: "{\"path\":\"/moved-patch.txt\",\"edits\":[{\"op\":\"delete\"}]}",
+        }, RunConfig { edit_patch: true })
+        assert deleted.ok && !std.sys.Fs.exists("/moved-patch.txt")?
+
+        let bad = execute_edit(ToolCall {
+            id: "p5",
+            name: "edit",
+            arguments: "{\"path\":\"/none.txt\",\"edits\":\"bad\"}",
+        }, RunConfig {})
+        assert !bad.ok && bad.error == "argument 'edits' must be an array"
+        let nothing = execute_edit(ToolCall {
+            id: "p6",
+            name: "edit",
+            arguments: "{\"path\":\"/none.txt\",\"edits\":[]}",
+        }, RunConfig { edit_patch: true })
+        assert !nothing.ok && nothing.error == "No files were modified."
+    }
+}
+
+test "edit dispatches hashline input when configured" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.write_atomic("/hash-edit.txt", "one\ntwo\nthree\n")?
+        let tag = hashline_file_hash("/hash-edit.txt") ?? ""
+        let result = execute_edit(ToolCall {
+            id: "e15",
+            name: "edit",
+            arguments: "{\"input\":\"[/hash-edit.txt#${tag}]\\nPUT 2.=2:\\n+TWO\\n\"}",
+        }, RunConfig { edit_hashline: true })
+        assert result.ok && result.error == ""
+        assert std.sys.Fs.read_text("/hash-edit.txt")? == "one\nTWO\nthree\n"
+    }
+}

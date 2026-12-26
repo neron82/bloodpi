@@ -1,0 +1,293 @@
+namespace bloodpi
+
+// Bounded latency metrics for the harness hot paths: a fixed-capacity ring
+// buffer of nanosecond samples plus saturating perf counters. Pure layer:
+// no clock, no IO -- callers hand in measured deltas and read stats back.
+//
+// LatencyBuffer keeps at most `cap` samples; once full, each new record
+// overwrites the oldest slot (`next` marks it) so memory stays bounded no
+// matter how long a run lasts. `next` equals the sample count while filling
+// and cycles 0..cap afterwards. A zero cap records nothing.
+//
+// All arithmetic is saturating: counter and mean sums clamp at u64::MAX
+// instead of wrapping, and percentile rank math can never overflow. Stats
+// over an empty buffer report zero rather than trapping.
+
+priv fn perf_sat_add(a: u64, b: u64) -> u64 {
+    if a > u64.MAX - b {
+        u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn perf_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > u64.MAX / b {
+        u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// Fixed-capacity ring of latency samples in nanoseconds.
+pub struct LatencyBuffer {
+    pub cap: u64
+    pub samples: Vec<u64>
+    pub next: u64
+}
+
+pub fn latency_buffer_new(cap: u64) -> LatencyBuffer {
+    LatencyBuffer { cap: cap, samples: Vec.new(), next: 0 }
+}
+
+/// Record one sample, overwriting the oldest slot once the buffer is full.
+/// A zero capacity drops the sample.
+pub fn latency_record(mut b: LatencyBuffer, ns: u64) {
+    if b.cap == 0 {
+        return
+    }
+    if b.samples.len() < b.cap {
+        b.samples.push(ns)
+    } else {
+        b.samples[b.next] = ns
+    }
+    b.next = (b.next + 1) % b.cap
+}
+
+pub fn latency_count(b: LatencyBuffer) -> u64 {
+    b.samples.len()
+}
+
+pub fn latency_min(b: LatencyBuffer) -> u64 {
+    if b.samples.len() == 0 {
+        return 0
+    }
+    let best = b.samples[0]
+    for i in 1..b.samples.len() {
+        if b.samples[i] < best {
+            best = b.samples[i]
+        }
+    }
+    best
+}
+
+pub fn latency_max(b: LatencyBuffer) -> u64 {
+    if b.samples.len() == 0 {
+        return 0
+    }
+    let best = b.samples[0]
+    for i in 1..b.samples.len() {
+        if b.samples[i] > best {
+            best = b.samples[i]
+        }
+    }
+    best
+}
+
+/// Floor of the saturating sum divided by the sample count; zero when empty.
+pub fn latency_mean_u64(b: LatencyBuffer) -> u64 {
+    let n = latency_count(b)
+    if n == 0 {
+        return 0
+    }
+    let total = 0u64
+    for i in 0..n {
+        total = perf_sat_add(total, b.samples[i])
+    }
+    total / n
+}
+
+/// Nearest-rank percentile over a sorted copy: rank = ceil(pct * n / 100),
+/// clamped into 1..=n, so pct 0 yields the minimum and pct 100 the maximum.
+/// `pct` above 100 is clamped to 100. The buffer order is never touched.
+pub fn latency_percentile(b: LatencyBuffer, pct: u64) -> u64 {
+    let n = latency_count(b)
+    if n == 0 {
+        return 0
+    }
+    let sorted: Vec<u64> = b.samples.slice(0, n)
+    sorted.sort()
+    let clamped = std.num.min<u64>(100, pct)
+    let rank = perf_sat_add(perf_sat_mul(clamped, n), 99) / 100
+    let index = std.num.max<u64>(1, std.num.min<u64>(n, rank)) - 1
+    sorted[index]
+}
+
+pub fn latency_reset(mut b: LatencyBuffer) {
+    b.samples.clear()
+    b.next = 0
+}
+
+/// The harness timers a caller can attribute a nanosecond delta to.
+@derive(std.Eq, std.Show)
+pub enum PerfLatency {
+    InputToRedraw,
+    ToolResultToFeedback,
+    Persistence,
+    RequestEncode,
+}
+
+/// Saturating counters for one harness run.
+pub struct PerfCounters {
+    pub input_to_redraw_ns: u64
+    pub tool_result_to_feedback_ns: u64
+    pub persistence_ns: u64
+    pub request_encode_ns: u64
+    pub tool_calls: u64
+    pub events: u64
+    pub bytes: u64
+}
+
+pub fn perf_counters_new() -> PerfCounters {
+    PerfCounters {
+        input_to_redraw_ns: 0,
+        tool_result_to_feedback_ns: 0,
+        persistence_ns: 0,
+        request_encode_ns: 0,
+        tool_calls: 0,
+        events: 0,
+        bytes: 0,
+    }
+}
+
+pub fn perf_add_latency(mut c: PerfCounters, kind: PerfLatency, ns: u64) {
+    if kind is .InputToRedraw {
+        c.input_to_redraw_ns = perf_sat_add(c.input_to_redraw_ns, ns)
+    } else if kind is .ToolResultToFeedback {
+        c.tool_result_to_feedback_ns = perf_sat_add(c.tool_result_to_feedback_ns, ns)
+    } else if kind is .Persistence {
+        c.persistence_ns = perf_sat_add(c.persistence_ns, ns)
+    } else {
+        c.request_encode_ns = perf_sat_add(c.request_encode_ns, ns)
+    }
+}
+
+pub fn perf_add_tool_call(mut c: PerfCounters) {
+    c.tool_calls = perf_sat_add(c.tool_calls, 1)
+}
+
+pub fn perf_add_event(mut c: PerfCounters) {
+    c.events = perf_sat_add(c.events, 1)
+}
+
+pub fn perf_add_bytes(mut c: PerfCounters, n: u64) {
+    c.bytes = perf_sat_add(c.bytes, n)
+}
+
+/// One deterministic line naming every counter and its value.
+pub fn perf_snapshot_summary(counters: PerfCounters) -> str {
+    let s: str = std.text.with_capacity(160)
+    s.push("input_to_redraw_ns=")
+    s.push_u64(counters.input_to_redraw_ns)
+    s.push(", tool_result_to_feedback_ns=")
+    s.push_u64(counters.tool_result_to_feedback_ns)
+    s.push(", persistence_ns=")
+    s.push_u64(counters.persistence_ns)
+    s.push(", request_encode_ns=")
+    s.push_u64(counters.request_encode_ns)
+    s.push(", tool_calls=")
+    s.push_u64(counters.tool_calls)
+    s.push(", events=")
+    s.push_u64(counters.events)
+    s.push(", bytes=")
+    s.push_u64(counters.bytes)
+    s
+}
+
+/// Explicit verdict of one value against one budget: at-budget fits.
+@derive(std.Eq, std.Show)
+pub enum BudgetVerdict {
+    WithinBudget,
+    OverBudget,
+}
+
+pub fn perf_within_budget(value: u64, budget: u64) -> BudgetVerdict {
+    if value <= budget {
+        .WithinBudget
+    } else {
+        .OverBudget
+    }
+}
+
+test "latency buffer empty and single sample stats" {
+    let b = latency_buffer_new(4)
+    assert latency_count(b) == 0
+    assert latency_min(b) == 0 && latency_max(b) == 0 && latency_mean_u64(b) == 0
+    assert latency_percentile(b, 50) == 0
+    latency_record(mut b, 42)
+    assert latency_count(b) == 1
+    assert latency_min(b) == 42 && latency_max(b) == 42 && latency_mean_u64(b) == 42
+    assert latency_percentile(b, 90) == 42
+}
+
+test "latency stats aggregate over many samples" {
+    let b = latency_buffer_new(8)
+    latency_record(mut b, 50)
+    latency_record(mut b, 10)
+    latency_record(mut b, 90)
+    latency_record(mut b, 30)
+    assert latency_count(b) == 4
+    assert latency_min(b) == 10
+    assert latency_max(b) == 90
+    assert latency_mean_u64(b) == 45
+}
+
+test "latency buffer rolls over at capacity and resets" {
+    let b = latency_buffer_new(4)
+    for i in 0..6 {
+        latency_record(mut b, i + 1)
+    }
+    assert latency_count(b) == 4
+    // Oldest two slots (1, 2) were overwritten by 5 and 6.
+    assert b.samples[0] == 5 && b.samples[1] == 6 && b.samples[2] == 3 && b.samples[3] == 4
+    assert b.next == 2
+    assert latency_min(b) == 3 && latency_max(b) == 6
+    latency_reset(mut b)
+    assert latency_count(b) == 0 && b.next == 0
+}
+
+test "latency percentile uses nearest rank over a sorted copy" {
+    let b = latency_buffer_new(10)
+    for i in 0..10 {
+        latency_record(mut b, (i + 1) * 10)
+    }
+    assert latency_percentile(b, 0) == 10
+    assert latency_percentile(b, 50) == 50
+    assert latency_percentile(b, 90) == 90
+    assert latency_percentile(b, 100) == 100
+    assert latency_percentile(b, 250) == 100
+    // The query leaves the buffer order untouched.
+    assert b.samples[0] == 10
+}
+
+test "perf snapshot summary renders every counter deterministically" {
+    let c = perf_counters_new()
+    perf_add_latency(mut c, .InputToRedraw, 120)
+    perf_add_latency(mut c, .Persistence, 30)
+    perf_add_tool_call(mut c)
+    perf_add_event(mut c)
+    perf_add_bytes(mut c, 7)
+    assert perf_snapshot_summary(c) == "input_to_redraw_ns=120, tool_result_to_feedback_ns=0, persistence_ns=30, request_encode_ns=0, tool_calls=1, events=1, bytes=7"
+}
+
+test "budget verdict is explicit and at-budget fits" {
+    assert perf_within_budget(100, 100) is .WithinBudget
+    assert perf_within_budget(99, 100) is .WithinBudget
+    assert perf_within_budget(101, 100) is .OverBudget
+}
+
+test "counter and mean arithmetic saturates instead of wrapping" {
+    let c = perf_counters_new()
+    perf_add_latency(mut c, .RequestEncode, u64.MAX)
+    perf_add_latency(mut c, .RequestEncode, 1)
+    assert c.request_encode_ns == u64.MAX
+    perf_add_bytes(mut c, u64.MAX)
+    perf_add_bytes(mut c, 5)
+    assert c.bytes == u64.MAX
+    let b = latency_buffer_new(2)
+    latency_record(mut b, u64.MAX)
+    latency_record(mut b, u64.MAX)
+    assert latency_mean_u64(b) == u64.MAX / 2
+}

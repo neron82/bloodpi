@@ -1,0 +1,70 @@
+namespace bloodpi
+
+// Living feature-parity matrix for the OMP -> Blood harness rewrite. Statuses
+// are intentionally honest: integrated/tested features are marked only when
+// production code and regression tests both exist; partial/open items remain
+// visible so the matrix cannot silently overclaim completeness.
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FeatureStatus {
+    PresentIntegratedTested,
+    PresentPartial,
+    Open,
+}
+
+pub struct FeatureRow {
+    pub feature: str,
+    pub status: FeatureStatus,
+    pub note: str,
+}
+
+pub fn feature_parity_matrix() -> Vec<FeatureRow> {
+    let rows: Vec<FeatureRow> = [
+        FeatureRow { feature: "sse-streaming-retry", status: FeatureStatus.PresentIntegratedTested, note: "incremental SseParser, replay-safe bounded retries, timeout policy" },
+        FeatureRow { feature: "journal-persistence", status: FeatureStatus.PresentIntegratedTested, note: "append-only JSONL with metadata refresh and resume" },
+        FeatureRow { feature: "tool-lifecycle", status: FeatureStatus.PresentIntegratedTested, note: "ordered parallel tools, live start/end events, spills, caps" },
+        FeatureRow { feature: "kv-prefix-stability", status: FeatureStatus.PresentIntegratedTested, note: "prefix guard/runtime monitor wired into agent CLI over effective serialized request bodies; explicit compaction/model-switch invalidation hooks and wire regressions" },
+        FeatureRow { feature: "compaction-validation", status: FeatureStatus.PresentIntegratedTested, note: "actual-request budget validation, reserve/template overhead, threshold/trigger decisions, same-model and dead-end edge tests" },
+        FeatureRow { feature: "staged-timeouts", status: FeatureStatus.PresentIntegratedTested, note: "config + transport connect/headers/idle/total + first-event prefill deadline + tool ceiling + live phase/deadline helpers and timeout tests" },
+        FeatureRow { feature: "tui-long-chat-windowing", status: FeatureStatus.PresentIntegratedTested, note: "windowed draw, retention prefix trim, cached row heights, bounded render text retention (256 KiB cap / 128 KiB floor)" },
+        FeatureRow { feature: "local-provider-settings", status: FeatureStatus.PresentIntegratedTested, note: "registry/model metadata, config/CLI/TUI presets and free-form edit, CLI providers discover/preview/save with stub HTTP tests" },
+        FeatureRow { feature: "settings-tui", status: FeatureStatus.PresentIntegratedTested, note: "feature-grouped TUI with origin tags, free-form input, search/filter, profile routing footer, persistence roundtrip, local presets, scroll" },
+        FeatureRow { feature: "advisor-master-switch", status: FeatureStatus.PresentIntegratedTested, note: "persistent off-by-default switch, CLI/TUI controls, precedence policy" },
+        FeatureRow { feature: "batch-model-replacement", status: FeatureStatus.PresentIntegratedTested, note: "preview/apply exact references in config only; journals untouched" },
+        FeatureRow { feature: "task-profiles-routing", status: FeatureStatus.PresentIntegratedTested, note: "profile resolution/origin, settings profile visibility and default selection, live task child model selection" },
+        FeatureRow { feature: "subagent-runner", status: FeatureStatus.PresentIntegratedTested, note: "task/wait tools with schemas, depth guard, isolated child config and cleanup, background tracker, real child-harness smoke" },
+        FeatureRow { feature: "compaction-summarization-loop", status: FeatureStatus.PresentIntegratedTested, note: "live pre-turn compaction pass with provider summary, append-only journal compaction entries, resume reconstruction, dead-end suppression, error non-mutation, and CLI/TUI wiring" },
+        FeatureRow { feature: "provider-markup-reasoning", status: FeatureStatus.PresentIntegratedTested, note: "stateful reasoning markup scanner and provider reasoning fields routed to an optional separate reasoning channel across split deltas; leaked tool-call healing unchanged on clean path" },
+        FeatureRow { feature: "context-files-system-prompt", status: FeatureStatus.PresentIntegratedTested, note: "bounded ancestor AGENTS.md/CLAUDE.md discovery, delimited prompt block, override/append config/env settings, CLI prompt wiring and MemFs tests" },
+        FeatureRow { feature: "interactive-tui-composer", status: FeatureStatus.PresentIntegratedTested, note: "interactive composer with typing/submit/queue, multi-turn persistent conversation, stream/error events, clean close/cancel and headless tests" },
+        FeatureRow { feature: "visual-tui-diagnostics", status: FeatureStatus.PresentIntegratedTested, note: "themed header/model/provider/turn/status, KV fill gauge with one-decimal percent, usage/cache/tool footer, wrapped transcript window, drag-select auto-copy via OSC52, and rich tool argument/result cards" },
+        FeatureRow { feature: "stream-error-history-recovery", status: FeatureStatus.PresentIntegratedTested, note: "persisted failed-stream assistant placeholders and empty assistant turns are excluded from provider history; old poisoned sessions resume without HTTP 400" },
+        FeatureRow { feature: "skills-discovery", status: FeatureStatus.PresentIntegratedTested, note: "bounded skills discovery/frontmatter/catalog prompt wiring plus strict skill:// read resolution with traversal refusal and tests" },
+        FeatureRow { feature: "session-listing-resume", status: FeatureStatus.PresentIntegratedTested, note: "newest-first bounded session listing, lookup, resume helpers, and CLI session list/resume commands with MemFs tests" },
+        FeatureRow { feature: "provider-wire-adapters", status: FeatureStatus.PresentPartial, note: "OpenAI-shaped kinds work unchanged; Anthropic and Google are explicitly refused before request construction; dedicated /v1/messages and Gemini adapters pending" },
+        FeatureRow { feature: "advisor-runtime-review", status: FeatureStatus.PresentIntegratedTested, note: "opt-in bounded advisor review after final assistant response, advice persistence, non-fatal errors, CLI+TUI wiring and disabled/default tests" },
+    ]
+    rows
+}
+
+test "feature matrix has unique rows and honest statuses" {
+    let rows = feature_parity_matrix()
+    assert rows.len() >= 10u64
+    let seen: Vec<str> = []
+    let open = 0u64
+    let partial = 0u64
+    let integrated = 0u64
+    for row in rows {
+        let j = 0u64
+        while j < seen.len() {
+            assert seen[j] != row.feature
+            j = j + 1u64
+        }
+        seen.push(row.feature.clone())
+        if row.status is FeatureStatus.Open { open = open + 1u64 }
+        if row.status is FeatureStatus.PresentPartial { partial = partial + 1u64 }
+        if row.status is FeatureStatus.PresentIntegratedTested { integrated = integrated + 1u64 }
+    }
+    assert open + partial >= 1u64
+    assert integrated >= 10u64
+}

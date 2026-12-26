@@ -1,0 +1,851 @@
+namespace bloodpi
+
+// Read-only OMP configuration migration.
+//
+// Translates the practical OMP configuration surface into Bloodpi's single
+// canonical Config/Profile model without copying or modifying OMP files.
+// Supported: ~/.omp/agent/config.yml (modelRoles, advisor, compaction,
+// web_search/searxng, astGrep, memory backend, task concurrency/agent model
+// overrides, defaultThinkingLevel, retry basics), models.yml (providers,
+// baseUrl/apiKey references/modelOverrides), SYSTEM.md/APPEND_SYSTEM.md
+// references, skills directory reference, agent markdown definitions, and
+// named OMP profiles under ~/.omp/profiles/*/agent/config.yml.
+// Unsupported or ambiguous items are reported explicitly; literal secrets are
+// never copied into the generated config.
+
+@derive(std.Show)
+pub struct MigrationPlan {
+    pub source_root: str,
+    pub config: Config,
+    pub migrated: Vec<str>,
+    pub translated: Vec<str>,
+    pub omitted: Vec<str>,
+    pub unsupported: Vec<str>,
+    pub ambiguous: Vec<str>,
+    pub prompt_copies: Vec<(str, str)>,
+    pub validation_error: str,
+}
+
+fn migrate_push(list: Vec<str>, text: str) -> Vec<str> {
+    let out = list.clone()
+    if !out.contains(text.clone()) {
+        out.push(text.clone())
+    }
+    out
+}
+
+fn migrate_trim_comment(raw: str) -> str {
+    let text = raw.trim()
+    if text.starts_with("#") {
+        return "".clone()
+    }
+    if !text.starts_with("\"") && !text.starts_with("'") {
+        match std.text.find_sub_in(text.clone(), 0u64, text.len(), " #") {
+            .Some(at) => return text[0u64..at].trim().clone(),
+            .None => {},
+        }
+    }
+    text.clone()
+}
+
+fn migrate_indent(line: str) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32u8 {
+            i += 1u64
+        } else {
+            break()
+        }
+    }
+    i
+}
+
+fn migrate_split_pair(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let colon: Option<u64> = try { .Some(trimmed.find(":")?) } catch { std.NotFound { .. } => .None }
+    let .Some(at) = colon else { return .None }
+    let key = trimmed[0u64..at].trim().clone()
+    let value = trimmed[at + 1u64..trimmed.len()].trim().clone()
+    .Some((key, value))
+}
+
+fn migrate_unquote(value: str) -> str {
+    let v = value.trim()
+    if v.len() >= 2u64 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+        return v[1u64..v.len() - 1u64].clone()
+    }
+    v.clone()
+}
+
+fn migrate_bool(value: str, fallback: bool) -> bool {
+    match parse_bool_text(value.clone()) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+fn migrate_u64(value: str) -> Option<u64> {
+    let trimmed = value.trim()
+    if trimmed.starts_with("-") {
+        return .None
+    }
+    try { .Some(std.text.parse_u64(trimmed.clone())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+fn migrate_env_name(value: str) -> bool {
+    is_valid_env_name(value)
+}
+
+fn migrate_task_profile_upsert(profiles: Vec<TaskProfile>, name: str, model: str) -> Vec<TaskProfile> {
+    let out = profiles.clone()
+    let i = 0u64
+    while i < out.len() {
+        if out[i].name == name {
+            out[i].model = .Some(model.clone())
+            return out
+        }
+        i += 1u64
+    }
+    out.push(TaskProfile { name: name.clone(), model: .Some(model.clone()), agent: .None, max_turns: .None, workers: .None })
+    out
+}
+
+fn migrate_agent_upsert(agents: Vec<AgentProfile>, name: str, settings_json: str) -> Vec<AgentProfile> {
+    let out = agents.clone()
+    let i = 0u64
+    while i < out.len() {
+        if out[i].name == name {
+            out[i].settings = settings_json.clone()
+            return out
+        }
+        i += 1u64
+    }
+    out.push(AgentProfile { name: name.clone(), description: "".clone(), extends: .None, settings: settings_json.clone(), disabled: false })
+    out
+}
+
+fn migrate_is_ignored_section(key: str) -> bool {
+    key == "display" || key == "tui" || key == "composer" || key == "statusLine" || key == "live" || key == "setupVersion" || key == "symbolPreset" || key == "colorBlindMode" || key == "steeringMode" || key == "personality" || key == "codexResets" || key == "claudeResets" || key == "snapcompact" || key == "providers" || key == "dev" || key == "tier" || key == "update" || key == "checkpoint" || key == "autolearn"
+}
+
+/// Top-level agent-config sections with a migration handler. Anything else is
+/// reported instead of silently dropped (including list-only sections).
+fn migrate_is_known_section(key: str) -> bool {
+    key == "modelRoles" || key == "advisor" || key == "compaction" || key == "web_search" || key == "searxng" || key == "astGrep" || key == "memory" || key == "task" || key == "retry" || key == "defaultThinkingLevel"
+}
+
+/// Parse OMP `models.yml` providers/modelOverrides into config providers and
+/// models. Literal API keys are never stored: only env-name references,
+/// `!cat PATH` key-file references, or explicit omission reports.
+fn migrate_parse_models(text: str, mut plan: MigrationPlan) -> MigrationPlan {
+    let config = plan.config.clone()
+    let section = ""
+    let provider_open = false
+    let provider_id = ""
+    let provider_index = 0u64
+    let sub = ""
+    let model_open = false
+    let model_id = ""
+    let model_index = 0u64
+    for raw_line in std.text.split(text, "\n") {
+        let line = migrate_trim_comment(raw_line.clone())
+        if line.is_empty() || line.trim() == "---" {
+            continue()
+        }
+        let indent = migrate_indent(raw_line.clone())
+        let trimmed_line = line.trim()
+        if trimmed_line.starts_with("-") && (trimmed_line.len() == 1u64 || trimmed_line.byte(1u64) == 32u8) {
+            // YAML list item: never a key:value pair.
+            continue
+        }
+        let pair = migrate_split_pair(line.clone())
+        let key = if pair is .Some(p) { p.0.clone() } else { line.trim().clone() }
+        let value = if pair is .Some(p) { migrate_unquote(p.1.clone()) } else { "".clone() }
+        if indent == 0u64 {
+            section = key.clone()
+            provider_open = false
+            model_open = false
+            sub = ""
+            if key != "providers" {
+                plan.unsupported = migrate_push(plan.unsupported, "models.yml section ${key} (unrecognized; not migrated)")
+            }
+            continue()
+        }
+        if section != "providers" {
+            continue()
+        }
+        if indent == 2u64 {
+            provider_open = true
+            provider_id = key.clone()
+            provider_index = config.providers.len()
+            config.providers.push(ProviderProfile {
+                id: key.clone(),
+                kind: ProviderKind.OpenAiCompatible,
+                base_url: "".clone(),
+                api_key_env: .None,
+                display_name: key.clone(),
+                api_key_file: .None,
+                headers: [],
+                request_params: "".clone(),
+                timeout_ms: .None,
+                retry_attempts: .None,
+                disabled: false,
+            })
+            sub = ""
+            model_open = false
+            plan.translated = migrate_push(plan.translated, "models.yml provider ${key}")
+            continue
+        }
+        if !provider_open {
+            continue
+        }
+        if indent == 4u64 {
+            sub = ""
+            model_open = false
+            if key == "modelOverrides" {
+                sub = "modelOverrides".clone()
+            } else if key == "discovery" || key == "compat" || key == "auth" {
+                sub = key.clone()
+            } else if key == "baseUrl" {
+                config.providers[provider_index].base_url = value.clone()
+                if value.starts_with("http://") {
+                    config.allow_http = true
+                    config.allow_private_ips = true
+                }
+            } else if key == "apiKey" {
+                if value.starts_with("!cat ") {
+                    let path = value[5u64..value.len()].trim().clone()
+                    config.providers[provider_index].api_key_file = .Some(path.clone())
+                    plan.translated = migrate_push(plan.translated, "provider ${provider_id} apiKey !cat -> api_key_file ${path}")
+                } else if migrate_env_name(value.clone()) {
+                    config.providers[provider_index].api_key_env = .Some(value.clone())
+                    plan.translated = migrate_push(plan.translated, "provider ${provider_id} apiKey -> api_key_env ${value}")
+                } else if value.starts_with("!") {
+                    plan.unsupported = migrate_push(plan.unsupported, "provider ${provider_id} apiKey command form omitted (use api_key_file/api_key_env)")
+                } else if !value.is_empty() {
+                    plan.ambiguous = migrate_push(plan.ambiguous, "provider ${provider_id} literal API key omitted; set api_key_file or api_key_env")
+                }
+            } else if key == "api" || key == "type" {
+                plan.translated = migrate_push(plan.translated, "provider ${provider_id} wire api '${value}' mapped to OpenAI-compatible")
+            } else if key == "default" || key == "headers" || key == "authHeader" {
+                plan.omitted = migrate_push(plan.omitted, "models.yml providers.${provider_id}.${key}")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "models.yml providers.${provider_id}.${key}")
+            }
+            continue
+        }
+        if sub == "modelOverrides" && indent == 6u64 {
+            model_open = true
+            model_id = key.clone()
+            model_index = config.models.len()
+            let exists = false
+            let ei = 0u64
+            while ei < config.models.len() {
+                if config.models[ei].id == model_id {
+                    exists = true
+                    model_index = ei
+                    break
+                }
+                ei += 1u64
+            }
+            if !exists {
+                config.models.push(ModelProfile {
+                    id: model_id.clone(),
+                    context_window: 128000u64,
+                    max_output_tokens: 8192u64,
+                    local: true,
+                    display_name: model_id.clone(),
+                    aliases: [],
+                    provider: .Some(provider_id.clone()),
+                    temperature: .None,
+                    top_p: .None,
+                    seed: .None,
+                    reasoning_effort: .None,
+                    supports_tools: .Some(true),
+                    supports_vision: .None,
+                    vision_model: .None,
+                    request_params: "".clone(),
+                    disabled: false,
+                })
+            }
+            plan.translated = migrate_push(plan.translated, "models.yml provider ${provider_id} model ${model_id}")
+            continue
+        }
+        if sub == "modelOverrides" && model_open && indent >= 8u64 {
+            if key == "contextWindow" {
+                if migrate_u64(value.clone()) is .Some(v) {
+                    config.models[model_index].context_window = v
+                }
+            } else if key == "maxTokens" {
+                if migrate_u64(value.clone()) is .Some(v) {
+                    config.models[model_index].max_output_tokens = v
+                }
+            } else if key == "name" {
+                config.models[model_index].display_name = value.clone()
+            } else if key == "input" {
+                if value.contains("image") {
+                    config.models[model_index].supports_vision = .Some(true)
+                }
+            } else if key == "reasoning" && !migrate_bool(value.clone(), false) {
+                config.models[model_index].reasoning_effort = .None
+            } else if key == "thinking" {
+                plan.omitted = migrate_push(plan.omitted, "models.yml model ${model_id} thinking details (use model reasoning_effort)")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "models.yml model ${model_id}.${key}")
+            }
+            continue
+        }
+        if sub == "modelOverrides" && model_open && indent > 8u64 {
+            // Nested thinking/effort maps are reported at the parent key.
+            continue()
+        }
+        plan.omitted = migrate_push(plan.omitted, "models.yml provider ${provider_id} ${sub}.${key}")
+    }
+    plan.config = config
+    plan.clone()
+}
+
+/// Parse one OMP agent/config YAML text into `plan.config` from a default
+/// Config. Used for the primary agent config and named OMP profiles.
+fn migrate_parse_agent_config(text: str, mut plan: MigrationPlan) -> MigrationPlan {
+    let config = plan.config.clone()
+    let section = ""
+    let sub = ""
+    for raw_line in std.text.split(text, "\n") {
+        let line = migrate_trim_comment(raw_line.clone())
+        if line.is_empty() || line.trim() == "---" {
+            continue()
+        }
+        let indent = migrate_indent(raw_line.clone())
+        let trimmed_line = line.trim()
+        if trimmed_line.starts_with("-") && (trimmed_line.len() == 1u64 || trimmed_line.byte(1u64) == 32u8) {
+            // YAML list item: never a key:value pair. Section-level reporting
+            // below covers the owning (possibly unrecognized) section header.
+            continue
+        }
+        let pair = migrate_split_pair(line.clone())
+        let .Some((key, raw_value)) = pair else { continue }
+        let value = migrate_unquote(raw_value.clone())
+        if indent == 0u64 {
+            section = key.clone()
+            sub = ""
+            if migrate_is_ignored_section(key.clone()) {
+                plan.omitted = migrate_push(plan.omitted, "OMP section ${key} (not part of the local-first configuration model)")
+            } else if !migrate_is_known_section(key.clone()) {
+                plan.unsupported = migrate_push(plan.unsupported, "OMP section ${key} (unrecognized; not migrated)")
+            }
+            if key == "defaultThinkingLevel" && !value.is_empty() && value != "auto" {
+                config.reasoning_effort = value.clone()
+                plan.migrated = migrate_push(plan.migrated, "defaultThinkingLevel -> reasoning_effort")
+            }
+            continue
+        }
+        if section == "modelRoles" {
+            let mapped = migrate_map_model_selector(value.clone(), config.providers.clone())
+            config.task_profiles = migrate_task_profile_upsert(config.task_profiles.clone(), key.clone(), mapped.clone())
+            if key == "default" {
+                config.default_profile = "default".clone()
+                config.model = mapped.clone()
+            }
+            if key == "advisor" {
+                config.advisor_model = mapped.clone()
+            }
+            plan.translated = migrate_push(plan.translated, "modelRoles.${key} -> task_profiles[${key}].model = ${mapped}")
+            continue
+        }
+        if section == "advisor" {
+            if key == "enabled" {
+                config.advisor_enabled = migrate_bool(value.clone(), false)
+                plan.migrated = migrate_push(plan.migrated, "advisor.enabled -> advisor_enabled")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "advisor.${key}")
+            }
+            continue
+        }
+        if section == "compaction" {
+            if key == "thresholdPercent" {
+                if migrate_u64(value.clone()) is .Some(v) {
+                    config.compaction_threshold_percent = v
+                    plan.migrated = migrate_push(plan.migrated, "compaction.thresholdPercent -> compaction_threshold_percent")
+                }
+            } else if key == "enabled" {
+                config.compaction_enabled = migrate_bool(value.clone(), config.compaction_enabled)
+                plan.migrated = migrate_push(plan.migrated, "compaction.enabled -> compaction_enabled")
+            } else if key == "model" {
+                config.compaction_model = migrate_map_model_selector(value.clone(), config.providers.clone())
+                plan.migrated = migrate_push(plan.migrated, "compaction.model -> compaction_model")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "compaction.${key} (OMP compaction strategy not mapped)")
+            }
+            continue
+        }
+        if section == "web_search" {
+            if key == "enabled" {
+                config.web_search_enabled = migrate_bool(value.clone(), false)
+                plan.migrated = migrate_push(plan.migrated, "web_search.enabled -> web_search_enabled")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "web_search.${key}")
+            }
+            continue
+        }
+        if section == "searxng" {
+            if key == "endpoint" {
+                config.web_search_searxng_url = value.clone()
+                plan.migrated = migrate_push(plan.migrated, "searxng.endpoint -> web_search_searxng_url")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "searxng.${key}")
+            }
+            continue
+        }
+        if section == "astGrep" {
+            if key == "enabled" {
+                config.ast_grep_enabled = migrate_bool(value.clone(), false)
+                plan.migrated = migrate_push(plan.migrated, "astGrep.enabled -> ast_grep_enabled")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "astGrep.${key}")
+            }
+            continue
+        }
+        if section == "memory" {
+            if key == "backend" {
+                let enabled = !(value == "off" || value == "none" || value.is_empty())
+                config.memory_enabled = enabled
+                plan.translated = migrate_push(plan.translated, "memory.backend '${value}' -> memory_enabled=${enabled}")
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "memory.${key}")
+            }
+            continue
+        }
+        if section == "task" {
+            if key == "agentModelOverrides" {
+                sub = "agentModelOverrides".clone()
+            } else if sub == "agentModelOverrides" {
+                let mapped = migrate_map_model_selector(value.clone(), config.providers.clone())
+                let settings = "{\"model\":${std.json.encode(mapped.clone())}}"
+                config.agents = migrate_agent_upsert(config.agents.clone(), key.clone(), settings)
+                plan.translated = migrate_push(plan.translated, "task.agentModelOverrides.${key} -> agents[${key}].model")
+            } else if key == "maxConcurrency" {
+                if migrate_u64(value.clone()) is .Some(v) && v > 0u64 {
+                    config.workers = v
+                    plan.migrated = migrate_push(plan.migrated, "task.maxConcurrency -> workers")
+                }
+            } else {
+                plan.omitted = migrate_push(plan.omitted, "task.${key}")
+            }
+            continue
+        }
+        if section == "retry" {
+            if key == "maxRetries" {
+                if migrate_u64(value.clone()) is .Some(v) {
+                    config.retry_attempts = v + 1u64
+                    plan.migrated = migrate_push(plan.migrated, "retry.maxRetries -> retry_attempts")
+                }
+            } else if key == "maxDelayMs" {
+                if migrate_u64(value.clone()) is .Some(v) {
+                    config.retry_max_delay_ms = v
+                    plan.migrated = migrate_push(plan.migrated, "retry.maxDelayMs -> retry_max_delay_ms")
+                }
+            } else {
+                plan.unsupported = migrate_push(plan.unsupported, "retry.${key} (fallback chains/options not implemented)")
+            }
+            continue
+        }
+        if indent > 0u64 && migrate_is_ignored_section(section.clone()) {
+            continue()
+        }
+        if section == "task" && sub == "agentModelOverrides" {
+            continue()
+        }
+        if key == "enabled" || key == "endpoint" || key == "backend" {
+            continue()
+        }
+        if !section.is_empty() {
+            plan.omitted = migrate_push(plan.omitted, "${section}.${key}")
+        }
+    }
+    plan.config = config
+    plan.clone()
+}
+
+fn migrate_is_known_provider(config: Config, prefix: str) -> bool {
+    for provider in config.providers {
+        if provider.id == prefix {
+            return true
+        }
+    }
+    false
+}
+
+fn migrate_map_model_selector(raw: str, providers: Vec<ProviderProfile>) -> str {
+    let trimmed = raw.trim()
+    let first = trimmed.split(",").get_cloned(0u64).unwrap_or("").trim().clone()
+    if first.starts_with("@") {
+        return first
+    }
+    let slash: Option<u64> = try { .Some(first.find("/")?) } catch { std.NotFound { .. } => .None }
+    if slash is .Some(at) {
+        let prefix = first[0u64..at].clone()
+        let mut_known = false
+        for provider in providers {
+            if provider.id == prefix {
+                mut_known = true
+                break()
+            }
+        }
+        if mut_known {
+            return first[at + 1u64..first.len()].trim().clone()
+        }
+    }
+    first
+}
+
+fn migrate_diff_settings_json(migrated: Config) -> str {
+    let base = std.json.encode(Config.default())
+    let target = std.json.encode(migrated.clone())
+    let base_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(base.clone())?) } catch { std.json.Bad { .. } => .None }
+    let target_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(target.clone())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.Object { keys: bk, values: bv }) = base_val else { return "{}".clone() }
+    let .Some(.Object { keys: tk, values: tv }) = target_val else { return "{}".clone() }
+    let builder = std.json.object()
+    let i = 0u64
+    while i < tk.len() && i < tv.len() {
+        let key = tk.get(i).clone()
+        if key != "profiles" && key != "agents" && key != "active_profile" && key != "config_version" && key != "providers" && key != "models" {
+            let same = false
+            let j = 0u64
+            while j < bk.len() && j < bv.len() {
+                if bk.get(j) == key {
+                    same = bv.get(j) == tv.get(i)
+                    break()
+                }
+                j += 1u64
+            }
+            if !same {
+                builder.push(key, tv.get(i).clone())
+            }
+        }
+        i += 1u64
+    }
+    std.json.encode(builder.finish())
+}
+
+/// Build a complete dry-run migration plan from an OMP directory. Never writes.
+pub fn omp_migration_plan(source_root: str, target_config_path: str) -> MigrationPlan needs { std.sys.Fs, std.sys.Env } {
+    let config = Config.default()
+    let plan = MigrationPlan {
+        source_root: source_root.clone(),
+        config: config,
+        migrated: [],
+        translated: [],
+        omitted: [],
+        unsupported: [],
+        ambiguous: [],
+        prompt_copies: [],
+        validation_error: "".clone(),
+    }
+    // models.yml first so model selector provider-prefix mapping knows providers.
+    let models_path = match migrate_agent_file(source_root.clone(), "models.yml") {
+        .Some(value) => value,
+        .None => migrate_agent_file(source_root.clone(), "models.yaml").unwrap_or(""),
+    }
+    if !models_path.is_empty() {
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_regular_bounded(models_path.clone(), 1024u64 * 1024u64)?.into_str_lossy()) } catch { std.sys.IoError { .. } => .None }
+        if text_opt is .Some(text) {
+            plan = migrate_parse_models(text, mut plan)
+            plan.migrated = migrate_push(plan.migrated, "models.yml providers/models translated")
+        }
+    }
+    let config_path = match migrate_agent_file(source_root.clone(), "config.yml") {
+        .Some(value) => value,
+        .None => migrate_agent_file(source_root.clone(), "config.yaml").unwrap_or(""),
+    }
+    if !config_path.is_empty() {
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_regular_bounded(config_path.clone(), 1024u64 * 1024u64)?.into_str_lossy()) } catch { std.sys.IoError { .. } => .None }
+        if text_opt is .Some(text) {
+            plan = migrate_parse_agent_config(text, mut plan)
+            plan.migrated = migrate_push(plan.migrated, "config.yml settings translated")
+        }
+    }
+    // Prompt files are referenced/copied to the target home prompts directory.
+    let target_dir = std.path.parent_view(target_config_path.clone())
+    let target_parent = match target_dir { .Some(v) => v.to_owned(), .None => ".".clone() }
+    let prompt_dir = std.path.join(target_parent.clone(), "prompts")
+    for name in ["SYSTEM.md", "APPEND_SYSTEM.md"] {
+        let src = std.path.join(source_root.clone(), name.clone())
+        let exists = try { std.sys.Fs.exists(src.clone())? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue()
+        }
+        let dest = std.path.join(prompt_dir.clone(), name.clone())
+        plan.prompt_copies.push((src.clone(), dest.clone()))
+        if name == "SYSTEM.md" {
+            plan.config.system_prompt_file = "prompts/SYSTEM.md".clone()
+        } else {
+            plan.config.system_prompt_append_file = "prompts/APPEND_SYSTEM.md".clone()
+        }
+        plan.translated = migrate_push(plan.translated, "${name} -> prompts/${name}")
+    }
+    // Skills directory: reference in place (no bulk copy of OMP state).
+    let skills_dir = std.path.join(source_root.clone(), "skills".clone())
+    let skills_exists = try { std.sys.Fs.exists(skills_dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if skills_exists {
+        let mut_has = false
+        for dir in plan.config.skills_dirs {
+            if dir == skills_dir { mut_has = true; break }
+        }
+        if !mut_has {
+            plan.config.skills_dirs.push(skills_dir.clone())
+        }
+        plan.translated = migrate_push(plan.translated, "${skills_dir} -> skills_dirs (referenced read-only)")
+    }
+    // OMP agent markdown definitions under agents/*.md.
+    let agents_dir = std.path.join(source_root.clone(), "agents".clone())
+    let agents_exists = try { std.sys.Fs.exists(agents_dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if agents_exists {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(agents_dir.clone())? } catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            if !entry.name.ends_with(".md") {
+                continue()
+            }
+            let path = std.path.join(agents_dir.clone(), entry.name.clone())
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_regular_bounded(path.clone(), 128u64 * 1024u64)?.into_str_lossy()) } catch { std.sys.IoError { .. } => .None }
+            let .Some(text) = text_opt else { continue() }
+            let parsed = migrate_parse_agent_markdown(text)
+            let .Some(profile) = parsed else {
+                plan.ambiguous = migrate_push(plan.ambiguous, "agent file ${entry.name} has no usable frontmatter; skipped")
+                continue
+            }
+            let updated = profile.clone()
+            if updated.name.is_empty() {
+                continue()
+            }
+            plan.config.agents = agent_profile_upsert(plan.config.agents.clone(), updated)
+            plan.translated = migrate_push(plan.translated, "agents/${entry.name} -> agents[${profile.name}]")
+        }
+    }
+    // Named OMP profiles: <home>/.omp/profiles/<name>/agent/config.yml
+    let source_parent = match std.path.parent_view(source_root.clone()) { .Some(v) => v.to_owned(), .None => "".clone() }
+    let profiles_root = std.path.join(source_parent, "profiles".clone())
+    let profiles_exists = try { std.sys.Fs.exists(profiles_root.clone())? } catch { std.sys.IoError { .. } => false }
+    if profiles_exists {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(profiles_root.clone())? } catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            if !(entry.kind is std.sys.FileKind.Dir) || !profile_name_valid(entry.name.clone()) {
+                continue
+            }
+            let agent_dir = std.path.join(std.path.join(profiles_root.clone(), entry.name.clone()), "agent".clone())
+            let profile_cfg_path = match migrate_agent_file(agent_dir.clone(), "config.yml") {
+                .Some(value) => value,
+                .None => migrate_agent_file(agent_dir.clone(), "config.yaml").unwrap_or("".clone()),
+            }
+            if profile_cfg_path.is_empty() {
+                plan.omitted = migrate_push(plan.omitted, "profile ${entry.name}: no agent/config.yml")
+                continue
+            }
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_regular_bounded(profile_cfg_path.clone(), 1024u64 * 1024u64)?.into_str_lossy()) } catch { std.sys.IoError { .. } => .None }
+            let .Some(text) = text_opt else { continue() }
+            let sub_input = MigrationPlan {
+                source_root: source_root.clone(),
+                config: Config { providers: plan.config.providers.clone(), models: plan.config.models.clone(), ..Config.default() },
+                migrated: [],
+                translated: [],
+                omitted: [],
+                unsupported: [],
+                ambiguous: [],
+                prompt_copies: [],
+                validation_error: "",
+            }
+            let sub_plan = migrate_parse_agent_config(text, mut sub_input)
+            let patch_json = migrate_diff_settings_json(sub_plan.config.clone())
+            let profile = UserProfile { name: entry.name.clone(), description: "Migrated from OMP profile ${entry.name}".clone(), extends: .None, settings: patch_json.clone(), disabled: false }
+            plan.config.profiles = profile_upsert(plan.config.profiles.clone(), profile)
+            plan.translated = migrate_push(plan.translated, "OMP profile ${entry.name} -> user profile ${entry.name}")
+        }
+    }
+    // Validate final config.
+    if config_validation_errors(plan.config.clone()) {
+        plan.validation_error = "translated configuration fails Bloodpi validation (check provider URLs/keys/models)".clone()
+    } else if validate_profiles(plan.config.clone()) is .Some(message) {
+        plan.validation_error = message
+    }
+    plan
+}
+
+fn migrate_agent_file(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(root, name)
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists { .Some(path) } else { .None }
+}
+
+fn migrate_parse_agent_markdown(text: str) -> Option<AgentProfile> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("---") {
+        return .None
+    }
+    let lines = std.text.split(trimmed.clone(), "\n")
+    let name = ""
+    let description = ""
+    let model = ""
+    let tools: Vec<str> = []
+    let body = ""
+    let in_front = true
+    let i = 0u64
+    let body_started = false
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.trim() == "---" {
+            if in_front {
+                in_front = false
+                i += 1u64
+                continue()
+            }
+        }
+        if in_front {
+            if migrate_split_pair(line.clone()) is .Some(pair) {
+                let key = pair.0.trim()
+                let value = migrate_unquote(pair.1.trim().clone())
+                if key == "name" { name = value.clone() }
+                else if key == "description" { description = value.clone() }
+                else if key == "model" { model = migrate_map_tool_model_first(value.clone()) }
+                else if key == "tools" {
+                    let cleaned = std.text.replace(std.text.replace(value.clone(), "[", ""), "]", "")
+                    for part in cleaned.split(",") {
+                        let tool = migrate_unquote(part.trim().clone())
+                        if !tool.is_empty() {
+                            tools.push(tool)
+                        }
+                    }
+                }
+            }
+        } else {
+            if !body_started && line.trim().is_empty() {
+                i += 1u64
+                continue()
+            }
+            body_started = true
+            if !body.is_empty() {
+                body.push("\n")
+            }
+            body.push(line.clone())
+        }
+        i += 1u64
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let builder = std.json.object()
+    if !model.is_empty() {
+        builder.push("model", .Str { value: model })
+    }
+    if !body.is_empty() {
+        builder.push("system_prompt_override", .Str { value: body })
+    }
+    if tools.len() > 0u64 {
+        let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for tool in tools {
+            list.push(.Str { value: tool.clone() })
+        }
+        builder.push("tools_enabled", .List { items: list })
+    }
+    .Some(AgentProfile { name: name.clone(), description: description.clone(), extends: .None, settings: std.json.encode(builder.finish()), disabled: false })
+}
+
+fn migrate_map_tool_model_first(value: str) -> str {
+    let cleaned = std.text.replace(std.text.replace(value.clone(), "[", ""), "]", "")
+    cleaned.split(",").get_cloned(0u64).unwrap_or("").trim().clone()
+}
+
+test "OMP config and models YAML translate into canonical providers, models, roles, profiles and reports" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.omp/agent")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/models.yml", "providers:\n  local:\n    baseUrl: http://127.0.0.1:8080/v1\n    apiKey: \"!cat /home/u/models/API.key\"\n    modelOverrides:\n      local-model:\n        contextWindow: 262144\n        maxTokens: 32768\n")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/config.yml", "modelRoles:\n  default: local/local-model:high\n  advisor: local/local-model\ncompaction:\n  thresholdPercent: 70\nweb_search:\n  enabled: true\nsearxng:\n  endpoint: http://search.local\nastGrep:\n  enabled: true\nmemory:\n  backend: \"off\"\ntask:\n  maxConcurrency: 8\n  agentModelOverrides:\n    scout: local/local-model\n")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/APPEND_SYSTEM.md", "append instructions")?
+        std.sys.Fs.make_dir_all("/home/u/.omp/profiles/local-smallr/agent")?
+        std.sys.Fs.write_atomic("/home/u/.omp/profiles/local-smallr/agent/config.yml", "modelRoles:\n  default: local/local-model\ncompaction:\n  thresholdPercent: 80\n")?
+        let plan = omp_migration_plan("/home/u/.omp/agent".clone(), "/home/u/.bloodpi/config.json".clone())
+        assert plan.validation_error.is_empty()
+        assert plan.config.providers.len() == 1u64 && plan.config.providers[0].id == "local"
+        assert (plan.config.providers[0].api_key_file ?? "") == "/home/u/models/API.key"
+        assert plan.config.models.len() == 1u64 && plan.config.models[0].context_window == 262144u64
+        assert plan.config.models[0].provider == .Some("local".clone())
+        assert plan.config.task_profiles.len() >= 2u64
+        assert plan.config.model == "local-model:high"
+        assert plan.config.default_profile == "default".clone()
+        assert plan.config.advisor_model == "local-model"
+        assert plan.config.compaction_threshold_percent == 70u64
+        assert plan.config.web_search_enabled && plan.config.ast_grep_enabled && !plan.config.memory_enabled
+        assert plan.config.workers == 8u64
+        assert plan.config.agents.len() == 1u64 && plan.config.agents[0].name == "scout"
+        assert plan.config.profiles.len() == 1u64 && plan.config.profiles[0].name == "local-smallr"
+        assert plan.config.system_prompt_append_file == "prompts/APPEND_SYSTEM.md"
+        assert plan.prompt_copies.len() == 1u64
+    }
+}
+
+test "OMP modelRoles.default populates top-level config.model" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.omp/agent")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/models.yml", "providers:\n  openai:\n    baseUrl: https://api.openai.com/v1\n")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/config.yml", "modelRoles:\n  default: openai/gpt-5.2\n")?
+        let plan = omp_migration_plan("/home/u/.omp/agent".clone(), "/home/u/.bloodpi/config.json".clone())
+        assert plan.config.model == "gpt-5.2"
+        assert plan.config.default_profile == "default".clone()
+    }
+}
+
+test "YAML list sections are reported, never misparsed as key:value" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.omp/agent")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/config.yml", "disabledProviders:\n  - llama.cpp\n  - ollama\ndisabledExtensions:\n  - foo\nmodelRoles:\n  default: gpt-5\n")?
+        let plan = omp_migration_plan("/home/u/.omp/agent".clone(), "/home/u/.bloodpi/config.json".clone())
+        let found_providers = false
+        let found_extensions = false
+        for entry in plan.unsupported {
+            if entry.contains("disabledProviders") { found_providers = true }
+            if entry.contains("disabledExtensions") { found_extensions = true }
+        }
+        assert found_providers
+        assert found_extensions
+        // List items must not leak in as bogus keys, and the known section still migrates.
+        assert plan.config.model == "gpt-5"
+        for entry in plan.unsupported {
+            assert !entry.contains("llama.cpp")
+            assert !entry.contains("ollama")
+        }
+    }
+}
+
+test "migrate_env_name reuses is_valid_env_name semantics" {
+    assert migrate_env_name("API_KEY".clone())
+    assert migrate_env_name("my_key".clone())
+    assert migrate_env_name("lower123".clone())
+    assert !migrate_env_name("".clone())
+    assert !migrate_env_name("9LIVES".clone())
+    assert !migrate_env_name("has-dash".clone())
+    assert !migrate_env_name("has space".clone())
+}
+
+test "profile settings diff excludes providers and models arrays" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/home/u/.omp/agent")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/models.yml", "providers:\n  local:\n    baseUrl: http://127.0.0.1:8080/v1\n")?
+        std.sys.Fs.write_atomic("/home/u/.omp/agent/config.yml", "modelRoles:\n  default: local/gpt-5\n")?
+        std.sys.Fs.make_dir_all("/home/u/.omp/profiles/coder/agent")?
+        std.sys.Fs.write_atomic("/home/u/.omp/profiles/coder/agent/config.yml", "modelRoles:\n  default: local/gpt-5\ncompaction:\n  thresholdPercent: 60\n")?
+        let plan = omp_migration_plan("/home/u/.omp/agent".clone(), "/home/u/.bloodpi/config.json".clone())
+        assert plan.config.profiles.len() == 1u64
+        let settings = plan.config.profiles[0].settings.clone()
+        assert !settings.contains("\"providers\"")
+        assert !settings.contains("\"models\"")
+        // Profile-specific settings still migrate.
+        assert settings.contains("compaction_threshold_percent")
+    }
+}

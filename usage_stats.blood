@@ -1,0 +1,337 @@
+namespace bloodpi
+
+// Usage and cost accounting for provider calls: a pure data model and
+// helpers, no IO, no env, no UI. The runtime records one entry per
+// completed call (StreamUsage from types.blood); CLI/TUI surfaces format a
+// summary through `format_usage_summary`.
+//
+// Cost stays integer-exact: prices are micro-USD per million tokens
+// (1_000_000 micro-USD = $1), so no floating point enters the ledger.
+// Unknown prices stay unpriced (`.None`) rather than silently free,
+// matching the local-first policy of not inventing provider data.
+
+@derive(std.Eq, std.Show)
+pub struct UsageTotals {
+    pub calls: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+/// Per-model price in micro-USD per million tokens. A zero field prices
+/// that component as free (local models); models without an entry stay
+/// unpriced.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModelPricing {
+    pub model: str,
+    pub input_micros_per_mtok: u64,
+    pub output_micros_per_mtok: u64,
+    pub cache_read_micros_per_mtok: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct UsageCost {
+    pub input_micros: u64,
+    pub output_micros: u64,
+    pub cache_micros: u64,
+    pub total_micros: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelUsage {
+    pub model: str,
+    pub totals: UsageTotals,
+}
+
+/// Accumulated per-model usage for one run/session.
+@derive(std.Eq, std.Show)
+pub struct UsageLedger {
+    pub per_model: Vec<ModelUsage>,
+}
+
+pub fn UsageTotals.zero() -> UsageTotals {
+    UsageTotals { calls: 0u64, prompt_tokens: 0u64, completion_tokens: 0u64, cached_tokens: 0u64 }
+}
+
+pub fn UsageTotals.add(left: UsageTotals, right: UsageTotals) -> UsageTotals {
+    UsageTotals {
+        calls: left.calls + right.calls,
+        prompt_tokens: left.prompt_tokens + right.prompt_tokens,
+        completion_tokens: left.completion_tokens + right.completion_tokens,
+        cached_tokens: left.cached_tokens + right.cached_tokens,
+    }
+}
+
+/// Seed totals from one completed call's stream usage.
+pub fn UsageTotals.from_stream(usage: StreamUsage) -> UsageTotals {
+    UsageTotals {
+        calls: 1u64,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cached_tokens: usage.cached_tokens,
+    }
+}
+
+pub fn UsageLedger.new() -> UsageLedger {
+    let empty: Vec<ModelUsage> = []
+    UsageLedger { per_model: empty }
+}
+
+priv fn model_usage_placeholder() -> ModelUsage {
+    ModelUsage { model: "", totals: UsageTotals.zero() }
+}
+
+/// Record one completed call against the ledger, creating or merging the
+/// model's entry.
+pub fn UsageLedger.record(move ledger: UsageLedger, model: str, usage: StreamUsage) -> UsageLedger {
+    let increment = UsageTotals.from_stream(usage)
+    let index: Option<u64> = .None
+    let i = 0u64
+    while i < ledger.per_model.len() {
+        let entry = ledger.per_model.get_cloned(i).unwrap_or(model_usage_placeholder())
+        if entry.model == model {
+            index = .Some(i)
+        }
+        i = i + 1u64
+    }
+    if index is .Some(position) {
+        let existing = ledger.per_model.get_cloned(position).unwrap_or(model_usage_placeholder())
+        let updated = ModelUsage { model: existing.model.clone(), totals: UsageTotals.add(existing.totals, increment) }
+        let rebuilt: Vec<ModelUsage> = []
+        let ri = 0u64
+        while ri < ledger.per_model.len() {
+            if ri == position {
+                rebuilt.push(updated.clone())
+            } else {
+                rebuilt.push(ledger.per_model.get_cloned(ri).unwrap_or(model_usage_placeholder()))
+            }
+            ri = ri + 1u64
+        }
+        ledger.per_model = rebuilt
+        return ledger
+    }
+    ledger.per_model.push(ModelUsage { model: model.clone(), totals: increment })
+    ledger
+}
+
+/// Usage of one model, `.None` when the ledger has no entry.
+pub fn UsageLedger.find(ledger: UsageLedger, model: str) -> Option<UsageTotals> {
+    let i = 0u64
+    while i < ledger.per_model.len() {
+        let entry = ledger.per_model.get_cloned(i).unwrap_or(model_usage_placeholder())
+        if entry.model == model {
+            return .Some(entry.totals)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Grand totals across every model in the ledger.
+pub fn UsageLedger.totals(ledger: UsageLedger) -> UsageTotals {
+    let sum = UsageTotals.zero()
+    let i = 0u64
+    while i < ledger.per_model.len() {
+        let entry = ledger.per_model.get_cloned(i).unwrap_or(model_usage_placeholder())
+        sum = UsageTotals.add(sum, entry.totals)
+        i = i + 1u64
+    }
+    sum
+}
+
+/// True when no model entry has been recorded yet.
+pub fn UsageLedger.is_empty(ledger: UsageLedger) -> bool {
+    ledger.per_model.len() == 0u64
+}
+
+/// Session cost across the ledger. `.Some` only when every model in the
+/// ledger has a price entry (an empty ledger is `.None`): a partial total
+/// would under-report spend, so callers fall back to tokens-only display.
+pub fn UsageLedger.total_cost(ledger: UsageLedger, pricings: Vec<ModelPricing>) -> Option<UsageCost> {
+    if ledger.per_model.len() == 0u64 {
+        return .None
+    }
+    let sum = UsageCost { input_micros: 0u64, output_micros: 0u64, cache_micros: 0u64, total_micros: 0u64 }
+    let i = 0u64
+    while i < ledger.per_model.len() {
+        let entry = ledger.per_model.get_cloned(i).unwrap_or(model_usage_placeholder())
+        let cost = estimate_usage_cost(entry.totals, pricing_for_model(pricings.clone(), entry.model.clone()))?
+        sum = UsageCost {
+            input_micros: sum.input_micros + cost.input_micros,
+            output_micros: sum.output_micros + cost.output_micros,
+            cache_micros: sum.cache_micros + cost.cache_micros,
+            total_micros: sum.total_micros + cost.total_micros,
+        }
+        i = i + 1u64
+    }
+    .Some(sum)
+}
+
+/// Look up one model's price entry.
+pub fn pricing_for_model(pricings: Vec<ModelPricing>, model: str) -> Option<ModelPricing> {
+    let i = 0u64
+    while i < pricings.len() {
+        let price = pricings.get_cloned(i).unwrap_or(ModelPricing { model: "", input_micros_per_mtok: 0u64, output_micros_per_mtok: 0u64, cache_read_micros_per_mtok: 0u64 })
+        if price.model == model {
+            return .Some(price)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Estimate the cost of one model's usage under `pricing`. Prompt tokens
+/// include cached tokens (OpenAI accounting), so billed input is the
+/// uncached remainder and cached tokens price at the cache-read rate.
+/// `.None` when pricing is absent: unknown prices stay unpriced.
+pub fn estimate_usage_cost(totals: UsageTotals, pricing: Option<ModelPricing>) -> Option<UsageCost> {
+    let price = pricing?
+    let prompt = totals.prompt_tokens
+    let cached = if totals.cached_tokens > prompt { prompt } else { totals.cached_tokens }
+    let uncached = prompt - cached
+    let input = uncached * price.input_micros_per_mtok / 1000000u64
+    let cache = cached * price.cache_read_micros_per_mtok / 1000000u64
+    let output = totals.completion_tokens * price.output_micros_per_mtok / 1000000u64
+    .Some(UsageCost { input_micros: input, output_micros: output, cache_micros: cache, total_micros: input + cache + output })
+}
+
+/// Format micro-USD as a dollar string with four decimals: 9420 -> "$0.0094".
+pub fn format_cost_micros(micros: u64) -> str {
+    let dollar_sign: str = "$"
+    let dollars = micros / 1000000u64
+    let frac = (micros % 1000000u64) / 100u64
+    let frac_text = if frac < 10u64 {
+        "000${frac}"
+    } else if frac < 100u64 {
+        "00${frac}"
+    } else if frac < 1000u64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${dollar_sign}${dollars}.${frac_text}"
+}
+
+/// One-line usage summaries per model plus a grand total, for CLI/TUI
+/// display. Models without a price entry report tokens only; the grand total
+/// carries an estimated cost only when every model is priced (see
+/// `UsageLedger.total_cost`).
+pub fn format_usage_summary(ledger: UsageLedger, pricings: Vec<ModelPricing>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < ledger.per_model.len() {
+        let entry = ledger.per_model.get_cloned(i).unwrap_or(model_usage_placeholder())
+        let totals = entry.totals
+        let price = pricing_for_model(pricings.clone(), entry.model.clone())
+        let cost_text = match estimate_usage_cost(totals, price) {
+            .Some(cost) => " (~${format_cost_micros(cost.total_micros)})",
+            .None => "",
+        }
+        out.push("${entry.model}: ${totals.calls} calls, in=${totals.prompt_tokens} out=${totals.completion_tokens} cached=${totals.cached_tokens}${cost_text}")
+        i = i + 1u64
+    }
+    let sum = UsageLedger.totals(ledger)
+    let total_cost_text = match UsageLedger.total_cost(ledger, pricings.clone()) {
+        .Some(cost) => " (~${format_cost_micros(cost.total_micros)})",
+        .None => "",
+    }
+    out.push("total: ${sum.calls} calls, in=${sum.prompt_tokens} out=${sum.completion_tokens} cached=${sum.cached_tokens}${total_cost_text}")
+    out
+}
+
+/// Single-line session summary for headless CLI output: grand totals plus
+/// " (~$X)" when `cost` is `.Some` (see `UsageLedger.total_cost`).
+pub fn format_usage_totals_line(totals: UsageTotals, cost: Option<UsageCost>) -> str {
+    let cost_text = match cost {
+        .Some(value) => " (~${format_cost_micros(value.total_micros)})",
+        .None => "",
+    }
+    "${totals.calls} calls, in=${totals.prompt_tokens} out=${totals.completion_tokens} cached=${totals.cached_tokens}${cost_text}"
+}
+
+test "usage ledger accumulates per model and totals" {
+    let usage_a = StreamUsage { prompt_tokens: 100u64, completion_tokens: 50u64, total_tokens: .None, cached_tokens: 10u64 }
+    let usage_b = StreamUsage { prompt_tokens: 200u64, completion_tokens: 25u64, total_tokens: .Some(225u64), cached_tokens: 0u64 }
+    let ledger = UsageLedger.record(UsageLedger.record(UsageLedger.new(), "model-a", usage_a), "model-b", usage_b)
+    let ledger = UsageLedger.record(ledger, "model-a", usage_a)
+    assert ledger.per_model.len() == 2u64
+    let a = UsageLedger.find(ledger, "model-a").unwrap_or(UsageTotals.zero())
+    assert a.calls == 2u64
+    assert a.prompt_tokens == 200u64
+    assert a.completion_tokens == 100u64
+    assert a.cached_tokens == 20u64
+    let sum = UsageLedger.totals(ledger)
+    assert sum.calls == 3u64
+    assert sum.prompt_tokens == 400u64
+    assert UsageLedger.find(ledger, "missing").is_none()
+}
+
+test "cost estimation prices uncached input, cache reads, and output" {
+    let totals = UsageTotals { calls: 1u64, prompt_tokens: 1000u64, completion_tokens: 500u64, cached_tokens: 400u64 }
+    let pricing = ModelPricing { model: "priced", input_micros_per_mtok: 3000000u64, output_micros_per_mtok: 15000000u64, cache_read_micros_per_mtok: 300000u64 }
+    let zero_cost = UsageCost { input_micros: 0u64, output_micros: 0u64, cache_micros: 0u64, total_micros: 0u64 }
+    let cost = estimate_usage_cost(totals, .Some(pricing)).unwrap_or(zero_cost)
+    // uncached 600 * 3 / 1M = 1800 micros; cached 400 * 0.3 / 1M = 120; output 500 * 15 / 1M = 7500
+    assert cost.input_micros == 1800u64
+    assert cost.cache_micros == 120u64
+    assert cost.output_micros == 7500u64
+    assert cost.total_micros == 9420u64
+    assert estimate_usage_cost(totals, .None).is_none()
+    assert format_cost_micros(9420u64) == "$0.0094"
+    assert format_cost_micros(0u64) == "$0.0000"
+}
+
+test "usage summary formats one line per model plus a total" {
+    let usage = StreamUsage { prompt_tokens: 10u64, completion_tokens: 5u64, total_tokens: .None, cached_tokens: 0u64 }
+    let ledger = UsageLedger.record(UsageLedger.new(), "cheap", usage)
+    let pricings: Vec<ModelPricing> = [ModelPricing { model: "cheap", input_micros_per_mtok: 1000000u64, output_micros_per_mtok: 0u64, cache_read_micros_per_mtok: 0u64 }]
+    let lines = format_usage_summary(ledger, pricings)
+    assert lines.len() == 2u64
+    assert lines[0].contains("cheap: 1 calls, in=10 out=5 cached=0")
+    assert lines[0].contains("(~$0.0000)")
+    assert lines[1].contains("total: 1 calls")
+    // The grand total carries a cost estimate only when every model is priced.
+    assert lines[1].contains("(~$0.0000)")
+    let unpriced = format_usage_summary(UsageLedger.record(UsageLedger.new(), "local", usage), [])
+    assert unpriced[0].contains("local: 1 calls")
+    assert !unpriced[0].contains("(~$")
+    assert !unpriced[1].contains("(~$")
+    let mixed = UsageLedger.record(UsageLedger.record(UsageLedger.new(), "cheap", usage), "local", usage)
+    let mixed_lines = format_usage_summary(mixed, pricings)
+    assert !mixed_lines[2].contains("(~$")
+}
+
+test "ledger total cost needs complete pricing and a non-empty ledger" {
+    let usage = StreamUsage { prompt_tokens: 1000u64, completion_tokens: 500u64, total_tokens: .None, cached_tokens: 400u64 }
+    let priced_a = ModelPricing { model: "a", input_micros_per_mtok: 3000000u64, output_micros_per_mtok: 15000000u64, cache_read_micros_per_mtok: 300000u64 }
+    let priced_b = ModelPricing { model: "b", input_micros_per_mtok: 1000000u64, output_micros_per_mtok: 1000000u64, cache_read_micros_per_mtok: 0u64 }
+    let empty = UsageLedger.new()
+    assert UsageLedger.is_empty(empty)
+    let single = UsageLedger.record(empty.clone(), "a", usage)
+    assert !UsageLedger.is_empty(single)
+    let cost = UsageLedger.total_cost(single, [priced_a.clone()])
+    match cost {
+        .Some(value) => assert value.total_micros == 9420u64,
+        .None => assert false,
+    }
+    // An unpriced model keeps the whole total unpriced rather than partial.
+    let mixed = UsageLedger.record(single, "b", usage)
+    assert UsageLedger.total_cost(mixed, [priced_a.clone()]).is_none()
+    assert UsageLedger.total_cost(mixed, []).is_none()
+    let both = UsageLedger.total_cost(mixed, [priced_a.clone(), priced_b.clone()])
+    match both {
+        .Some(value) => assert value.total_micros == 9420u64 + 1100u64,
+        .None => assert false,
+    }
+    assert UsageLedger.total_cost(empty, [priced_a.clone()]).is_none()
+}
+
+test "usage totals line formats cost only when priced" {
+    let totals = UsageTotals { calls: 3u64, prompt_tokens: 10000u64, completion_tokens: 50u64, cached_tokens: 1000u64 }
+    let plain = UsageLedger.totals(UsageLedger.new())
+    assert format_usage_totals_line(plain, .None) == "0 calls, in=0 out=0 cached=0"
+    let priced = format_usage_totals_line(totals, .None)
+    assert priced == "3 calls, in=10000 out=50 cached=1000"
+    let cost = UsageCost { input_micros: 9000u64, output_micros: 0u64, cache_micros: 0u64, total_micros: 9000u64 }
+    assert format_usage_totals_line(totals, .Some(cost)) == "3 calls, in=10000 out=50 cached=1000 (~$0.0090)"
+}

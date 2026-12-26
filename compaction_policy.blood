@@ -1,0 +1,355 @@
+namespace bloodpi
+
+// Pure compaction context validation policy, ported from:
+// - oh-my-pi/packages/agent/src/compaction/openai.ts
+//   (probeRemoteCompactionInputBudget, trimRemoteCompactionInputToContextWindow,
+//   assertRemoteCompactionInputFits, REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS)
+// - oh-my-pi/packages/agent/src/compaction/compaction.ts
+//   (effectiveReserveTokens, resolveBudgetReserveTokens, promptBudgetTokens,
+//   resolveThresholdTokens, shouldCompact, DEFAULT_RESERVE_TOKENS,
+//   DEFAULT_THRESHOLD_CEILING_TOKENS)
+//
+// Pure layer: arithmetic only -- no IO, no scheduling, no tokenizer, no model
+// registry. Callers own token estimation and pass the numbers for the model
+// that will actually receive the request.
+//
+// Core invariant: the concrete compaction request is validated against the
+// compaction model's OWN window facts -- that model's context window, the
+// output reserve, and the request template/system overhead -- and nothing
+// else. An originating model's max context never enters this arithmetic, and
+// no unrelated model's limit is compared against: the same local model works
+// whenever its concrete request fits its own effective limit
+// (context_window - output_reserve - template_overhead).
+//
+// A zero context window means the caller has no window knowledge. Mirroring
+// probeRemoteCompactionInputBudget (which returns fits: true for a null or
+// non-positive window), an unknown window never rejects: validate returns
+// fits = true with a zero effective limit.
+//
+// All arithmetic is saturating: reserve/overhead past the window collapses to
+// a zero limit instead of underflowing, and percent/threshold math on extreme
+// windows saturates at u64::MAX instead of wrapping. The reference signals
+// overflow by throwing `ContextOverflow`; this layer returns a typed result.
+//
+// Omitted from the reference (out of scope for a pure policy layer):
+// - `baseWindowTokens` rescaling and the `COMPACTION_RECOVERY_BAND`
+//   hysteresis (fractional; belongs to the caller's maintenance loop).
+// - `strategy` selection, `keepRecentTokens`, summary-max-token sizing, and
+//   image-token probing (`textFits`): caller-side policy.
+// - `compactionContextTokens` flooring and tokenizer budget probes: callers
+//   own token estimation and hand this layer final token counts.
+
+/// Reserve applied when no reserve is configured
+/// (reference `DEFAULT_RESERVE_TOKENS`).
+pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16384
+
+/// Ceiling on the default compaction trigger when neither a fixed token nor a
+/// percent threshold is configured (reference
+/// `DEFAULT_THRESHOLD_CEILING_TOKENS`).
+pub const DEFAULT_COMPACTION_THRESHOLD_CEILING_TOKENS: u64 = 690000
+
+/// Flat request-frame overhead charged against the window on top of the
+/// estimated request tokens (reference
+/// `REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS`).
+pub const COMPACTION_REQUEST_OVERHEAD_TOKENS: u64 = 256
+
+/// The compaction policy knobs this layer resolves: an enable switch plus the
+/// unset-able reserve, fixed-token, and percent thresholds. `Option::None`
+/// means "not configured" everywhere, matching the reference's distinction
+/// between a defaulted reserve and an explicitly configured one.
+@derive(Copy, std.Eq, std.Show)
+pub struct CompactionPolicy {
+    pub enabled: bool
+    pub reserve_tokens: Option<u64>
+    pub threshold_tokens: Option<u64>
+    pub threshold_percent: Option<u64>
+}
+
+/// Default policy mirroring the reference `DEFAULT_COMPACTION_SETTINGS`
+/// (strategy/keep-recent fields omitted: caller-side selection, not budget
+/// arithmetic).
+pub fn compaction_policy_default() -> CompactionPolicy {
+    CompactionPolicy {
+        enabled: true,
+        reserve_tokens: .None,
+        threshold_tokens: .None,
+        threshold_percent: .None,
+    }
+}
+
+/// The typed outcome of validating one concrete compaction request.
+/// `excess` is how many tokens past the effective limit the request runs
+/// (zero when it fits); `effective_limit` is always the resolved limit the
+/// caller can report or log.
+@derive(Copy, std.Eq, std.Show)
+pub struct CompactionRequestValidation {
+    pub fits: bool
+    pub excess: u64
+    pub effective_limit: u64
+}
+
+priv fn u64_saturating_add(a: u64, b: u64) -> u64 {
+    if a > u64.MAX - b {
+        u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn u64_saturating_sub(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        0
+    }
+}
+
+priv fn u64_saturating_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > u64.MAX / b {
+        u64.MAX
+    } else {
+        a * b
+    }
+}
+
+/// floor(total * percent / 100) without an intermediate overflow: the
+/// quotient/remainder split keeps every product far inside u64 range.
+priv fn u64_percent_of(total: u64, percent: u64) -> u64 {
+    let quotient = total / 100
+    let remainder = total % 100
+    u64_saturating_add(u64_saturating_mul(percent, quotient), (percent * remainder) / 100)
+}
+
+/// The concrete request's effective limit: the compaction model's context
+/// window minus the output reserve and the request template/system overhead,
+/// saturating at zero. A zero window (unknown) yields a zero limit; the
+/// unknown-window non-rejection lives in `validate_compaction_request`.
+pub fn effective_compaction_limit(context_window: u64, output_reserve: u64, template_overhead: u64) -> u64 {
+    u64_saturating_sub(u64_saturating_sub(context_window, output_reserve), template_overhead)
+}
+
+/// Validates one concrete compaction request against the compaction model's
+/// own window facts (port of `probeRemoteCompactionInputBudget` +
+/// `assertRemoteCompactionInputFits` as a typed result instead of a throw).
+/// `request_tokens` is the estimated request size including its frame; the
+/// caller adds `COMPACTION_REQUEST_OVERHEAD_TOKENS` itself when it estimates
+/// from raw text. A zero context window means unknown, and unknown never
+/// rejects (reference probe semantics).
+pub fn validate_compaction_request(request_tokens: u64, context_window: u64, output_reserve: u64, template_overhead: u64) -> CompactionRequestValidation {
+    if context_window == 0 {
+        return CompactionRequestValidation { fits: true, excess: 0, effective_limit: 0 }
+    }
+    let limit = effective_compaction_limit(context_window, output_reserve, template_overhead)
+    if request_tokens <= limit {
+        return CompactionRequestValidation { fits: true, excess: 0, effective_limit: limit }
+    }
+    CompactionRequestValidation { fits: false, excess: request_tokens - limit, effective_limit: limit }
+}
+
+/// Effective reserve for a window (port of `effectiveReserveTokens` +
+/// `resolveBudgetReserveTokens`): at least 15% of the window or the
+/// configured reserve (defaulting to `DEFAULT_COMPACTION_RESERVE_TOKENS`
+/// when unset), whichever is larger. A defaulted reserve that is impossible
+/// for the window, or any reserve at or past the window, falls back to the
+/// proportional reserve (clamped to >= 1 so derived thresholds stay strictly
+/// below the window). An explicitly configured reserve still wins otherwise:
+/// provenance is the unset state, never a value comparison.
+pub fn compaction_reserve_tokens(context_window: u64, configured_reserve: Option<u64>) -> u64 {
+    let proportional = std.num.max<u64>(1, u64_percent_of(context_window, 15))
+    let configured = match configured_reserve {
+        .Some(value) => value,
+        .None => DEFAULT_COMPACTION_RESERVE_TOKENS,
+    }
+    let effective = std.num.max<u64>(proportional, configured)
+    let reserve_was_defaulted = configured_reserve is .None
+    let default_is_impossible = reserve_was_defaulted && effective >= u64_saturating_sub(context_window, proportional)
+    let reserve_exceeds_window = effective >= context_window
+    if default_is_impossible || reserve_exceeds_window {
+        proportional
+    } else {
+        effective
+    }
+}
+
+/// The prompt budget below the window (port of `promptBudgetTokens`): the
+/// window less the resolved reserve, capped at `window - 1` so it never
+/// reaches the whole window, floored at zero. A zero window yields zero.
+pub fn prompt_budget_tokens(context_window: u64, settings: CompactionPolicy) -> u64 {
+    if context_window == 0 {
+        return 0
+    }
+    let reserve = compaction_reserve_tokens(context_window, settings.reserve_tokens)
+    std.num.min<u64>(context_window - 1, u64_saturating_sub(context_window, reserve))
+}
+
+/// The compaction trigger in tokens (port of `resolveThresholdTokens`, minus
+/// the omitted `baseWindowTokens` rescaling). A positive fixed-token
+/// threshold wins and is checked against the real window: at or past it the
+/// prompt budget applies instead; below it the value is exact (clamped into
+/// `1..=window - 1`). A positive percent threshold (clamped into `1..=99`)
+/// scales the window. Otherwise the prompt budget applies, capped by
+/// `DEFAULT_COMPACTION_THRESHOLD_CEILING_TOKENS`. Zero fixed/percent values
+/// count as unset.
+pub fn compaction_threshold_tokens(context_window: u64, settings: CompactionPolicy) -> u64 {
+    match settings.threshold_tokens {
+        .Some(fixed) if fixed > 0 => {
+            if fixed >= context_window {
+                return prompt_budget_tokens(context_window, settings)
+            }
+            std.num.min<u64>(context_window - 1, std.num.max<u64>(1, fixed))
+        },
+        _ => {
+            let percent: Option<u64> = if settings.threshold_percent is .Some(value) && value > 0u64 {
+                .Some(value)
+            } else {
+                .None
+            }
+            match percent {
+                .Some(value) => u64_percent_of(context_window, std.num.min<u64>(99, std.num.max<u64>(1, value))),
+                .None => std.num.min<u64>(prompt_budget_tokens(context_window, settings), DEFAULT_COMPACTION_THRESHOLD_CEILING_TOKENS),
+            }
+        },
+    }
+}
+
+/// Whether compaction should trigger (port of `shouldCompact`): disabled
+/// policy or a zero (unknown) window never triggers; otherwise the context
+/// tokens must exceed the resolved threshold.
+pub fn should_compact(context_tokens: u64, context_window: u64, settings: CompactionPolicy) -> bool {
+    if !settings.enabled {
+        return false
+    }
+    if context_window == 0 {
+        return false
+    }
+    context_tokens > compaction_threshold_tokens(context_window, settings)
+}
+
+test "validate accepts a same-model request inside the effective limit" {
+    assert effective_compaction_limit(200000, 16384, 256) == 183360
+    let fits = validate_compaction_request(100000, 200000, 16384, 256)
+    assert fits.fits == true && fits.excess == 0 && fits.effective_limit == 183360
+    // Exactly at the limit fits; one token past does not.
+    let exact = validate_compaction_request(183360, 200000, 16384, 256)
+    assert exact.fits == true && exact.excess == 0
+    let over = validate_compaction_request(183361, 200000, 16384, 256)
+    assert over.fits == false && over.excess == 1
+}
+
+test "validate reports the exact excess past the effective limit" {
+    let over = validate_compaction_request(190000, 200000, 16384, 256)
+    assert over.fits == false && over.excess == 6640 && over.effective_limit == 183360
+}
+
+test "reserve and template overhead consume the window down to zero" {
+    // Reserve + overhead exactly fills the window.
+    assert effective_compaction_limit(1000, 900, 100) == 0
+    // Reserve + overhead past the window saturates at zero, not underflow.
+    assert effective_compaction_limit(1000, 950, 100) == 0
+    let over = validate_compaction_request(1, 1000, 950, 100)
+    assert over.fits == false && over.excess == 1 && over.effective_limit == 0
+    // A zero-token request still fits a zero limit.
+    let empty = validate_compaction_request(0, 1000, 950, 100)
+    assert empty.fits == true && empty.excess == 0
+    // A reserve past the window saturates the limit too.
+    let huge = validate_compaction_request(u64.MAX, 100, u64.MAX, 50)
+    assert huge.fits == false && huge.excess == u64.MAX && huge.effective_limit == 0
+}
+
+test "a zero context window is unknown and never rejects" {
+    assert effective_compaction_limit(0, 16384, 256) == 0
+    let unknown = validate_compaction_request(50000, 0, 16384, 256)
+    assert unknown.fits == true && unknown.excess == 0 && unknown.effective_limit == 0
+}
+
+test "each model validates against its own window only" {
+    // The same concrete request is judged per model: over a 200k window it
+    // overflows, over a 1M window it fits. No originating-model limit enters
+    // either judgment.
+    let small = validate_compaction_request(190000, 200000, 16384, 256)
+    let large = validate_compaction_request(190000, 1000000, 16384, 256)
+    assert small.fits == false && small.excess == 6640 && small.effective_limit == 183360
+    assert large.fits == true && large.excess == 0 && large.effective_limit == 983360
+}
+
+test "default threshold follows the reserve policy and the ceiling" {
+    let policy = compaction_policy_default()
+    // 15% of 200k (30000) beats the 16384 default reserve.
+    assert compaction_reserve_tokens(200000, policy.reserve_tokens) == 30000
+    assert prompt_budget_tokens(200000, policy) == 170000
+    assert compaction_threshold_tokens(200000, policy) == 170000
+    assert should_compact(170000, 200000, policy) == false
+    assert should_compact(170001, 200000, policy) == true
+    // A 5M window resolves the same way, but the default trigger caps at the
+    // ceiling (690000) instead of the 4.25M prompt budget.
+    assert compaction_threshold_tokens(5000000, policy) == 690000
+    assert should_compact(690001, 5000000, policy) == true
+}
+
+test "small windows fall back to the proportional reserve" {
+    let policy = compaction_policy_default()
+    // The 16384 default reserve is impossible for a 10k window: the 1500
+    // proportional reserve applies instead.
+    assert compaction_reserve_tokens(10000, policy.reserve_tokens) == 1500
+    assert prompt_budget_tokens(10000, policy) == 8500
+    assert compaction_threshold_tokens(10000, policy) == 8500
+    // An explicit reserve equal to the default is still configured: it
+    // exceeds the window, so the proportional reserve wins.
+    assert compaction_reserve_tokens(10000, .Some(16384)) == 1500
+    // A smaller explicit reserve is kept; it intentionally shrinks the budget.
+    assert compaction_reserve_tokens(10000, .Some(5000)) == 5000
+    let small_reserve = CompactionPolicy { enabled: true, reserve_tokens: .Some(5000), threshold_tokens: .None, threshold_percent: .None }
+    assert prompt_budget_tokens(10000, small_reserve) == 5000
+}
+
+test "a fixed threshold wins and falls back past the window" {
+    let fixed = CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(50000), threshold_percent: .None }
+    assert compaction_threshold_tokens(200000, fixed) == 50000
+    assert should_compact(50001, 200000, fixed) == true
+    assert should_compact(50000, 200000, fixed) == false
+    // A trigger at or past the window can never fire before overflow: the
+    // prompt budget applies instead.
+    let past = CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(300000), threshold_percent: .None }
+    assert compaction_threshold_tokens(200000, past) == 170000
+    // A zero fixed trigger counts as unset and falls to the default path.
+    let zero = CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(0), threshold_percent: .None }
+    assert compaction_threshold_tokens(200000, zero) == 170000
+}
+
+test "a percent threshold clamps into one to ninety-nine" {
+    let eighty = CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .None, threshold_percent: .Some(80) }
+    assert compaction_threshold_tokens(200000, eighty) == 160000
+    // Out-of-range percents clamp before scaling.
+    let huge = CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .None, threshold_percent: .Some(150) }
+    assert compaction_threshold_tokens(200000, huge) == 198000
+    // A zero percent counts as unset: the default budget path applies.
+    let zero = CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .None, threshold_percent: .Some(0) }
+    assert compaction_threshold_tokens(200000, zero) == 170000
+}
+
+test "no compaction is signalled while the prompt already fits" {
+    let policy = compaction_policy_default()
+    // Well under the threshold: no trigger, and the concrete request fits.
+    assert should_compact(100000, 200000, policy) == false
+    let fits = validate_compaction_request(100000, 200000, 16384, 256)
+    assert fits.fits == true && fits.excess == 0
+    // A disabled policy never triggers, however large the context.
+    let disabled = CompactionPolicy { enabled: false, reserve_tokens: .None, threshold_tokens: .None, threshold_percent: .None }
+    assert should_compact(1000000, 200000, disabled) == false
+    // An unknown window never triggers.
+    assert should_compact(100000, 0, policy) == false
+}
+
+test "saturating arithmetic holds at the u64 extremes" {
+    // Window minus reserve plus overhead saturates to zero.
+    assert effective_compaction_limit(u64.MAX, u64.MAX, 1) == 0
+    let overflowed = validate_compaction_request(u64.MAX, u64.MAX, u64.MAX, 0)
+    assert overflowed.fits == false && overflowed.excess == u64.MAX && overflowed.effective_limit == 0
+    // floor(0.15 * u64::MAX) = 15 * (MAX / 100) + (15 * (MAX % 100)) / 100.
+    assert compaction_reserve_tokens(u64.MAX, .None) == 2767011611056432742
+    // The default trigger still caps at the ceiling on an extreme window.
+    assert compaction_threshold_tokens(u64.MAX, compaction_policy_default()) == 690000
+    assert should_compact(690001, u64.MAX, compaction_policy_default()) == true
+}

@@ -1,0 +1,128 @@
+namespace bloodpi
+
+priv const MIN_TOOL_NAME_SUGGESTION_SEGMENT: u64 = 3
+priv const MAX_TOOL_NAME_SUGGESTIONS: u64 = 3
+
+priv fn string_present(values: [str], value: str) -> bool {
+    for existing in values {
+        if existing == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Last non-overlapping `__` boundary, returned at its first underscore.
+priv fn last_double_underscore(name: str) -> Option<u64> {
+    let i = name.len()
+    while i > 1 {
+        let right = i - 1
+        if name.byte(right) == 95 && name.byte(right - 1) == 95 {
+            return .Some(right - 1)
+        }
+        i = right
+    }
+    .None
+}
+
+/// Last `_` boundary, including the second underscore of a `__` pair.
+priv fn last_underscore(name: str) -> Option<u64> {
+    let i = name.len()
+    while i > 0 {
+        let index = i - 1
+        if name.byte(index) == 95 {
+            return .Some(index)
+        }
+        i = index
+    }
+    .None
+}
+
+priv fn suggestion_segment(name: str, boundary: u64, width: u64) -> Option<str> {
+    if boundary + width > name.len() {
+        return .None
+    }
+    let segment = name[boundary + width..].clone()
+    if segment.len() >= MIN_TOOL_NAME_SUGGESTION_SEGMENT {
+        .Some(segment)
+    } else {
+        .None
+    }
+}
+
+priv fn ends_with_underscore_segment(candidate: str, segment: str) -> bool {
+    if candidate.len() <= segment.len() {
+        return false
+    }
+    let prefix = candidate.len() - segment.len() - 1
+    candidate.byte(prefix) == 95 && candidate.ends_with(segment)
+}
+
+/// Names sharing a meaningful trailing `_`-delimited segment with the missed name.
+/// The longest tail is considered first, matching the reference suggestion order.
+pub fn suggest_tool_names(name: str, candidates: [str]) -> Vec<str> {
+    let segments = Vec.new<str>()
+    if last_double_underscore(name) is .Some(boundary) {
+        if suggestion_segment(name, boundary, 2) is .Some(segment) {
+            if !string_present(segments.view_of(), segment.clone()) {
+                segments.push(segment)
+            }
+        }
+    }
+    if last_underscore(name) is .Some(boundary) {
+        if suggestion_segment(name, boundary, 1) is .Some(segment) {
+            if !string_present(segments.view_of(), segment.clone()) {
+                segments.push(segment)
+            }
+        }
+    }
+    segments.sort_by(|a: str, b: str| -> Ordering { b.len().cmp(a.len()) })
+
+    let matches = Vec.new<str>()
+    for segment in segments {
+        for candidate in candidates {
+            if candidate == name || string_present(matches.view_of(), candidate) {
+                continue
+            }
+            if candidate == segment || ends_with_underscore_segment(candidate, segment) {
+                matches.push(candidate.clone())
+            }
+        }
+    }
+    matches
+}
+
+/// Advisory only: never selects or dispatches a fallback tool.
+pub fn format_tool_not_found(name: str, candidates: [str]) -> str {
+    let suggestions = suggest_tool_names(name, candidates)
+    if suggestions.is_empty() {
+        return "Tool ${name} not found".clone()
+    }
+    if suggestions.len() == 1 {
+        let suggestion = suggestions[0].clone()
+        return "Tool ${name} not found. Did you mean ${suggestion}?".clone()
+    }
+    let shown = std.num.min<u64>(suggestions.len(), MAX_TOOL_NAME_SUGGESTIONS)
+    let names = Vec.new<str>()
+    for i in 0u64..shown {
+        names.push(suggestions[i].clone())
+    }
+    "Tool ${name} not found. Closest available: ${std.text.join(names, ", ") }".clone()
+}
+
+test "tool suggestions prefer the strongest trailing segment" {
+    let candidates = ["resolve_library_get".clone(), "generic_get".clone(), "other".clone()]
+    let suggestions = suggest_tool_names("job__resolve_library_get", candidates)
+    assert suggestions.len() == 2
+    assert suggestions[0] == "resolve_library_get"
+    assert suggestions[1] == "generic_get"
+}
+
+test "tool suggestion message handles one and ambiguous matches" {
+    let one = ["read".clone(), "write".clone()]
+    assert format_tool_not_found("missing_read", one) == "Tool missing_read not found. Did you mean read?"
+    let many = ["alpha_fetch".clone(), "beta_fetch".clone(), "gamma_fetch".clone(), "delta_fetch".clone()]
+    assert format_tool_not_found("job__fetch", many) == "Tool job__fetch not found. Closest available: alpha_fetch, beta_fetch, gamma_fetch"
+    assert format_tool_not_found("missing", one) == "Tool missing not found"
+    assert format_tool_not_found("x_a", one) == "Tool x_a not found"
+}

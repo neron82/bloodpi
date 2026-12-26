@@ -1,0 +1,1913 @@
+namespace bloodpi
+
+// Persistent memory store for the harness: a bounded JSONL file of memory
+// records with append/list/search/recall/recent/prune/clear operations,
+// plus the `memory_edit` operations (update/forget/invalidate) and the
+// `memory://<id>` readback rendering that back the gated memory tools
+// (retain/recall/memory_edit/reflect/learn) in tools.blood.
+//
+// Ported from the OpenHands-OMP memory stack:
+//   * `memory-backend/local-backend.ts` (learned.md store): the record caps
+//     (content 2000 chars, context 400 chars), the `neutralizeInjection`
+//     pipeline applied on BOTH write and read, and the drop-oldest entry cap
+//     (OMP's local backend keeps 100 lessons; this store keeps 500 JSONL
+//     records - documented choice, the wire format is cheaper per entry);
+//   * `tools/memory-recall.ts`: the recall wording
+//     ("Found N relevant memories (as of T UTC):" / "No relevant memories
+//     found." + `useless: true`);
+//   * `memories/storage.ts`: record shape modeled on `saveLearnedLesson`
+//     (`{v, id, ts, kind, content, context?, tags?}`).
+//
+// Deliberate deviations (no `pkg/regex` in this package, no symlink-aware
+// append open in `std.sys`):
+//   * Wire format is JSONL (one compact JSON object per line, "\n"
+//     terminated) instead of Markdown bullets: append-only, line-oriented,
+//     and every line decodes independently so one corrupt line never loses
+//     the rest (counted in `malformed_lines`).
+//   * The injection neutralizer is a hand-rolled code-point scanner instead
+//     of the reference's `\p{Cc}\p{Cf}` regex classes: it covers C0/C1
+//     controls, DEL, and a practical subset of `\p{Cf}` (soft hyphen,
+//     Arabic control chars, ZWSP/ZWNJ/ZWJ/LRM/RLM, bidi embeddings,
+//     invisible operators/joiners, tag chars). Anything else passes
+//     through; the recall renderer re-neutralizes on read as defense in
+//     depth, exactly like the reference.
+//   * Secret redaction covers literal-prefix token shapes only (sk-, ghp_/
+//     gho_/ghu_/ghs_/ghr_, github_pat_, xox[abprs]-, AKIA, AIza, glpat-,
+//     Bearer tokens). PEM blocks are NOT redacted (documented gap).
+//   * Reads use `std.sys.Fs.read_regular_bounded_nofollow` (a symlink at
+//     the final component is refused, `O_NOFOLLOW` semantics). Appends use
+//     plain `OpenHow.Append` because `std.sys` has no append+nofollow
+//     variant (same documented gap as `session_journal_io.blood`); the
+//     atomic rewrite paths (`write_atomic`) replace a symlink instead of
+//     following it, so only the append fast path can be pointed at a
+//     planted symlink.
+//   * Search/recall order is append (file) order for search hits; recall
+//     renders matches in that same deterministic order (OMP renders
+//     newest-first; documented choice - the store prunes oldest-first, so
+//     file order is chronological).
+//
+// Prompt-injection contract (for the harness system prompt): load the
+// store, search it with the recall query, render the bounded block with
+// `memory_recall_prompt_block`, and append it after the `<project_context>`
+// block produced by `context_files.blood`:
+//
+//     let loaded = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+//     let records = match loaded { .Some(load) => load.records, .None => [] }
+//     let hits = memory_store_search(records, query)
+//     let recall = memory_store_recall(records, query, limit, as_of)
+//     prompt.push("\n\n"); prompt.push(memory_recall_prompt_block(recall))
+//
+// The block is only meaningful when `recall.useless` is false; callers may
+// skip injection entirely in that case (the helper still renders it).
+
+/// Directory name under the project root (`.omp/` is the alternative
+/// convention `custom_commands.blood` scans; `.blood/` is primary here).
+pub const MEMORY_DIR_NAME: str = ".blood"
+/// Store file name inside the memory directory.
+pub const MEMORY_FILE_NAME: str = "memory.jsonl"
+/// Wire version of the record schema; decode refuses anything else.
+pub const MEMORY_WIRE_VERSION: u64 = 1
+/// Maximum content length in code points (OMP `MAX_LEARNED_CONTENT_CHARS`).
+pub const MEMORY_CONTENT_MAX_CHARS: u64 = 2000
+/// Maximum context length in code points (OMP `MAX_LEARNED_CONTEXT_CHARS`).
+pub const MEMORY_CONTEXT_MAX_CHARS: u64 = 400
+/// Entry cap for the store (OMP's local backend caps at 100 lessons).
+pub const MEMORY_MAX_ENTRIES: u64 = 500
+/// Maximum tags per record.
+pub const MEMORY_MAX_TAGS: u64 = 8
+/// Maximum tag length in code points.
+pub const MEMORY_TAG_MAX_CHARS: u64 = 64
+/// Maximum id length in characters.
+pub const MEMORY_ID_MAX_CHARS: u64 = 64
+/// Maximum timestamp length in characters.
+pub const MEMORY_TS_MAX_CHARS: u64 = 64
+/// Maximum kind length in characters.
+pub const MEMORY_KIND_MAX_CHARS: u64 = 32
+/// Preview bound for the bare `memory://` listing lines.
+pub const MEMORY_LISTING_PREVIEW_MAX_CHARS: u64 = 160
+/// Exact empty-reflect wording (OMP `reflect` tool, mnemopi path).
+pub const MEMORY_REFLECT_NOTHING_FOUND: str = "No relevant information found to reflect on."
+/// Header of the local `reflect` rendering (OMP mnemopi path wording).
+pub const MEMORY_REFLECT_HEADER: str = "Based on recalled memories:"
+/// Default read cap for `memory_store_load` callers that do not pass one.
+pub const MEMORY_DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024
+/// Default recall render limit.
+pub const MEMORY_RECALL_DEFAULT_LIMIT: u64 = 10
+/// Opening tag of the recall prompt block.
+pub const MEMORY_RECALL_BLOCK_OPEN: str = "<memory_recall>"
+/// Closing tag of the recall prompt block.
+pub const MEMORY_RECALL_BLOCK_CLOSE: str = "</memory_recall>"
+/// Exact empty-recall wording (OMP recall tool).
+pub const MEMORY_NO_MEMORIES_TEXT: str = "No relevant memories found."
+/// Replacement text for redacted secrets.
+pub const MEMORY_REDACTED: str = "[redacted]"
+
+/// One stored memory record. `context`, `tags`, `importance`, and
+/// `superseded_by` encode as `null` when absent; decode treats `null` and
+/// absence alike.
+///
+/// `importance` is the OMP working-memory importance in `0.0..=1.0`
+/// (clamped on write; `None` for records stored without one).
+/// `superseded_by` is the soft-invalidate marker: `.None` means active,
+/// `.Some("")` means invalidated with no replacement, `.Some(id)` means
+/// invalidated and superseded by `id`. Invalidated records are invisible to
+/// search/recall/recent but stay readable through `memory://<id>` readback.
+@derive(std.Eq, std.Show)
+pub struct MemoryRecord {
+    pub v: u64,
+    pub id: str,
+    pub ts: str,
+    pub kind: str,
+    pub content: str,
+    pub context: Option<str>,
+    pub tags: Option<Vec<str>>,
+    pub importance: Option<f64>,
+    pub superseded_by: Option<str>,
+}
+
+/// The operations `memory_edit` applies to the store (OMP `memory_edit`
+/// schema: `update` / `forget` / `invalidate`).
+@derive(Copy, std.Eq, std.Show)
+pub enum MemoryEditOp {
+    Update,
+    Forget,
+    Invalidate,
+}
+
+/// Outcome of a bounded append.
+@derive(std.Eq, std.Show)
+pub struct MemoryAppendOutcome {
+    pub appended: u64,
+    pub pruned: u64,
+}
+
+/// Everything one load of a store file yielded.
+@derive(std.Eq, std.Show)
+pub struct MemoryStoreLoad {
+    pub records: Vec<MemoryRecord>,
+    pub malformed_lines: u64,
+}
+
+/// Rendered recall for prompt injection.
+@derive(std.Eq, std.Show)
+pub struct MemoryRecall {
+    pub text: str,
+    pub useless: bool,
+    pub count: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum MemoryTokenKind {
+    Id,
+    Kind,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum MemoryCharset {
+    Alnum,
+    AlnumDash,
+    AlnumUnderscore,
+    UpperAlnum,
+    TokenWide,
+}
+
+priv fn memory_is_alnum(c: u32) -> bool {
+    (c >= 0x30u32 && c <= 0x39u32) || (c >= 0x41u32 && c <= 0x5Au32) || (c >= 0x61u32 && c <= 0x7Au32)
+}
+
+priv fn memory_is_digit(c: u32) -> bool {
+    c >= 0x30u32 && c <= 0x39u32
+}
+
+priv fn memory_is_space_cp(c: u32) -> bool {
+    c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) || c == 0xA0u32 || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32
+        || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+/// Practical subset of Unicode `\p{Cf}` (format characters).
+priv fn memory_is_cf_cp(c: u32) -> bool {
+    c == 0x00ADu32
+        || (c >= 0x0600u32 && c <= 0x0605u32)
+        || c == 0x061Cu32
+        || c == 0x06DDu32
+        || c == 0x070Fu32
+        || (c >= 0x0890u32 && c <= 0x0891u32)
+        || c == 0x08E2u32
+        || c == 0x180Eu32
+        || (c >= 0x200Bu32 && c <= 0x200Fu32)
+        || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2060u32 && c <= 0x2064u32)
+        || (c >= 0x2066u32 && c <= 0x206Fu32)
+        || c == 0x110BDu32
+        || c == 0x110CDu32
+        || c == 0x1D173u32
+        || (c >= 0x1D17Eu32 && c <= 0x1D17Fu32)
+        || c == 0xE0001u32
+        || (c >= 0xE0020u32 && c <= 0xE007Fu32)
+        || (c >= 0x1BCA0u32 && c <= 0x1BCA3u32)
+}
+
+priv fn memory_cp_in(c: u32, set: MemoryCharset) -> bool {
+    match set {
+        MemoryCharset.Alnum => memory_is_alnum(c),
+        MemoryCharset.AlnumDash => memory_is_alnum(c) || c == 0x5Fu32 || c == 0x2Du32,
+        MemoryCharset.AlnumUnderscore => memory_is_alnum(c) || c == 0x5Fu32,
+        MemoryCharset.UpperAlnum => memory_is_digit(c) || (c >= 0x41u32 && c <= 0x5Au32),
+        MemoryCharset.TokenWide => memory_is_alnum(c) || c == 0x5Fu32 || c == 0x2Du32
+            || c == 0x2Eu32 || c == 0x2Bu32 || c == 0x2Fu32 || c == 0x3Du32 || c == 0x7Eu32,
+    }
+}
+
+/// OMP `neutralizeInjection`, hand-rolled: C0/C1/DEL and `\p{Cf}`-subset
+/// code points become spaces, `<`, `>` and backtick are deleted, runs of
+/// `~` collapse to one, whitespace runs collapse to one space, and the
+/// result is trimmed.
+pub fn memory_neutralize(text: view str) -> str {
+    let owned: str = text.to_owned()
+    let len: u64 = owned.len()
+    let staged: str = ""
+    let i: u64 = 0
+    while i < len {
+        let start: u64 = i
+        let d = std.text.decode_char(owned, start)
+        let c: u32 = d.c
+        i = start + d.len
+        if c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32) || memory_is_cf_cp(c) {
+            staged.push(" ")
+        } else if c == 0x3Cu32 || c == 0x3Eu32 || c == 0x60u32 {
+            ()
+        } else {
+            staged.push(owned[start..i])
+        }
+    }
+    let out: str = ""
+    let prev_space: bool = false
+    let prev_tilde: bool = false
+    let slen: u64 = staged.len()
+    let j: u64 = 0
+    while j < slen {
+        let start: u64 = j
+        let d = std.text.decode_char(staged, start)
+        let c: u32 = d.c
+        j = start + d.len
+        if memory_is_space_cp(c) {
+            if !prev_space {
+                out.push(" ")
+                prev_space = true
+            }
+            prev_tilde = false
+        } else if c == 0x7Eu32 {
+            if !prev_tilde {
+                out.push("~")
+                prev_tilde = true
+            }
+            prev_space = false
+        } else {
+            out.push(staged[start..j])
+            prev_space = false
+            prev_tilde = false
+        }
+    }
+    std.text.trim(out)
+}
+
+/// Byte-wise ASCII prefix test; safe at any index (raw byte reads).
+priv fn memory_ascii_starts_with(text: str, at: u64, prefix: str) -> bool {
+    let plen: u64 = prefix.len()
+    if at + plen > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < plen {
+        if text.byte(at + i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Walks the token run at `run_start` (a char boundary) while its code
+/// points are in `set`; `.Some(run_end)` when the run reached `min_run`.
+priv fn memory_run_end(text: str, run_start: u64, min_run: u64, set: MemoryCharset) -> Option<u64> {
+    let len: u64 = text.len()
+    let j: u64 = run_start
+    while j < len {
+        let d = std.text.decode_char(text, j)
+        if !memory_cp_in(d.c, set) {
+            break
+        }
+        j += d.len
+    }
+    if j - run_start < min_run {
+        return .None
+    }
+    .Some(j)
+}
+
+/// Returns the byte span to redact when a literal-prefix secret starts at
+/// `at` (a char boundary), or `.None`.
+priv fn memory_redact_match(text: str, at: u64) -> Option<u64> {
+    if memory_ascii_starts_with(text, at, "sk-") {
+        match memory_run_end(text, at + 3u64, 20u64, MemoryCharset.AlnumDash) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "ghp_") || memory_ascii_starts_with(text, at, "gho_")
+        || memory_ascii_starts_with(text, at, "ghu_") || memory_ascii_starts_with(text, at, "ghs_")
+        || memory_ascii_starts_with(text, at, "ghr_")
+    {
+        match memory_run_end(text, at + 4u64, 36u64, MemoryCharset.Alnum) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "github_pat_") {
+        match memory_run_end(text, at + 11u64, 20u64, MemoryCharset.AlnumUnderscore) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "xoxb-") || memory_ascii_starts_with(text, at, "xoxp-")
+        || memory_ascii_starts_with(text, at, "xoxa-") || memory_ascii_starts_with(text, at, "xoxr-")
+        || memory_ascii_starts_with(text, at, "xoxs-")
+    {
+        match memory_run_end(text, at + 5u64, 10u64, MemoryCharset.AlnumDash) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "AKIA") {
+        match memory_run_end(text, at + 4u64, 16u64, MemoryCharset.UpperAlnum) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "AIza") {
+        match memory_run_end(text, at + 4u64, 35u64, MemoryCharset.AlnumDash) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "glpat-") {
+        match memory_run_end(text, at + 6u64, 20u64, MemoryCharset.AlnumDash) {
+            .Some(run_end) => return .Some(run_end - at),
+            .None => (),
+        }
+    }
+    if memory_ascii_starts_with(text, at, "Bearer") {
+        let ws: u64 = at + 6u64
+        let k: u64 = ws
+        let len: u64 = text.len()
+        while k < len {
+            let d = std.text.decode_char(text, k)
+            if memory_is_space_cp(d.c) {
+                k += d.len
+            } else {
+                break
+            }
+        }
+        if k > ws {
+            match memory_run_end(text, k, 16u64, MemoryCharset.TokenWide) {
+                .Some(run_end) => return .Some(run_end - at),
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+/// Minimal port of OMP `redactSecrets`: literal-prefix token shapes only.
+pub fn memory_redact_secrets(text: view str) -> str {
+    let owned: str = text.to_owned()
+    let len: u64 = owned.len()
+    let out: str = ""
+    let i: u64 = 0
+    while i < len {
+        match memory_redact_match(owned, i) {
+            .Some(consumed) => {
+                out.push(MEMORY_REDACTED)
+                i += consumed
+            }
+            .None => {
+                let d = std.text.decode_char(owned, i)
+                out.push(owned[i..i + d.len])
+                i += d.len
+            }
+        }
+    }
+    out
+}
+
+/// Truncates to at most `max_chars` code points on a char boundary
+/// (OMP `boundChars`).
+pub fn memory_bound_chars(text: view str, max_chars: u64) -> str {
+    if max_chars == 0u64 {
+        return ""
+    }
+    let owned: str = text.to_owned()
+    let len: u64 = owned.len()
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < len && count < max_chars {
+        let d = std.text.decode_char(owned, i)
+        i += d.len
+        count += 1u64
+    }
+    if i >= len {
+        return owned
+    }
+    owned[0..i].clone()
+}
+
+/// The full OMP `normalizeLearnedText` pipeline minus redaction ordering
+/// subtleties: neutralize, redact, bound (neutralize already trims).
+pub fn memory_normalize_text(text: view str, max_chars: u64) -> str {
+    let neutral: str = memory_neutralize(text)
+    let redacted: str = memory_redact_secrets(neutral)
+    memory_bound_chars(redacted, max_chars)
+}
+
+priv fn memory_ts_valid(ts: view str) -> bool {
+    let owned: str = ts.to_owned()
+    let valid: bool = try {
+        std.time.parse_rfc3339(owned)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    valid
+}
+
+priv fn memory_token_valid(text: view str, kind: MemoryTokenKind) -> bool {
+    let owned: str = text.to_owned()
+    let len: u64 = owned.len()
+    let i: u64 = 0
+    while i < len {
+        let d = std.text.decode_char(owned, i)
+        let c: u32 = d.c
+        i += d.len
+        let ok: bool = match kind {
+            MemoryTokenKind.Id => memory_is_alnum(c) || c == 0x2Eu32 || c == 0x5Fu32 || c == 0x2Du32,
+            MemoryTokenKind.Kind => (c >= 0x61u32 && c <= 0x7Au32) || memory_is_digit(c)
+                || c == 0x5Fu32 || c == 0x2Du32,
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn memory_normalize_context(context: Option<str>) -> Option<str> {
+    match context {
+        .Some(raw) => {
+            let norm: str = memory_normalize_text(raw, MEMORY_CONTEXT_MAX_CHARS)
+            if norm.len() == 0u64 {
+                .None
+            } else {
+                .Some(norm)
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn memory_tag_seen(tags: view Vec<str>, tag: view str) -> bool {
+    for existing in tags.view_of() {
+        if existing == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn memory_normalize_tags(tags: Option<Vec<str>>) -> Option<Vec<str>> {
+    match tags {
+        .None => .None,
+        .Some(list) => {
+            let out: Vec<str> = []
+            let m: u64 = list.len()
+            let j: u64 = 0
+            while j < m && out.len() < MEMORY_MAX_TAGS {
+                let norm: str = memory_normalize_text(list[j].clone(), MEMORY_TAG_MAX_CHARS)
+                if norm.len() > 0u64 && !memory_tag_seen(out, norm) {
+                    out.push(norm)
+                }
+                j += 1u64
+            }
+            if out.len() == 0u64 {
+                .None
+            } else {
+                .Some(out)
+            }
+        }
+    }
+}
+
+/// Builds a validated record: ids/kinds/timestamps are checked (never
+/// silently truncated), prose fields run the neutralize+redact+bound
+/// pipeline, tags are normalized, deduped, and capped.
+pub fn memory_record_new(
+    id: view str,
+    ts: view str,
+    kind: view str,
+    content: view str,
+    context: Option<str>,
+    tags: Option<Vec<str>>,
+) -> std.Result<MemoryRecord, str> {
+    let id_text: str = std.text.trim(id.to_owned())
+    if id_text.len() == 0u64 {
+        return .Err { error: "id: empty" }
+    }
+    if id_text.len() > MEMORY_ID_MAX_CHARS {
+        return .Err { error: "id: longer than 64 chars" }
+    }
+    if !memory_token_valid(id_text, MemoryTokenKind.Id) {
+        return .Err { error: "id: only [A-Za-z0-9._-] allowed" }
+    }
+    let ts_text: str = std.text.trim(ts.to_owned())
+    if ts_text.len() == 0u64 {
+        return .Err { error: "ts: empty" }
+    }
+    if ts_text.len() > MEMORY_TS_MAX_CHARS {
+        return .Err { error: "ts: longer than 64 chars" }
+    }
+    if !memory_ts_valid(ts_text) {
+        return .Err { error: "ts: not RFC3339" }
+    }
+    let kind_text: str = std.text.trim(kind.to_owned())
+    if kind_text.len() == 0u64 {
+        return .Err { error: "kind: empty" }
+    }
+    if kind_text.len() > MEMORY_KIND_MAX_CHARS {
+        return .Err { error: "kind: longer than 32 chars" }
+    }
+    if !memory_token_valid(kind_text, MemoryTokenKind.Kind) {
+        return .Err { error: "kind: only [a-z0-9_-] allowed" }
+    }
+    let content_norm: str = memory_normalize_text(content, MEMORY_CONTENT_MAX_CHARS)
+    if content_norm.len() == 0u64 {
+        return .Err { error: "content: empty after neutralize" }
+    }
+    let context_norm: Option<str> = memory_normalize_context(context)
+    let tags_norm: Option<Vec<str>> = memory_normalize_tags(tags)
+    .Ok {
+        value: MemoryRecord {
+            v: MEMORY_WIRE_VERSION,
+            id: id_text,
+            ts: ts_text,
+            kind: kind_text,
+            content: content_norm,
+            context: context_norm,
+            tags: tags_norm,
+            // `memory_record_new` never mints importance or an invalidate
+            // marker; `memory_edit` sets them through {@link memory_store_edit}.
+            importance: .None,
+            superseded_by: .None,
+        }
+    }
+}
+
+/// One compact JSON line (no trailing newline) with a fixed key order.
+pub fn memory_record_encode(record: view MemoryRecord) -> str {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    builder.push("v", .Number { value: std.json.Number { text: "${record.v}" } })
+    builder.push("id", .Str { value: record.id.clone() })
+    builder.push("ts", .Str { value: record.ts.clone() })
+    builder.push("kind", .Str { value: record.kind.clone() })
+    builder.push("content", .Str { value: record.content.clone() })
+    match record.context {
+        .Some(ctx) => builder.push("context", .Str { value: ctx.clone() }),
+        .None => builder.push("context", .Null),
+    }
+    match record.tags {
+        .Some(tags) => {
+            let items = std.buf.new<std.json.Value>()
+            for tag in tags.view_of() {
+                items.push(.Str { value: tag.clone() })
+            }
+            builder.push("tags", .List { items: items })
+        }
+        .None => builder.push("tags", .Null),
+    }
+    match record.importance {
+        .Some(value) => builder.push("importance", .Number { value: std.json.Number { text: "${value}" } }),
+        .None => builder.push("importance", .Null),
+    }
+    match record.superseded_by {
+        .Some(marker) => builder.push("superseded_by", .Str { value: marker.clone() }),
+        .None => builder.push("superseded_by", .Null),
+    }
+    std.json.ObjectBuilder.finish(builder).encode()
+}
+
+/// Lenient single-line decode: unknown keys are ignored, `context`/`tags`
+/// accept `null` or absence, prose fields re-run the normalize pipeline
+/// (defense in depth for hand-edited files), and every structural problem
+/// is an `Err` with a short diagnostic.
+pub fn memory_record_decode(line: str) -> std.Result<MemoryRecord, str> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(value) = parsed else {
+        return .Err { error: "line is not valid JSON" }
+    }
+    let v_slot: u64 = 0
+    let id_slot: Option<str> = .None
+    let ts_slot: Option<str> = .None
+    let kind_slot: Option<str> = .None
+    let content_slot: Option<str> = .None
+    let context_slot: Option<str> = .None
+    let tags_slot: Option<Vec<str>> = .None
+    let importance_slot: Option<f64> = .None
+    let superseded_slot: Option<str> = .None
+    match value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                let val: std.json.Value = values.get(i)
+                if key == "v" {
+                    v_slot = val.as_u64() ?? 0u64
+                } else if key == "id" {
+                    id_slot = val.as_str()
+                } else if key == "ts" {
+                    ts_slot = val.as_str()
+                } else if key == "kind" {
+                    kind_slot = val.as_str()
+                } else if key == "content" {
+                    content_slot = val.as_str()
+                } else if key == "context" {
+                    context_slot = val.as_str()
+                } else if key == "tags" {
+                    match val {
+                        .List { items } => {
+                            let tag_list: Vec<str> = []
+                            let m: u64 = items.len()
+                            let j: u64 = 0
+                            while j < m {
+                                match items.get(j).as_str() {
+                                    .Some(tag) => tag_list.push(tag),
+                                    .None => return .Err { error: "tags: entry is not a string" },
+                                }
+                                j += 1u64
+                            }
+                            tags_slot = .Some(tag_list)
+                        }
+                        .Null => tags_slot = .None,
+                        _ => return .Err { error: "tags: not a list" },
+                    }
+                } else if key == "importance" {
+                    match val {
+                        .Null => importance_slot = .None,
+                        _ => {
+                            if !val.is_number() {
+                                return .Err { error: "importance: not a number" }
+                            }
+                            let raw: f64 = val.as_f64() ?? 0.0
+                            importance_slot = .Some(std.num.clamp(raw, 0.0, 1.0))
+                        },
+                    }
+                } else if key == "superseded_by" {
+                    match val {
+                        .Null => superseded_slot = .None,
+                        .Str { value: marker } => {
+                            if marker.len() > 0u64 {
+                                if marker.len() > MEMORY_ID_MAX_CHARS {
+                                    return .Err { error: "superseded_by: longer than 64 chars" }
+                                }
+                                if !memory_token_valid(marker, MemoryTokenKind.Id) {
+                                    return .Err { error: "superseded_by: only [A-Za-z0-9._-] allowed" }
+                                }
+                            }
+                            superseded_slot = .Some(marker.clone())
+                        },
+                        _ => return .Err { error: "superseded_by: not a string" },
+                    }
+                }
+                i += 1u64
+            }
+        }
+        _ => return .Err { error: "line is not a JSON object" },
+    }
+    if v_slot != MEMORY_WIRE_VERSION {
+        return .Err { error: "v: unsupported wire version" }
+    }
+    let .Some(id_raw) = id_slot else {
+        return .Err { error: "id: missing" }
+    }
+    let .Some(ts_raw) = ts_slot else {
+        return .Err { error: "ts: missing" }
+    }
+    let .Some(kind_raw) = kind_slot else {
+        return .Err { error: "kind: missing" }
+    }
+    let .Some(content_raw) = content_slot else {
+        return .Err { error: "content: missing" }
+    }
+    let made = memory_record_new(id_raw, ts_raw, kind_raw, content_raw, context_slot, tags_slot)
+    match made {
+        .Ok { value: record } => {
+            let updated: MemoryRecord = record
+            updated.importance = importance_slot
+            updated.superseded_by = superseded_slot
+            .Ok { value: updated }
+        },
+        .Err { error } => .Err { error },
+    }
+}
+
+/// Whole-file lenient parse: blank lines skipped uncounted, every other
+/// line either decodes into `records` or increments `malformed_lines`.
+pub fn memory_parse_store_lines(text: str) -> MemoryStoreLoad {
+    let records: Vec<MemoryRecord> = []
+    let malformed_lines: u64 = 0
+    for line in text.split("\n") {
+        if line.trim().is_empty() {
+            continue()
+        }
+        match memory_record_decode(line) {
+            .Ok { value: record } => records.push(record),
+            .Err { .. } => malformed_lines = malformed_lines + 1,
+        }
+    }
+    MemoryStoreLoad { records: records, malformed_lines: malformed_lines }
+}
+
+/// `<project_dir>/.blood/memory.jsonl`.
+pub fn memory_store_default_path(project_dir: view str) -> str {
+    std.path.join(std.path.join(project_dir.to_owned(), MEMORY_DIR_NAME), MEMORY_FILE_NAME)
+}
+
+/// Refuses empty paths and any `..` component (escape guard for callers
+/// that build paths from untrusted input).
+pub fn memory_path_is_safe(path: view str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    let len: u64 = path.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i <= len {
+        if i == len || path.byte(i) == 0x2Fu8 {
+            let comp: view str = path[start..i]
+            if comp == ".." {
+                return false
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn memory_parent_dir(path: view str) -> str {
+    let len: u64 = path.len()
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if path.byte(i) == 0x2Fu8 {
+            cut = i + 1u64
+        }
+        i += 1u64
+    }
+    path[0..cut].clone()
+}
+
+/// Creates the parent directory of `path` when it names one.
+pub fn memory_store_prepare_dir(path: view str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = memory_parent_dir(path)
+    if dir.len() > 0u64 {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+}
+
+/// Reads and leniently parses the store at `path`. `.None` means the file
+/// is missing; an oversize file, directory, or permission failure propagates
+/// as `std.sys.IoError` (refusing symlinks at the final component via
+/// `read_regular_bounded_nofollow`); invalid UTF-8 decodes lossily so the
+/// broken lines are counted instead of failing the whole load.
+pub fn memory_store_load(path: view str, max_bytes: u64) -> Option<MemoryStoreLoad>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    let raw: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path.to_owned(), max_bytes)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail std.sys.io(kind, path.to_owned())
+            }
+        }
+    }
+    let .Some(bytes) = raw else {
+        return .None
+    }
+    let text: str = bytes.into_str_lossy()
+    .Some(memory_parse_store_lines(text))
+}
+
+/// Appends one record as a single `line + "\n"` through `O_APPEND` (one
+/// write syscall, existing bytes untouched). The parent directory is
+/// created when missing.
+pub fn memory_store_append(path: view str, record: MemoryRecord) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    memory_store_prepare_dir(path)?
+    let line: str = memory_record_encode(record)
+    let payload: str = "${line}\n"
+    let fd: std.os.Fd = std.sys.Fs.open(path.to_owned(), std.sys.OpenHow.Append)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(payload))?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Joins `lines` with newlines and replaces `path` atomically (sibling temp
+/// file plus rename; replaces a symlink instead of following it; no
+/// `fsync`, so durability is not this layer's contract).
+pub fn memory_store_write_lines(path: view str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    memory_store_prepare_dir(path)?
+    let text: str = std.text.join(lines, "\n")
+    let payload: str = if lines.len() > 0u64 { "${text}\n" } else { "" }
+    std.sys.Fs.write_atomic(path, payload)?
+}
+
+/// Re-encodes every record and replaces the file atomically.
+pub fn memory_store_rewrite(path: view str, records: Vec<MemoryRecord>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    for record in records {
+        lines.push(memory_record_encode(record))
+    }
+    memory_store_write_lines(path, lines)?
+}
+
+/// Appends `record` keeping the file at most `max_entries` records (also
+/// clamped to `MEMORY_MAX_ENTRIES`): the common case is a plain append;
+/// at the cap the oldest records are dropped and the file rewritten.
+/// `max_entries == 0` discards the record.
+pub fn memory_store_append_bounded(path: view str, record: MemoryRecord, max_entries: u64)
+    -> MemoryAppendOutcome
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    let limit: u64 = std.num.min<u64>(max_entries, MEMORY_MAX_ENTRIES)
+    let loaded: Option<MemoryStoreLoad> = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+    let existing_count: u64 = match loaded {
+        .Some(load) => load.records.len(),
+        .None => 0u64,
+    }
+    if limit == 0u64 {
+        memory_store_write_lines(path, [])?
+        return MemoryAppendOutcome { appended: 0u64, pruned: existing_count }
+    }
+    if existing_count < limit {
+        memory_store_append(path, record)?
+        return MemoryAppendOutcome { appended: 1u64, pruned: 0u64 }
+    }
+    let drop_count: u64 = existing_count + 1u64 - limit
+    let kept_lines: Vec<str> = []
+    let i: u64 = 0
+    let reload: Option<MemoryStoreLoad> = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+    match reload {
+        .Some(load) => {
+            for rec in load.records.view_of() {
+                if i >= drop_count {
+                    kept_lines.push(memory_record_encode(rec))
+                }
+                i += 1u64
+            }
+        }
+        .None => (),
+    }
+    kept_lines.push(memory_record_encode(record))
+    memory_store_write_lines(path, kept_lines)?
+    MemoryAppendOutcome { appended: 1u64, pruned: drop_count }
+}
+
+/// Drops the oldest records so at most `keep` remain (clamped to
+/// `MEMORY_MAX_ENTRIES`); returns how many were removed. `.None`-equivalent
+/// (missing file) removes nothing.
+pub fn memory_store_prune(path: view str, keep: u64, max_bytes: u64) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    let loaded: Option<MemoryStoreLoad> = memory_store_load(path, max_bytes)?
+    let .Some(load) = loaded else {
+        return 0u64
+    }
+    let total: u64 = load.records.len()
+    let keep_clamped: u64 = std.num.min<u64>(keep, MEMORY_MAX_ENTRIES)
+    if total <= keep_clamped {
+        return 0u64
+    }
+    let drop_count: u64 = total - keep_clamped
+    let kept_lines: Vec<str> = []
+    let i: u64 = 0
+    for record in load.records.view_of() {
+        if i >= drop_count {
+            kept_lines.push(memory_record_encode(record))
+        }
+        i += 1u64
+    }
+    memory_store_write_lines(path, kept_lines)?
+    drop_count
+}
+
+/// Removes the store file; `true` when something was removed.
+pub fn memory_store_clear(path: view str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    let removed: bool = try {
+        if std.sys.Fs.exists(path.to_owned())? {
+            std.sys.Fs.remove(path.to_owned())?
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail std.sys.io(kind, path.to_owned())
+            }
+        }
+    }
+    removed
+}
+
+priv fn memory_record_haystack(record: view MemoryRecord) -> str {
+    let out: str = std.text.ascii_lower_str(record.content)
+    match record.context {
+        .Some(ctx) => {
+            out.push(" ")
+            out.push(std.text.ascii_lower_str(ctx))
+        }
+        .None => (),
+    }
+    match record.tags {
+        .Some(tags) => {
+            for tag in tags.view_of() {
+                out.push(" ")
+                out.push(std.text.ascii_lower_str(tag.clone()))
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+priv fn memory_query_matches(hay: str, terms: view Vec<str>) -> bool {
+    for term in terms.view_of() {
+        if !hay.contains(term) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive AND search over content + context + tags. Every
+/// whitespace-separated term of `query` must appear in the record; an
+/// empty (or whitespace-only) query matches nothing. Hits come back as
+/// record indices in append (file) order. Invalidated (superseded) records
+/// are skipped: a soft-superseded memory is no longer recallable, which is
+/// the local meaning of OMP `invalidate` (the record itself stays readable
+/// through `memory://<id>` readback until `forget` removes it).
+pub fn memory_store_search(records: view Vec<MemoryRecord>, query: view str) -> Vec<u64> {
+    let query_text: str = std.text.trim(query.to_owned())
+    if query_text.len() == 0u64 {
+        return Vec.new()
+    }
+    let lowered: str = std.text.ascii_lower_str(query_text)
+    let terms: Vec<str> = std.text.split_whitespace(lowered)
+    if terms.len() == 0u64 {
+        return Vec.new()
+    }
+    let results: Vec<u64> = []
+    let i: u64 = 0
+    for record in records.view_of() {
+        if memory_record_invalidated(record) {
+            i += 1u64
+            continue()
+        }
+        let hay: str = memory_record_haystack(record)
+        if memory_query_matches(hay, terms) {
+            results.push(i)
+        }
+        i += 1u64
+    }
+    results
+}
+
+priv fn memory_recall_header(count: u64, as_of: view str) -> str {
+    let noun: str = if count == 1u64 { "memory" } else { "memories" }
+    let as_of_text: str = std.text.trim(as_of.to_owned())
+    if as_of_text.len() == 0u64 {
+        return "Found ${count} relevant ${noun}:"
+    }
+    "Found ${count} relevant ${noun} (as of ${as_of_text}):"
+}
+
+/// Re-neutralizes a record's prose on read (OMP applies the neutralizer on
+/// both write and read) and renders the learned.md line shape plus a tags
+/// suffix: `- content _(context: ctx)_ [tag, tag]`.
+priv fn memory_render_line(record: view MemoryRecord) -> str {
+    let content: str = memory_neutralize(record.content)
+    let line: str = "- ${content}"
+    match record.context {
+        .Some(ctx) => {
+            let ctx_text: str = memory_neutralize(ctx)
+            line.push(" _(context: ${ctx_text})_")
+        }
+        .None => (),
+    }
+    match record.tags {
+        .Some(tags) => {
+            let joined: Vec<str> = []
+            for tag in tags.view_of() {
+                joined.push(memory_neutralize(tag))
+            }
+            if joined.len() > 0u64 {
+                line.push(" [${std.text.join(joined, ", ")}]")
+            }
+        }
+        .None => (),
+    }
+    line
+}
+
+/// Renders at most `shown` of the matched records (file order) under the
+/// OMP recall header; appends an ellipsis line when matches were cut.
+priv fn memory_render_matches(records: view Vec<MemoryRecord>, matches: view Vec<u64>, shown: u64)
+    -> str
+{
+    let out: str = ""
+    let emitted: u64 = 0
+    let i: u64 = 0
+    for record in records.view_of() {
+        if emitted >= shown {
+            break
+        }
+        if memory_index_in(matches, i) {
+            let line: str = memory_render_line(record)
+            if out.len() > 0u64 {
+                out.push("\n")
+            }
+            out.push(line)
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn memory_index_in(indices: view Vec<u64>, value: u64) -> bool {
+    for item in indices.view_of() {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Search + render in one step. Zero matches yields the exact OMP empty
+/// wording with `useless: true`; `limit == 0` falls back to
+/// `MEMORY_RECALL_DEFAULT_LIMIT`. `as_of` is a caller-supplied display
+/// time (empty omits the "(as of ...)" clause).
+pub fn memory_store_recall(records: view Vec<MemoryRecord>, query: view str, limit: u64, as_of: view str)
+    -> MemoryRecall
+{
+    let matches: Vec<u64> = memory_store_search(records, query)
+    let count: u64 = matches.len()
+    if count == 0u64 {
+        return MemoryRecall { text: MEMORY_NO_MEMORIES_TEXT, useless: true, count: 0u64 }
+    }
+    let show: u64 = if limit == 0u64 { MEMORY_RECALL_DEFAULT_LIMIT } else { limit }
+    let shown: u64 = std.num.min<u64>(count, show)
+    let header: str = memory_recall_header(count, as_of)
+    let body: str = memory_render_matches(records, matches, shown)
+    let text: str = if shown < count {
+        "${header}\n\n${body}\n... and ${count - shown} more."
+    } else {
+        "${header}\n\n${body}"
+    }
+    MemoryRecall { text: text, useless: false, count: count }
+}
+
+/// The bounded `<memory_recall>` block for system-prompt injection (see
+/// the module header for the wiring contract).
+pub fn memory_recall_prompt_block(recall: MemoryRecall) -> str {
+    "${MEMORY_RECALL_BLOCK_OPEN}\n${recall.text}\n${MEMORY_RECALL_BLOCK_CLOSE}"
+}
+
+/// Current wall time as an RFC 3339 string (for `as_of` / record `ts`).
+pub fn memory_now_ts() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// The project directory the memory store lives under: the `PWD` value when
+/// set and non-empty, else "." (the process working directory). Config
+/// carries no project path, so the process cwd is the documented default;
+/// the retain/recall tools and the system-prompt recall block both resolve
+/// through this one function so the two can never disagree.
+pub fn memory_project_dir(pwd: Option<str>) -> str {
+    match pwd {
+        .Some(value) => {
+            if value.is_empty() {
+                ".".clone()
+            } else {
+                value.clone()
+            }
+        },
+        .None => ".".clone(),
+    }
+}
+
+/// The store path for the project directory resolved from `pwd` (see
+/// {@link memory_project_dir}).
+pub fn memory_store_path_from_pwd(pwd: Option<str>) -> str {
+    memory_store_default_path(memory_project_dir(pwd))
+}
+
+/// Renders the most recent `limit` active records under the OMP recall
+/// header. File order is chronological, so "recent" is the tail of the
+/// store; when the store holds more than `limit` records an ellipsis line
+/// reports the older cut. Invalidated (superseded) records are skipped:
+/// they never reach the system-prompt block. Zero active records yields the
+/// exact empty wording with `useless: true`; `limit == 0` falls back to
+/// `MEMORY_RECALL_DEFAULT_LIMIT`. `as_of` is a caller-supplied display time
+/// (empty omits the "(as of ...)" clause), so a Clock is never required here.
+pub fn memory_store_recent(records: view Vec<MemoryRecord>, limit: u64, as_of: view str)
+    -> MemoryRecall
+{
+    let active: Vec<u64> = []
+    let i: u64 = 0
+    for record in records.view_of() {
+        if !memory_record_invalidated(record) {
+            active.push(i)
+        }
+        i += 1u64
+    }
+    let count: u64 = active.len()
+    if count == 0u64 {
+        return MemoryRecall { text: MEMORY_NO_MEMORIES_TEXT, useless: true, count: 0u64 }
+    }
+    let show: u64 = if limit == 0u64 { MEMORY_RECALL_DEFAULT_LIMIT } else { limit }
+    let shown: u64 = std.num.min<u64>(count, show)
+    let start: u64 = count - shown
+    let matches: Vec<u64> = []
+    let k: u64 = start
+    while k < count {
+        matches.push(active.get(k) ?? 0u64)
+        k += 1u64
+    }
+    let header: str = memory_recall_header(count, as_of)
+    let body: str = memory_render_matches(records, matches, shown)
+    let text: str = if shown < count {
+        "${header}\n\n${body}\n... and ${count - shown} more."
+    } else {
+        "${header}\n\n${body}"
+    }
+    MemoryRecall { text: text, useless: false, count: count }
+}
+
+/// The bounded `<memory_recall>` block for system-prompt injection rendered
+/// from the whole store: the most recent `limit` records (file order is
+/// chronological). An empty store still renders the block with the exact
+/// empty wording; callers that skip injection on empty stores can check
+/// {@link memory_store_recent}'s `useless` flag first.
+pub fn memory_store_all_prompt_block(records: view Vec<MemoryRecord>, limit: u64, as_of: view str)
+    -> str
+{
+    memory_recall_prompt_block(memory_store_recent(records, limit, as_of))
+}
+
+/// True when the record is soft-superseded (`superseded_by` is present):
+/// invisible to search/recall/recent, still readable via `memory://<id>`.
+pub fn memory_record_invalidated(record: view MemoryRecord) -> bool {
+    record.superseded_by is .Some(_)
+}
+
+/// The index of the first record with `id`, or .None when no record
+/// carries it. Ids are unique in practice (wall-clock nanosecond minting);
+/// a hand-edited duplicate resolves to its first occurrence.
+pub fn memory_store_find(records: view Vec<MemoryRecord>, id: view str) -> Option<u64> {
+    let i: u64 = 0
+    for record in records.view_of() {
+        if record.id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Renders one record for `memory://<id>` readback: an OMP-style
+/// front-matter header (id, ts, kind, importance, context, tags, and the
+/// invalidate marker when present) followed by the re-neutralized content.
+pub fn memory_record_readback(record: view MemoryRecord) -> str {
+    let out: str = "---\n"
+    out.push("id: ${record.id}\n")
+    out.push("ts: ${record.ts}\n")
+    out.push("kind: ${record.kind}\n")
+    match record.importance {
+        .Some(value) => out.push("importance: ${value}\n"),
+        .None => (),
+    }
+    match record.context {
+        .Some(ctx) => {
+            let ctx_text: str = memory_neutralize(ctx)
+            out.push("context: ${ctx_text}\n")
+        },
+        .None => (),
+    }
+    match record.tags {
+        .Some(tags) => {
+            let joined: Vec<str> = []
+            for tag in tags.view_of() {
+                joined.push(memory_neutralize(tag))
+            }
+            if joined.len() > 0u64 {
+                let tag_text: str = std.text.join(joined, ", ")
+                out.push("tags: ${tag_text}\n")
+            }
+        },
+        .None => (),
+    }
+    if memory_record_invalidated(record) {
+        out.push("invalidated: true\n")
+        match record.superseded_by {
+            .Some(replacement) => {
+                if replacement.len() > 0u64 {
+                    out.push("superseded_by: ${replacement}\n")
+                }
+            },
+            .None => (),
+        }
+    }
+    out.push("---\n\n")
+    out.push(memory_neutralize(record.content))
+    out
+}
+
+/// Bounded listing for a bare `memory://` read: every stored record in
+/// file order with a bounded preview of its content; invalidated records
+/// carry an `(invalidated)` marker. An empty store renders an explicit line.
+pub fn memory_store_listing(records: view Vec<MemoryRecord>) -> str {
+    let count: u64 = records.len()
+    if count == 0u64 {
+        return "No memories stored.".clone()
+    }
+    let noun: str = if count == 1u64 { "memory".clone() } else { "memories".clone() }
+    let out: str = "${count} ${noun} stored:\n"
+    for record in records.view_of() {
+        let preview: str = memory_bound_chars(memory_neutralize(record.content), MEMORY_LISTING_PREVIEW_MAX_CHARS)
+        let marker: str = if memory_record_invalidated(record) { " (invalidated)".clone() } else { "".clone() }
+        out.push("- ${record.id} [${record.kind}]${marker}: ${preview}\n")
+    }
+    out
+}
+
+/// The local `reflect` rendering (OMP mnemopi path): recall the matches
+/// for `query` and blend them under the reflect header. Zero matches
+/// yields the exact nothing-found wording. This harness has no
+/// model-synthesis backend; the deterministic recall-and-blend is the
+/// local portion of OMP `reflect` (documented deviation). `limit == 0`
+/// falls back to `MEMORY_RECALL_DEFAULT_LIMIT`.
+pub fn memory_store_reflect(records: view Vec<MemoryRecord>, query: view str, limit: u64) -> str {
+    let matches: Vec<u64> = memory_store_search(records, query)
+    let count: u64 = matches.len()
+    if count == 0u64 {
+        return MEMORY_REFLECT_NOTHING_FOUND.clone()
+    }
+    let show: u64 = if limit == 0u64 { MEMORY_RECALL_DEFAULT_LIMIT } else { limit }
+    let shown: u64 = std.num.min<u64>(count, show)
+    let body: str = memory_render_matches(records, matches, shown)
+    let text: str = "${MEMORY_REFLECT_HEADER}\n\n${body}"
+    if shown < count {
+        return "${text}\n... and ${count - shown} more."
+    }
+    text
+}
+
+/// Applies one `memory_edit` operation to the store at `path` and rewrites
+/// the file atomically (sibling temp plus rename, via
+/// {@link memory_store_write_lines}); a refused operation never touches the
+/// file. `.Err(message)` carries the honest failure text; `.Ok(op)` reports
+/// the operation that applied.
+///
+/// - `Update` replaces `content` (re-running the neutralize+redact+bound
+///   pipeline) and/or `importance` (clamped to `0.0..=1.0`, OMP-style). At
+///   least one of the two must be present (the tool validator enforces it;
+///   the store refuses the no-op shape too). An invalidated record cannot
+///   be updated: forget it or store a replacement.
+/// - `Forget` hard-deletes the record — the only way to remove an
+///   invalidated record from the store.
+/// - `Invalidate` soft-supersedes the record: `superseded_by` becomes `""`
+///   (no replacement) or the replacement id, which must name an existing,
+///   active record other than the target. Invalidating an already
+///   invalidated record is refused.
+pub fn memory_store_edit(
+    path: view str,
+    id: view str,
+    op: MemoryEditOp,
+    content: Option<str>,
+    importance: Option<f64>,
+    replacement_id: Option<str>,
+) -> std.Result<MemoryEditOp, str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !memory_path_is_safe(path) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.to_owned())
+    }
+    let loaded: Option<MemoryStoreLoad> = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+    let records: Vec<MemoryRecord> = match loaded {
+        .Some(load) => load.records,
+        .None => [],
+    }
+    let .Some(index) = memory_store_find(records, id) else {
+        return .Err { error: "Memory ${id} was not found." }
+    }
+    let record: MemoryRecord = match records.get_cloned(index) {
+        .Some(value) => value,
+        .None => return .Err { error: "Memory ${id} was not found." },
+    }
+    match op {
+        MemoryEditOp.Update => {
+            if content is .None && importance is .None {
+                return .Err { error: "memory_edit update requires content or importance." }
+            }
+            if memory_record_invalidated(record) {
+                return .Err { error: "Memory ${id} is invalidated; forget it or store a replacement instead." }
+            }
+            let updated: MemoryRecord = record
+            match content {
+                .Some(raw) => {
+                    let normalized: str = memory_normalize_text(raw, MEMORY_CONTENT_MAX_CHARS)
+                    if normalized.len() == 0u64 {
+                        return .Err { error: "content: empty after neutralize" }
+                    }
+                    updated.content = normalized
+                },
+                .None => (),
+            }
+            match importance {
+                .Some(value) => updated.importance = .Some(std.num.clamp(value, 0.0, 1.0)),
+                .None => (),
+            }
+            let lines: Vec<str> = []
+            let i: u64 = 0
+            for candidate in records.view_of() {
+                if i == index {
+                    lines.push(memory_record_encode(updated))
+                } else {
+                    lines.push(memory_record_encode(candidate))
+                }
+                i += 1u64
+            }
+            memory_store_write_lines(path, lines)?
+            .Ok { value: op }
+        },
+        MemoryEditOp.Forget => {
+            let lines: Vec<str> = []
+            let i: u64 = 0
+            for candidate in records.view_of() {
+                if i != index {
+                    lines.push(memory_record_encode(candidate))
+                }
+                i += 1u64
+            }
+            memory_store_write_lines(path, lines)?
+            .Ok { value: op }
+        },
+        MemoryEditOp.Invalidate => {
+            if memory_record_invalidated(record) {
+                return .Err { error: "Memory ${id} is already invalidated." }
+            }
+            match replacement_id {
+                .Some(replacement) => {
+                    if replacement == id {
+                        return .Err { error: "Memory ${id} cannot supersede itself." }
+                    }
+                    let .Some(replacement_index) = memory_store_find(records, replacement) else {
+                        return .Err { error: "Replacement memory ${replacement} was not found." }
+                    }
+                    let replacement_record: MemoryRecord = match records.get_cloned(replacement_index) {
+                        .Some(value) => value,
+                        .None => return .Err { error: "Replacement memory ${replacement} was not found." },
+                    }
+                    if memory_record_invalidated(replacement_record) {
+                        return .Err { error: "Replacement memory ${replacement} is itself invalidated." }
+                    }
+                },
+                .None => (),
+            }
+            let marker: str = match replacement_id {
+                .Some(value) => value.clone(),
+                .None => "".clone(),
+            }
+            let invalidated: MemoryRecord = record
+            invalidated.superseded_by = .Some(marker)
+            let lines: Vec<str> = []
+            let i: u64 = 0
+            for candidate in records.view_of() {
+                if i == index {
+                    lines.push(memory_record_encode(invalidated))
+                } else {
+                    lines.push(memory_record_encode(candidate))
+                }
+                i += 1u64
+            }
+            memory_store_write_lines(path, lines)?
+            .Ok { value: op }
+        },
+    }
+}
+
+test "memory record round-trips through encode and decode" {
+    let made = memory_record_new("m-1", "2026-12-26T00:00:00Z", "lesson", "Use MemFs for tests", .Some("repo context"), .Some(["testing", "blood"]))
+    let .Ok { value: record } = made else { assert false; return }
+    assert record.v == MEMORY_WIRE_VERSION
+    assert record.id == "m-1"
+    assert record.context is .Some(ctx) && ctx == "repo context"
+    assert record.importance is .None
+    assert record.superseded_by is .None
+    let line: str = memory_record_encode(record)
+    assert line.contains(r#""importance":null"#)
+    assert line.contains(r#""superseded_by":null"#)
+    let decoded = memory_record_decode(line)
+    let .Ok { value: back } = decoded else { assert false; return }
+    assert back == record
+}
+
+test "memory record decode accepts importance and superseded markers" {
+    let line: str = r#"{"v":1,"id":"m-9","ts":"2026-12-26T00:00:00Z","kind":"note","content":"x","context":null,"tags":null,"importance":0.8,"superseded_by":"m-3"}"#
+    let decoded = memory_record_decode(line)
+    let .Ok { value: record } = decoded else { assert false; return }
+    assert record.importance is .Some(imp) && imp == 0.8
+    assert record.superseded_by is .Some(marker) && marker == "m-3"
+    assert memory_record_invalidated(record)
+    // Out-of-range importance clamps into 0..1; empty marker means "no replacement".
+    let clamped = memory_record_decode(r#"{"v":1,"id":"m-9","ts":"2026-12-26T00:00:00Z","kind":"note","content":"x","importance":2.5}"#)
+    let .Ok { value: high } = clamped else { assert false; return }
+    assert high.importance is .Some(imp2) && imp2 == 1.0
+    let bare = memory_record_decode(r#"{"v":1,"id":"m-9","ts":"2026-12-26T00:00:00Z","kind":"note","content":"x","superseded_by":""}"#)
+    let .Ok { value: no_replacement } = bare else { assert false; return }
+    assert no_replacement.superseded_by is .Some(empty) && empty.len() == 0u64
+    // Malformed values are honest decode errors (counted as malformed lines on load).
+    assert memory_record_decode(r#"{"v":1,"id":"m-9","ts":"2026-12-26T00:00:00Z","kind":"note","content":"x","importance":"high"}"#) is .Err { .. }
+    assert memory_record_decode(r#"{"v":1,"id":"m-9","ts":"2026-12-26T00:00:00Z","kind":"note","content":"x","superseded_by":"bad id!"}"#) is .Err { .. }
+    // Old wire lines without the new keys still decode (fields default to None).
+    let legacy = memory_record_decode(r#"{"v":1,"id":"m-1","ts":"2026-12-26T00:00:00Z","kind":"note","content":"fine","context":null,"tags":null}"#)
+    let .Ok { value: old } = legacy else { assert false; return }
+    assert old.importance is .None && old.superseded_by is .None
+}
+
+test "memory record re-encodes importance and invalidate marker" {
+    let made = memory_record_new("m-1", "2026-12-26T00:00:00Z", "note", "x", .None, .None)
+    let .Ok { value: record } = made else { assert false; return }
+    let updated: MemoryRecord = record
+    updated.importance = .Some(0.75)
+    updated.superseded_by = .Some("m-2")
+    let line: str = memory_record_encode(updated)
+    assert line.contains(r#""importance":0.75"#)
+    assert line.contains(r#""superseded_by":"m-2""#)
+    let decoded = memory_record_decode(line)
+    let .Ok { value: back } = decoded else { assert false; return }
+    assert back == updated
+}
+
+test "memory store edit updates forgets and invalidates atomically" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        let i: u64 = 0
+        while i < 3u64 {
+            let made = memory_record_new("m-${i}", "2026-12-26T00:00:0${i}Z", "note", "entry ${i}", .None, .None)
+            let .Ok { value: record } = made else { assert false; return }
+            memory_store_append(path, record)?
+            i += 1u64
+        }
+        // update: content replaces wholesale, importance clamps, file stays consistent
+        let updated = memory_store_edit(path, "m-1", .Update, .Some("revised entry one"), .Some(1.5), .None)?
+        assert updated is .Ok { .. }
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 3u64
+        assert loaded.records[1].content == "revised entry one"
+        assert loaded.records[1].importance is .Some(imp) && imp == 1.0
+        assert loaded.records[0].content == "entry 0" && loaded.records[2].content == "entry 2"
+        // importance-only update keeps content
+        let imp_only = memory_store_edit(path, "m-1", .Update, .None, .Some(0.25), .None)?
+        assert imp_only is .Ok { .. }
+        let reloaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(reloaded) = reloaded_opt else { assert false; return }
+        assert reloaded.records[1].content == "revised entry one"
+        assert reloaded.records[1].importance is .Some(imp2) && imp2 == 0.25
+        // no-op update is refused
+        assert (memory_store_edit(path, "m-1", .Update, .None, .None, .None)?) is .Err { error: "memory_edit update requires content or importance." }
+        // empty content after neutralize is refused and leaves the store untouched
+        let empty_edit = memory_store_edit(path, "m-1", .Update, .Some("   "), .None, .None)?
+        assert empty_edit is .Err { error: "content: empty after neutralize" }
+        let untouched_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(untouched) = untouched_opt else { assert false; return }
+        assert untouched.records.len() == 3u64 && untouched.records[1].content == "revised entry one"
+        // forget: hard delete of the middle record
+        let forgotten = memory_store_edit(path, "m-1", .Forget, .None, .None, .None)?
+        assert forgotten is .Ok { .. }
+        let after_forget_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(after_forget) = after_forget_opt else { assert false; return }
+        assert after_forget.records.len() == 2u64
+        assert after_forget.records[0].id == "m-0" && after_forget.records[1].id == "m-2"
+        // unknown ids are honest not-found errors and never rewrite
+        assert (memory_store_edit(path, "m-9", .Forget, .None, .None, .None)?) is .Err { error: "Memory m-9 was not found." }
+        let still_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(still) = still_opt else { assert false; return }
+        assert still.records.len() == 2u64
+    }
+}
+
+test "memory store edit invalidate supersedes softly and guards states" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        let i: u64 = 0
+        while i < 3u64 {
+            let made = memory_record_new("m-${i}", "2026-12-26T00:00:0${i}Z", "note", "entry ${i}", .None, .None)
+            let .Ok { value: record } = made else { assert false; return }
+            memory_store_append(path, record)?
+            i += 1u64
+        }
+        // invalidate with a replacement
+        let invalidated = memory_store_edit(path, "m-0", .Invalidate, .None, .None, .Some("m-1"))?
+        assert invalidated is .Ok { .. }
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records[0].superseded_by is .Some(marker) && marker == "m-1"
+        assert memory_record_invalidated(loaded.records[0])
+        // invalidated records leave search/recall but stay readable via readback
+        let hits = memory_store_search(loaded.records, "entry")
+        assert hits.len() == 2u64
+        let recall = memory_store_recall(loaded.records, "entry", 0u64, "")
+        assert recall.count == 2u64
+        assert !recall.text.contains("entry 0")
+        let recent = memory_store_recent(loaded.records, 0u64, "")
+        assert !recent.text.contains("entry 0")
+        let readback = memory_record_readback(loaded.records[0])
+        assert readback.starts_with("---\nid: m-0\n")
+        assert readback.contains("invalidated: true")
+        assert readback.contains("superseded_by: m-1")
+        assert readback.contains("entry 0")
+        // re-invalidate, self-replacement, unknown replacement: all refused
+        assert (memory_store_edit(path, "m-0", .Invalidate, .None, .None, .None)?) is .Err { error: "Memory m-0 is already invalidated." }
+        assert (memory_store_edit(path, "m-1", .Invalidate, .None, .None, .Some("m-1"))?) is .Err { error: "Memory m-1 cannot supersede itself." }
+        assert (memory_store_edit(path, "m-2", .Invalidate, .None, .None, .Some("m-7"))?) is .Err { error: "Replacement memory m-7 was not found." }
+        // an invalidated record cannot be replaced by another invalidated one
+        memory_store_edit(path, "m-2", .Invalidate, .None, .None, .None)?
+        assert (memory_store_edit(path, "m-1", .Invalidate, .None, .None, .Some("m-2"))?) is .Err { error: "Replacement memory m-2 is itself invalidated." }
+        // update is refused on invalidated records; forget still works
+        assert (memory_store_edit(path, "m-0", .Update, .Some("new"), .None, .None)?) is .Err { error: "Memory m-0 is invalidated; forget it or store a replacement instead." }
+        assert (memory_store_edit(path, "m-0", .Forget, .None, .None, .None)?) is .Ok { .. }
+        let final_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(final) = final_opt else { assert false; return }
+        // m-2 stays as an invalidated record until forgotten; m-0 is gone
+        assert final.records.len() == 2u64
+        assert final.records[0].id == "m-1" && !memory_record_invalidated(final.records[0])
+        assert final.records[1].id == "m-2" && memory_record_invalidated(final.records[1])
+    }
+}
+
+test "memory reflect renders blended matches and the empty wording" {
+    let r1 = memory_record_new("m-1", "2026-12-26T00:00:00Z", "note", "MemFs is fast", .None, .None)
+    let .Ok { value: first } = r1 else { assert false; return }
+    let r2 = memory_record_new("m-2", "2026-12-26T00:00:01Z", "note", "MemFs suits tests", .None, .None)
+    let .Ok { value: second } = r2 else { assert false; return }
+    let records: Vec<MemoryRecord> = []
+    records.push(first)
+    records.push(second)
+    let blended = memory_store_reflect(records, "memfs", 10u64)
+    assert blended.starts_with("Based on recalled memories:\n\n")
+    assert blended.contains("- MemFs is fast")
+    assert blended.contains("- MemFs suits tests")
+    let cut = memory_store_reflect(records, "memfs", 1u64)
+    assert cut.contains("... and 1 more.")
+    let none = memory_store_reflect(records, "zzz", 10u64)
+    assert none == MEMORY_REFLECT_NOTHING_FOUND
+    let no_records: Vec<MemoryRecord> = []
+    assert memory_store_reflect(no_records, "anything", 10u64) == MEMORY_REFLECT_NOTHING_FOUND
+}
+
+test "memory listing renders bounded previews with invalidate markers" {
+    let r1 = memory_record_new("m-1", "2026-12-26T00:00:00Z", "note", "first", .None, .None)
+    let .Ok { value: first } = r1 else { assert false; return }
+    let r2 = memory_record_new("m-2", "2026-12-26T00:00:01Z", "lesson", "second", .None, .None)
+    let .Ok { value: second } = r2 else { assert false; return }
+    let invalidated: MemoryRecord = second
+    invalidated.superseded_by = .Some("")
+    let records: Vec<MemoryRecord> = []
+    records.push(first.clone())
+    records.push(invalidated)
+    let listing = memory_store_listing(records)
+    assert listing.starts_with("2 memories stored:\n")
+    assert listing.contains("- m-1 [note]: first\n")
+    assert listing.contains("- m-2 [lesson] (invalidated): second\n")
+    let none_records: Vec<MemoryRecord> = []
+    assert memory_store_listing(none_records) == "No memories stored."
+    let one_records: Vec<MemoryRecord> = []
+    one_records.push(first.clone())
+    let one = memory_store_listing(one_records)
+    assert one.starts_with("1 memory stored:\n")
+}
+
+test "memory record rejects bad identifiers and timestamps" {
+    let bad_id = memory_record_new("has space", "2026-12-26T00:00:00Z", "lesson", "x", .None, .None)
+    assert bad_id is .Err { .. }
+    let bad_kind = memory_record_new("m-1", "2026-12-26T00:00:00Z", "Lesson!", "x", .None, .None)
+    assert bad_kind is .Err { .. }
+    let bad_ts = memory_record_new("m-1", "not-a-time", "lesson", "x", .None, .None)
+    assert bad_ts is .Err { .. }
+    let empty_content = memory_record_new("m-1", "2026-12-26T00:00:00Z", "lesson", "   ", .None, .None)
+    assert empty_content is .Err { .. }
+}
+
+test "memory neutralize strips injection vectors deterministically" {
+    assert memory_neutralize("a\tb") == "a b"
+    assert memory_neutralize("a\nb\tc") == "a b c"
+    assert memory_neutralize("<script>`x`</script>") == "scriptx/script"
+    assert memory_neutralize("too~~wavy") == "too~wavy"
+    assert memory_neutralize("  spaced   out\ttabs\n") == "spaced out tabs"
+}
+
+test "memory redact hides literal-prefix secrets only" {
+    let token = "sk-abcdefghijklmnopqrstuvwx"
+    let text = "key ${token} end"
+    let redacted = memory_redact_secrets(text)
+    assert redacted == "key [redacted] end"
+    assert memory_redact_secrets("no secrets here") == "no secrets here"
+    let short = memory_redact_secrets("sk-short")
+    assert short == "sk-short"
+    let bearer = "Bearer abcdefghijklmnopqrst end"
+    assert memory_redact_secrets(bearer) == "[redacted] end"
+}
+
+test "memory bound chars truncates on code point boundaries" {
+    let ascii = "abcdefghijklmnopqrstuvwxyz"
+    assert memory_bound_chars(ascii, 5u64) == "abcde"
+    assert memory_bound_chars(ascii, 100u64) == ascii
+    assert memory_bound_chars(ascii, 0u64) == ""
+}
+
+test "memory store appends and loads round-trip" {
+    provide { std.sys.MemFs } {
+        let path: str = memory_store_default_path("/work")
+        assert path == "/work/.blood/memory.jsonl"
+        let made = memory_record_new("m-1", "2026-12-26T00:00:00Z", "lesson", "first", .None, .None)
+        let .Ok { value: record } = made else { assert false; return }
+        memory_store_append(path, record)?
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 1u64
+        assert loaded.records[0].id == "m-1"
+        assert loaded.malformed_lines == 0u64
+    }
+}
+
+test "memory store load skips and counts malformed lines" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        let body: str = "not json\n{\"v\":1}\n\n{\"v\":1,\"id\":\"ok\",\"ts\":\"2026-12-26T00:00:00Z\",\"kind\":\"note\",\"content\":\"fine\"}\n"
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic(path, body)?
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 1u64
+        assert loaded.malformed_lines == 2u64
+        assert loaded.records[0].content == "fine"
+    }
+}
+
+test "memory store load reports missing file as none and oversize honestly" {
+    provide { std.sys.MemFs } {
+        assert memory_store_load("/work/.blood/memory.jsonl", 4096)? is .None
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic("/work/.blood/memory.jsonl", "0123456789")?
+        let oversize_failed: bool = try {
+            memory_store_load("/work/.blood/memory.jsonl", 4u64)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert oversize_failed == true
+    }
+}
+
+test "memory store append preserves the existing prefix" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        let r1 = memory_record_new("m-1", "2026-12-26T00:00:00Z", "lesson", "one", .None, .None)
+        let .Ok { value: first } = r1 else { assert false; return }
+        memory_store_append(path, first)?
+        let before: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 4096)?
+        let r2 = memory_record_new("m-2", "2026-12-26T00:00:01Z", "lesson", "two", .None, .None)
+        let .Ok { value: second } = r2 else { assert false; return }
+        memory_store_append(path, second)?
+        let after: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, 4096)?
+        let before_text: str = before.into_str_lossy()
+        let after_text: str = after.into_str_lossy()
+        assert after_text.starts_with(before_text)
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 2u64
+        assert loaded.records[0].id == "m-1" && loaded.records[1].id == "m-2"
+    }
+}
+
+test "memory store bounded append prunes oldest past the cap" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        let i: u64 = 0
+        while i < 5u64 {
+            let id: str = "m-${i}"
+            let made = memory_record_new(id, "2026-12-26T00:00:0${i}Z", "lesson", "entry ${i}", .None, .None)
+            let .Ok { value: record } = made else { assert false; return }
+            let outcome = memory_store_append_bounded(path, record, 3u64)?
+            if i >= 3u64 {
+                assert outcome.pruned == 1u64
+            } else {
+                assert outcome.pruned == 0u64
+            }
+            i += 1u64
+        }
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 3u64
+        assert loaded.records[0].id == "m-2"
+        assert loaded.records[2].id == "m-4"
+    }
+}
+
+test "memory store prune keeps newest and clear removes" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        let i: u64 = 0
+        while i < 5u64 {
+            let made = memory_record_new("m-${i}", "2026-12-26T00:00:0${i}Z", "lesson", "entry ${i}", .None, .None)
+            let .Ok { value: record } = made else { assert false; return }
+            memory_store_append(path, record)?
+            i += 1u64
+        }
+        let removed: u64 = memory_store_prune(path, 2u64, MEMORY_DEFAULT_MAX_BYTES)?
+        assert removed == 3u64
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 2u64
+        assert loaded.records[0].id == "m-3" && loaded.records[1].id == "m-4"
+        assert memory_store_prune(path, 10u64, MEMORY_DEFAULT_MAX_BYTES)? == 0u64
+        assert memory_store_clear(path)? == true
+        assert memory_store_clear(path)? == false
+        assert memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)? is .None
+    }
+}
+
+test "memory store search is case-insensitive over content context and tags" {
+    let r1 = memory_record_new("m-1", "2026-12-26T00:00:00Z", "lesson", "Use MemFs for tests", .Some("repo config"), .Some(["testing"]))
+    let .Ok { value: first } = r1 else { assert false; return }
+    let r2 = memory_record_new("m-2", "2026-12-26T00:00:01Z", "note", "Nothing relevant", .None, .None)
+    let .Ok { value: second } = r2 else { assert false; return }
+    let r3 = memory_record_new("m-3", "2026-12-26T00:00:02Z", "note", "Tests need memfs", .None, .None)
+    let .Ok { value: third } = r3 else { assert false; return }
+    let records: Vec<MemoryRecord> = []
+    records.push(first)
+    records.push(second)
+    records.push(third)
+    let hits = memory_store_search(records, "MEMFS")
+    assert hits.len() == 2u64 && hits[0] == 0u64 && hits[1] == 2u64
+    let both = memory_store_search(records, "repo testing")
+    assert both.len() == 1u64 && both[0] == 0u64
+    let none = memory_store_search(records, "  ")
+    assert none.len() == 0u64
+}
+
+test "memory recall renders OMP wording and empty state" {
+    let r1 = memory_record_new("m-1", "2026-12-26T00:00:00Z", "lesson", "Use MemFs", .Some("ctx"), .None)
+    let .Ok { value: first } = r1 else { assert false; return }
+    let r2 = memory_record_new("m-2", "2026-12-26T00:00:01Z", "lesson", "MemFs is fast", .None, .None)
+    let .Ok { value: second } = r2 else { assert false; return }
+    let records: Vec<MemoryRecord> = []
+    records.push(first)
+    records.push(second)
+    let found = memory_store_recall(records, "memfs", 0u64, "2026-12-26T00:00:00Z")
+    assert found.count == 2u64
+    assert found.useless == false
+    assert found.text.starts_with("Found 2 relevant memories (as of 2026-12-26T00:00:00Z):")
+    assert found.text.contains("- Use MemFs _(context: ctx)_")
+    assert found.text.contains("- MemFs is fast")
+    let one = memory_store_recall(records, "Use MemFs", 0u64, "")
+    assert one.count == 1u64
+    assert one.text.starts_with("Found 1 relevant memory:")
+    let empty = memory_store_recall(records, "zzz", 0u64, "")
+    assert empty.useless == true
+    assert empty.text == MEMORY_NO_MEMORIES_TEXT
+    let block = memory_recall_prompt_block(empty)
+    assert block == "${MEMORY_RECALL_BLOCK_OPEN}\n${MEMORY_NO_MEMORIES_TEXT}\n${MEMORY_RECALL_BLOCK_CLOSE}"
+}
+
+test "memory recall re-neutralizes hand-edited file content" {
+    provide { std.sys.MemFs } {
+        let path: str = "/work/.blood/memory.jsonl"
+        let body: str = "{\"v\":1,\"id\":\"m-1\",\"ts\":\"2026-12-26T00:00:00Z\",\"kind\":\"lesson\",\"content\":\"a<b>c~~d\",\"context\":null,\"tags\":null}\n"
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic(path, body)?
+        let loaded_opt = memory_store_load(path, MEMORY_DEFAULT_MAX_BYTES)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert loaded.records.len() == 1u64
+        let recall = memory_store_recall(loaded.records, "abc", 0u64, "")
+        assert recall.text.contains("- abc~d")
+        assert !recall.text.contains("<")
+        assert !recall.text.contains(">")
+    }
+}
+
+test "memory store refuses unsafe paths" {
+    provide { std.sys.MemFs } {
+        assert memory_path_is_safe("/work/.blood/memory.jsonl") == true
+        assert memory_path_is_safe("relative/path.jsonl") == true
+        assert memory_path_is_safe("") == false
+        assert memory_path_is_safe("/work/../etc/passwd") == false
+        let escape_failed: bool = try {
+            memory_store_load("/work/../escape.jsonl", 4096)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert escape_failed == true
+    }
+}
+
+test "memory project dir resolves PWD with a dot fallback" {
+    assert memory_project_dir(.Some("/workspace")) == "/workspace"
+    assert memory_project_dir(.Some("")) == "."
+    assert memory_project_dir(.None) == "."
+    assert memory_store_path_from_pwd(.Some("/work")) == "/work/.blood/memory.jsonl"
+    assert memory_store_path_from_pwd(.None) == "./.blood/memory.jsonl"
+}
+
+test "memory store recent renders the newest records and the empty state" {
+    let r1 = memory_record_new("m-1", "2026-12-26T00:00:00Z", "note", "first entry", .None, .None)
+    let .Ok { value: first } = r1 else { assert false; return }
+    let r2 = memory_record_new("m-2", "2026-12-26T00:01:00Z", "note", "second entry", .None, .None)
+    let .Ok { value: second } = r2 else { assert false; return }
+    let r3 = memory_record_new("m-3", "2026-12-26T00:02:00Z", "note", "third entry", .Some("repo"), .None)
+    let .Ok { value: third } = r3 else { assert false; return }
+    let records: Vec<MemoryRecord> = []
+    records.push(first)
+    records.push(second)
+    records.push(third)
+    let recent = memory_store_recent(records, 2u64, "")
+    assert recent.useless == false
+    assert recent.count == 3u64
+    assert recent.text.starts_with("Found 3 relevant memories:")
+    assert recent.text.contains("- second entry")
+    assert recent.text.contains("- third entry _(context: repo)_")
+    assert !recent.text.contains("first entry")
+    assert recent.text.contains("... and 1 more.")
+    let all = memory_store_recent(records, 0u64, "")
+    assert all.text.contains("- first entry")
+    assert all.text.contains("- third entry _(context: repo)_")
+    assert !all.text.contains("... and")
+    let stamped = memory_store_recent(records, 1u64, "2026-12-26T05:00:00Z")
+    assert stamped.text.starts_with("Found 3 relevant memories (as of 2026-12-26T05:00:00Z):")
+    let none: Vec<MemoryRecord> = []
+    let empty = memory_store_recent(none, 0u64, "")
+    assert empty.useless == true
+    assert empty.text == MEMORY_NO_MEMORIES_TEXT
+    let block = memory_store_all_prompt_block(records, 2u64, "")
+    assert block.starts_with(MEMORY_RECALL_BLOCK_OPEN)
+    assert block.contains("- second entry")
+    assert !block.contains("first entry")
+    assert block.ends_with(MEMORY_RECALL_BLOCK_CLOSE)
+    let empty_block = memory_store_all_prompt_block(none, 0u64, "")
+    assert empty_block == "${MEMORY_RECALL_BLOCK_OPEN}\n${MEMORY_NO_MEMORIES_TEXT}\n${MEMORY_RECALL_BLOCK_CLOSE}"
+}

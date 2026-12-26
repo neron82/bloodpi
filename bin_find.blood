@@ -1,0 +1,51 @@
+namespace bloodpi
+
+// Shared binary-availability lookup for external-CLI tool adapters (the
+// github tool's `gh`, and future ast-grep/LSP/DAP adapters). Mirrors the
+// PATH walk `eval_find_runtime` uses for the eval tool, generalized to any
+// binary name so each adapter does not carry its own copy.
+
+/// Locates an executable named `binary` on the dispatch env snapshot's PATH,
+/// returning the first existing match as an absolute-or-relative candidate
+/// path. An empty `binary`, an unreadable or missing PATH entry yields
+/// `.None` so the caller reports the tool as unavailable instead of failing
+/// with an I/O error. Existence is checked, not executability, matching the
+/// eval tool's runtime lookup.
+pub fn find_binary(binary: view str, env: view std.sys.EnvMap) -> Option<str> needs { std.sys.Fs } {
+    if binary.len() == 0u64 {
+        return .None
+    }
+    let path_value: str = match env.get("PATH") {
+        .Some(value) => value,
+        .None => "",
+    }
+    for dir in path_value.split(":") {
+        let base = if dir.is_empty() { "." } else { dir }
+        let candidate = std.path.join(base, binary.to_owned())
+        let found = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if found {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+test "find_binary walks PATH and reports missing binaries honestly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.Fs.write_atomic("/usr/bin/gh", "#!/bin/sh\n")?
+        let env = std.sys.EnvMap.from([("PATH", "/nowhere:/usr/bin:/bin")])?
+        assert find_binary("gh", env) == .Some("/usr/bin/gh")
+        assert find_binary("git", env) is .None
+        assert find_binary("", env) is .None
+        let no_path = std.sys.EnvMap.empty()
+        assert find_binary("gh", no_path) is .None
+        let empty_entry = std.sys.EnvMap.from([("PATH", ":/usr/bin")])?
+        std.sys.Fs.write_atomic("./gh", "#!/bin/sh\n")?
+        assert find_binary("gh", empty_entry) == .Some("./gh")
+    }
+}

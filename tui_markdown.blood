@@ -1,0 +1,1418 @@
+namespace bloodpi
+
+// Pure Markdown styling analysis for TUI transcript rows.
+//
+// Callers feed raw transcript rows (the same RawRow values tui_text.blood
+// lays out) and get per-row styling spans back. Spans are byte ranges into
+// the raw row text: analysis never rewrites, trims, or drops bytes, so
+// renderers can rebuild the original text verbatim and overlays map 1:1
+// onto the underlying layout. Every span is sorted, non-overlapping,
+// UTF-8 boundary aligned, deterministic, and bounded per row. No I/O.
+//
+// Precedence within one row (a region claimed by an earlier pass is never
+// re-emitted): inline code > bold > italic > links. Block structure
+// (headings, quotes, lists, rules, fences, tables) is detected first and
+// wins over inline formatting on the same row. Rows with embedded newlines
+// are analyzed as one line; fence state is the only cross-row state and is
+// tracked per call, never persisted.
+
+/// Visual style class of a Markdown span.
+@derive(std.Eq, std.Show, Copy)
+pub enum MdStyleKind {
+    /// ATX heading line (`# ...`).
+    Heading,
+    /// Body line inside a fenced code block.
+    CodeBlock,
+    /// Inline code delimited by backtick runs.
+    InlineCode,
+    /// `**bold**` or `__bold__` run.
+    Bold,
+    /// `*italic*` or `_italic_` run.
+    Italic,
+    /// Blockquote marker (`>`).
+    Quote,
+    /// List marker: `-`, `*`, `+`, or an ordered `1.` / `1)`.
+    Bullet,
+    /// Inline link `[text](url)`.
+    Link,
+    /// Fenced code fence line (``` or ~~~).
+    Fence,
+    /// De-emphasized syntax: table pipes and horizontal rules.
+    Muted,
+    /// Language keyword inside fenced code (whole-word match).
+    CodeKeyword,
+    /// Quoted string literal inside fenced code.
+    CodeString,
+    /// Comment inside fenced code (`//`, `#`, `--`, `/* */`, `<!-- -->`).
+    CodeComment,
+    /// Numeric literal inside fenced code (decimal/hex/binary, `_`, fraction, exponent).
+    CodeNumber,
+    /// Unified-diff file header (`diff --git`, `index`, `---`/`+++`, rename/mode lines).
+    DiffHeader,
+    /// Unified-diff hunk header (`@@ ... @@`).
+    DiffHunk,
+    /// Added diff line (`+...`) inside an open diff.
+    DiffAdded,
+    /// Deleted diff line (`-...`) inside an open diff.
+    DiffDeleted,
+}
+
+/// Byte range of one styled region inside a raw row.
+/// `start` is inclusive, `end` is exclusive; both are UTF-8 character
+/// boundaries into the raw row text.
+@derive(std.Eq, std.Show, Copy)
+pub struct MdSpan {
+    pub start: u64,
+    pub end: u64,
+    pub kind: MdStyleKind,
+}
+
+/// Styling result for one raw transcript row. Every input row yields
+/// exactly one MdRow, even when it carries no spans.
+@derive(std.Eq, std.Show)
+pub struct MdRow {
+    pub row_id: u64,
+    pub spans: Vec<MdSpan>,
+}
+
+/// Cap on spans emitted per row. Keeps analysis bounded on pathological
+/// input; the first MD_MAX_SPANS_PER_ROW spans win, deterministically.
+pub const MD_MAX_SPANS_PER_ROW: u64 = 256
+
+// Row roles from the fence pass. Fences are the only cross-row state:
+// a ``` / ~~~ opener makes every following row CodeBlock until a closing
+// fence (same marker, at least the opening run length, nothing but
+// whitespace after it) ends the block.
+const MD_ROLE_PLAIN: u8 = 0u8
+const MD_ROLE_FENCE_OPEN: u8 = 1u8
+const MD_ROLE_CODE: u8 = 2u8
+const MD_ROLE_FENCE_CLOSE: u8 = 3u8
+
+priv fn md_run_len(text: str, from: u64, b: u8) -> u64 {
+    let n = 0u64
+    let i = from
+    while i < text.len() && text.byte(i) == b {
+        n += 1
+        i += 1
+    }
+    n
+}
+
+priv fn md_is_word_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    false
+}
+
+priv fn md_is_blank_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// True when text[start..end] holds at least one non-whitespace byte.
+priv fn md_has_content(text: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if !md_is_blank_byte(text.byte(i)) { return true }
+        i += 1
+    }
+    false
+}
+
+/// True when pos falls inside an already claimed span.
+priv fn md_covered(spans: Vec<MdSpan>, pos: u64) -> bool {
+    let i = 0u64
+    while i < spans.len() {
+        if pos >= spans[i].start && pos < spans[i].end { return true }
+        i += 1
+    }
+    false
+}
+
+/// True when [start, end) overlaps any claimed span.
+priv fn md_conflicts(spans: Vec<MdSpan>, start: u64, end: u64) -> bool {
+    let i = 0u64
+    while i < spans.len() {
+        if start < spans[i].end && spans[i].start < end { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn md_span(start: u64, end: u64, kind: MdStyleKind) -> MdSpan {
+    MdSpan { start: start, end: end, kind: kind }
+}
+
+/// If the trimmed line opens a fenced code block, return (marker, run
+/// length); a fence needs at least three backticks or tildes.
+priv fn md_fence_open(trimmed: str) -> Option<(u8, u64)> {
+    if trimmed.is_empty() { return .None }
+    let first = trimmed.byte(0u64)
+    if first != 96u8 && first != 126u8 { return .None }
+    let n = md_run_len(trimmed, 0u64, first)
+    if n < 3u64 { return .None }
+    .Some((first, n))
+}
+
+/// True when the trimmed line closes the open fence: same marker, run at
+/// least min_len, and nothing but whitespace after the run.
+priv fn md_fence_close(trimmed: str, marker: u8, min_len: u64) -> bool {
+    if trimmed.is_empty() { return false }
+    if trimmed.byte(0u64) != marker { return false }
+    let n = md_run_len(trimmed, 0u64, marker)
+    if n < min_len { return false }
+    let i = n
+    while i < trimmed.len() {
+        if !md_is_blank_byte(trimmed.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// ATX heading: up to three leading spaces, one to six `#`, then a space,
+/// tab, or end of line. Returns the level when the line is a heading.
+priv fn md_heading_level(text: str) -> Option<u64> {
+    let i = 0u64
+    while i < 3u64 && i < text.len() && text.byte(i) == 32u8 {
+        i += 1
+    }
+    let hashes = 0u64
+    while i < text.len() && text.byte(i) == 35u8 && hashes < 6u64 {
+        hashes += 1
+        i += 1
+    }
+    if hashes == 0u64 { return .None }
+    if i >= text.len() { return .Some(hashes) }
+    let b = text.byte(i)
+    if b == 32u8 || b == 9u8 { return .Some(hashes) }
+    .None
+}
+
+/// Blockquote marker: up to three leading spaces, then the run of `>`.
+/// Returns (start, end) of the marker run.
+priv fn md_quote_bounds(text: str) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i < 3u64 && i < text.len() && text.byte(i) == 32u8 {
+        i += 1
+    }
+    if i >= text.len() || text.byte(i) != 62u8 { return .None }
+    let start = i
+    while i < text.len() && text.byte(i) == 62u8 {
+        i += 1
+    }
+    .Some((start, i))
+}
+
+/// Thematic break: the trimmed line is made only of `-`, `*`, `_`, and
+/// whitespace, with at least three of one marker kind. Returns the
+/// (start, end) of the trimmed region.
+priv fn md_rule_bounds(text: str) -> Option<(u64, u64)> {
+    let len = text.len()
+    let start = 0u64
+    while start < len && text.byte(start) == 32u8 {
+        start += 1
+    }
+    let mut_end = len
+    while mut_end > start && (text.byte(mut_end - 1u64) == 32u8 || text.byte(mut_end - 1u64) == 9u8) {
+        mut_end -= 1
+    }
+    if mut_end <= start { return .None }
+    let marker = 0u8
+    let count = 0u64
+    let i = start
+    while i < mut_end {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 {
+            i += 1
+            continue
+        }
+        if b != 45u8 && b != 42u8 && b != 95u8 { return .None }
+        if marker == 0u8 { marker = b }
+        if b != marker { return .None }
+        count += 1
+        i += 1
+    }
+    if count < 3u64 { return .None }
+    .Some((start, mut_end))
+}
+
+/// Bullet list marker: leading spaces, then `-`, `*`, or `+` followed by
+/// a space, tab, or end of line. Returns (start, end) including one
+/// trailing space when present.
+priv fn md_bullet_bounds(text: str) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i < text.len() && text.byte(i) == 32u8 {
+        i += 1
+    }
+    if i >= text.len() { return .None }
+    let b = text.byte(i)
+    if b != 45u8 && b != 42u8 && b != 43u8 { return .None }
+    if i + 1u64 >= text.len() { return .Some((i, i + 1u64)) }
+    let nx = text.byte(i + 1u64)
+    if nx == 32u8 || nx == 9u8 { return .Some((i, i + 2u64)) }
+    .None
+}
+
+/// Ordered list marker: leading spaces, up to nine digits, then `.` or
+/// `)` followed by a space, tab, or end of line. Returns (start, end)
+/// including one trailing space when present.
+priv fn md_ordered_bounds(text: str) -> Option<(u64, u64)> {
+    let i = 0u64
+    while i < text.len() && text.byte(i) == 32u8 {
+        i += 1
+    }
+    let start = i
+    let digits = 0u64
+    while i < text.len() && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 && digits < 9u64 {
+        digits += 1
+        i += 1
+    }
+    if digits == 0u64 { return .None }
+    if i >= text.len() { return .None }
+    let b = text.byte(i)
+    if b != 46u8 && b != 41u8 { return .None }
+    if i + 1u64 >= text.len() { return .Some((start, i + 1u64)) }
+    let nx = text.byte(i + 1u64)
+    if nx == 32u8 || nx == 9u8 { return .Some((start, i + 2u64)) }
+    .None
+}
+
+/// If the byte at open is `[`, return the byte just past the closing `)`
+/// of `[text](url)`; `.None` when the shape does not match.
+priv fn md_link_end(text: str, open: u64) -> Option<u64> {
+    let len = text.len()
+    let j = open + 1u64
+    while j < len {
+        if text.byte(j) == 93u8 {
+            if j + 1u64 >= len || text.byte(j + 1u64) != 40u8 { return .None }
+            let k = j + 2u64
+            while k < len {
+                if text.byte(k) == 41u8 { return .Some(k + 1u64) }
+                k += 1
+            }
+            return .None
+        }
+        j += 1
+    }
+    .None
+}
+
+/// True when the neighbor row at idx +/- 1 is pipe-delimited and not part
+/// of a fenced code block.
+priv fn md_neighbor_pipe(rows: Vec<RawRow>, roles: Vec<u8>, idx: u64, prev: bool) -> bool {
+    let t: Option<u64> = .None
+    if prev {
+        if idx > 0u64 { t = .Some(idx - 1u64) }
+    } else {
+        if idx + 1u64 < rows.len() { t = .Some(idx + 1u64) }
+    }
+    match t {
+        .None => false,
+        .Some(t) => {
+            let role = roles[t]
+            if role == MD_ROLE_FENCE_OPEN || role == MD_ROLE_CODE || role == MD_ROLE_FENCE_CLOSE {
+                return false
+            }
+            rows[t].text.contains("|")
+        },
+    }
+}
+
+/// Table row: outer pipes on the trimmed line, or a `|` in the line with
+/// a pipe-delimited neighbor (GFM rows without outer pipes).
+priv fn md_is_table_row(rows: Vec<RawRow>, roles: Vec<u8>, idx: u64, trimmed: str) -> bool {
+    if trimmed.starts_with("|") || trimmed.ends_with("|") { return true }
+    if !trimmed.contains("|") { return false }
+    md_neighbor_pipe(rows, roles, idx, true) || md_neighbor_pipe(rows, roles, idx, false)
+}
+
+/// Scan one raw line for inline Markdown styling. Returns sorted,
+/// non-overlapping spans at UTF-8 byte boundaries into `text`, bounded by
+/// MD_MAX_SPANS_PER_ROW. Precedence: inline code, then bold, then italic,
+/// then links; a region claimed by an earlier pass is never re-emitted, so
+/// emphasis nested inside code (or inside earlier emphasis) stays unspanned.
+/// `_`-delimited runs must not sit inside a word (snake_case stays plain).
+pub fn markdown_inline_spans(text: str) -> Vec<MdSpan> {
+    let out: Vec<MdSpan> = []
+    let len = text.len()
+    if len == 0u64 {
+        return out
+    }
+
+    // Pass 1: inline code. A run of N backticks is closed by a later run
+    // of exactly N backticks.
+    let i = 0u64
+    while i < len && out.len() < MD_MAX_SPANS_PER_ROW {
+        if text.byte(i) != 96u8 {
+            i += 1
+            continue
+        }
+        let open = i
+        let n = md_run_len(text, i, 96u8)
+        i += n
+        let close_end: Option<u64> = .None
+        while i < len {
+            if text.byte(i) == 96u8 {
+                let m = md_run_len(text, i, 96u8)
+                if m == n {
+                    close_end = .Some(i + m)
+                    break
+                }
+                i += m
+            } else {
+                i += 1
+            }
+        }
+        match close_end {
+            .Some(end) => {
+                out.push(md_span(open, end, .InlineCode))
+                i = end
+            },
+            .None => (),
+        }
+    }
+
+    // Pass 2: bold `**...**` / `__...__`. Adjacent same-marker runs merge
+    // so `***text***` styles as one bold run.
+    let i = 0u64
+    while i + 1u64 < len && out.len() < MD_MAX_SPANS_PER_ROW {
+        let b = text.byte(i)
+        let d = 0u8
+        if b == 42u8 && text.byte(i + 1u64) == 42u8 { d = 42u8 }
+        if b == 95u8 && text.byte(i + 1u64) == 95u8 { d = 95u8 }
+        if d == 0u8 {
+            i += 1
+            continue
+        }
+        if md_covered(out, i) {
+            i += 1
+            continue
+        }
+        if d == 95u8 && i > 0u64 && md_is_word_byte(text.byte(i - 1u64)) {
+            i += 1
+            continue
+        }
+        let close: Option<u64> = .None
+        let j = i + 2u64
+        while j + 1u64 < len {
+            if text.byte(j) == d && text.byte(j + 1u64) == d {
+                if md_covered(out, j) {
+                    j += 1
+                    continue
+                }
+                if j == i + 2u64 {
+                    // Empty content (`****`) is not emphasis.
+                    j += 2
+                    continue
+                }
+                if d == 95u8 && j + 2u64 < len && md_is_word_byte(text.byte(j + 2u64)) {
+                    j += 1
+                    continue
+                }
+                close = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match close {
+            .None => { i += 1 },
+            .Some(c) => {
+                if !md_has_content(text, i + 2u64, c) {
+                    i = c + 1u64
+                    continue
+                }
+                let s = i
+                let e = c + 2u64
+                while s > 0u64 && text.byte(s - 1u64) == d { s -= 1 }
+                while e < len && text.byte(e) == d { e += 1 }
+                if !md_conflicts(out, s, e) {
+                    out.push(md_span(s, e, .Bold))
+                    i = e
+                } else {
+                    i = c + 1u64
+                }
+            },
+        }
+    }
+
+    // Pass 3: italic. Single `*` / `_` delimiters only (runs of two were
+    // handled by the bold pass); the same-word guard applies to `_`.
+    let i = 0u64
+    while i < len && out.len() < MD_MAX_SPANS_PER_ROW {
+        let b = text.byte(i)
+        if b != 42u8 && b != 95u8 {
+            i += 1
+            continue
+        }
+        if i > 0u64 && text.byte(i - 1u64) == b {
+            i += 1
+            continue
+        }
+        if i + 1u64 < len && text.byte(i + 1u64) == b {
+            i += 2
+            continue
+        }
+        if md_covered(out, i) {
+            i += 1
+            continue
+        }
+        if b == 95u8 && i > 0u64 && md_is_word_byte(text.byte(i - 1u64)) {
+            i += 1
+            continue
+        }
+        let close: Option<u64> = .None
+        let j = i + 1u64
+        while j < len {
+            if text.byte(j) == b && (j + 1u64 >= len || text.byte(j + 1u64) != b) {
+                if md_covered(out, j) {
+                    j += 1
+                    continue
+                }
+                if b == 95u8 && j + 1u64 < len && md_is_word_byte(text.byte(j + 1u64)) {
+                    j += 1
+                    continue
+                }
+                close = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match close {
+            .None => { i += 1 },
+            .Some(c) => {
+                if c > i + 1u64 && md_has_content(text, i + 1u64, c) && !md_conflicts(out, i, c + 1u64) {
+                    out.push(md_span(i, c + 1u64, .Italic))
+                    i = c + 1u64
+                } else {
+                    i += 1
+                }
+            },
+        }
+    }
+
+    // Pass 4: links `[text](url)`.
+    let i = 0u64
+    while i < len && out.len() < MD_MAX_SPANS_PER_ROW {
+        if text.byte(i) != 91u8 {
+            i += 1
+            continue
+        }
+        if md_covered(out, i) {
+            i += 1
+            continue
+        }
+        match md_link_end(text, i) {
+            .None => { i += 1 },
+            .Some(end) => {
+                if !md_conflicts(out, i, end) {
+                    out.push(md_span(i, end, .Link))
+                    i = end
+                } else {
+                    i += 1
+                }
+            },
+        }
+    }
+
+    out.sort_by(|a: MdSpan, b: MdSpan| -> std.Ordering {
+        let order = a.start.cmp(b.start)
+        if order is std.Ordering.Equal {
+            return a.end.cmp(b.end)
+        }
+        order
+    })
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fenced-code syntax highlighting.
+//
+// A generic first-match-wins tokenizer for fenced code rows: line comments
+// (`//`, `#`, `--`), block comments (`/* ... */`, `<!-- ... -->`), quoted
+// strings (`"..."`, `'...'` with backslash escapes, and same-line `"""..."""` /
+// `'''...'''` docstrings), numeric literals (decimal/hex/binary with `_`,
+// optional fraction and exponent), and a whole-word keyword set covering the
+// common languages. Unrecognized bytes stay plain: the caller fills the gaps
+// between token spans with CodeBlock spans, so rows without tokens keep the
+// original single CodeBlock styling. Word bytes include every byte >= 0x80,
+// so UTF-8 identifiers stay on character boundaries. Precedence is
+// left-to-right first match: comment > string > number > keyword.
+// ---------------------------------------------------------------------------
+
+/// Whole-word keyword set for the generic code highlighter (case-sensitive).
+const CODE_KEYWORDS: [str; 152] = [
+    "if", "else", "elif", "while", "for", "do", "switch", "case", "default",
+    "return", "break", "continue", "match", "when", "goto", "fallthrough",
+    "fn", "func", "function", "def", "sub", "proc", "procedure", "class",
+    "struct", "enum", "trait", "interface", "type", "typedef", "union",
+    "impl", "module", "namespace", "package", "lambda",
+    "var", "let", "val", "const", "static", "final", "mut", "ref",
+    "readonly", "pub", "public", "private", "protected", "internal",
+    "abstract", "virtual", "override", "extern", "inline", "global",
+    "nonlocal", "async", "await", "yield", "defer", "go", "chan", "select",
+    "new", "delete", "this", "self", "Self", "super", "void", "sizeof",
+    "instanceof", "typeof", "throw", "throws", "try", "catch", "finally",
+    "ensure", "raise", "assert", "pass", "del", "with", "as", "from",
+    "import", "export", "use", "mod", "require", "include", "where",
+    "in", "not", "and", "or", "is", "xor", "range", "map", "set",
+    "true", "false", "True", "False", "null", "nil", "None", "NULL",
+    "then", "fi", "esac", "done", "local", "unset", "rescue", "retry",
+    "redo", "unless", "until",
+    "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "CREATE",
+    "TABLE", "DROP", "ALTER", "INDEX", "VALUES", "JOIN", "LEFT", "RIGHT",
+    "INNER", "OUTER", "ON", "GROUP", "BY", "ORDER", "HAVING", "UNION",
+    "ALL", "DISTINCT", "LIMIT", "OFFSET", "BEGIN", "COMMIT", "ROLLBACK",
+]
+
+priv fn code_is_word_byte(b: u8) -> bool {
+    if b >= 48u8 && b <= 57u8 { return true }
+    if b >= 65u8 && b <= 90u8 { return true }
+    if b >= 97u8 && b <= 122u8 { return true }
+    b == 95u8 || b >= 128u8
+}
+
+priv fn code_is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn code_is_hex_digit_byte(b: u8) -> bool {
+    code_is_digit_byte(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn code_is_keyword(word: str) -> bool {
+    let i = 0u64
+    while i < CODE_KEYWORDS.len() {
+        if CODE_KEYWORDS[i] == word { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Scan a block comment opener at `start` (`/*` or `<!--`) for its closer;
+/// returns the exclusive end (len when unterminated).
+priv fn code_block_comment_end(text: str, start: u64, closer_a: u8, closer_b: u8) -> u64 {
+    let len = text.len()
+    let i = start
+    while i < len {
+        if text.byte(i) == closer_a && i + 1u64 < len && text.byte(i + 1u64) == closer_b {
+            return i + 2u64
+        }
+        i += 1u64
+    }
+    len
+}
+
+/// Token spans for one fenced code row, plus CodeBlock gap spans filling
+/// everything between tokens. Spans are sorted, non-overlapping, bounded by
+/// MD_MAX_SPANS_PER_ROW, and end on UTF-8 character boundaries.
+pub fn code_highlight_spans(text: str) -> Vec<MdSpan> {
+    let tokens: Vec<MdSpan> = []
+    let len = text.len()
+    let i = 0u64
+    while i < len && tokens.len() < MD_MAX_SPANS_PER_ROW {
+        let b = text.byte(i)
+        // Line comments to end of row: //, #, --
+        if (b == 47u8 && i + 1u64 < len && text.byte(i + 1u64) == 47u8)
+            || b == 35u8
+            || (b == 45u8 && i + 1u64 < len && text.byte(i + 1u64) == 45u8) {
+            tokens.push(md_span(i, len, .CodeComment))
+            i = len
+            continue()
+        }
+        // Block comments /* ... */ and <!-- ... -->
+        if b == 47u8 && i + 1u64 < len && text.byte(i + 1u64) == 42u8 {
+            let end = code_block_comment_end(text, i, 42u8, 47u8)
+            tokens.push(md_span(i, end, .CodeComment))
+            i = end
+            continue()
+        }
+        if b == 60u8 && i + 4u64 <= len
+            && text.byte(i + 1u64) == 33u8 && text.byte(i + 2u64) == 45u8 && text.byte(i + 3u64) == 45u8 {
+            let end = code_block_comment_end(text, i + 4u64, 45u8, 62u8)
+            tokens.push(md_span(i, end, .CodeComment))
+            i = end
+            continue()
+        }
+        // Strings: 1-3 byte quote runs; single quotes honor backslash
+        // escapes and stop at end of row; triple runs close on a matching
+        // run (docstrings). Unterminated strings color to end of row.
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            let run = md_run_len(text, i, quote)
+            let n = if run > 3u64 { 3u64 } else { run }
+            let k = i + n
+            let closed_at = len
+            let closed = false
+            while k < len {
+                let kb = text.byte(k)
+                if n == 1u64 && kb == 92u8 {
+                    k += 2u64
+                    continue()
+                }
+                if kb == quote {
+                    if n == 1u64 {
+                        closed_at = k + 1u64
+                        closed = true
+                        break()
+                    }
+                    let m = md_run_len(text, k, quote)
+                    if m >= n {
+                        closed_at = k + n
+                        closed = true
+                        break()
+                    }
+                    k += m
+                    continue()
+                }
+                if n == 1u64 && kb == 10u8 { break() }
+                k += 1u64
+            }
+            let end = if closed { closed_at } else { len }
+            tokens.push(md_span(i, end, .CodeString))
+            i = end
+            continue()
+        }
+        // Numbers: only at a token start (previous byte not a word byte or `.`).
+        if code_is_digit_byte(b) {
+            let prev_glued = i > 0u64
+                && (code_is_word_byte(text.byte(i - 1u64)) || text.byte(i - 1u64) == 46u8)
+            if !prev_glued {
+                let start = i
+                if b == 48u8 && i + 1u64 < len && (text.byte(i + 1u64) == 120u8 || text.byte(i + 1u64) == 88u8) {
+                    i += 2u64
+                    while i < len && (code_is_hex_digit_byte(text.byte(i)) || text.byte(i) == 95u8) { i += 1u64 }
+                } else if b == 48u8 && i + 1u64 < len && (text.byte(i + 1u64) == 98u8 || text.byte(i + 1u64) == 66u8) {
+                    i += 2u64
+                    while i < len && ((text.byte(i) == 48u8 || text.byte(i) == 49u8) || text.byte(i) == 95u8) { i += 1u64 }
+                } else {
+                    while i < len && (code_is_digit_byte(text.byte(i)) || text.byte(i) == 95u8) { i += 1u64 }
+                    if i < len && text.byte(i) == 46u8 {
+                        let save = i
+                        i += 1u64
+                        if i < len && code_is_digit_byte(text.byte(i)) {
+                            while i < len && (code_is_digit_byte(text.byte(i)) || text.byte(i) == 95u8) { i += 1u64 }
+                        } else {
+                            i = save
+                        }
+                    }
+                    if i < len && (text.byte(i) == 101u8 || text.byte(i) == 69u8) {
+                        let save = i
+                        i += 1u64
+                        if i < len && (text.byte(i) == 43u8 || text.byte(i) == 45u8) { i += 1u64 }
+                        if i < len && code_is_digit_byte(text.byte(i)) {
+                            while i < len && (code_is_digit_byte(text.byte(i)) || text.byte(i) == 95u8) { i += 1u64 }
+                        } else {
+                            i = save
+                        }
+                    }
+                }
+                tokens.push(md_span(start, i, .CodeNumber))
+                continue()
+            }
+        }
+        // Words: alphanumerics, `_`, and UTF-8 bytes; keyword-match as a whole.
+        if code_is_word_byte(b) {
+            let j = i
+            while j < len && code_is_word_byte(text.byte(j)) { j += 1u64 }
+            if code_is_keyword(text[i..j].clone()) {
+                tokens.push(md_span(i, j, .CodeKeyword))
+            }
+            i = j
+            continue()
+        }
+        i += 1u64
+    }
+    // Fill the gaps between tokens with the plain CodeBlock style.
+    let out: Vec<MdSpan> = []
+    let cursor = 0u64
+    let k = 0u64
+    while k < tokens.len() {
+        if tokens[k].start > cursor {
+            out.push(md_span(cursor, tokens[k].start, .CodeBlock))
+        }
+        out.push(tokens[k])
+        cursor = tokens[k].end
+        k += 1u64
+    }
+    if cursor < len {
+        out.push(md_span(cursor, len, .CodeBlock))
+    }
+    if out.len() > MD_MAX_SPANS_PER_ROW {
+        let bounded: Vec<MdSpan> = []
+        let j = 0u64
+        while j < MD_MAX_SPANS_PER_ROW {
+            bounded.push(out[j])
+            j += 1u64
+        }
+        return bounded
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unified-diff row classification for transcript rows.
+//
+// Tool output (edit/patch/git) carries diffs either bare or behind the
+// `  │ ` tool prefix. A small state machine tracks whether diff context is
+// open: header/hunk lines open it, `+`/`-` lines style inside it, context
+// (` `-prefixed) lines keep it, anything else closes it. The tool prefix is
+// stripped for classification; returned spans index past it. Known
+// approximations: a deleted line whose content starts with `--`/`++` (or a
+// bare `---`/`+++` header-like added line) is styled as a file header, and
+// blank lines close diff context.
+// ---------------------------------------------------------------------------
+
+/// Result of classifying one raw transcript row against diff state.
+@derive(std.Eq, std.Show, Copy)
+pub struct DiffRowResult {
+    /// Span kind to apply (header/hunk/added/deleted), when any.
+    pub kind: Option<MdStyleKind>,
+    /// Whether diff context is open after this row.
+    pub in_diff: bool,
+    /// True for a context (` `-prefixed) row inside an open diff: no span,
+    /// state kept, and normal row classification skipped.
+    pub context: bool,
+}
+
+/// True when the line is a diff file header or patch-wrapper line.
+pub fn diff_header_line(line: str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("index ")
+        || line.starts_with("*** Update File:")
+        || line.starts_with("*** Add File:")
+        || line.starts_with("*** Delete File:")
+        || line.starts_with("*** Begin Patch")
+        || line.starts_with("*** End Patch")
+        || line.starts_with("new file mode ")
+        || line.starts_with("deleted file mode ")
+        || line.starts_with("rename from ")
+        || line.starts_with("rename to ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("dissimilarity index ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("Binary files ")
+        || line.starts_with("--- ")
+        || line.starts_with("+++ ")
+}
+
+/// Classify one raw transcript row (with optional `  │ ` tool prefix) against
+/// the current diff state. Header/hunk lines open context; `+`/`-` rows style
+/// only inside an open diff; ` `-prefixed rows are diff context; everything
+/// else closes context and stays plain.
+pub fn diff_row_class(row_text: str, in_diff: bool) -> DiffRowResult {
+    let prefix_len = if row_text.starts_with("  │ ") { 6u64 } else { 0u64 }
+    let content = row_text[prefix_len..row_text.len()].clone()
+    if content.is_empty() {
+        return DiffRowResult { kind: .None, in_diff: false, context: false }
+    }
+    if diff_header_line(content) {
+        return DiffRowResult { kind: .Some(.DiffHeader), in_diff: true, context: false }
+    }
+    if content.starts_with("@@") && content.len() > 2u64 {
+        return DiffRowResult { kind: .Some(.DiffHunk), in_diff: true, context: false }
+    }
+    if in_diff {
+        let first = content.byte(0u64)
+        if first == 43u8 {
+            return DiffRowResult { kind: .Some(.DiffAdded), in_diff: true, context: false }
+        }
+        if first == 45u8 {
+            return DiffRowResult { kind: .Some(.DiffDeleted), in_diff: true, context: false }
+        }
+        if first == 32u8 {
+            return DiffRowResult { kind: .None, in_diff: true, context: true }
+        }
+    }
+    DiffRowResult { kind: .None, in_diff: false, context: false }
+}
+
+/// Analyze raw transcript rows into per-row Markdown styling spans.
+/// Tracks fenced code blocks (``` / ~~~) across rows: an opener makes
+/// every following row CodeBlock until a matching closer. Fenced code rows
+/// additionally get syntax-highlight token spans (keyword/string/comment/
+/// number) with CodeBlock gaps. Unified-diff lines (bare or behind the
+/// `  │ ` tool prefix) are styled via a cross-row diff state machine; fence
+/// rows are neutral to it. Outside fences the pass detects headings,
+/// blockquotes, bullets and ordered lists, horizontal rules, and table rows
+/// (each `|` of a table row is a Muted span); remaining rows get inline
+/// formatting spans. Every input row yields one MdRow in input order. Spans
+/// are byte ranges into the raw row text; nothing is rewritten or dropped.
+pub fn markdown_analyze_rows(rows: Vec<RawRow>) -> Vec<MdRow> {
+    let out: Vec<MdRow> = []
+    let n = rows.len()
+
+    // Pass 1: fence roles per row. This is the only cross-row state.
+    let roles: Vec<u8> = []
+    let in_fence = false
+    let fence_marker = 0u8
+    let fence_len = 0u64
+    for ri in 0u64..n {
+        let t = rows[ri].text.clone()
+        let trimmed = t.trim()
+        let role = MD_ROLE_PLAIN
+        if in_fence {
+            if md_fence_close(trimmed, fence_marker, fence_len) {
+                role = MD_ROLE_FENCE_CLOSE
+                in_fence = false
+            } else {
+                role = MD_ROLE_CODE
+            }
+        } else {
+            match md_fence_open(trimmed) {
+                .Some((m, mlen)) => {
+                    role = MD_ROLE_FENCE_OPEN
+                    in_fence = true
+                    fence_marker = m
+                    fence_len = mlen
+                },
+                .None => (),
+            }
+        }
+        roles.push(role)
+    }
+
+    // Pass 2: classify each row and emit spans.
+    let in_diff = false
+    for ri in 0u64..n {
+        let row_id = rows[ri].row_id
+        let text = rows[ri].text.clone()
+        let len = text.len()
+        let role = roles[ri]
+        let row_spans: Vec<MdSpan> = []
+        let is_fence_row = role == MD_ROLE_FENCE_OPEN || role == MD_ROLE_FENCE_CLOSE
+        // Diff pass: fence rows never carry diff spans and close any open
+        // diff state (a diff cannot span a fence boundary). Header/hunk/
+        // added/deleted rows emit a full-row span past the optional `  │ `
+        // tool prefix; context rows stay plain; anything else closes the
+        // diff state.
+        if is_fence_row {
+            in_diff = false
+        } else {
+            let dres = diff_row_class(text, in_diff)
+            in_diff = dres.in_diff
+            if dres.context {
+                out.push(MdRow { row_id: row_id, spans: row_spans })
+                continue
+            }
+            match dres.kind {
+                .Some(kind) => {
+                    let prefix_len = if text.starts_with("  │ ") { 6u64 } else { 0u64 }
+                    row_spans.push(md_span(prefix_len, len, kind))
+                    out.push(MdRow { row_id: row_id, spans: row_spans })
+                    continue
+                },
+                .None => (),
+            }
+        }
+        if role == MD_ROLE_FENCE_OPEN || role == MD_ROLE_FENCE_CLOSE {
+            if len > 0u64 { row_spans.push(md_span(0u64, len, .Fence)) }
+        } else if role == MD_ROLE_CODE {
+            if len > 0u64 {
+                let tokens = code_highlight_spans(text)
+                let k = 0u64
+                while k < tokens.len() && row_spans.len() < MD_MAX_SPANS_PER_ROW {
+                    row_spans.push(tokens[k])
+                    k += 1u64
+                }
+            }
+        } else {
+            let trimmed = text.trim()
+            if !trimmed.is_empty() {
+                if md_heading_level(text) is .Some(_) {
+                    row_spans.push(md_span(0u64, len, .Heading))
+                } else if md_quote_bounds(text) is .Some((qs, qe)) {
+                    row_spans.push(md_span(qs, qe, .Quote))
+                } else if md_rule_bounds(text) is .Some((rs, re)) {
+                    row_spans.push(md_span(rs, re, .Muted))
+                } else if md_bullet_bounds(text) is .Some((bs, be)) {
+                    row_spans.push(md_span(bs, be, .Bullet))
+                } else if md_ordered_bounds(text) is .Some((os, oe)) {
+                    row_spans.push(md_span(os, oe, .Bullet))
+                } else if md_is_table_row(rows, roles, ri, trimmed) {
+                    let i = 0u64
+                    while i < len && row_spans.len() < MD_MAX_SPANS_PER_ROW {
+                        if text.byte(i) == 124u8 {
+                            row_spans.push(md_span(i, i + 1u64, .Muted))
+                        }
+                        i += 1
+                    }
+                } else {
+                    let inline = markdown_inline_spans(text)
+                    let k = 0u64
+                    while k < inline.len() && row_spans.len() < MD_MAX_SPANS_PER_ROW {
+                        row_spans.push(inline[k])
+                        k += 1
+                    }
+                }
+            }
+        }
+        out.push(MdRow { row_id: row_id, spans: row_spans })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn md_test_row(id: u64, text: str) -> RawRow {
+    RawRow { row_id: id, text: text.clone() }
+}
+
+priv fn md_test_rows(texts: Vec<str>) -> Vec<RawRow> {
+    let out: Vec<RawRow> = []
+    let i = 0u64
+    while i < texts.len() {
+        out.push(md_test_row(i, texts[i]))
+        i += 1
+    }
+    out
+}
+
+/// Assert the sorted / non-overlapping / UTF-8 / bounded invariants of one
+/// row's spans against its raw text.
+priv fn md_test_assert_valid(text: str, spans: Vec<MdSpan>) {
+    assert spans.len() <= MD_MAX_SPANS_PER_ROW
+    let prev_end = 0u64
+    let k = 0u64
+    while k < spans.len() {
+        let s = spans[k]
+        assert s.start <= s.end && s.end <= text.len()
+        assert text.is_char_boundary(s.start)
+        assert text.is_char_boundary(s.end)
+        if k > 0u64 {
+            assert s.start >= prev_end
+        }
+        prev_end = s.end
+        k += 1
+    }
+}
+
+test "headings span the whole row and respect hash and indent limits" {
+    let rows = md_test_rows(["# Title", "## Sub heading", "   ### x", "    #### y", "####### seven", "#hashtag"])
+    let out = markdown_analyze_rows(rows)
+    assert out.len() == 6u64
+    assert out[0].spans.len() == 1u64 && out[0].spans[0].kind is .Heading
+    assert out[0].spans[0].start == 0u64 && out[0].spans[0].end == 7u64
+    assert out[1].spans.len() == 1u64 && out[1].spans[0].kind is .Heading
+    assert out[1].spans[0].end == 14u64
+    assert out[2].spans.len() == 1u64 && out[2].spans[0].kind is .Heading
+    assert out[2].spans[0].end == 8u64
+    // Four leading spaces, seven hashes, and `#hashtag` are not headings.
+    assert out[3].spans.len() == 0u64
+    assert out[4].spans.len() == 0u64
+    assert out[5].spans.len() == 0u64
+    assert out[0].row_id == 0u64 && out[5].row_id == 5u64
+}
+
+test "fences track state across rows including tildes and info strings" {
+    let rows = md_test_rows(["```rust", "let x = 42", "```", "done"])
+    let out = markdown_analyze_rows(rows)
+    assert out.len() == 4u64
+    assert out[0].spans.len() == 1u64 && out[0].spans[0].kind is .Fence
+    assert out[0].spans[0].start == 0u64 && out[0].spans[0].end == 7u64
+    // Code rows tokenize: `let` keyword, plain gap, `42` number.
+    assert out[1].spans.len() == 3u64
+    assert out[1].spans[0].kind is .CodeKeyword && out[1].spans[0].start == 0u64 && out[1].spans[0].end == 3u64
+    assert out[1].spans[1].kind is .CodeBlock && out[1].spans[1].start == 3u64 && out[1].spans[1].end == 8u64
+    assert out[1].spans[2].kind is .CodeNumber && out[1].spans[2].start == 8u64 && out[1].spans[2].end == 10u64
+    assert out[2].spans.len() == 1u64 && out[2].spans[0].kind is .Fence
+    assert out[2].spans[0].end == 3u64
+    assert out[3].spans.len() == 0u64
+
+    let tilde = markdown_analyze_rows(md_test_rows(["~~~py", "x", "~~~"]))
+    assert tilde[0].spans[0].kind is .Fence
+    assert tilde[1].spans[0].kind is .CodeBlock
+    assert tilde[2].spans[0].kind is .Fence
+
+    // A fence line with trailing text does not close the block.
+    let sticky = markdown_analyze_rows(md_test_rows(["```", "``` rust", "```"]))
+    assert sticky[1].spans[0].kind is .CodeBlock
+    assert sticky[2].spans[0].kind is .Fence
+
+    // Unclosed fence: every following row is code.
+    let open = markdown_analyze_rows(md_test_rows(["```", "a", "b"]))
+    assert open[1].spans[0].kind is .CodeBlock
+    assert open[2].spans[0].kind is .CodeBlock
+
+    // Fence state never leaks between calls; a lone row stays plain.
+    let fresh = markdown_analyze_rows(md_test_rows(["```"]))
+    assert fresh[0].spans[0].kind is .Fence
+    let second = markdown_analyze_rows(md_test_rows(["plain"]))
+    assert second[0].spans.len() == 0u64
+
+    // A shorter run than the opener does not close a backtick fence.
+    let four = markdown_analyze_rows(md_test_rows(["````", "```", "````"]))
+    assert four[1].spans[0].kind is .CodeBlock
+    assert four[2].spans[0].kind is .Fence
+}
+
+test "code fences highlight keywords strings comments and numbers" {
+    let rows = md_test_rows([
+        "```rust",
+        "// line comment",
+        "fn main() {",
+        "    let msg = \"hello\";",
+        "    let n = 42;",
+        "    let hex = 0xFF;",
+        "    /* block */ x",
+        "    printf iffy",
+        "```",
+    ])
+    let out = markdown_analyze_rows(rows)
+    assert out[1].spans.len() == 1u64 && out[1].spans[0].kind is .CodeComment
+    assert out[1].spans[0].start == 0u64 && out[1].spans[0].end == 15u64
+    // `fn` keyword; `main` is an ordinary word.
+    assert out[2].spans.len() == 2u64
+    assert out[2].spans[0].kind is .CodeKeyword && out[2].spans[0].start == 0u64 && out[2].spans[0].end == 2u64
+    assert out[2].spans[1].kind is .CodeBlock
+    // String token on the msg row.
+    assert out[3].spans.len() == 5u64
+    assert out[3].spans[1].kind is .CodeKeyword && out[3].spans[1].start == 4u64 && out[3].spans[1].end == 7u64
+    assert out[3].spans[3].kind is .CodeString && out[3].spans[3].start == 14u64 && out[3].spans[3].end == 21u64
+    // Decimal and hex numbers.
+    assert out[4].spans.len() == 5u64
+    assert out[4].spans[3].kind is .CodeNumber && out[4].spans[3].start == 12u64 && out[4].spans[3].end == 14u64
+    assert out[5].spans.len() == 5u64
+    assert out[5].spans[3].kind is .CodeNumber && out[5].spans[3].start == 14u64 && out[5].spans[3].end == 18u64
+    // Block comment, then a plain word.
+    assert out[6].spans.len() == 3u64
+    assert out[6].spans[1].kind is .CodeComment && out[6].spans[1].start == 4u64 && out[6].spans[1].end == 15u64
+    // Words that merely contain keywords stay plain.
+    assert out[7].spans.len() == 1u64 && out[7].spans[0].kind is .CodeBlock
+}
+
+test "code numbers honor digits separators fractions and exponents" {
+    let rows = md_test_rows(["```", "x = 1_000.5e-3", "y = 0b1010", "iffy printf", "```"])
+    let out = markdown_analyze_rows(rows)
+    assert out[1].spans.len() == 2u64
+    assert out[1].spans[1].kind is .CodeNumber && out[1].spans[1].start == 4u64 && out[1].spans[1].end == 14u64
+    assert out[2].spans.len() == 2u64
+    assert out[2].spans[1].kind is .CodeNumber && out[2].spans[1].start == 4u64 && out[2].spans[1].end == 10u64
+    assert out[3].spans.len() == 1u64 && out[3].spans[0].kind is .CodeBlock
+}
+
+test "unterminated strings and comments color to end of row" {
+    let rows = md_test_rows(["```", "let s = \"oops", "let t = 1 /* unclosed", "```"])
+    let out = markdown_analyze_rows(rows)
+    // `let s = "oops` (len 13): keyword, gap, string to end.
+    assert out[1].spans.len() == 3u64
+    assert out[1].spans[2].kind is .CodeString && out[1].spans[2].start == 8u64 && out[1].spans[2].end == 13u64
+    // `let t = 1 /* unclosed` (len 21): keyword, number, gap, comment to end.
+    assert out[2].spans.len() == 5u64
+    assert out[2].spans[2].kind is .CodeNumber && out[2].spans[2].start == 8u64 && out[2].spans[2].end == 9u64
+    assert out[2].spans[4].kind is .CodeComment && out[2].spans[4].start == 10u64 && out[2].spans[4].end == 21u64
+}
+
+test "utf-8 code rows keep spans on character boundaries" {
+    let rows = md_test_rows(["```", "let café = \"héllo\" // note", "```"])
+    let out = markdown_analyze_rows(rows)
+    md_test_assert_valid(rows[1].text, out[1].spans)
+    assert out[1].spans[0].kind is .CodeKeyword && out[1].spans[0].end == 3u64
+    let k = 0u64
+    let saw_string = false
+    let saw_comment = false
+    while k < out[1].spans.len() {
+        let span = out[1].spans[k]
+        if span.kind is .CodeString {
+            assert span.start == 12u64 && span.end == 20u64
+            saw_string = true
+        }
+        if span.kind is .CodeComment {
+            assert span.start == 21u64 && span.end == 28u64
+            saw_comment = true
+        }
+        k += 1u64
+    }
+    assert saw_string && saw_comment
+}
+
+test "diff lines style added deleted hunk and header rows" {
+    let rows = md_test_rows([
+        "diff --git a/x b/x",
+        "--- a/x",
+        "+++ b/x",
+        "@@ -1,2 +1,2 @@",
+        "-old line",
+        "+new line",
+        " context line",
+        "prose after",
+    ])
+    let out = markdown_analyze_rows(rows)
+    assert out[0].spans.len() == 1u64 && out[0].spans[0].kind is .DiffHeader
+    assert out[0].spans[0].start == 0u64 && out[0].spans[0].end == 18u64
+    assert out[1].spans[0].kind is .DiffHeader
+    assert out[2].spans[0].kind is .DiffHeader
+    assert out[3].spans[0].kind is .DiffHunk
+    assert out[4].spans[0].kind is .DiffDeleted
+    assert out[5].spans[0].kind is .DiffAdded
+    // Context rows stay plain and keep diff state open; prose closes it.
+    assert out[6].spans.len() == 0u64
+    assert out[7].spans.len() == 0u64
+    md_test_assert_valid(rows[0].text, out[0].spans)
+    md_test_assert_valid(rows[3].text, out[3].spans)
+}
+
+test "diff state closes on blank lines and fences and ignores bare prose" {
+    let after = markdown_analyze_rows(md_test_rows(["diff --git a/x b/x", "@@ -1 +1 @@", "", "+1"]))
+    assert after[2].spans.len() == 0u64
+    // `+1` outside an open diff is plain text, not an added line.
+    assert after[3].spans.len() == 0u64
+
+    // A diff inside a ```diff fence styles like a bare diff; the fence rows
+    // themselves stay Fence and close the diff state.
+    let fenced = markdown_analyze_rows(md_test_rows(["```diff", "--- a/x", "+++ b/x", "@@ -1 +1 @@", "+added", "```"]))
+    assert fenced[0].spans[0].kind is .Fence
+    assert fenced[1].spans[0].kind is .DiffHeader
+    assert fenced[2].spans[0].kind is .DiffHeader
+    assert fenced[3].spans[0].kind is .DiffHunk
+    assert fenced[4].spans[0].kind is .DiffAdded
+    assert fenced[5].spans[0].kind is .Fence
+
+    // A bare `---` stays a horizontal rule outside a diff.
+    let rule = markdown_analyze_rows(md_test_rows(["---", "text"]))
+    assert rule[0].spans.len() == 1u64 && rule[0].spans[0].kind is .Muted
+}
+
+test "tool-prefixed diff rows span past the prefix" {
+    let rows = md_test_rows([
+        "  │ diff --git a/x b/x",
+        "  │ +added",
+        "  │ -deleted",
+    ])
+    let out = markdown_analyze_rows(rows)
+    assert out[0].spans.len() == 1u64 && out[0].spans[0].kind is .DiffHeader
+    assert out[0].spans[0].start == 6u64 && out[0].spans[0].end == 24u64
+    assert out[1].spans[0].kind is .DiffAdded && out[1].spans[0].start == 6u64 && out[1].spans[0].end == 12u64
+    assert out[2].spans[0].kind is .DiffDeleted && out[2].spans[0].start == 6u64 && out[2].spans[0].end == 14u64
+    md_test_assert_valid(rows[0].text, out[0].spans)
+}
+
+test "inline formatting spans bold italic and inline code" {
+    let bold = markdown_inline_spans("**bold**")
+    assert bold.len() == 1u64 && bold[0].kind is .Bold
+    assert bold[0].start == 0u64 && bold[0].end == 8u64
+
+    let mid = markdown_inline_spans("a **bold** b")
+    assert mid.len() == 1u64 && mid[0].kind is .Bold
+    assert mid[0].start == 2u64 && mid[0].end == 10u64
+
+    let star = markdown_inline_spans("*italic*")
+    assert star.len() == 1u64 && star[0].kind is .Italic
+    assert star[0].start == 0u64 && star[0].end == 8u64
+
+    let under = markdown_inline_spans("_italic_")
+    assert under.len() == 1u64 && under[0].kind is .Italic
+    assert under[0].start == 0u64 && under[0].end == 8u64
+
+    let code = markdown_inline_spans("`code`")
+    assert code.len() == 1u64 && code[0].kind is .InlineCode
+    assert code[0].start == 0u64 && code[0].end == 6u64
+
+    // A backtick run pairs with a run of the same length.
+    let nested = markdown_inline_spans("``a ` b``")
+    assert nested.len() == 1u64 && nested[0].kind is .InlineCode
+    assert nested[0].start == 0u64 && nested[0].end == 9u64
+
+    // Underscore delimiters must not sit inside a word.
+    assert markdown_inline_spans("snake_case_word").len() == 0u64
+    assert markdown_inline_spans("__und__").len() == 1u64
+    assert markdown_inline_spans("__und__")[0].kind is .Bold
+
+    // Mixed emphasis on one line.
+    let mixed = markdown_inline_spans("**a** and *b*")
+    md_test_assert_valid("**a** and *b*", mixed)
+    assert mixed.len() == 2u64
+    assert mixed[0].kind is .Bold && mixed[0].start == 0u64 && mixed[0].end == 5u64
+    assert mixed[1].kind is .Italic && mixed[1].start == 10u64 && mixed[1].end == 13u64
+
+    // Triple-star runs style as one bold span.
+    let triple = markdown_inline_spans("***both***")
+    assert triple.len() == 1u64 && triple[0].kind is .Bold
+    assert triple[0].start == 0u64 && triple[0].end == 10u64
+
+    // Empty delimiter pairs are not emphasis.
+    assert markdown_inline_spans("****").len() == 0u64
+    assert markdown_inline_spans("** **").len() == 0u64
+}
+
+test "inline code outranks emphasis and links inside code stay plain" {
+    let text = "`**x**`"
+    let spans = markdown_inline_spans(text)
+    assert spans.len() == 1u64 && spans[0].kind is .InlineCode
+    assert spans[0].start == 0u64 && spans[0].end == 7u64
+
+    let text2 = "**a `b` c**"
+    let spans2 = markdown_inline_spans(text2)
+    md_test_assert_valid(text2, spans2)
+    assert spans2.len() == 1u64 && spans2[0].kind is .InlineCode
+    assert spans2[0].start == 4u64 && spans2[0].end == 7u64
+}
+
+test "links span text and url, bare brackets stay plain" {
+    let text = "[text](url)"
+    let spans = markdown_inline_spans(text)
+    assert spans.len() == 1u64 && spans[0].kind is .Link
+    assert spans[0].start == 0u64 && spans[0].end == 11u64
+
+    let text2 = "see [docs](http://x.dev) now"
+    let spans2 = markdown_inline_spans(text2)
+    md_test_assert_valid(text2, spans2)
+    assert spans2.len() == 1u64 && spans2[0].kind is .Link
+    assert spans2[0].start == 4u64 && spans2[0].end == 24u64
+
+    let text3 = "[a](b) and [c](d)"
+    let spans3 = markdown_inline_spans(text3)
+    md_test_assert_valid(text3, spans3)
+    assert spans3.len() == 2u64
+    assert spans3[0].kind is .Link && spans3[0].start == 0u64 && spans3[0].end == 6u64
+    assert spans3[1].kind is .Link && spans3[1].start == 11u64 && spans3[1].end == 17u64
+
+    // No `(...)` after `]`: not a link.
+    assert markdown_inline_spans("[plain]").len() == 0u64
+    assert markdown_inline_spans("[a][b]").len() == 0u64
+
+    // Bold wrapping a link keeps the bold span; the link stays unclaimed.
+    let text4 = "**[x](y)**"
+    let spans4 = markdown_inline_spans(text4)
+    md_test_assert_valid(text4, spans4)
+    assert spans4.len() == 1u64 && spans4[0].kind is .Bold
+    assert spans4[0].start == 0u64 && spans4[0].end == 10u64
+}
+
+test "bullets ordered lists and quotes mark their markers" {
+    let rows = md_test_rows(["- item", "* item", "+ item", "  - indented", "1. first", "42) done", "-tight", "> quote", ">> deep", "  > indented quote"])
+    let out = markdown_analyze_rows(rows)
+    assert out[0].spans.len() == 1u64 && out[0].spans[0].kind is .Bullet
+    assert out[0].spans[0].start == 0u64 && out[0].spans[0].end == 2u64
+    assert out[1].spans[0].kind is .Bullet
+    assert out[2].spans[0].kind is .Bullet
+    assert out[3].spans[0].kind is .Bullet
+    assert out[3].spans[0].start == 2u64 && out[3].spans[0].end == 4u64
+    assert out[4].spans[0].kind is .Bullet
+    assert out[4].spans[0].start == 0u64 && out[4].spans[0].end == 3u64
+    assert out[5].spans[0].kind is .Bullet
+    assert out[5].spans[0].start == 0u64 && out[5].spans[0].end == 4u64
+    // No space after the marker: not a bullet.
+    assert out[6].spans.len() == 0u64
+    assert out[7].spans.len() == 1u64 && out[7].spans[0].kind is .Quote
+    assert out[7].spans[0].start == 0u64 && out[7].spans[0].end == 1u64
+    assert out[8].spans[0].kind is .Quote
+    assert out[8].spans[0].start == 0u64 && out[8].spans[0].end == 2u64
+    assert out[9].spans[0].kind is .Quote
+    assert out[9].spans[0].start == 2u64 && out[9].spans[0].end == 3u64
+}
+
+test "horizontal rules and table pipes render as muted spans" {
+    let rows = md_test_rows(["---", "***", "___", "- - -", "not a rule - -"])
+    let out = markdown_analyze_rows(rows)
+    assert out[0].spans.len() == 1u64 && out[0].spans[0].kind is .Muted
+    assert out[0].spans[0].start == 0u64 && out[0].spans[0].end == 3u64
+    assert out[1].spans[0].kind is .Muted
+    assert out[2].spans[0].kind is .Muted
+    assert out[3].spans[0].kind is .Muted
+    assert out[3].spans[0].end == 5u64
+    assert out[4].spans.len() == 0u64
+
+    let table = markdown_analyze_rows(md_test_rows(["| a | b |", "| --- | --- |", "1 | 2", "plain"]))
+    assert table[0].spans.len() == 3u64
+    assert table[0].spans[0].kind is .Muted && table[0].spans[0].start == 0u64
+    assert table[0].spans[1].start == 4u64
+    assert table[0].spans[2].start == 8u64
+    assert table[1].spans.len() == 3u64
+    assert table[1].spans[0].start == 0u64 && table[1].spans[1].start == 6u64 && table[1].spans[2].start == 12u64
+    // Inner row without outer pipes joins the table via its neighbor.
+    assert table[2].spans.len() == 1u64 && table[2].spans[0].kind is .Muted
+    assert table[2].spans[0].start == 2u64 && table[2].spans[0].end == 3u64
+    assert table[3].spans.len() == 0u64
+
+    // A lone pipe line with pipe-free neighbors is not a table.
+    let lone = markdown_analyze_rows(md_test_rows(["a | b", "no pipes here"]))
+    assert lone[0].spans.len() == 0u64
+    assert lone[1].spans.len() == 0u64
+}
+
+test "spans land on UTF-8 boundaries and never shift byte offsets" {
+    let text = "**héllo**"
+    let spans = markdown_inline_spans(text)
+    md_test_assert_valid(text, spans)
+    assert spans.len() == 1u64 && spans[0].kind is .Bold
+    assert spans[0].start == 0u64 && spans[0].end == 10u64
+
+    let text2 = "café `x`"
+    let spans2 = markdown_inline_spans(text2)
+    assert spans2.len() == 1u64 && spans2[0].kind is .InlineCode
+    assert spans2[0].start == 6u64 && spans2[0].end == 9u64
+
+    let out = markdown_analyze_rows(md_test_rows(["# café", "émoji 🎉 `code`", "héllo **wörld**"]))
+    assert out[0].spans[0].kind is .Heading
+    assert out[0].spans[0].end == 7u64
+    md_test_assert_valid("émoji 🎉 `code`", out[1].spans)
+    assert out[1].spans.len() == 1u64 && out[1].spans[0].kind is .InlineCode
+    assert out[1].spans[0].start == 12u64 && out[1].spans[0].end == 18u64
+    md_test_assert_valid("héllo **wörld**", out[2].spans)
+    assert out[2].spans.len() == 1u64 && out[2].spans[0].kind is .Bold
+    // Rows with embedded newlines are analyzed as one line.
+    let nl = markdown_inline_spans("line1 **x**\nline2")
+    assert nl.len() == 1u64 && nl[0].kind is .Bold
+    assert nl[0].start == 6u64 && nl[0].end == 11u64
+}
+
+test "analysis is deterministic, ordered, and bounded per row" {
+    let rich_texts: Vec<str> = [
+        "# Heading with **bold** and `code`",
+        "> quote - item",
+        "```rust",
+        "let s = \"**not bold**\";",
+        "```",
+        "- bullet [link](http://x.dev) and *it*",
+        "1. ordered **bold**",
+        "| a | b |",
+        "| --- | --- |",
+        "plain **text** with `code` and [link](u)",
+        "",
+        "   ",
+    ]
+    let rich = md_test_rows(rich_texts.clone())
+    let first = markdown_analyze_rows(rich.clone())
+    let second = markdown_analyze_rows(rich)
+    assert first == second
+    assert first.len() == 12u64
+    // Invariants hold for every row, and row ids follow input order.
+    let i = 0u64
+    while i < first.len() {
+        let row = first[i]
+        assert row.row_id == i
+        md_test_assert_valid(rich_texts[i], row.spans)
+        i += 1
+    }
+    // Block rows win over inline formatting on the same row.
+    assert first[0].spans.len() == 1u64 && first[0].spans[0].kind is .Heading
+    assert first[1].spans.len() == 1u64 && first[1].spans[0].kind is .Quote
+    assert first[2].spans[0].kind is .Fence
+    // `let s = "**not bold**";` tokenizes: keyword first, string keeps the
+    // markdown bytes inside the quoted region.
+    assert first[3].spans[0].kind is .CodeKeyword && first[3].spans[0].end == 3u64
+    assert first[4].spans[0].kind is .Fence
+    assert first[5].spans.len() == 1u64 && first[5].spans[0].kind is .Bullet
+    assert first[6].spans.len() == 1u64 && first[6].spans[0].kind is .Bullet
+    // The plain row carries all three inline spans, sorted.
+    assert first[9].spans.len() == 3u64
+    assert first[9].spans[0].kind is .Bold
+    assert first[9].spans[1].kind is .InlineCode
+    assert first[9].spans[2].kind is .Link
+    // Empty and whitespace-only rows carry no spans.
+    assert first[10].spans.len() == 0u64
+    assert first[11].spans.len() == 0u64
+
+    // Span count stays bounded on pathological input.
+    let pipes: str = ""
+    for _ in 0..300 {
+        pipes.push("|")
+    }
+    let capped = markdown_analyze_rows(md_test_rows([pipes]))
+    assert capped[0].spans.len() == MD_MAX_SPANS_PER_ROW
+    assert capped[0].spans[0].kind is .Muted
+    assert capped[0].spans[capped[0].spans.len() - 1u64].kind is .Muted
+}

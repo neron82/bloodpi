@@ -1,0 +1,1447 @@
+namespace bloodpi
+
+// Bridge between the harness `Conversation` (conversation.blood) and the
+// session-JSONL journal wire layer (session_journal.blood). Pure and
+// deterministic: no filesystem, no clock, no randomness. The caller supplies
+// the session id, timestamp, and cwd; entry ids and the parent chain are
+// derived from entry position, so two builds of the same conversation encode
+// to byte-identical journal text.
+//
+// Wire mapping (reference: oh-my-pi/packages/coding-agent/src/session/
+// session-entries.ts):
+// - One `message` entry per `Message`, payload `{"message": {...}}` mirroring
+//   the reference `SessionMessageEntry`. The harness `Message` is flat; the
+//   fields map as role->role, content->content, tool_calls->toolCalls (each
+//   `{id,name,arguments}`), tool_call_id->toolCallId, stop_reason->stopReason,
+//   error_message->errorMessage, reasoning->reasoning. `toolCalls` is emitted
+//   only when non-empty; empty optional fields are omitted. `reasoning` is
+//   omitted when `None` or empty, and a non-string `reasoning` value marks the
+//   whole message entry malformed (journals without the key decode to `.None`,
+//   so pre-reasoning journals round-trip unchanged).
+//   Deviations from the reference `AgentMessage`: `content` is a plain string
+//   (the reference allows content blocks), `toolCalls[].arguments` keeps the
+//   harness's raw string (the reference stores a JSON object), and the
+//   reference's usage/timestamp/api/provider/model fields have no harness
+//   counterpart and are not emitted.
+// - `system_prompt`, `turns`, and `max_turns` have no reference journal slot;
+//   they ride in one `custom` entry with `customType: "conversation-init"` and
+//   `data: {"systemPrompt":..., "turns":..., "maxTurns":...}` (the reference's
+//   `committed-head` custom entry is the precedent for typed custom payloads).
+// - Session titles ride two slots: the header's optional `title` (initial
+//   metadata, never rewritten) and appended `session-title` custom entries
+//   (`customType: "session-title"`, `data: {"title": ...}`) for append-only
+//   renames. The newest well-formed entry wins; `conversation_journal_display_title`
+//   resolves the display title (rename entry > header title > first user
+//   message > caller fallback).
+// - Entry ids: the init entry is `conv-init` (root, `parentId: null`); message
+//   entry `i` is `msg-<i>` and chains linearly to the previous entry's id.
+//   Every entry shares the caller-supplied timestamp.
+//
+// Reconstruction rules (`conversation_from_journal`):
+// - Entries whose type is neither `message` nor `custom` are ignored, as are
+//   `custom` entries with any other `customType`.
+// - A `message` entry is skipped when its payload lacks a `message` object,
+//   when `role`/`content` are not strings, when `toolCalls` is present but is
+//   not a list of `{id,name,arguments}` string objects, or when `toolCallId`,
+//   `stopReason`, or `errorMessage` is present but not a string. Message order
+//   is preserved.
+// - The last well-formed `conversation-init` entry wins; when none is
+//   well-formed the rebuilt conversation falls back to the defaults (empty
+//   system prompt, 0 turns, 0 max turns).
+//
+// Boundedness: decoding goes through `std.json.Value` helpers, which respect
+// the std JSON nesting ceiling; there is no separate size cap in this layer.
+
+/// Reference wire type for message entries.
+pub const MESSAGE_ENTRY_TYPE: str = "message"
+
+/// Reference wire type for typed custom entries.
+pub const CUSTOM_ENTRY_TYPE: str = "custom"
+
+/// Wire type of journal compaction entries: the flat `CompactionEntry` record
+/// from compaction.blood, carried as one journal entry so the append-only
+/// journal can record a compaction boundary without rewriting history.
+pub const COMPACTION_ENTRY_TYPE: str = "compaction"
+
+/// `customType` of the entry carrying conversation metadata.
+pub const CONVERSATION_INIT_CUSTOM_TYPE: str = "conversation-init"
+
+/// `customType` of the entry recording one append-only session title rename.
+pub const SESSION_TITLE_CUSTOM_TYPE: str = "session-title"
+
+/// Default display-title budget (bytes) shared by the listing and export
+/// helpers when resolving a session's display title.
+pub const SESSION_TITLE_MAX_BYTES: u64 = 120u64
+
+/// Id of the conversation-init entry (the journal root).
+pub const CONVERSATION_INIT_ENTRY_ID: str = "conv-init"
+
+/// Builds the journal for `conversation`: the session header plus one init
+/// custom entry and one message entry per message. `session_id`, `timestamp`,
+/// and `cwd` are caller-supplied (this layer never reads a clock). Entry ids
+/// are positional (`conv-init`, `msg-0`, ...) and each entry chains to the
+/// previous one, so the output is deterministic.
+pub fn conversation_journal(conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> (JournalSessionHeader, Vec<JournalEntry>) {
+    let Conversation { system_prompt, messages, turns, max_turns } = conversation
+    let header: JournalSessionHeader = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: session_id.clone(),
+        timestamp: timestamp.clone(),
+        cwd: cwd.clone(),
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+    let entries: Vec<JournalEntry> = []
+    entries.push(JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id: CONVERSATION_INIT_ENTRY_ID,
+        parent_id: .None,
+        timestamp: timestamp.clone(),
+        payload: conversation_journal_init_payload(system_prompt, turns, max_turns),
+    })
+    let parent: str = CONVERSATION_INIT_ENTRY_ID.clone()
+    let index: u64 = 0
+    for message in messages {
+        let entry_id: str = "msg-${index}"
+        entries.push(JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: entry_id.clone(),
+            parent_id: .Some(parent.clone()),
+            timestamp: timestamp.clone(),
+            payload: conversation_journal_message_payload(message),
+        })
+        parent = entry_id
+        index += 1
+    }
+    (header, entries)
+}
+
+/// Rebuilds a `Conversation` from parsed journal entries. Unknown entry types
+/// and malformed message payloads are skipped (see the module header); message
+/// order is preserved. Conversation metadata comes from the last well-formed
+/// `conversation-init` entry, or the documented defaults when there is none.
+///
+/// Compaction entries replay as history boundaries: a decodable `compaction`
+/// entry whose `firstKeptEntryId` matches a collected message entry truncates
+/// the message list at that entry and prefixes the entry's summary message
+/// (the same `compaction_summary_message` shape a live rewrite carries), so
+/// the rebuilt conversation is the compacted one while the journal itself
+/// keeps the full append-only history. A compaction entry that does not decode
+/// or whose first-kept id is not among the collected messages is skipped
+/// (lenient), exactly like malformed message payloads.
+pub fn conversation_from_journal(entries: Vec<JournalEntry>) -> Conversation {
+    let system_prompt: str = ""
+    let turns: u64 = 0
+    let max_turns: u64 = 0
+    let messages: Vec<Message> = []
+    // Parallel to `messages`: the journal entry id that produced each message
+    // ("" for a summary message, which has no entry of its own), plus the
+    // entry-id -> position index compaction boundaries resolve against.
+    let message_ids: Vec<str> = []
+    let id_positions: Map<str, u64> = Map.new<str, u64>()
+    for entry in entries {
+        if entry.r#type == CUSTOM_ENTRY_TYPE {
+            match conversation_journal_init_from_payload(entry.payload) {
+                .Some(init) => {
+                    let (prompt, recorded_turns, limit) = init
+                    system_prompt = prompt
+                    turns = recorded_turns
+                    max_turns = limit
+                },
+                .None => (),
+            }
+        } else if entry.r#type == MESSAGE_ENTRY_TYPE {
+            match conversation_journal_message_from_payload(entry.payload) {
+                .Some(message) => {
+                    id_positions.insert(entry.id.clone(), messages.len())
+                    message_ids.push(entry.id.clone())
+                    messages.push(message)
+                },
+                .None => (),
+            }
+        } else if entry.r#type == COMPACTION_ENTRY_TYPE {
+            match conversation_journal_compaction_from_entry(entry) {
+                .Some(compaction) => {
+                    let .Some(kept) = id_positions.lookup(compaction.first_kept_entry_id.clone()) else { continue() }
+                    // Rebuild: the summary message plus the messages from the
+                    // first kept entry onward. Everything below it stays in the
+                    // journal but leaves the rebuilt conversation.
+                    let rebuilt: Vec<Message> = []
+                    rebuilt.push(compaction_summary_message(CompactionSummary { summary: compaction.summary.clone(), short_summary: compaction.short_summary.clone() }))
+                    let rebuilt_ids: Vec<str> = []
+                    rebuilt_ids.push("".clone())
+                    let index: u64 = kept
+                    while index < messages.len() {
+                        let .Some(message) = messages.get_cloned(index) else { break }
+                        rebuilt.push(message)
+                        rebuilt_ids.push(message_ids[index].clone())
+                        index += 1
+                    }
+                    messages = rebuilt
+                    message_ids = rebuilt_ids
+                    id_positions = Map.new<str, u64>()
+                    let reindex: u64 = 0
+                    while reindex < message_ids.len() {
+                        if !message_ids[reindex].is_empty() {
+                            id_positions.insert(message_ids[reindex].clone(), reindex)
+                        }
+                        reindex += 1
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    Conversation { system_prompt, messages, turns, max_turns }
+}
+
+/// The journal state of the newest usable compaction: the decoded entry plus
+/// the journal entry ids of the kept tail — the first-kept entry's message
+/// entry and every well-formed message entry between it and the compaction
+/// entry, in disk order. A compaction entry is usable when it decodes and its
+/// `firstKeptEntryId` resolves to a well-formed message entry at or before it;
+/// the newest usable entry wins (mirroring `getReadableCompactionEntry`'s
+/// newest-first scan). `.None` when no entry is usable. This is the derivation
+/// both the append-only post-compaction journal writer and the loop's
+/// compaction passes key off, so live conversation state and journal state
+/// cannot diverge.
+@derive(std.Eq, std.Show)
+pub struct JournalCompactionState {
+    pub entry: CompactionEntry,
+    pub tail_entry_ids: Vec<str>,
+}
+
+pub fn conversation_journal_latest_compaction(entries: Vec<JournalEntry>) -> Option<JournalCompactionState> {
+    let count: u64 = entries.len()
+    let index: u64 = count
+    while index > 0 {
+        index -= 1
+        if entries[index].r#type != COMPACTION_ENTRY_TYPE {
+            continue()
+        }
+        let .Some(compaction) = conversation_journal_compaction_from_entry(entries[index]) else {
+            continue()
+        }
+        // The first-kept id must resolve to a well-formed message entry at or
+        // before the compaction entry; anything else is not a boundary this
+        // reader can replay.
+        let kept_index: Option<u64> = .None
+        let scan: u64 = 0
+        while scan < index {
+            if entries[scan].id == compaction.first_kept_entry_id {
+                if entries[scan].r#type == MESSAGE_ENTRY_TYPE {
+                    if conversation_journal_message_from_payload(entries[scan].payload) is .Some(_) {
+                        kept_index = .Some(scan)
+                        break
+                    }
+                }
+            }
+            scan += 1
+        }
+        let .Some(kept) = kept_index else {
+            continue()
+        }
+        let tail_entry_ids: Vec<str> = []
+        let tail: u64 = kept
+        while tail < index {
+            if entries[tail].r#type == MESSAGE_ENTRY_TYPE {
+                if conversation_journal_message_from_payload(entries[tail].payload) is .Some(_) {
+                    tail_entry_ids.push(entries[tail].id.clone())
+                }
+            }
+            tail += 1
+        }
+        return .Some(JournalCompactionState { entry: compaction, tail_entry_ids })
+    }
+    .None
+}
+
+/// Builds the journal entry for one compaction record: the entry's id and
+/// timestamp ride the envelope, `parent` is the caller-chosen chain link, and
+/// the payload is the full `CompactionEntry` wire record (the flat encoder
+/// drops the envelope keys from it, so the line carries each key once).
+pub fn conversation_journal_compaction_entry(entry: CompactionEntry, move parent: Option<str>) -> JournalEntry fails { std.json.Bad } {
+    let encoded: str = std.json.encode(entry)
+    let payload: std.json.Value = std.json.decode(encoded)?
+    JournalEntry {
+        r#type: entry.r#type.clone(),
+        id: entry.id.clone(),
+        parent_id: parent,
+        timestamp: entry.timestamp.clone(),
+        payload,
+    }
+}
+
+/// Decodes one journal entry whose type is `compaction` back into a
+/// `CompactionEntry`: the envelope keys are re-attached to the payload and the
+/// record goes through compaction.blood's strict record parser. `.None` when
+/// the payload is not an object or the record is malformed.
+pub fn conversation_journal_compaction_from_entry(entry: JournalEntry) -> Option<CompactionEntry> {
+    let builder: std.json.ObjectBuilder = std.json.object()
+    builder.push("type", .Str { value: entry.r#type.clone() })
+    builder.push("id", .Str { value: entry.id.clone() })
+    match entry.parent_id {
+        .Some(parent) => builder.push("parentId", .Str { value: parent.clone() }),
+        .None => builder.push("parentId", .Null),
+    }
+    builder.push("timestamp", .Str { value: entry.timestamp.clone() })
+    match entry.payload {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key: str = keys.get(i)
+                if key != "type" && key != "id" && key != "parentId" && key != "timestamp" {
+                    builder.push(key, values.get(i))
+                }
+                i = i + 1
+            }
+        },
+        _ => return .None,
+    }
+    let record: std.json.Value = std.json.ObjectBuilder.finish(builder)
+    compaction_entry_from_record(record)
+}
+
+/// Builds one `message` journal entry with the caller's id, parent, and
+/// timestamp: the append-time counterpart used for post-compaction message
+/// appends, where positional `msg-<i>` ids do not apply.
+pub fn conversation_journal_message_entry(message: Message, move id: str, move parent: Option<str>, timestamp: str) -> JournalEntry {
+    JournalEntry {
+        r#type: MESSAGE_ENTRY_TYPE,
+        id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: conversation_journal_message_payload(message),
+    }
+}
+
+/// The last well-formed `conversation-init` metadata `(systemPrompt, turns,
+/// maxTurns)` among `entries`, or `.None` when no entry carries well-formed
+/// init data. Mirrors `conversation_from_journal`'s metadata rule (the last
+/// well-formed init wins), so callers can compare a rebuilt conversation's
+/// metadata against what is on disk.
+pub fn conversation_journal_last_metadata(entries: Vec<JournalEntry>) -> Option<(str, u64, u64)> {
+    let found: Option<(str, u64, u64)> = .None
+    for entry in entries {
+        if entry.r#type == CUSTOM_ENTRY_TYPE {
+            match conversation_journal_init_from_payload(entry.payload) {
+                .Some(init) => found = .Some(init),
+                .None => (),
+            }
+        }
+    }
+    found
+}
+
+/// The number of entries whose payload claims the `conversation-init` custom
+/// type, well-formed or not. Append-time accounting: refreshed metadata
+/// entries get unique ids (`conv-init`, `conv-init-1`, ...) without colliding
+/// with the init entries already on disk.
+pub fn conversation_journal_init_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type == CUSTOM_ENTRY_TYPE {
+            match conversation_journal_str_at(entry.payload, "customType") {
+                .Some(custom_type) => {
+                    if custom_type == CONVERSATION_INIT_CUSTOM_TYPE {
+                        count += 1
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    count
+}
+
+/// Builds one `conversation-init` custom entry with the caller's id, parent,
+/// and timestamp: the append-time counterpart of the init entry embedded in
+/// `conversation_journal`'s full-journal output, used to refresh conversation
+/// metadata on an existing journal.
+pub fn conversation_journal_init_entry(move id: str, move parent: Option<str>, timestamp: str, system_prompt: str, turns: u64, max_turns: u64) -> JournalEntry {
+    JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: conversation_journal_init_payload(system_prompt, turns, max_turns),
+    }
+}
+
+/// Builds one `session-title` custom entry with the caller's id, parent, and
+/// timestamp: the append-only rename record. The payload mirrors the
+/// `conversation-init` shape (`customType` plus a `data` object carrying the
+/// trimmed title); callers record the trimmed title so repeated renames stay
+/// canonical.
+pub fn conversation_journal_title_entry(move id: str, move parent: Option<str>, timestamp: str, title: str) -> JournalEntry {
+    JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: conversation_journal_title_payload(title),
+    }
+}
+
+/// Builds the `session-title` custom payload from the title text.
+priv fn conversation_journal_title_payload(title: str) -> std.json.Value {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("title", .Str { value: title.clone() })
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: SESSION_TITLE_CUSTOM_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    std.json.ObjectBuilder.finish(payload)
+}
+
+/// The number of entries whose payload claims the `session-title` custom type,
+/// well-formed or not. Append-time accounting: rename entries get unique ids
+/// (`session-title`, `session-title-1`, ...) without colliding with the title
+/// entries already on disk.
+pub fn conversation_journal_title_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type == CUSTOM_ENTRY_TYPE {
+            match conversation_journal_str_at(entry.payload, "customType") {
+                .Some(custom_type) => {
+                    if custom_type == SESSION_TITLE_CUSTOM_TYPE {
+                        count += 1
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    count
+}
+
+/// The title of the newest well-formed `session-title` entry among `entries`
+/// (last wins), or `.None` when no entry carries well-formed rename data.
+pub fn conversation_journal_latest_title(entries: Vec<JournalEntry>) -> Option<str> {
+    let found: Option<str> = .None
+    for entry in entries {
+        if entry.r#type == CUSTOM_ENTRY_TYPE {
+            match conversation_journal_title_from_payload(entry.payload) {
+                .Some(title) => found = .Some(title),
+                .None => (),
+            }
+        }
+    }
+    found
+}
+
+/// Decodes one `session-title` custom payload into its title, or `.None` when
+/// the payload is not that custom type or its `data.title` is missing or not a
+/// string.
+priv fn conversation_journal_title_from_payload(payload: std.json.Value) -> Option<str> {
+    let custom_type: Option<str> = conversation_journal_str_at(payload, "customType")
+    let .Some(custom_type) = custom_type else {
+        return .None
+    }
+    if custom_type != SESSION_TITLE_CUSTOM_TYPE {
+        return .None
+    }
+    let data_field: Option<std.json.Value> = conversation_journal_field(payload, "data")
+    let .Some(data) = data_field else {
+        return .None
+    }
+    conversation_journal_str_at(data, "title")
+}
+
+/// `customType` of the entry that records a session moving between machines,
+/// mirroring the reference's `SESSION_TRANSFER_MESSAGE_TYPE`
+/// (oh-my-pi/packages/coding-agent/src/session/session-transfer.ts). Transfer
+/// markers are ordinary `custom` entries; the journal stays append-only — a
+/// marker is appended after the last entry, never folded into history.
+pub const SESSION_TRANSFER_CUSTOM_TYPE: str = "session-transfer"
+
+/// Structured detail of a session transfer marker (reference
+/// `SessionTransferDetails`):
+/// - `Arrived` — the session was unpacked here from `from_cwd` on another
+///   machine into `cwd`;
+/// - `Departed` — this copy was handed to `to` and is stale from here on;
+/// - `Forked` — a stale copy (`source`) was resumed, so it continued as a fork.
+@derive(std.Show)
+pub enum SessionTransferMarker {
+    Arrived { from_cwd: str, cwd: str },
+    Departed { to: str },
+    Forked { source: str, to: str },
+}
+
+/// Builds one `session-transfer` "arrived" marker with the caller's id, parent,
+/// and timestamp: the unpack-side transfer record. The payload mirrors the
+/// `conversation-init` shape (`customType` plus a `data` object).
+pub fn session_transfer_arrived_entry(move id: str, move parent: Option<str>, timestamp: str, from_cwd: str, cwd: str) -> JournalEntry {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("kind", .Str { value: "arrived" })
+    data.push("fromCwd", .Str { value: from_cwd.clone() })
+    data.push("cwd", .Str { value: cwd.clone() })
+    session_transfer_entry(id, parent, timestamp, data)
+}
+
+/// Builds one `session-transfer` "departed" marker with the caller's id,
+/// parent, and timestamp: the move-side record that makes this copy stale.
+pub fn session_transfer_departed_entry(move id: str, move parent: Option<str>, timestamp: str, to: str) -> JournalEntry {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("kind", .Str { value: "departed" })
+    data.push("to", .Str { value: to.clone() })
+    session_transfer_entry(id, parent, timestamp, data)
+}
+
+/// Builds one `session-transfer` "forked" marker with the caller's id, parent,
+/// and timestamp: the resume-side record for a stale copy continued as a fork.
+pub fn session_transfer_forked_entry(move id: str, move parent: Option<str>, timestamp: str, source: str, to: str) -> JournalEntry {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("kind", .Str { value: "forked" })
+    data.push("source", .Str { value: source.clone() })
+    data.push("to", .Str { value: to.clone() })
+    session_transfer_entry(id, parent, timestamp, data)
+}
+
+/// Assembles the `custom` entry envelope around a built `data` object.
+priv fn session_transfer_entry(move id: str, move parent: Option<str>, timestamp: str, move data: std.json.ObjectBuilder) -> JournalEntry {
+    JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: session_transfer_payload(SESSION_TRANSFER_CUSTOM_TYPE, data),
+    }
+}
+
+/// Wraps one `data` builder into the `customType`/`data` payload shape.
+priv fn session_transfer_payload(custom_type: str, move data: std.json.ObjectBuilder) -> std.json.Value {
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: custom_type.clone() })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    std.json.ObjectBuilder.finish(payload)
+}
+
+/// The number of entries whose payload claims the `session-transfer` custom
+/// type, well-formed or not. Append-time accounting: markers get unique ids
+/// (`session-transfer`, `session-transfer-1`, ...) without colliding with the
+/// markers already on disk.
+pub fn session_transfer_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type != CUSTOM_ENTRY_TYPE {
+            continue()
+        }
+        let .Some(custom_type) = conversation_journal_str_at(entry.payload, "customType") else { continue() }
+        if custom_type == SESSION_TRANSFER_CUSTOM_TYPE {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The newest well-formed `session-transfer` marker among `entries` (last wins
+/// in append order), or `.None` when no entry carries well-formed transfer
+/// data. Mirrors the reference's `lastSessionTransfer` resolution.
+pub fn session_transfer_latest(entries: Vec<JournalEntry>) -> Option<SessionTransferMarker> {
+    let count: u64 = entries.len()
+    let index: u64 = count
+    while index > 0 {
+        index -= 1
+        let entry = entries[index]
+        if entry.r#type != CUSTOM_ENTRY_TYPE {
+            continue()
+        }
+        let .Some(marker) = session_transfer_from_payload(entry.payload) else { continue() }
+        return .Some(marker)
+    }
+    .None
+}
+
+/// True when `entry` is a well-formed `session-transfer` marker of kind
+/// `departed`. The transcript-prefix comparison skips these on the local side:
+/// they are appended to the copy left behind after it was packed, so they
+/// never reach the copy that moved on (reference `isTranscriptPrefix`).
+pub fn session_transfer_is_departed(entry: JournalEntry) -> bool {
+    if entry.r#type != CUSTOM_ENTRY_TYPE {
+        return false
+    }
+    match session_transfer_from_payload(entry.payload) {
+        .Some(SessionTransferMarker.Departed { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Decodes one `session-transfer` custom payload into its marker, or `.None`
+/// when the payload is not that custom type or its `data` fields are ill-typed.
+priv fn session_transfer_from_payload(payload: std.json.Value) -> Option<SessionTransferMarker> {
+    let custom_type: Option<str> = conversation_journal_str_at(payload, "customType")
+    let .Some(custom_type) = custom_type else {
+        return .None
+    }
+    if custom_type != SESSION_TRANSFER_CUSTOM_TYPE {
+        return .None
+    }
+    let data_field: Option<std.json.Value> = conversation_journal_field(payload, "data")
+    let .Some(data) = data_field else {
+        return .None
+    }
+    let kind: Option<str> = conversation_journal_str_at(data, "kind")
+    let .Some(kind) = kind else {
+        return .None
+    }
+    if kind == "arrived" {
+        let from_cwd: Option<str> = conversation_journal_str_at(data, "fromCwd")
+        let .Some(from_cwd) = from_cwd else {
+            return .None
+        }
+        let cwd: Option<str> = conversation_journal_str_at(data, "cwd")
+        let .Some(cwd) = cwd else {
+            return .None
+        }
+        return .Some(SessionTransferMarker.Arrived { from_cwd, cwd })
+    }
+    if kind == "departed" {
+        let to: Option<str> = conversation_journal_str_at(data, "to")
+        let .Some(to) = to else {
+            return .None
+        }
+        return .Some(SessionTransferMarker.Departed { to })
+    }
+    if kind == "forked" {
+        let source: Option<str> = conversation_journal_str_at(data, "source")
+        let .Some(source) = source else {
+            return .None
+        }
+        let to: Option<str> = conversation_journal_str_at(data, "to")
+        let .Some(to) = to else {
+            return .None
+        }
+        return .Some(SessionTransferMarker.Forked { source, to })
+    }
+    .None
+}
+
+/// The content of the first well-formed `message` entry whose role is `user`
+/// and whose content is not blank, or `.None` when the journal holds no such
+/// entry. This is the derivation a session title falls back to when no explicit
+/// title metadata exists.
+pub fn conversation_journal_first_user_content(entries: Vec<JournalEntry>) -> Option<str> {
+    for entry in entries {
+        if entry.r#type != MESSAGE_ENTRY_TYPE {
+            continue()
+        }
+        let .Some(message) = conversation_journal_message_from_payload(entry.payload) else {
+            continue()
+        }
+        if message.role != "user" {
+            continue()
+        }
+        if message.content.trim().is_empty() {
+            continue()
+        }
+        return .Some(message.content)
+    }
+    .None
+}
+
+/// Resolves the display title of a session journal, in priority order:
+///
+/// 1. the newest well-formed `session-title` rename entry,
+/// 2. the header's `title`,
+/// 3. the first non-blank user message: its first line, trimmed and truncated
+///    to `max_bytes` bytes at a UTF-8 scalar boundary (`...` appended when
+///    truncated, so the result never exceeds `max_bytes`),
+/// 4. the caller's `fallback` (the session id in practice).
+///
+/// Blank explicit titles (whitespace-only) fall through to derivation, so a
+/// session never displays as a bare placeholder when a user message exists.
+pub fn conversation_journal_display_title(header_title: Option<str>, entries: Vec<JournalEntry>, move fallback: str, max_bytes: u64) -> str {
+    // Explicit metadata: a rename entry wins over the header title.
+    let renamed: Option<str> = conversation_journal_latest_title(entries)
+    let explicit: Option<str> = .None
+    if renamed is .Some(renamed_text) {
+        let trimmed: str = conversation_journal_strip_controls(renamed_text).trim()
+        if !trimmed.is_empty() {
+            explicit = .Some(trimmed)
+        }
+    }
+    if explicit.is_none() {
+        if header_title is .Some(header_text) {
+            let trimmed: str = conversation_journal_strip_controls(header_text).trim()
+            if !trimmed.is_empty() {
+                explicit = .Some(trimmed)
+            }
+        }
+    }
+    if explicit is .Some(title) {
+        return title
+    }
+    // Derived: the first user message, first line only.
+    let derived: Option<str> = conversation_journal_first_user_content(entries)
+    let derived_text: str = match derived {
+        .Some(content) => conversation_journal_strip_controls(conversation_journal_first_line(content)).trim(),
+        .None => "".clone(),
+    }
+    if !derived_text.is_empty() {
+        if derived_text.len() <= max_bytes {
+            return derived_text
+        }
+        let budget: u64 = if max_bytes >= 3u64 { max_bytes - 3u64 } else { 0u64 }
+        let cut: u64 = std.text.floor_char_boundary(derived_text, budget)
+        if cut > 0u64 {
+            return "${derived_text[0..cut]}...".clone()
+        }
+    }
+    // Last resort: the caller's fallback.
+    fallback
+}
+
+/// Strips C0 control characters and DEL from `text`, matching the reference
+/// `sanitizeSessionName` character class `[\x00-\x1F\x7F]`. Control characters
+/// are single-byte ASCII, so the byte scan never splits a UTF-8 sequence.
+/// Clean text is returned as-is.
+priv fn conversation_journal_strip_controls(text: str) -> str {
+    let n: u64 = text.len()
+    let dirty: bool = false
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) < 32u8 || text.byte(i) == 127u8 {
+            dirty = true
+        }
+        i += 1
+    }
+    if !dirty {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(n)
+    let j: u64 = 0
+    while j < n {
+        let byte: u8 = text.byte(j)
+        if byte >= 32u8 && byte != 127u8 {
+            let decoded = std.text.decode_char(text, j)
+            std.text.push_char(mut out, decoded.c)
+            j += decoded.len
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+/// The text before the first '\n' (the whole text when there is none).
+priv fn conversation_journal_first_line(text: str) -> str {
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == 10u8 {
+            return text[0..i].clone()
+        }
+        i += 1
+    }
+    text.clone()
+}
+
+/// Builds the `conversation-init` custom payload from the conversation's
+/// metadata slot fields.
+priv fn conversation_journal_init_payload(system_prompt: str, turns: u64, max_turns: u64) -> std.json.Value {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("systemPrompt", .Str { value: system_prompt.clone() })
+    data.push("turns", .Number { value: std.json.Number { text: "${turns}" } })
+    data.push("maxTurns", .Number { value: std.json.Number { text: "${max_turns}" } })
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: CONVERSATION_INIT_CUSTOM_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    std.json.ObjectBuilder.finish(payload)
+}
+
+/// Builds the `message` entry payload for one harness message.
+priv fn conversation_journal_message_payload(message: Message) -> std.json.Value {
+    let inner: std.json.ObjectBuilder = std.json.object()
+    inner.push("role", .Str { value: message.role.clone() })
+    inner.push("content", .Str { value: message.content.clone() })
+    if !message.tool_calls.is_empty() {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for call in message.tool_calls {
+            let call_object: std.json.ObjectBuilder = std.json.object()
+            call_object.push("id", .Str { value: call.id.clone() })
+            call_object.push("name", .Str { value: call.name.clone() })
+            call_object.push("arguments", .Str { value: call.arguments.clone() })
+            items.push(std.json.ObjectBuilder.finish(call_object))
+        }
+        inner.push("toolCalls", .List { items })
+    }
+    match message.tool_call_id {
+        .Some(id) => inner.push("toolCallId", .Str { value: id.clone() }),
+        .None => (),
+    }
+    match message.stop_reason {
+        .Some(reason) => inner.push("stopReason", .Str { value: reason.clone() }),
+        .None => (),
+    }
+    match message.error_message {
+        .Some(text) => inner.push("errorMessage", .Str { value: text.clone() }),
+        .None => (),
+    }
+    // Reasoning rides the message payload: omitted when `None` or empty, so
+    // legacy messages and journals round-trip unchanged.
+    match message.reasoning {
+        .Some(text) => {
+            if !text.is_empty() {
+                inner.push("reasoning", .Str { value: text.clone() })
+            }
+        },
+        .None => (),
+    }
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("message", std.json.ObjectBuilder.finish(inner))
+    std.json.ObjectBuilder.finish(payload)
+}
+
+/// Decodes one `conversation-init` custom payload into
+/// `(systemPrompt, turns, maxTurns)`, or `.None` when the payload is not that
+/// custom type or its `data` fields are ill-typed.
+priv fn conversation_journal_init_from_payload(payload: std.json.Value) -> Option<(str, u64, u64)> {
+    let custom_type: Option<str> = conversation_journal_str_at(payload, "customType")
+    let .Some(custom_type) = custom_type else {
+        return .None
+    }
+    if custom_type != CONVERSATION_INIT_CUSTOM_TYPE {
+        return .None
+    }
+    let data_field: Option<std.json.Value> = conversation_journal_field(payload, "data")
+    let .Some(data) = data_field else {
+        return .None
+    }
+    let system_prompt: Option<str> = conversation_journal_str_at(data, "systemPrompt")
+    let .Some(system_prompt) = system_prompt else {
+        return .None
+    }
+    let turns: Option<u64> = conversation_journal_u64_at(data, "turns")
+    let .Some(turns) = turns else {
+        return .None
+    }
+    let max_turns: Option<u64> = conversation_journal_u64_at(data, "maxTurns")
+    let .Some(max_turns) = max_turns else {
+        return .None
+    }
+    .Some((system_prompt, turns, max_turns))
+}
+
+/// Decodes one `message` entry payload into a harness `Message`, or `.None`
+/// when the payload is malformed (see the module header).
+priv fn conversation_journal_message_from_payload(payload: std.json.Value) -> Option<Message> {
+    let message_field: Option<std.json.Value> = conversation_journal_field(payload, "message")
+    let .Some(message) = message_field else {
+        return .None
+    }
+    let role: Option<str> = conversation_journal_str_at(message, "role")
+    let .Some(role) = role else {
+        return .None
+    }
+    let content: Option<str> = conversation_journal_str_at(message, "content")
+    let .Some(content) = content else {
+        return .None
+    }
+    let tool_calls: Vec<ToolCall> = []
+    let tool_calls_field: Option<std.json.Value> = conversation_journal_field(message, "toolCalls")
+    match tool_calls_field {
+        .None => (),
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            while i < items.len() {
+                match conversation_journal_tool_call(items.get(i)) {
+                    .Some(call) => tool_calls.push(call),
+                    .None => return .None,
+                }
+                i += 1
+            }
+        },
+        .Some(_) => return .None,
+    }
+    let tool_call_id: Option<str> = .None
+    match conversation_journal_optional_str(message, "toolCallId") {
+        .Some(.None) => return .None,
+        .Some(.Some(text)) => tool_call_id = .Some(text),
+        .None => (),
+    }
+    let stop_reason: Option<str> = .None
+    match conversation_journal_optional_str(message, "stopReason") {
+        .Some(.None) => return .None,
+        .Some(.Some(reason)) => stop_reason = .Some(reason),
+        .None => (),
+    }
+    let error_message: Option<str> = .None
+    match conversation_journal_optional_str(message, "errorMessage") {
+        .Some(.None) => return .None,
+        .Some(.Some(text)) => error_message = .Some(text),
+        .None => (),
+    }
+    // `reasoning`: absent decodes to `.None` (pre-reasoning journals keep
+    // round-tripping), a non-string value marks the message malformed, and a
+    // string decodes as-is.
+    let reasoning: Option<str> = .None
+    match conversation_journal_optional_str(message, "reasoning") {
+        .Some(.None) => return .None,
+        .Some(.Some(text)) => reasoning = .Some(text),
+        .None => (),
+    }
+    .Some(Message { role, content, tool_calls, tool_call_id, stop_reason, error_message, reasoning })
+}
+
+/// Decodes one `toolCalls[]` element into a `ToolCall`, or `.None` when any of
+/// `id`, `name`, or `arguments` is missing or not a string.
+priv fn conversation_journal_tool_call(value: std.json.Value) -> Option<ToolCall> {
+    let id: Option<str> = conversation_journal_str_at(value, "id")
+    let .Some(id) = id else {
+        return .None
+    }
+    let name: Option<str> = conversation_journal_str_at(value, "name")
+    let .Some(name) = name else {
+        return .None
+    }
+    let arguments: Option<str> = conversation_journal_str_at(value, "arguments")
+    let .Some(arguments) = arguments else {
+        return .None
+    }
+    .Some(ToolCall { id, name, arguments })
+}
+
+/// Decodes one optional string field of the wire message object. `.None` means
+/// the key is absent (the caller keeps its default); `.Some(.None)` means the
+/// key holds a non-string value, which the caller treats as malformed;
+/// `.Some(.Some(text))` is the field value.
+priv fn conversation_journal_optional_str(message: std.json.Value, key: str) -> Option<Option<str>> {
+    let field: Option<std.json.Value> = conversation_journal_field(message, key)
+    match field {
+        .None => .None,
+        .Some(value) => {
+            match conversation_journal_value_str(value) {
+                .Some(text) => .Some(.Some(text)),
+                .None => .Some(.None),
+            }
+        },
+    }
+}
+
+/// The value at `key`, or `.None` when the key is missing or `value` is not an
+/// object.
+priv fn conversation_journal_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+/// A JSON string value as `str`, or `.None` for any other kind.
+priv fn conversation_journal_value_str(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+/// The string at `key`, or `.None` when the key is missing or not a string.
+priv fn conversation_journal_str_at(value: std.json.Value, key: str) -> Option<str> {
+    let field: Option<std.json.Value> = conversation_journal_field(value, key)
+    match field {
+        .Some(inner) => match inner {
+            .Str { value: text } => .Some(text.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The `u64` at `key`, or `.None` when the key is missing, not a number, or
+/// out of `u64` range (mirroring compaction.blood's integral token rule).
+priv fn conversation_journal_u64_at(value: std.json.Value, key: str) -> Option<u64> {
+    let field: Option<std.json.Value> = conversation_journal_field(value, key)
+    match field {
+        .Some(inner) => match inner {
+            .Number { value: number } => {
+                let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                parsed
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// A minimal test message: role and content only (the remaining fields default).
+priv fn journal_test_message(move role: str, move content: str) -> Message {
+    Message { role, content, tool_calls: [], tool_call_id: .None }
+}
+
+test "conversation journal round-trips a populated conversation" {
+    let conversation = Conversation.new("be helpful", 4)
+    conversation.append_user("hello")
+    let assistant = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1", name: "read", arguments: r#"{"path":"a.txt"}"# }],
+        tool_call_id: .None,
+        stop_reason: .Some("toolUse"),
+    }
+    conversation.append_assistant(assistant)
+    let tool_result = Message {
+        role: "tool",
+        content: "file text",
+        tool_calls: [],
+        tool_call_id: .Some("c1"),
+        error_message: .Some("disk on fire"),
+    }
+    conversation.append_assistant(tool_result)
+    assert conversation.record_turn()
+    let (header, entries) = conversation_journal(conversation, "sess-1", "2026-12-25T00:00:00Z", "/work")
+    assert header.r#type == "session"
+    assert header.id == "sess-1"
+    assert header.version is .Some(version) && version == JOURNAL_CURRENT_VERSION
+    assert entries.len() == 4
+    let text: str = journal_encode(header, entries)?
+    let loaded = journal_parse_lenient(text)
+    assert loaded.invalid_header == false
+    assert loaded.malformed_lines == 0
+    let rebuilt = conversation_from_journal(loaded.entries)
+    assert rebuilt.system_prompt == "be helpful"
+    assert rebuilt.turns == 1
+    assert rebuilt.max_turns == 4
+    assert rebuilt.messages.len() == 3
+    assert rebuilt.messages[0].role == "user"
+    assert rebuilt.messages[0].content == "hello"
+    assert rebuilt.messages[1].role == "assistant"
+    assert rebuilt.messages[1].tool_calls.len() == 1
+    assert rebuilt.messages[1].tool_calls[0].id == "c1"
+    assert rebuilt.messages[1].tool_calls[0].name == "read"
+    assert rebuilt.messages[1].tool_calls[0].arguments == r#"{"path":"a.txt"}"#
+    assert rebuilt.messages[1].stop_reason is .Some(reason) && reason == "toolUse"
+    assert rebuilt.messages[1].error_message is .None
+    assert rebuilt.messages[2].role == "tool"
+    assert rebuilt.messages[2].tool_call_id is .Some(call_id) && call_id == "c1"
+    assert rebuilt.messages[2].error_message is .Some(text) && text == "disk on fire"
+    assert rebuilt.messages[2].stop_reason is .None
+}
+
+test "empty conversation journal carries only the init entry" {
+    let conversation = Conversation.new("", 0)
+    let (header, entries) = conversation_journal(conversation, "s0", "t0", "/c0")
+    assert header.id == "s0"
+    assert entries.len() == 1
+    assert entries[0].r#type == CUSTOM_ENTRY_TYPE
+    assert entries[0].id == CONVERSATION_INIT_ENTRY_ID
+    assert entries[0].parent_id is .None
+    let rebuilt = conversation_from_journal(entries)
+    assert rebuilt.system_prompt == ""
+    assert rebuilt.messages.len() == 0
+    assert rebuilt.turns == 0
+    assert rebuilt.max_turns == 0
+}
+
+test "conversation journal ignores unknown and malformed entries" {
+    let entries: Vec<JournalEntry> = [
+        JournalEntry {
+            r#type: CUSTOM_ENTRY_TYPE,
+            id: "head",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"customType":"committed-head","data":{"leaf":"e9"}}"#)?,
+        },
+        JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: "bad-kind",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"message":42}"#)?,
+        },
+        JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: "bad-content",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user"}}"#)?,
+        },
+        JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: "bad-call",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user","content":"hi","toolCalls":[{}]}}"#)?,
+        },
+        JournalEntry {
+            r#type: "weird",
+            id: "w1",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"x":1}"#)?,
+        },
+        JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: "good",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user","content":"hi"}}"#)?,
+        },
+    ]
+    let rebuilt = conversation_from_journal(entries)
+    assert rebuilt.messages.len() == 1
+    assert rebuilt.messages[0].role == "user"
+    assert rebuilt.messages[0].content == "hi"
+    assert rebuilt.messages[0].tool_calls.len() == 0
+}
+
+test "conversation journal ids, parent chain, and encoding are deterministic" {
+    let conversation = Conversation.new("sys", 2)
+    conversation.append_user("a")
+    conversation.append_user("b")
+    let (header, entries) = conversation_journal(conversation, "s1", "t0", "/w")
+    assert header.id == "s1"
+    assert entries.len() == 3
+    assert entries[0].id == CONVERSATION_INIT_ENTRY_ID
+    assert entries[0].parent_id is .None
+    assert entries[1].id == "msg-0"
+    assert entries[1].parent_id is .Some(parent) && parent == CONVERSATION_INIT_ENTRY_ID
+    assert entries[2].id == "msg-1"
+    assert entries[2].parent_id is .Some(parent) && parent == "msg-0"
+    let again = Conversation.new("sys", 2)
+    again.append_user("a")
+    again.append_user("b")
+    let (second_header, second) = conversation_journal(again, "s1", "t0", "/w")
+    assert second_header == header
+    assert std.json.Value.encode(entries[0].payload) == std.json.Value.encode(second[0].payload)
+    assert std.json.Value.encode(entries[1].payload) == std.json.Value.encode(second[1].payload)
+    assert std.json.Value.encode(entries[2].payload) == std.json.Value.encode(second[2].payload)
+}
+
+test "malformed conversation init entry falls back to defaults" {
+    let entries: Vec<JournalEntry> = [
+        JournalEntry {
+            r#type: CUSTOM_ENTRY_TYPE,
+            id: "init-bad",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"customType":"conversation-init","data":{"systemPrompt":"sys","turns":"2","maxTurns":4}}"#)?,
+        },
+        JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: "m0",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user","content":"hi"}}"#)?,
+        },
+    ]
+    let rebuilt = conversation_from_journal(entries)
+    assert rebuilt.system_prompt == ""
+    assert rebuilt.turns == 0
+    assert rebuilt.max_turns == 0
+    assert rebuilt.messages.len() == 1
+}
+
+test "conversation journal metadata helpers mirror the rebuild rules" {
+    let entries: Vec<JournalEntry> = [
+        JournalEntry {
+            r#type: CUSTOM_ENTRY_TYPE,
+            id: "conv-init",
+            parent_id: .None,
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"customType":"conversation-init","data":{"systemPrompt":"first","turns":1,"maxTurns":4}}"#)?,
+        },
+        JournalEntry {
+            r#type: MESSAGE_ENTRY_TYPE,
+            id: "msg-0",
+            parent_id: .Some("conv-init"),
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user","content":"hi"}}"#)?,
+        },
+        JournalEntry {
+            r#type: CUSTOM_ENTRY_TYPE,
+            id: "conv-init-1",
+            parent_id: .Some("msg-0"),
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"customType":"conversation-init","data":{"systemPrompt":"last","turns":2,"maxTurns":5}}"#)?,
+        },
+        JournalEntry {
+            r#type: CUSTOM_ENTRY_TYPE,
+            id: "conv-init-2",
+            parent_id: .Some("conv-init-1"),
+            timestamp: "t0",
+            payload: std.json.decode<std.json.Value>(r#"{"customType":"conversation-init","data":{"systemPrompt":"last","turns":"2","maxTurns":5}}"#)?,
+        },
+    ]
+    // Last well-formed init wins, exactly as `conversation_from_journal` does.
+    let metadata: Option<(str, u64, u64)> = conversation_journal_last_metadata(entries)
+    let .Some(found) = metadata else { assert false; return }
+    let (prompt, turns, max_turns) = found
+    assert prompt == "last" && turns == 2 && max_turns == 5
+    // The malformed init still claims the custom type for id accounting.
+    assert conversation_journal_init_count(entries) == 3
+    let unrelated: Option<(str, u64, u64)> = conversation_journal_last_metadata([JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id: "other",
+        parent_id: .None,
+        timestamp: "t0",
+        payload: std.json.decode<std.json.Value>(r#"{"customType":"committed-head","data":{}}"#)?,
+    }])
+    assert unrelated is .None
+    let fresh = conversation_journal_init_entry("conv-init-3", .Some("msg-0"), "t0", "third", 3, 6)
+    assert fresh.r#type == CUSTOM_ENTRY_TYPE
+    assert fresh.id == "conv-init-3"
+    assert fresh.parent_id is .Some(parent) && parent == "msg-0"
+    assert fresh.timestamp == "t0"
+    let single: Option<(str, u64, u64)> = conversation_journal_last_metadata([fresh])
+    let .Some(rebuilt) = single else { assert false; return }
+    let (fresh_prompt, fresh_turns, fresh_max) = rebuilt
+    assert fresh_prompt == "third" && fresh_turns == 3 && fresh_max == 6
+}
+
+test "compaction entry round-trips through the wire bridge" {
+    let summary = CompactionSummary { summary: "the body".clone(), short_summary: .Some("short".clone()) }
+    let entry = compaction_entry_from_summary(summary, "compaction-0".clone(), .Some("msg-1".clone()), "2026-01-01T00:00:00Z".clone(), "msg-1".clone(), 100u64, .Some(20u64), .Some(CompactionMethod.Remote))
+    let journal_entry: JournalEntry = conversation_journal_compaction_entry(entry, .Some("msg-2".clone()))?
+    let encoded: str = journal_encode_entry(journal_entry)?
+    let parsed: JournalLoadResult = journal_parse_lenient(encoded)
+    assert parsed.entries.len() == 1
+    let decoded: Option<CompactionEntry> = conversation_journal_compaction_from_entry(parsed.entries[0])
+    let .Some(decoded_entry) = decoded else { assert false; return }
+    assert decoded_entry.id == "compaction-0"
+    assert decoded_entry.parent_id == .Some("msg-2".clone())
+    assert decoded_entry.timestamp == "2026-01-01T00:00:00Z"
+    assert decoded_entry.summary == "the body"
+    assert decoded_entry.short_summary == .Some("short".clone())
+    assert decoded_entry.first_kept_entry_id == "msg-1"
+    assert decoded_entry.tokens_before == 100 && decoded_entry.tokens_after == .Some(20)
+    assert decoded_entry.method == .Some(CompactionMethod.Remote)
+}
+
+test "compaction replay truncates history and prefixes the summary message" {
+    let entries: Vec<JournalEntry> = [
+        conversation_journal_init_entry("conv-init".clone(), .None, "2026-01-01T00:00:00Z".clone(), "system", 2u64, 4u64),
+        conversation_journal_message_entry(journal_test_message("user", "one"), "msg-0".clone(), .None, "2026-01-01T00:00:00Z".clone()),
+        conversation_journal_message_entry(journal_test_message("assistant", "two"), "msg-1".clone(), .Some("msg-0".clone()), "2026-01-01T00:00:00Z".clone()),
+        conversation_journal_message_entry(journal_test_message("user", "three"), "msg-2".clone(), .Some("msg-1".clone()), "2026-01-01T00:00:00Z".clone()),
+    ]
+    let summary = CompactionSummary { summary: "kept recent".clone(), short_summary: .None }
+    let entry = compaction_entry_from_summary(summary, "compaction-0".clone(), .Some("msg-2".clone()), "2026-01-01T00:00:00Z".clone(), "msg-1".clone(), 300u64, .Some(40u64), .Some(CompactionMethod.Remote))
+    let journal_entry: JournalEntry = conversation_journal_compaction_entry(entry, .Some("msg-2".clone()))?
+    let with_compaction: Vec<JournalEntry> = entries.slice(0, entries.len())
+    with_compaction.push(journal_entry)
+    let conversation = conversation_from_journal(with_compaction)
+    // The summary message leads, then the kept tail from msg-1 onward.
+    assert conversation.messages.len() == 3
+    assert conversation.messages[0].content == "[compaction summary]\nkept recent"
+    assert conversation.messages[0].role == "assistant"
+    assert conversation.messages[1].content == "two"
+    assert conversation.messages[2].content == "three"
+    // Metadata still comes from the conversation-init entry.
+    assert conversation.system_prompt == "system" && conversation.turns == 2 && conversation.max_turns == 4
+}
+
+test "compaction replay stacks multiple boundaries" {
+    let entries: Vec<JournalEntry> = [
+        conversation_journal_message_entry(journal_test_message("user", "one"), "msg-0".clone(), .None, "2026-01-01T00:00:00Z".clone()),
+        conversation_journal_message_entry(journal_test_message("assistant", "two"), "msg-1".clone(), .Some("msg-0".clone()), "2026-01-01T00:00:00Z".clone()),
+        conversation_journal_message_entry(journal_test_message("user", "three"), "msg-2".clone(), .Some("msg-1".clone()), "2026-01-01T00:00:00Z".clone()),
+    ]
+    let first = compaction_entry_from_summary(CompactionSummary { summary: "first".clone(), short_summary: .None }, "compaction-0".clone(), .None, "2026-01-01T00:00:00Z".clone(), "msg-0".clone(), 300u64, .None, .None)
+    let journal: Vec<JournalEntry> = entries.slice(0, entries.len())
+    journal.push(conversation_journal_compaction_entry(first, .None)?)
+    // A post-compaction message entry appended under the compaction entry.
+    let second_message = journal_test_message("assistant", "four")
+    journal.push(conversation_journal_message_entry(second_message, "compaction-0-msg-0".clone(), .Some("compaction-0".clone()), "2026-01-01T00:00:01Z".clone()))
+    let second = compaction_entry_from_summary(CompactionSummary { summary: "second".clone(), short_summary: .None }, "compaction-1".clone(), .Some("compaction-0-msg-0".clone()), "2026-01-01T00:00:02Z".clone(), "msg-2".clone(), 400u64, .None, .None)
+    journal.push(conversation_journal_compaction_entry(second, .Some("compaction-0-msg-0".clone()))?)
+    let conversation = conversation_from_journal(journal)
+    // The second boundary truncates at msg-2 (position 3 after the first
+    // replay) and prefixes the second summary; the first summary is gone and
+    // the post-compaction message stays in the kept tail.
+    assert conversation.messages.len() == 3
+    assert conversation.messages[0].content == "[compaction summary]\nsecond"
+    assert conversation.messages[1].content == "three"
+    assert conversation.messages[2].content == "four"
+}
+
+test "compaction replay skips undecodable and dangling boundaries leniently" {
+    let entries: Vec<JournalEntry> = [
+        conversation_journal_message_entry(journal_test_message("user", "one"), "msg-0".clone(), .None, "2026-01-01T00:00:00Z".clone()),
+    ]
+    // Dangling first-kept id: skipped, conversation keeps the full history.
+    let dangling = compaction_entry_from_summary(CompactionSummary { summary: "s".clone(), short_summary: .None }, "compaction-0".clone(), .None, "2026-01-01T00:00:00Z".clone(), "msg-9".clone(), 10u64, .None, .None)
+    let journal: Vec<JournalEntry> = entries.slice(0, entries.len())
+    journal.push(conversation_journal_compaction_entry(dangling, .None)?)
+    let conversation = conversation_from_journal(journal)
+    assert conversation.messages.len() == 1
+    assert conversation.messages[0].content == "one"
+    // Malformed compaction payload: skipped leniently as well.
+    let broken = JournalEntry { r#type: "compaction".clone(), id: "compaction-1".clone(), parent_id: .None, timestamp: "2026-01-01T00:00:00Z".clone(), payload: std.json.decode<std.json.Value>("{\"summary\": 42}")? }
+    let journal2: Vec<JournalEntry> = entries.slice(0, entries.len())
+    journal2.push(broken)
+    let conversation2 = conversation_from_journal(journal2)
+    assert conversation2.messages.len() == 1
+}
+
+test "latest compaction derives the kept-tail entry ids" {
+    let entries: Vec<JournalEntry> = [
+        conversation_journal_message_entry(journal_test_message("user", "one"), "msg-0".clone(), .None, "2026-01-01T00:00:00Z".clone()),
+        conversation_journal_message_entry(journal_test_message("assistant", "two"), "msg-1".clone(), .Some("msg-0".clone()), "2026-01-01T00:00:00Z".clone()),
+        conversation_journal_message_entry(journal_test_message("user", "three"), "msg-2".clone(), .Some("msg-1".clone()), "2026-01-01T00:00:00Z".clone()),
+    ]
+    assert conversation_journal_latest_compaction(entries.slice(0, entries.len())) == .None
+    let compaction = compaction_entry_from_summary(CompactionSummary { summary: "s".clone(), short_summary: .None }, "compaction-0".clone(), .None, "2026-01-01T00:00:00Z".clone(), "msg-1".clone(), 30u64, .None, .None)
+    let journal: Vec<JournalEntry> = entries.slice(0, entries.len())
+    journal.push(conversation_journal_compaction_entry(compaction, .None)?)
+    let state: Option<JournalCompactionState> = conversation_journal_latest_compaction(journal)
+    let .Some(derived) = state else { assert false; return }
+    assert derived.entry.id == "compaction-0"
+    assert derived.tail_entry_ids == ["msg-1".clone(), "msg-2".clone()]
+    // A malformed first-kept entry makes the boundary unusable.
+    let broken_tail: Vec<JournalEntry> = entries.slice(0, entries.len())
+    broken_tail[1] = JournalEntry { r#type: "message".clone(), id: "msg-1".clone(), parent_id: .None, timestamp: "2026-01-01T00:00:00Z".clone(), payload: std.json.decode<std.json.Value>("{\"message\": 42}")? }
+    broken_tail.push(conversation_journal_compaction_entry(compaction, .None)?)
+    assert conversation_journal_latest_compaction(broken_tail) == .None
+}
+
+test "conversation journal persists optional reasoning round-trip" {
+    let conversation = Conversation.new("sys", 2)
+    conversation.append_user("hello")
+    conversation.append_assistant(Message { role: "assistant", content: "thinking done", tool_calls: [], tool_call_id: .None, reasoning: .Some("ponder the request") })
+    conversation.append_assistant(Message { role: "assistant", content: "plain", tool_calls: [], tool_call_id: .None })
+    conversation.append_assistant(Message { role: "assistant", content: "blank reasoning", tool_calls: [], tool_call_id: .None, reasoning: .Some("") })
+    let (header, entries) = conversation_journal(conversation, "s-reason", "t0", "/w")
+    // Reasoning rides the message payload; `None` and empty omit the key.
+    let user_line: str = journal_encode_entry(entries[1])?
+    assert !user_line.contains("reasoning")
+    let reasoning_line: str = journal_encode_entry(entries[2])?
+    assert reasoning_line.contains(r#""reasoning":"ponder the request""#)
+    let blank_line: str = journal_encode_entry(entries[3])?
+    assert !blank_line.contains("reasoning")
+    // Round-trip: the reasoning text survives; omitted fields stay `.None`.
+    let text: str = journal_encode(header, entries)?
+    let rebuilt = conversation_from_journal(journal_parse_lenient(text).entries)
+    assert rebuilt.messages.len() == 4
+    assert rebuilt.messages[0].reasoning is .None
+    assert rebuilt.messages[1].reasoning is .Some(text) && text == "ponder the request"
+    assert rebuilt.messages[2].reasoning is .None
+    assert rebuilt.messages[3].reasoning is .None
+    // A non-string reasoning value marks the whole message malformed.
+    let bad: Vec<JournalEntry> = [
+        JournalEntry { r#type: MESSAGE_ENTRY_TYPE, id: "bad", parent_id: .None, timestamp: "t0", payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user","content":"x","reasoning":42}}"#)? },
+        JournalEntry { r#type: MESSAGE_ENTRY_TYPE, id: "good", parent_id: .None, timestamp: "t0", payload: std.json.decode<std.json.Value>(r#"{"message":{"role":"user","content":"y","reasoning":"ok"}}"#)? },
+    ]
+    let skipped = conversation_from_journal(bad)
+    assert skipped.messages.len() == 1
+    assert skipped.messages[0].content == "y"
+    assert skipped.messages[0].reasoning is .Some(t) && t == "ok"
+}
+
+test "session title entries count, order, and lenient decode" {
+    // A rename entry carries the title under a session-title customType.
+    let rename = conversation_journal_title_entry("session-title", .Some("msg-1"), "t1", "Renamed")
+    assert rename.r#type == CUSTOM_ENTRY_TYPE
+    assert rename.id == "session-title"
+    assert rename.parent_id is .Some(parent) && parent == "msg-1"
+    let rename_only: Vec<JournalEntry> = [conversation_journal_title_entry("session-title", .Some("msg-1"), "t1", "Renamed")]
+    assert conversation_journal_latest_title(rename_only) is .Some(t) && t == "Renamed"
+    // Counting claims the custom type even when malformed.
+    let pair: Vec<JournalEntry> = [
+        conversation_journal_title_entry("session-title", .Some("msg-1"), "t1", "Renamed"),
+        JournalEntry { r#type: CUSTOM_ENTRY_TYPE, id: "session-title-1", parent_id: .None, timestamp: "t0", payload: std.json.decode<std.json.Value>(r#"{"customType":"session-title","data":{"title":42}}"#)? },
+    ]
+    assert conversation_journal_title_count(pair) == 2
+    // Last well-formed rename wins; malformed entries never win.
+    let trio: Vec<JournalEntry> = [
+        conversation_journal_title_entry("session-title", .None, "t1", "Renamed"),
+        JournalEntry { r#type: CUSTOM_ENTRY_TYPE, id: "session-title-1", parent_id: .None, timestamp: "t0", payload: std.json.decode<std.json.Value>(r#"{"customType":"session-title","data":{"title":42}}"#)? },
+        conversation_journal_title_entry("session-title-1", .Some("session-title"), "t2", "Final"),
+    ]
+    assert conversation_journal_latest_title(trio) is .Some(t) && t == "Final"
+    let broken_only: Vec<JournalEntry> = [JournalEntry { r#type: CUSTOM_ENTRY_TYPE, id: "session-title-1", parent_id: .None, timestamp: "t0", payload: std.json.decode<std.json.Value>(r#"{"customType":"session-title","data":{"title":42}}"#)? }]
+    assert conversation_journal_latest_title(broken_only) is .None
+    // Unrelated custom entries are ignored.
+    let mixed: Vec<JournalEntry> = [conversation_journal_init_entry("conv-init", .None, "t0", "sys", 1, 2), conversation_journal_title_entry("session-title", .None, "t1", "Renamed")]
+    assert conversation_journal_latest_title(mixed) is .Some(t) && t == "Renamed"
+}
+
+test "conversation journal first user content skips non-user and blank entries" {
+    let entries: Vec<JournalEntry> = [
+        conversation_journal_message_entry(journal_test_message("assistant", "not me"), "m0", .None, "t0"),
+        conversation_journal_message_entry(journal_test_message("user", "   "), "m1", .Some("m0"), "t0"),
+        conversation_journal_message_entry(journal_test_message("user", "first real"), "m2", .Some("m1"), "t0"),
+        conversation_journal_message_entry(journal_test_message("user", "second"), "m3", .Some("m2"), "t0"),
+    ]
+    assert conversation_journal_first_user_content(entries) is .Some(t) && t == "first real"
+    let none: Vec<JournalEntry> = []
+    assert conversation_journal_first_user_content(none) is .None
+}
+
+test "conversation journal display title strips control characters" {
+    // Derived titles: C0 controls and DEL are stripped, first line kept.
+    let dirty = conversation_journal_message_entry(journal_test_message("user", "he\u{1}llo\u{7} world\u{0}\nsecond line"), "m-ctrl", .None, "t0")
+    let dirty_only: Vec<JournalEntry> = [dirty]
+    assert conversation_journal_display_title(.None, dirty_only, "sess-id", 120) == "hello world"
+    // Explicit titles are sanitized the same way.
+    let renamed = conversation_journal_title_entry("session-title", .None, "t1", "ti\u{1}tle\u{7f}")
+    let renamed_only: Vec<JournalEntry> = [renamed]
+    assert conversation_journal_display_title(.None, renamed_only, "sess-id", 120) == "title"
+}
+test "conversation journal display title resolves in priority order" {
+    let header_title: Option<str> = .Some("Header Title")
+    let rename = conversation_journal_title_entry("session-title", .None, "t1", "Renamed")
+    let multiline = conversation_journal_message_entry(journal_test_message("user", "line one\nline two"), "m9", .None, "t0")
+    let long = conversation_journal_message_entry(journal_test_message("user", "aaaaaaaaaaaaaaaaaa"), "m8", .None, "t0")
+    // Rename entry beats the header title; header title beats derivation;
+    // derivation beats the fallback.
+    let renamed_only: Vec<JournalEntry> = [rename]
+    let empty_entries: Vec<JournalEntry> = []
+    let multiline_only: Vec<JournalEntry> = [multiline]
+    let long_only: Vec<JournalEntry> = [long]
+    assert conversation_journal_display_title(header_title, renamed_only, "sess-id", 120) == "Renamed"
+    assert conversation_journal_display_title(header_title, empty_entries, "sess-id", 120) == "Header Title"
+    assert conversation_journal_display_title(.None, multiline_only, "sess-id", 120) == "line one"
+    assert conversation_journal_display_title(.None, empty_entries, "sess-id", 120) == "sess-id"
+    // Blank explicit titles fall through to the next slot.
+    let blank = conversation_journal_title_entry("session-title", .None, "t0", "   ")
+    let blank_only: Vec<JournalEntry> = [blank]
+    assert conversation_journal_display_title(header_title, blank_only, "sess-id", 120) == "Header Title"
+    assert conversation_journal_display_title(.Some("  "), multiline_only, "sess-id", 120) == "line one"
+    // Derived titles truncate at a scalar boundary with an ellipsis inside
+    // the budget; a budget too small for any scalar falls back.
+    assert conversation_journal_display_title(.None, long_only, "id", 5) == "aa..."
+    assert conversation_journal_display_title(.None, long_only, "id", 0) == "id"
+    assert conversation_journal_display_title(.None, long_only, "id", 100) == "aaaaaaaaaaaaaaaaaa"
+}
+
+test "session transfer markers encode, decode, and resolve in append order" {
+    let arrived = session_transfer_arrived_entry("session-transfer", .None, "t1", "/old/cwd", "/new/cwd")
+    let departed = session_transfer_departed_entry("session-transfer-1", .Some("session-transfer"), "t2", "cloud")
+    let forked = session_transfer_forked_entry("session-transfer-2", .Some("session-transfer-1"), "t3", "/old/file.jsonl", "cloud")
+    // Round-trip through the wire layer: each marker decodes back to itself.
+    let arrived_line: str = journal_encode_entry(arrived)?
+    let arrived_parsed: JournalLoadResult = journal_parse_lenient("${arrived_line}\n")
+    assert arrived_parsed.entries.len() == 1
+    assert session_transfer_latest(arrived_parsed.entries) is .Some(SessionTransferMarker.Arrived { from_cwd: "/old/cwd", cwd: "/new/cwd" })
+    let departed_parsed: JournalLoadResult = journal_parse_lenient("${journal_encode_entry(departed)?}\n")
+    assert session_transfer_latest(departed_parsed.entries) is .Some(SessionTransferMarker.Departed { to: "cloud" })
+    assert session_transfer_is_departed(departed_parsed.entries[0])
+    assert !session_transfer_is_departed(arrived_parsed.entries[0])
+    let forked_parsed: JournalLoadResult = journal_parse_lenient("${journal_encode_entry(forked)?}\n")
+    assert session_transfer_latest(forked_parsed.entries) is .Some(SessionTransferMarker.Forked { source: "/old/file.jsonl", to: "cloud" })
+    assert !session_transfer_is_departed(forked_parsed.entries[0])
+    // Counting sees every marker, well-formed or not.
+    let mixed: Vec<JournalEntry> = [arrived.clone(), session_transfer_test_unrelated_entry(), departed.clone(), forked.clone()]
+    assert session_transfer_count(mixed) == 3
+    // The newest marker wins regardless of position.
+    let ordered: Vec<JournalEntry> = [arrived.clone(), departed.clone(), forked.clone()]
+    assert session_transfer_latest(ordered) is .Some(SessionTransferMarker.Forked { .. })
+    // Malformed transfer payloads decode to none and are never "departed".
+    let broken = JournalEntry { r#type: CUSTOM_ENTRY_TYPE, id: "session-transfer", parent_id: .None, timestamp: "t0", payload: std.json.decode<std.json.Value>(r#"{"customType":"session-transfer","data":{"kind":"departed"}}"#)? }
+    let broken_only: Vec<JournalEntry> = [broken]
+    assert session_transfer_latest(broken_only) is .None
+    assert !session_transfer_is_departed(broken_only[0])
+    // Unrelated custom entries are ignored.
+    let unrelated: Vec<JournalEntry> = [conversation_journal_title_entry("session-title", .None, "t0", "Renamed")]
+    assert session_transfer_latest(unrelated) is .None
+    assert session_transfer_count(unrelated) == 0
+}
+
+/// A well-formed `session-title` entry: unrelated to transfers, but it must
+/// not be counted by `session_transfer_count`.
+priv fn session_transfer_test_unrelated_entry() -> JournalEntry {
+    conversation_journal_title_entry("session-title", .None, "t0", "unrelated")
+}

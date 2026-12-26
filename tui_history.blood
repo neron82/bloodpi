@@ -1,0 +1,500 @@
+namespace bloodpi
+
+// Bounded prompt history for the TUI composer, modelled on the reference
+// editor (`oh-my-pi/packages/tui/src/components/editor.ts`): `addToHistory`
+// trims, skips empties, skips consecutive duplicates, unshifts newest-first,
+// and caps at 100 entries; `navigateHistory` walks an index where -1 means
+// "not browsing", 0 is the newest entry, and the composer draft typed before
+// browsing started is captured once and restored when browsing ends. The
+// dedicated `historyPrevious`/`historyNext` bindings always move entries
+// regardless of cursor position; any real edit resets browsing.
+//
+// This module adds the pieces the reference lacks: a persisted JSONL store
+// (one `{"text": ...}` line per entry, written through `std.sys.Fs`, capped
+// by both entry count and total bytes), substring search for Ctrl+R-style
+// recall, and draft preservation keyed on the in-flight composer text.
+//
+// Pure layer (no IO):
+// - `tui_history_new` / `tui_history_reset`: fresh browsing state.
+// - `tui_history_add`: trim, drop empties, drop the consecutive duplicate,
+//   newest-first, cap entries and total bytes (oldest dropped first).
+// - `tui_history_navigate(direction, state, draft)`: -1 = older (previous),
+//   +1 = newer (next); captures the draft on first entry into browsing and
+//   restores it on the step back past the newest entry. Bounds clamp: no
+//   movement past either end, returning the unchanged state.
+// - `tui_history_search(state, query)`: newest-first list of entries whose
+//   text contains the query as a substring; an empty query matches nothing.
+// - `tui_history_note_edit`: reset navigation (a real edit abandons browsing).
+//
+// IO layer (small, `std.sys.Fs`):
+// - `tui_history_load(path, max_bytes)`: bounded read, UTF-8 strict (the file
+//   is ours: invalid UTF-8 is reported, never silently mangled), lenient
+//   per-line decode - unparsable lines are skipped, a missing file is `.None`.
+//   Oversize files refuse honestly (`std.sys.IoError` kind `Invalid`).
+// - `tui_history_save(path, entries)`: full atomic rewrite (`write_atomic`),
+//   capped like `tui_history_add`; a failed encode/IO leaves the old file
+//   untouched, so the store is never corrupted by a bad save.
+// - `tui_history_append(path, entry)`: single `O_APPEND` record; the kernel
+//   seeks to end and one write syscall means a failing append cannot rewrite
+//   or truncate existing lines.
+//
+// Dedup policy: consecutive duplicates only (the reference's rule), applied on
+// `tui_history_add`; global dedup is deliberately NOT done - repeat prompts
+// are normal user behaviour and silently dropping them would surprise.
+
+/// Maximum number of entries kept in memory and on disk.
+pub const TUI_HISTORY_MAX_ENTRIES: u64 = 100u64
+
+/// Maximum total bytes of entry text kept in memory and on disk. Oldest
+/// entries are dropped (after the entry cap) until the total fits.
+pub const TUI_HISTORY_MAX_TOTAL_BYTES: u64 = 256u64 * 1024u64
+
+/// Default byte ceiling for `tui_history_load` when the caller has none.
+pub const TUI_HISTORY_LOAD_MAX_BYTES: u64 = 1024u64 * 1024u64
+
+/// Composer-side prompt history plus browsing state. `entries` is newest
+/// first; `index` is -1 while not browsing, else the offset of the shown
+/// entry (0 = newest); `draft` holds the composer text captured when browsing
+/// started, restored when the user steps back past the newest entry.
+@derive(std.Show, std.Eq)
+pub struct TuiHistoryState {
+    pub entries: Vec<str>
+    pub index: i64
+    pub draft: Option<str>
+}
+
+/// Fresh history state: no entries, not browsing, no draft.
+pub fn tui_history_new() -> TuiHistoryState {
+    TuiHistoryState { entries: [], index: -1i64, draft: .None }
+}
+
+/// Total bytes of entry text in `state`.
+pub fn tui_history_total_bytes(state: view TuiHistoryState) -> u64 {
+    let total = 0u64
+    for entry in state.entries {
+        total = total + entry.len()
+    }
+    total
+}
+
+/// Clones an optional draft (the state is borrowed, so fields are rebuilt).
+priv fn tui_history_draft_clone(draft: view Option<str>) -> Option<str> {
+    match draft {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+/// Rebuilds `state` unchanged (borrowed fields copied out).
+priv fn tui_history_unchanged(state: view TuiHistoryState) -> TuiHistoryState {
+    TuiHistoryState {
+        entries: state.entries.slice(0, state.entries.len()),
+        index: state.index,
+        draft: tui_history_draft_clone(state.draft),
+    }
+}
+
+/// Drops oldest entries until the entry cap and byte cap both hold; at least
+/// one entry always survives.
+priv fn tui_history_trim(entries: Vec<str>) -> Vec<str> {
+    let kept = entries.slice(0, entries.len())
+    while kept.len() > TUI_HISTORY_MAX_ENTRIES {
+        kept = kept.slice(0, kept.len() - 1u64)
+    }
+    let total = 0u64
+    let i = 0u64
+    while i < kept.len() {
+        total = total + kept[i].len()
+        i = i + 1u64
+    }
+    while kept.len() > 1u64 && total > TUI_HISTORY_MAX_TOTAL_BYTES {
+        total = total - kept[kept.len() - 1u64].len()
+        kept = kept.slice(0, kept.len() - 1u64)
+    }
+    kept
+}
+
+/// Adds `text` to the history: trims, drops empty prompts, skips the
+/// consecutive duplicate of the newest entry, prepends newest-first, then
+/// enforces the entry and byte caps. Returns the updated state.
+pub fn tui_history_add(state: view TuiHistoryState, text: str) -> TuiHistoryState {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return tui_history_unchanged(state)
+    }
+    if state.entries.len() > 0u64 && state.entries[0] == trimmed {
+        return tui_history_unchanged(state)
+    }
+    let kept: Vec<str> = []
+    kept.push(trimmed)
+    let i = 0u64
+    while i < state.entries.len() {
+        kept.push(state.entries[i].clone())
+        i = i + 1u64
+    }
+    TuiHistoryState {
+        entries: tui_history_trim(kept),
+        index: state.index,
+        draft: tui_history_draft_clone(state.draft),
+    }
+}
+
+/// Resets browsing state after a real composer edit: navigation abandoned,
+/// captured draft released (the edited text is the live draft now).
+pub fn tui_history_note_edit(state: view TuiHistoryState) -> TuiHistoryState {
+    TuiHistoryState {
+        entries: state.entries.slice(0, state.entries.len()),
+        index: -1i64,
+        draft: .None,
+    }
+}
+
+/// Moves browsing by `direction`: -1 selects the previous (older) entry, +1
+/// the next (newer) one. `draft` is the current composer text, captured on the
+/// first step into browsing and restored on the step back past the newest
+/// entry. Out-of-range moves (older than oldest, newer than newest, or next
+/// while not browsing) return the state unchanged; `tui_history_note_edit`
+/// resets browsing on new edits.
+pub fn tui_history_navigate(state: view TuiHistoryState, direction: i64, draft: str) -> TuiHistoryState {
+    if state.entries.len() == 0u64 {
+        return tui_history_unchanged(state)
+    }
+    let target = state.index - direction
+    if target < -1i64 || target >= std.u64.to_i64(state.entries.len()) {
+        return tui_history_unchanged(state)
+    }
+    let next_draft = tui_history_draft_clone(state.draft)
+    if state.index < 0i64 && target >= 0i64 {
+        next_draft = .Some(draft.clone())
+    }
+    if target < 0i64 {
+        return TuiHistoryState {
+            entries: state.entries.slice(0, state.entries.len()),
+            index: -1i64,
+            draft: next_draft,
+        }
+    }
+    TuiHistoryState {
+        entries: state.entries.slice(0, state.entries.len()),
+        index: target,
+        draft: next_draft,
+    }
+}
+
+/// Text the composer should show for the current browsing state: `.None` when
+/// not browsing, else the selected entry.
+pub fn tui_history_current(state: view TuiHistoryState) -> Option<str> {
+    if state.index < 0i64 {
+        return .None
+    }
+    state.entries.get_cloned(std.i64.to_u64(state.index))
+}
+
+/// Ctrl+R-style substring search: newest-first list of entries containing
+/// `query`. An empty query matches nothing (the reference's search starts from
+/// a non-empty prefix); matching is a plain substring test on the entry text.
+pub fn tui_history_search(state: view TuiHistoryState, query: str) -> Vec<str> {
+    let matches: Vec<str> = []
+    if query.is_empty() {
+        return matches
+    }
+    let i = 0u64
+    while i < state.entries.len() {
+        if state.entries[i].contains(query) {
+            matches.push(state.entries[i].clone())
+        }
+        i = i + 1u64
+    }
+    matches
+}
+
+// --- persisted store ---
+
+@derive(std.Json)
+priv struct TuiHistoryLine {
+    pub text: str
+}
+
+/// Encodes one entry as a single JSONL line (no trailing newline).
+priv fn tui_history_encode_line(text: str) -> str {
+    std.json.encode(TuiHistoryLine { text: text.clone() })
+}
+
+/// Decodes one JSONL line, or `.None` when it is not a well-formed record.
+priv fn tui_history_decode_line(line: str) -> Option<str> {
+    if line.is_empty() {
+        return .None
+    }
+    try { .Some(std.json.decode<TuiHistoryLine>(line)?.text) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Loads persisted history from `path`, refusing to read more than `max_bytes`
+/// before allocating. `.None` means the file is missing; invalid UTF-8 and
+/// oversize files propagate honestly. Decoding is lenient per line: blank and
+/// unparsable lines are skipped, and the loaded entries are capped exactly
+/// like `tui_history_add` (oldest dropped first).
+pub fn tui_history_load(path: str, max_bytes: u64) -> Option<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail std.sys.io(kind, path)
+            }
+        }
+    }
+    let .Some(bytes) = raw else {
+        return .None
+    }
+    let text: str = std.text.from_utf8_slice(bytes.view_of())?
+    let loaded: Vec<str> = []
+    for line in text.split("\n") {
+        let decoded = tui_history_decode_line(line)
+        if decoded is .Some(entry) {
+            loaded.push(entry)
+        }
+    }
+    // File order is oldest-first; reverse to newest-first and cap.
+    let reversed: Vec<str> = []
+    let i = loaded.len()
+    while i > 0u64 {
+        reversed.push(loaded[i - 1u64].clone())
+        i = i - 1u64
+    }
+    .Some(tui_history_trim(reversed))
+}
+
+/// Loads with the default byte ceiling.
+pub fn tui_history_load_default(path: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    tui_history_load(path, TUI_HISTORY_LOAD_MAX_BYTES)?
+}
+
+/// Encodes `entries` (newest-first in memory) as JSONL, oldest-first on disk,
+/// and replaces `path` atomically. The encoded set is capped like
+/// `tui_history_add`. A failing write leaves the previous file untouched.
+pub fn tui_history_save(path: str, entries: Vec<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let capped: Vec<str> = tui_history_trim(entries)
+    let out = std.text.with_capacity(capped.len() * 32u64 + 16u64)
+    let i = capped.len()
+    while i > 0u64 {
+        out.push(tui_history_encode_line(capped[i - 1u64]))
+        out.push("\n")
+        i = i - 1u64
+    }
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+/// Appends one entry as a single JSONL record in append mode, creating `path`
+/// when missing. Empty and whitespace-only prompts are skipped. The kernel
+/// seeks to end and a single write syscall follows, so an append can never
+/// rewrite or truncate lines already on disk.
+pub fn tui_history_append(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let record: str = "${tui_history_encode_line(trimmed)}\n"
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, record)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// --- tests ---
+
+test "history add trims, drops empties and consecutive duplicates" {
+    let state = tui_history_new()
+    assert state.entries.len() == 0u64
+    let one = tui_history_add(state, "  hello world  ")
+    assert one.entries.len() == 1u64 && one.entries[0] == "hello world"
+    let empty = tui_history_add(one, "   ")
+    assert empty.entries.len() == 1u64
+    let dup = tui_history_add(empty, "hello world")
+    assert dup.entries.len() == 1u64 && dup.entries[0] == "hello world"
+    let two = tui_history_add(dup, "second")
+    assert two.entries.len() == 2u64
+    assert two.entries[0] == "second" && two.entries[1] == "hello world"
+    // Non-consecutive repeats are kept.
+    let three = tui_history_add(two, "hello world")
+    assert three.entries.len() == 3u64
+    assert three.entries[0] == "hello world"
+}
+
+test "history caps entries and total bytes, dropping oldest first" {
+    let state = tui_history_new()
+    let i = 0u64
+    while i < 150u64 {
+        state = tui_history_add(state, "prompt-${i}")
+        i = i + 1u64
+    }
+    assert state.entries.len() == TUI_HISTORY_MAX_ENTRIES
+    // Newest survives; the oldest 50 were dropped.
+    assert state.entries[0] == "prompt-149"
+    assert state.entries[TUI_HISTORY_MAX_ENTRIES - 1u64] == "prompt-50"
+    // Byte cap: one huge entry plus small ones drops the small ones first.
+    let big = "x".repeat(TUI_HISTORY_MAX_TOTAL_BYTES)
+    let capped = tui_history_add(tui_history_add(tui_history_new(), "small"), big)
+    assert capped.entries.len() == 1u64 && capped.entries[0] == big
+}
+
+test "navigate walks older and newer with draft preservation" {
+    let state = tui_history_new()
+    let state = tui_history_add(state, "first")
+    let state = tui_history_add(state, "second")
+    let state = tui_history_add(state, "third")
+    // entries newest-first: third, second, first.
+    let browsing = tui_history_navigate(state, -1i64, "in-flight draft")
+    assert browsing.index == 0i64
+    assert tui_history_current(browsing) is .Some(entry) && entry == "third"
+    assert browsing.draft is .Some(draft) && draft == "in-flight draft"
+    let older = tui_history_navigate(browsing, -1i64, "ignored")
+    assert tui_history_current(older) is .Some(e2) && e2 == "second"
+    let oldest = tui_history_navigate(older, -1i64, "ignored")
+    assert tui_history_current(oldest) is .Some(e3) && e3 == "first"
+    // Past the oldest end: unchanged.
+    let past = tui_history_navigate(oldest, -1i64, "ignored")
+    assert past.index == oldest.index
+    // Step back toward the newest, then past it: the draft is restored.
+    let back1 = tui_history_navigate(past, 1i64, "ignored")
+    assert tui_history_current(back1) is .Some(e2b) && e2b == "second"
+    let back2 = tui_history_navigate(back1, 1i64, "ignored")
+    assert tui_history_current(back2) is .Some(e3b) && e3b == "third"
+    let restored = tui_history_navigate(back2, 1i64, "ignored")
+    assert restored.index == -1i64
+    assert restored.draft is .Some(restored_draft) && restored_draft == "in-flight draft"
+    assert tui_history_current(restored) is .None
+    // Not browsing, next is a no-op (nothing newer than the newest entry).
+    let fresh = tui_history_navigate(state, 1i64, "draft")
+    assert fresh.index == -1i64
+    // Empty history never moves.
+    let none = tui_history_navigate(tui_history_new(), -1i64, "draft")
+    assert none.index == -1i64
+}
+
+test "note edit resets navigation and releases the draft" {
+    let state = tui_history_new()
+    let state = tui_history_add(state, "alpha")
+    let browsing = tui_history_navigate(state, -1i64, "typed so far")
+    assert browsing.index == 0i64
+    let edited = tui_history_note_edit(browsing)
+    assert edited.index == -1i64
+    assert edited.draft is .None
+    assert edited.entries.len() == 1u64
+}
+
+test "search returns newest-first substring matches" {
+    let state = tui_history_new()
+    let state = tui_history_add(state, "fix the bug")
+    let state = tui_history_add(state, "refactor the parser")
+    let state = tui_history_add(state, "fix the tests")
+    let matches = tui_history_search(state, "fix")
+    assert matches.len() == 2u64
+    assert matches[0] == "fix the tests" && matches[1] == "fix the bug"
+    assert tui_history_search(state, "").len() == 0u64
+    let parser = tui_history_search(state, "parser")
+    assert parser.len() == 1u64 && parser[0] == "refactor the parser"
+    assert tui_history_search(state, "nothing here").len() == 0u64
+}
+
+test "history store round-trips through MemFs as JSONL" {
+    provide { std.sys.MemFs } {
+        let state = tui_history_new()
+        let state = tui_history_add(state, "first prompt")
+        let state = tui_history_add(state, "second \"quoted\" prompt\nwith newline")
+        let state = tui_history_add(state, "unicode: café ✓")
+        tui_history_save("/history.jsonl", state.entries.slice(0, state.entries.len()))?
+        let text: str = std.sys.Fs.read_text("/history.jsonl")?
+        // Oldest-first on disk, one record per line, trailing newline.
+        assert text.ends_with("\n")
+        assert text.split("\n").len() == 4u64
+        let loaded = tui_history_load_default("/history.jsonl")?
+        let .Some(entries) = loaded else { assert false; return }
+        // Loaded newest-first, matching the in-memory order.
+        assert entries.len() == 3u64
+        assert entries[0] == "unicode: café ✓"
+        assert entries[1] == "second \"quoted\" prompt\nwith newline"
+        assert entries[2] == "first prompt"
+    }
+}
+
+test "history load skips blank and malformed lines" {
+    provide { std.sys.MemFs } {
+        let seeded: str = "{\"text\":\"good one\"}\n\n{not json}\n{\"text\":42}\n{\"text\":\"also good\"}\n"
+        std.sys.Fs.write_atomic("/history.jsonl", seeded)?
+        let loaded = tui_history_load_default("/history.jsonl")?
+        let .Some(entries) = loaded else { assert false; return }
+        assert entries.len() == 2u64
+        assert entries[0] == "also good" && entries[1] == "good one"
+    }
+}
+
+test "history load reports a missing file as none" {
+    provide { std.sys.MemFs } {
+        assert tui_history_load_default("/absent.jsonl")? is .None
+    }
+}
+
+test "history load rejects an oversize file honestly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/big.jsonl", "{\"text\":\"aaaaaaaaaaaaaaaaaaaa\"}\n")?
+        let outcome: Option<std.sys.IoKind> = try {
+            let _ = tui_history_load("/big.jsonl", 8u64)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+            _ => ?
+        }
+        assert outcome is .Some(k) && k is std.sys.IoKind.Invalid
+    }
+}
+
+test "history load reports invalid UTF-8 honestly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/bad.jsonl", b"{\"text\":\"a\"}\n\xff\xfe\n")?
+        let malformed: Option<bool> = try {
+            let _ = tui_history_load_default("/bad.jsonl")?
+            .Some(false)
+        } catch {
+            std.Malformed { .. } => .Some(true),
+            _ => ?
+        }
+        assert malformed is .Some(true)
+    }
+}
+
+test "history save caps the encoded set like add" {
+    provide { std.sys.MemFs } {
+        // Newest-first, matching the in-memory convention `tui_history_add`
+        // produces: entry-149 is the newest, entry-0 the oldest.
+        let entries: Vec<str> = []
+        let i = 150u64
+        while i > 0u64 {
+            entries.push("entry-${i - 1u64}")
+            i = i - 1u64
+        }
+        tui_history_save("/history.jsonl", entries)?
+        let loaded = tui_history_load_default("/history.jsonl")?
+        let .Some(entries2) = loaded else { assert false; return }
+        assert entries2.len() == TUI_HISTORY_MAX_ENTRIES
+        assert entries2[0] == "entry-149"
+    }
+}
+
+test "history append adds one record without touching existing lines" {
+    provide { std.sys.MemFs } {
+        tui_history_append("/history.jsonl", "first")?
+        let after_first: str = std.sys.Fs.read_text("/history.jsonl")?
+        // Empty and whitespace-only prompts are skipped.
+        tui_history_append("/history.jsonl", "")?
+        tui_history_append("/history.jsonl", "   ")?
+        tui_history_append("/history.jsonl", "second")?
+        let after_second: str = std.sys.Fs.read_text("/history.jsonl")?
+        assert after_second.starts_with(after_first)
+        let loaded = tui_history_load_default("/history.jsonl")?
+        let .Some(entries) = loaded else { assert false; return }
+        assert entries.len() == 2u64
+        assert entries[0] == "second" && entries[1] == "first"
+    }
+}
