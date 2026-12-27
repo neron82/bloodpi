@@ -171,7 +171,8 @@ priv fn run_agent_core(
     compaction_stream: (view Conversation) -> StreamBatch from {},
     on_compacted: (move str) -> std.Result<(), AgentError> from {},
     advisor_facts: Option<AdvisorRuntimeConfig>,
-    advisor_stream: (view Conversation) -> StreamBatch from {}
+    advisor_stream: (view Conversation) -> StreamBatch from {},
+    drain_follow_up: (mut Conversation) -> () from {}
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     let compaction_session_id: str = if session_path.is_empty() { "" } else { journal_session_id(session_path) }
     let compaction_cwd: str = if session_path.is_empty() { "." } else { journal_cwd(session_path) }
@@ -326,6 +327,17 @@ priv fn run_agent_core(
         if std.tasks.scope_cancelled() {
             fail AgentError.Cancelled
         }
+        // Mid-turn follow-up injection: after a tool batch settles and its
+        // results are persisted, any prompts the user submitted while the
+        // turn was running are appended to the live conversation, so the
+        // next provider request (the loop re-iterates while the batch had
+        // tool calls) includes them. The caller owns the hook gate and
+        // persistence inside the closure. When the batch had no tool calls
+        // the loop exits below and the producer's recv loop handles the
+        // queue as a fresh turn instead.
+        if has_tools {
+            drain_follow_up(mut conversation)
+        }
         if !has_tools {
             // Advisor review hook: the turn is already persisted, so the review
             // request is built from the live conversation. Provider errors and
@@ -387,7 +399,7 @@ pub fn run_agent_observed(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, { (c: view Conversation, cfg: RunConfig) -> StreamBatch =>
         stream_batch_from_result(stream(c, cfg))
-    }, emit, { (_: view Conversation) -> std.Result<(), AgentError> => .Ok(()) }, mut ArtifactContext.disabled(), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+    }, emit, { (_: view Conversation) -> std.Result<(), AgentError> => .Ok(()) }, mut ArtifactContext.disabled(), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
 // Journal persistence for the persistent loop. The reference (oh-my-pi's
@@ -764,7 +776,7 @@ pub fn run_agent_persistent_observed(
         stream_batch_from_result(stream(c, cfg))
     }, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn(session_path, c)
-    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
 pub fn run_agent_persistent_batch_observed(
@@ -776,7 +788,7 @@ pub fn run_agent_persistent_batch_observed(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn(session_path, c)
-    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
 pub fn run_agent_persistent_batch(
@@ -819,7 +831,7 @@ pub fn run_agent_persistent_batch_compaction_observed(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } })?
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
 /// A persistent loop with live compaction and a no-op event observer.
@@ -856,7 +868,29 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream)?
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, { (mut _: Conversation) -> () => {} })?
+}
+
+/// Same as `run_agent_persistent_batch_compaction_advisor_observed`, plus a
+/// `drain_follow_up` closure invoked after each tool batch settles and its
+/// results are persisted, before the next provider request. The TUI uses it
+/// to inject prompts the user submitted while the turn was running.
+pub fn run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    advisor_facts: Option<AdvisorRuntimeConfig>,
+    advisor_stream: (view Conversation) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {},
+    drain_follow_up: (mut Conversation) -> () from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn_auto(session_path, c)
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up)?
 }
 
 /// A persistent compaction loop with an advisor review hook and a no-op event
@@ -2084,4 +2118,54 @@ test "advisor reviews once across a multi-turn run" {
 
 test "compaction status text names the entry id" {
     assert compaction_status_text("compaction-0".clone()) == "compacted: compaction-0"
+}
+
+test "follow-up drain injects queued prompts after a tool batch and before the next stream" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let drain_calls = std.sync.Atomic.new<u64>(0)
+        let saw_injection = std.sync.Atomic.new<u64>(0)
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(
+            mut conversation,
+            RunConfig {},
+            { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                if c.turns == 0 {
+                    StreamBatch { events: [StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "missing", arguments: "{}" }, StreamEvent.Done], error: .None }
+                } else {
+                    // The drained follow-up must already be in the conversation
+                    // when the next provider request is built.
+                    let last_content = c.messages[c.messages.len() - 1u64].content
+                    if last_content == "follow-up one" {
+                        let _ = saw_injection.fetch_add(1u64, .SeqCst)
+                    }
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) }
+            },
+            .None,
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [], error: .None }
+            },
+            { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) },
+            "/followup-drain.json",
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) },
+            { (mut conv: Conversation) -> () =>
+                let _ = drain_calls.fetch_add(1u64, .SeqCst)
+                conv.append_user("follow-up one")
+            }
+        )?
+        assert completed
+        // Exactly one drain: after the tool batch, not after the final turn.
+        assert drain_calls.load(.SeqCst) == 1u64
+        assert saw_injection.load(.SeqCst) == 1u64
+        let saved = load_conversation("/followup-drain.json")?
+        // user, assistant tool call, tool result, follow-up user, assistant final.
+        assert saved.messages.len() == 5u64
+        assert saved.messages[3].role == "user"
+        assert saved.messages[3].content == "follow-up one"
+    }
 }

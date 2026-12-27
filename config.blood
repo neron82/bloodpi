@@ -24,6 +24,12 @@ pub struct Config {
     pub read_line_numbers: bool = false
     pub read_default_limit: u64 = 3000
     pub edit_mode: str = "sloppy"
+    /// How thinking blocks render in the transcript: `minimal` (default)
+    /// replaces each block with a Thinking... indicator plus a spinner;
+    /// `full` shows the complete thinking text. Read through
+    /// Config.resolved_thinking_display, which normalizes anything other
+    /// than the exact `full` value to `minimal`.
+    pub thinking_display: str = "minimal"
     pub web_search_enabled: bool = false
     pub web_search_searxng_url: str = ""
     pub tool_approval: str = ""
@@ -289,6 +295,14 @@ pub fn Config.resolved_reasoning_effort(config: Config) -> str {
         return value.clone()
     }
     config.reasoning_effort.trim().clone()
+}
+
+/// Effective thinking-display mode: only the explicit `full` value enables
+/// full thinking blocks; anything else (empty, invalid, or `minimal`)
+/// falls back to `minimal`. This is the single source the transcript
+/// renderers read.
+pub fn Config.resolved_thinking_display(config: Config) -> str {
+    if config.thinking_display.trim() == "full" { "full".clone() } else { "minimal".clone() }
 }
 
 /// Merge two raw JSON object texts (higher wins at top-level keys). Returns
@@ -661,6 +675,7 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     if edit_mode is .Some(value) {
         config.edit_mode = value
     }
+    config.thinking_display = env_string_or("HARNESS_THINKING_DISPLAY", config.thinking_display.clone())
     let web_search_enabled = std.sys.Env.var("HARNESS_WEB_SEARCH_ENABLED")
     if web_search_enabled is .Some(value) {
         config.web_search_enabled = is_truthy_env_flag(value)
@@ -822,6 +837,7 @@ pub fn config_env_overrides() -> Vec<str> {
         "HARNESS_ALLOW_PRIVATE_IPS",
         "HARNESS_SESSION_PATH",
         "HARNESS_EDIT_MODE",
+        "HARNESS_THINKING_DISPLAY",
         "HARNESS_WEB_SEARCH_ENABLED",
         "HARNESS_WEB_SEARCH_SEARXNG_URL",
         "HARNESS_TOOL_APPROVAL",
@@ -1434,6 +1450,7 @@ test "fresh Config snapshot retains all documented defaults" {
     assert config.grep_context_before == 0u64 && config.grep_context_after == 0u64
     assert !config.read_line_numbers && config.read_default_limit == 3000u64
     assert config.edit_mode == "sloppy"
+    assert config.thinking_display == "minimal"
     assert !config.web_search_enabled && config.web_search_searxng_url == ""
     assert config.tool_approval == ""
     assert !config.github_enabled && !config.ast_grep_enabled && !config.lsp_enabled
@@ -1461,6 +1478,14 @@ test "fresh Config snapshot retains all documented defaults" {
     assert config.tools_enabled.len() == 0u64 && config.tools_disabled.len() == 0u64
     assert config.temperature is .None && config.top_p is .None && config.seed is .None
     assert config.stop.len() == 0u64 && config.reasoning_effort == "" && config.request_params == ""
+}
+
+test "resolved thinking display accepts only the full value" {
+    assert Config.default().resolved_thinking_display() == "minimal"
+    assert Config { thinking_display: "full".clone(), ..Config.default() }.resolved_thinking_display() == "full"
+    assert Config { thinking_display: " full ".clone(), ..Config.default() }.resolved_thinking_display() == "full"
+    assert Config { thinking_display: "bogus".clone(), ..Config.default() }.resolved_thinking_display() == "minimal"
+    assert Config { thinking_display: "".clone(), ..Config.default() }.resolved_thinking_display() == "minimal"
 }
 
 test "sampling env parsing validates ranges and falls back on invalid values" {
@@ -2024,6 +2049,7 @@ test "with_env applies every documented HARNESS_* knob" {
         std.sys.Env.Test.set("HARNESS_ALLOW_PRIVATE_IPS", "true")
         std.sys.Env.Test.set("HARNESS_SESSION_PATH", "/env-session.json")
         std.sys.Env.Test.set("HARNESS_EDIT_MODE", "hashline")
+        std.sys.Env.Test.set("HARNESS_THINKING_DISPLAY", "full")
         std.sys.Env.Test.set("HARNESS_WEB_SEARCH_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_WEB_SEARCH_SEARXNG_URL", "http://127.0.0.1:8888")
         std.sys.Env.Test.set("HARNESS_TOOL_APPROVAL", "{\"mode\":\"write\"}")
@@ -2083,6 +2109,7 @@ test "with_env applies every documented HARNESS_* knob" {
         assert c.allow_private_ips
         assert c.session_path == "/env-session.json"
         assert c.edit_mode == "hashline"
+        assert c.thinking_display == "full"
         assert c.web_search_enabled
         assert c.web_search_searxng_url == "http://127.0.0.1:8888"
         assert c.tool_approval == "{\"mode\":\"write\"}"

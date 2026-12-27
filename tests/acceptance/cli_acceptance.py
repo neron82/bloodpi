@@ -48,6 +48,9 @@ def main() -> int:
     env = os.environ.copy()
     env["HARNESS_CONFIG_PATH"] = str(config)
     env.pop("NO_COLOR", None)
+    # Keep the thinking_display settings checks deterministic: the env overlay
+    # would otherwise override the file value in the layered `settings get`.
+    env.pop("HARNESS_THINKING_DISPLAY", None)
     checks: list[tuple[str, bool, str]] = []
 
     def check(name: str, ok: bool, detail: str) -> None:
@@ -178,6 +181,19 @@ def main() -> int:
         r = run(["settings", str(config), "set", "github_enabled", "true"], env)
         r2 = run(["settings", str(config), "get", "github_enabled"], env)
         check("settings-github", r.returncode == 0 and r2.stdout.strip() == "true", "github_enabled persists via settings CLI")
+        r = run(["settings", str(config), "set", "thinking_display", "full"], env)
+        r2 = run(["settings", str(config), "get", "thinking_display"], env)
+        disk_thinking = json.loads(config.read_text()).get("thinking_display")
+        check(
+            "settings-thinking-display",
+            r.returncode == 0 and r2.stdout.strip() == "full" and disk_thinking == "full",
+            "thinking_display full persists via settings CLI and config file",
+        )
+        r = run(["settings", str(config), "set", "thinking_display", "minimal"], env)
+        r2 = run(["settings", str(config), "get", "thinking_display"], env)
+        check("settings-thinking-display-minimal", r.returncode == 0 and r2.stdout.strip() == "minimal", "thinking_display minimal round-trips via settings CLI")
+        r = run(["settings", str(config), "set", "thinking_display", "bogus"], env)
+        check("settings-thinking-display-invalid", r.returncode == 2, "invalid thinking_display value rejected with exit 2")
 
         # End-to-end web_search through the agent loop with a local SearXNG stub.
         search_cfg = json.loads(config.read_text())

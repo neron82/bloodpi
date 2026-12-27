@@ -40,7 +40,7 @@ The complete machine-readable list is `settings_schema.blood:all_settings()` and
 
 **Context & Compaction:** `compaction_enabled`, `compaction_threshold` (`compaction_threshold_percent`), `compaction_reserve` (`compaction_reserve_tokens`), `compaction_output_reserve` (`compaction_output_reserve_tokens`), `compaction_template_overhead_tokens`, `compaction_model`.
 
-**Tools & Files:** `max_output_bytes`, `read_default_limit`, `read_line_numbers`, `edit_mode`, `web_search_enabled`, `web_search_searxng_url`, `github_enabled`, `ast_grep_enabled`, `lsp_enabled`, `debug_enabled`, `ask_enabled`, `memory_enabled`, `custom_tools`, `tools_enabled`, `tools_disabled`, `skills_dirs`, `skills_enabled`, `skills_disabled`, `grep_context_before`, `grep_context_after`.
+**Tools & Files:** `max_output_bytes`, `read_default_limit`, `read_line_numbers`, `edit_mode`, `thinking_display` (`minimal|full`; `minimal` replaces each thinking block with a Thinking... indicator plus a spinner, `full` shows the complete thinking text), `web_search_enabled`, `web_search_searxng_url`, `github_enabled`, `ast_grep_enabled`, `lsp_enabled`, `debug_enabled`, `ask_enabled`, `memory_enabled`, `custom_tools`, `tools_enabled`, `tools_disabled`, `skills_dirs`, `skills_enabled`, `skills_disabled`, `grep_context_before`, `grep_context_after`.
 
 **Performance & Network:** `timeout_ms`, `timeout_connect_ms`, `timeout_headers_ms`, `timeout_first_event_ms`, `timeout_idle_ms`, `timeout_stream_total_ms`, `timeout_tool_ms`, `workers`, `retry_attempts`, `retry_max_delay_ms`.
 
@@ -51,14 +51,14 @@ The complete machine-readable list is `settings_schema.blood:all_settings()` and
 ### Defaults and null/empty behavior
 
 - `provider = "openai-compatible"`, `provider_url = "http://127.0.0.1:8080/v1"`, `api_key_env = "API_KEY"`, `max_turns = 0` (unlimited), `workers = 4`, `timeout_ms = 30000`, `timeout_connect_ms/headers_ms = 30000`, `timeout_first_event_ms/idle_ms = 900000`, `timeout_tool_ms = 3600000`, `retry_attempts = 5`, `retry_max_delay_ms = 60000`.
-- `edit_mode = "sloppy"`, `compaction_enabled = true`, `compaction_threshold_percent = 80`, `advisor_enabled = false`, `debug_enabled = true`, `ask_enabled = true`, `web_search_enabled/github_enabled/ast_grep_enabled/lsp_enabled/memory_enabled = false`.
+- `edit_mode = "sloppy"`, `thinking_display = "minimal"`, `compaction_enabled = true`, `compaction_threshold_percent = 80`, `advisor_enabled = false`, `debug_enabled = true`, `ask_enabled = true`, `web_search_enabled/github_enabled/ast_grep_enabled/lsp_enabled/memory_enabled = false`.
 - `temperature/top_p/seed` are unset by default. `stop = []`. `tools_enabled = []` means all non-disabled; `tools_disabled` wins; skills filters analogous.
 - `system_prompt_override`, `system_prompt_file`, appends, `active_profile`, `default_agent` default to empty (none).
 - `api_key_file` is trimmed to a path; the file is read bounded (64 KiB); missing/empty file falls through to env key name.
 
 ### Env overrides
 
-`HARNESS_*` variables read by `Config.with_env`: provider/URL/model, API key env/file, HTTP/private-IP grants, session path, edit mode, tool gates, search URL, approval JSON, context/output limits, timeout/retry knobs, system prompt/append/file, `HARNESS_PROFILE`, `HARNESS_DEFAULT_AGENT`, `HARNESS_REASONING_EFFORT`, `HARNESS_TEMPERATURE`, `HARNESS_TOP_P`, `HARNESS_SEED`, `HARNESS_ADVISOR_ENABLED` (parsed with the `parse_advisor_toggle` vocabulary only: `on`/`true`/`off`/`false`, case-insensitive; `1`/`yes` are not accepted). The drift test in `settings_schema.blood` requires schema env names and `config_env_overrides()` to stay aligned.
+`HARNESS_*` variables read by `Config.with_env`: provider/URL/model, API key env/file, HTTP/private-IP grants, session path, edit mode (`HARNESS_EDIT_MODE`), thinking display (`HARNESS_THINKING_DISPLAY`; only `full` enables full thinking blocks, anything else resolves to `minimal`), tool gates, search URL, approval JSON, context/output limits, timeout/retry knobs, system prompt/append/file, `HARNESS_PROFILE`, `HARNESS_DEFAULT_AGENT`, `HARNESS_REASONING_EFFORT`, `HARNESS_TEMPERATURE`, `HARNESS_TOP_P`, `HARNESS_SEED`, `HARNESS_ADVISOR_ENABLED` (parsed with the `parse_advisor_toggle` vocabulary only: `on`/`true`/`off`/`false`, case-insensitive; `1`/`yes` are not accepted). The drift test in `settings_schema.blood` requires schema env names and `config_env_overrides()` to stay aligned.
 
 ### Secrets and redaction
 

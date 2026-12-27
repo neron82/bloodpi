@@ -24,6 +24,10 @@ pub enum TuiMsg {
     // ("ask"/"approval"); `options` lists suggested answers (may be empty).
     InteractivePrompt { id: str, kind: str, prompt: str, options: Vec<str> },
     Done,
+    /// Spinner animation tick for the live thinking indicator. Published only
+    /// while the indicator is on screen, so an idle transcript costs no
+    /// repaints.
+    SpinnerTick,
     Quit,
 }
 
@@ -43,6 +47,10 @@ pub enum TuiInput {
     RefreshProviders,
     RetryLast,
     PlanMode { enabled: bool },
+    /// Session thinking-display override from `/thinking on|off`: `full`
+    /// selects raw reasoning text, anything else the minimal indicator. The
+    /// producer replays history with it on resume, compact, and new session.
+    ThinkingOverride { full: bool },
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -158,6 +166,26 @@ priv const TUI_TEXT_RETENTION_FLOOR: u64 = 131072u64
 /// Prompt channel capacity for the interactive composer: the UI queues each
 /// submitted draft here and the producer drains one prompt per agent turn.
 priv const TUI_PROMPT_CAPACITY: u64 = 8
+
+/// Spinner frames for the live thinking indicator, cycled by TuiMsg.SpinnerTick.
+priv const TUI_SPINNER_FRAMES: [str; 4] = ["-", "/", "|", "\\"]
+
+/// Spinner tick interval: quick enough that a viewer sees the glyph move, slow
+/// enough that a long thinking pause costs no meaningful CPU.
+priv const TUI_SPINNER_TICK_MS: u64 = 100
+
+/// Prefix of the thinking indicator row. The `  ∴ ` chrome inherits the
+/// thinking ink from `row_style_with`, so the row matches a full-mode
+/// reasoning block.
+priv const TUI_THINKING_PREFIX: str = "  ∴ Thinking..."
+
+/// Minimum buffered answer length before a newline-free run flushes at a word
+/// boundary, so a long single-line answer still flows while it streams.
+priv const TUI_TEXT_FLUSH_MIN: u64 = 64
+
+/// Hard cap on buffered answer text when a run has no whitespace to cut at:
+/// without it a single very long word would never render before its turn ends.
+priv const TUI_TEXT_FLUSH_MAX: u64 = 512
 
 /// Drops leading content once the text buffer exceeds the documented cap,
 /// keeping at least TUI_TEXT_RETENTION_FLOOR bytes. The cut lands just after
@@ -389,6 +417,7 @@ priv fn update(mut state: RenderFrame, move msg: TuiMsg) -> tui.Action {
             state.done = true
             .Redraw
         },
+        .SpinnerTick => .None,
         .Quit => .Quit,
     }
 }
@@ -537,8 +566,18 @@ priv struct ComposerState {
     pub config_path: str,
     pub session_path: str,
     pub overlay: OverlayState,
-    pub show_reasoning: bool,
     pub reasoning_live: bool,
+    /// Session thinking-display override from `/thinking`: `.None` follows the
+    /// configured `thinking_display`, `.Some(true)` forces raw reasoning text,
+    /// `.Some(false)` forces the minimal indicator.
+    pub thinking_override: Option<bool>,
+    /// True while the minimal-mode indicator row is the transcript tail.
+    pub thinking_indicator_live: bool,
+    /// Index into TUI_SPINNER_FRAMES for the next spinner tick.
+    pub spinner_frame: u64,
+    /// Answer text received but not rendered yet: buffered so a line appears
+    /// whole and a long newline-free run still flows at word boundaries.
+    pub pending_text: str,
     pub last_prompt: str,
     pub session_title: str,
     pub history: TuiHistoryState,
@@ -637,8 +676,11 @@ priv fn ComposerState.new() -> ComposerState {
         config_path: "",
         session_path: "",
         overlay: OverlayState.new(),
-        show_reasoning: true,
         reasoning_live: false,
+        thinking_override: .None,
+        thinking_indicator_live: false,
+        spinner_frame: 0u64,
+        pending_text: "",
         last_prompt: "",
         session_title: "",
         history: tui_history_new(),
@@ -848,6 +890,42 @@ priv fn reconcile_prefix_identity(
     true
 }
 
+/// Drain prompts the user submitted while a turn was running: every queued
+/// `.Prompt` passes the UserPromptSubmit hook gate and is appended to the
+/// live conversation (with magic-keyword notices and hook context notes) so
+/// the next provider request includes it; non-prompt inputs are parked in
+/// `deferred_ch` for the producer recv loop to process after the turn. The
+/// UI already echoed each submitted draft, so nothing is re-published here.
+priv fn tui_drain_follow_up(
+    mut conv: Conversation,
+    prompt_ch: std.sync.Channel<TuiInput>,
+    deferred_ch: std.sync.Channel<TuiInput>,
+    hook_env: std.sys.EnvMap,
+    magic_tools: Vec<str>,
+    producer_sink: std.sync.Sink<TuiMsg>,
+    waker: terminal.Waker
+) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    loop {
+        match prompt_ch.try_recv() {
+            .Ok(TuiInput.Prompt { text }) => {
+                let prompt_hooks = hooks_user_prompt_submit(text, hook_env)
+                if prompt_hooks.block is .Some(reason) {
+                    let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
+                } else {
+                    append_user_with_magic_notices(mut conv, text.clone(), magic_tools.clone())
+                    hooks_append_context_notice(mut conv, "UserPromptSubmit", prompt_hooks.notes)
+                }
+            },
+            .Ok(other) => {
+                if deferred_ch.try_send(other) is .Err(_) {
+                    let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "deferred input dropped: queue full" })
+                }
+            },
+            .Err(_) => break(),
+        }
+    }
+}
+
 priv fn producer_turn(
     mut conversation: Conversation,
     run: RunConfig,
@@ -860,7 +938,10 @@ priv fn producer_turn(
     compaction_sink: std.sync.Sink<str>,
     producer_sink: std.sync.Sink<TuiMsg>,
     waker: terminal.Waker,
-    cancel_flag: std.sync.Atomic<u64>
+    cancel_flag: std.sync.Atomic<u64>,
+    prompt_ch: std.sync.Channel<TuiInput>,
+    deferred_ch: std.sync.Channel<TuiInput>,
+    hook_env: std.sys.EnvMap
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
     let compaction_facts = config.compaction_loop_facts()
     let compaction_config = config.compaction_request_config()
@@ -875,9 +956,10 @@ priv fn producer_turn(
     let advisor_config = config.clone()
     advisor_config.model = advisor_model.clone()
     let advisor_api_key = runtime_api_key(advisor_config.clone())
+    let magic_tools = magic_keyword_tools_from_specs(specs.view_of())
     let turn_failed = false
     let completed: bool = try {
-        run_agent_persistent_batch_compaction_advisor_observed(mut conversation, run, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+        run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(mut conversation, run, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
             // Prefix guard: drain the compaction entries the loop reported
             // since the previous observation and sanction the next one as a
             // re-anchor, then observe the effective request body sent for this
@@ -904,7 +986,7 @@ priv fn producer_turn(
                     .Error { message } => publish_event(producer_sink, waker, Event.Error { message: message.clone() }),
                     _ => .Ok(())
                 }
-            })
+            }, || -> bool { cancel_flag.load(.SeqCst) != 0u64 })
         }, { (c: view Conversation) -> StreamBatch =>
             stream_completion_batch(c, compaction_config.clone(), specs.view_of(), compaction_api_key.clone())
         }, advisor_facts, { (c: view Conversation) -> StreamBatch =>
@@ -918,7 +1000,13 @@ priv fn producer_turn(
             let _ = compaction_sink.try_send(entry_id.clone())
             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: compaction_status_text(entry_id) })
             .Ok(())
-        } })?
+        } }, { (mut conv: Conversation) -> () =>
+            // Mid-turn follow-up injection: prompts submitted while this
+            // turn was running join the live conversation after the current
+            // tool batch, so the next provider request includes them. The
+            // UI already echoed each draft; nothing is re-published here.
+            tui_drain_follow_up(mut conv, prompt_ch, deferred_ch, hook_env, magic_tools.clone(), producer_sink, waker)
+        })?
     } catch {
         AgentError.Provider { message } => {
             turn_failed = true
@@ -2171,6 +2259,7 @@ priv fn start_new_session(
     let updated = apply_setting(state.file_config.clone(), "session_path", path.clone()) ?? state.file_config.clone()
     overlay_close(mut state)
     reset_render_frame_from_text(mut state.frame, "".clone())
+    thinking_clear_indicator(mut state)
     state.busy = false
     state.reasoning_live = false
     state.last_prompt = ""
@@ -2508,6 +2597,7 @@ priv fn process_slash_command(
                     state.scroll_from_bottom = 0u64
                     state.status_note = ""
                     state.metrics.note_user_input(expanded.len())
+                    finalize_turn_output(mut state)
                     push_line(mut state.frame, "> ${sanitize_text(expanded)}\n")
                 },
                 .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
@@ -2739,7 +2829,7 @@ priv fn process_slash_command(
             // Effort appears only when a non-default level is active, so the
             // default status line keeps its original length (and wrapping).
             let effort_part = if effort.is_empty() { "" } else { " · effort=${effort}" }
-            let line = "model=${state.config.model} · provider=${provider_label(state.config.clone())} (${url}) · profile=${if state.config.active_profile.is_empty() { "(none)" } else { state.config.active_profile.clone() }} · agent=${if state.config.default_agent.is_empty() { "(none)" } else { state.config.default_agent.clone() }}${effort_part} · ctx=${state.config.resolved_context_window()} · session=${session} · mode=${if state.plan_mode { "plan (read-only)" } else { "act" }} · reasoning=${if state.show_reasoning { "on" } else { "off" }}"
+            let line = "model=${state.config.model} · provider=${provider_label(state.config.clone())} (${url}) · profile=${if state.config.active_profile.is_empty() { "(none)" } else { state.config.active_profile.clone() }} · agent=${if state.config.default_agent.is_empty() { "(none)" } else { state.config.default_agent.clone()}}${effort_part} · ctx=${state.config.resolved_context_window()} · session=${session} · mode=${if state.plan_mode { "plan (read-only)" } else { "act" }} · thinking=${if thinking_full(state) { "full" } else { "minimal" }}"
             push_ui_status(mut state, line)
             .Some(.Redraw)
         },
@@ -2927,11 +3017,20 @@ priv fn process_slash_command(
         },
         .Thinking => {
             let value = std.text.ascii_lower_str(args.trim())
-            if value == "on" { state.show_reasoning = true }
-            else if value == "off" { state.show_reasoning = false }
-            else if value == "status" || value.is_empty() { state.show_reasoning = !state.show_reasoning }
-            else { push_ui_status(mut state, "usage: /thinking [on|off|status]".clone()); return .Some(.Redraw) }
-            push_ui_status(mut state, if state.show_reasoning { "reasoning display on".clone() } else { "reasoning display off".clone() })
+            if value == "on" {
+                // Session override: raw reasoning text until the session ends.
+                state.thinking_override = .Some(true)
+                let _ = prompt_sink.try_send(TuiInput.ThinkingOverride { full: true })
+                push_ui_status(mut state, "thinking display: full".clone())
+            } else if value == "off" {
+                state.thinking_override = .Some(false)
+                let _ = prompt_sink.try_send(TuiInput.ThinkingOverride { full: false })
+                push_ui_status(mut state, "thinking display: minimal".clone())
+            } else if value == "status" || value.is_empty() {
+                push_ui_status(mut state, "thinking display: ${if thinking_full(state) { "full" } else { "minimal" }}".clone())
+            } else {
+                push_ui_status(mut state, "usage: /thinking [on|off|status]".clone())
+            }
             .Some(.Redraw)
         },
         .Effort => {
@@ -3017,6 +3116,7 @@ priv fn process_slash_command(
                     state.scroll_from_bottom = 0u64
                     state.status_note = ""
                     state.metrics.note_user_input(prompt_text.len())
+                    finalize_turn_output(mut state)
                     push_line(mut state.frame, "> ${sanitize_text(prompt_text)}\n")
                 },
                 .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
@@ -3057,6 +3157,7 @@ priv fn process_slash_command(
                         state.scroll_from_bottom = 0u64
                         state.status_note = ""
                         state.metrics.note_user_input(prompt_text.len())
+                        finalize_turn_output(mut state)
                         push_line(mut state.frame, "> ${sanitize_text(prompt_text)}\n")
                     },
                     .Err(_) => push_ui_status(mut state, "prompt queue is full; try again".clone()),
@@ -3291,16 +3392,19 @@ priv fn draw_slash_popup(state: ComposerState, mut v: tui.View<TuiMsg>) {
     }
 }
 
-priv fn draw_key_hints(mut v: tui.View<TuiMsg>) {
+priv fn draw_key_hints(mut v: tui.View<TuiMsg>, busy: bool) {
     let hints: Vec<tui.kit.KeyHint> = [
         tui.kit.KeyHint { key: "Enter", label: "send" },
-        tui.kit.KeyHint { key: "Shift+Enter", label: "newline" },
-        tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" },
-        tui.kit.KeyHint { key: "/", label: "commands" },
-        tui.kit.KeyHint { key: "Ctrl+B", label: "sessions" },
-        tui.kit.KeyHint { key: "Ctrl+R", label: "history" },
-        tui.kit.KeyHint { key: "Ctrl+C", label: "quit" },
     ]
+    if busy {
+        hints.push(tui.kit.KeyHint { key: "Esc", label: "abort" })
+    }
+    hints.push(tui.kit.KeyHint { key: "Shift+Enter", label: "newline" })
+    hints.push(tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" })
+    hints.push(tui.kit.KeyHint { key: "/", label: "commands" })
+    hints.push(tui.kit.KeyHint { key: "Ctrl+B", label: "sessions" })
+    hints.push(tui.kit.KeyHint { key: "Ctrl+R", label: "history" })
+    hints.push(tui.kit.KeyHint { key: "Ctrl+C", label: "quit" })
     tui.kit.key_hints(mut v, "tui-hints", hints)
 }
 
@@ -3380,8 +3484,163 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
             draw_slash_popup(state, mut v)
         }
         draw_composer(state, mut v, composer_view)
-        draw_key_hints(mut v)
+        draw_key_hints(mut v, state.busy)
     }
+}
+
+/// Effective thinking display for a composer: a session `/thinking` override
+/// wins, otherwise the configured `thinking_display` decides.
+priv fn thinking_full(state: ComposerState) -> bool {
+    match state.thinking_override {
+        .Some(full) => full,
+        .None => state.config.resolved_thinking_display() == "full",
+    }
+}
+
+/// Spinner glyph for a tick index, cycling TUI_SPINNER_FRAMES.
+priv fn spinner_glyph_at(frame: u64) -> str {
+    let count = TUI_SPINNER_FRAMES.len()
+    TUI_SPINNER_FRAMES[frame % count]
+}
+
+/// True while the transcript tail row is the thinking indicator row (live or
+/// settled), so a tick/settle replaces that row instead of appending a
+/// duplicate. Callers gate on `thinking_indicator_live` separately.
+priv fn thinking_indicator_is_tail(state: ComposerState) -> bool {
+    let rows = transcript_row_count(state.frame.window)
+    if rows == 0u64 {
+        return false
+    }
+    match transcript_row_at(state.frame.window, rows - 1u64) {
+        .Some(row) => row.text.starts_with(TUI_THINKING_PREFIX.clone()),
+        .None => false,
+    }
+}
+
+/// Renders (or re-renders) the minimal-mode thinking indicator as the tail row
+/// of the transcript. The raw text buffer is kept in step with the window: the
+/// first show starts a fresh line, later ticks rewrite the indicator's own line
+/// so the spinner animates in place without growing the transcript.
+priv fn thinking_set_indicator(mut state: ComposerState, move line: str) {
+    if thinking_indicator_is_tail(state) {
+        let text = state.frame.text.clone()
+        let start = last_line_start(text)
+        state.frame.text = "${text[0..start]}${line}"
+        let _ = transcript_replace_tail(mut state.frame.window, line)
+        return
+    }
+    push_line(mut state.frame, line)
+}
+
+/// Starts the minimal-mode indicator for a reasoning block. `reasoning_live`
+/// marks the tail row as reasoning-family so the first answer flush starts a
+/// fresh line instead of coalescing onto it.
+priv fn thinking_begin_indicator(mut state: ComposerState) {
+    state.thinking_indicator_live = true
+    state.spinner_frame = 0u64
+    state.reasoning_live = true
+    thinking_set_indicator(mut state, "${TUI_THINKING_PREFIX} ${spinner_glyph_at(0u64)}")
+}
+
+/// Settles a live indicator to its static row and stops the spinner.
+priv fn thinking_settle_indicator(mut state: ComposerState) {
+    if !state.thinking_indicator_live {
+        return
+    }
+    state.thinking_indicator_live = false
+    state.spinner_frame = 0u64
+    thinking_set_indicator(mut state, TUI_THINKING_PREFIX.clone())
+}
+
+/// Clears indicator state without touching the transcript (transcript rebuild).
+priv fn thinking_clear_indicator(mut state: ComposerState) {
+    state.thinking_indicator_live = false
+    state.spinner_frame = 0u64
+    state.pending_text = ""
+}
+
+/// Byte offset where the last line of `text` starts: just past the final
+/// newline, or 0 when the buffer holds a single line.
+priv fn last_line_start(text: str) -> u64 {
+    let i = text.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if text.byte(i) == 10u8 {
+            return i + 1u64
+        }
+    }
+    0u64
+}
+
+/// Bytes of answer text to render now: the whole buffer once a newline (or the
+/// hard cap) arrives, otherwise the prefix up to the last word boundary once
+/// the buffer is long enough. 0 means keep buffering.
+priv fn pending_flush_cut(text: str) -> u64 {
+    if text.is_empty() {
+        return 0u64
+    }
+    if std.text.contains(text.clone(), "\n") || text.len() >= TUI_TEXT_FLUSH_MAX {
+        return text.len()
+    }
+    if text.len() < TUI_TEXT_FLUSH_MIN {
+        return 0u64
+    }
+    let cut = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 32u8 || byte == 9u8 {
+            cut = i + 1u64
+        }
+        i = i + 1u64
+    }
+    cut
+}
+
+/// Renders buffered answer text into the frame. A reasoning block or thinking
+/// indicator that owns the tail row gets a newline separator first, so answer
+/// text never runs onto a `  ∴ ` row.
+priv fn flush_pending_text(mut state: ComposerState) {
+    if state.pending_text.is_empty() {
+        return
+    }
+    let piece = state.pending_text.clone()
+    state.pending_text = ""
+    if state.reasoning_live && !state.frame.text.ends_with("\n") {
+        append_state(mut state.frame, "\n".clone())
+    }
+    state.reasoning_live = false
+    let _ = update(mut state.frame, TuiMsg.Text { delta: piece })
+}
+
+/// Renders the part of the buffer that is ready and keeps the rest pending.
+priv fn flush_pending_text_ready(mut state: ComposerState) {
+    let cut = pending_flush_cut(state.pending_text.clone())
+    if cut == 0u64 {
+        return
+    }
+    let whole = cut >= state.pending_text.len()
+    if whole {
+        flush_pending_text(mut state)
+        return
+    }
+    let piece = state.pending_text[0..cut].clone()
+    state.pending_text = state.pending_text[cut..].clone()
+    if state.reasoning_live && !state.frame.text.ends_with("\n") {
+        append_state(mut state.frame, "\n".clone())
+    }
+    state.reasoning_live = false
+    let _ = update(mut state.frame, TuiMsg.Text { delta: piece })
+}
+
+/// Mandatory flush point: any frame mutation that follows a reasoning or text
+/// stream must settle the thinking indicator and render buffered answer text
+/// first, so no output trails behind pending text.
+priv fn finalize_turn_output(mut state: ComposerState) {
+    if state.thinking_indicator_live {
+        thinking_settle_indicator(mut state)
+    }
+    flush_pending_text(mut state)
 }
 
 /// Routes one agent message into the frame and tracks busy/metrics transitions.
@@ -3480,22 +3739,24 @@ priv fn composer_update(
     if msg is .Done {
         state.busy = false
         state.status_note = ""
-        state.reasoning_live = false
     }
     if msg is .ToolCallStarted { .. } { state.metrics.note_tool_started() }
     if msg is .ToolCallEnded { .. } { state.metrics.note_tool_done() }
     if msg is .ToolCall { call_id, name, arguments } {
+        finalize_turn_output(mut state)
         state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone(), ok: true, duration_ms: 0u64 })
         state.status_note = "⚙ running ${name}"
         return .Redraw
     }
     if msg is .ToolCallStarted { call_id, name } {
+        finalize_turn_output(mut state)
         if pending_tool_index(state, call_id.clone()) is .None {
             state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: "", ok: true, duration_ms: 0u64 })
         }
         return .Redraw
     }
     if msg is .ToolCallEnded { call_id, name, ok, duration_ms } {
+        finalize_turn_output(mut state)
         match pending_tool_index(state, call_id.clone()) {
             .Some(at) => {
                 state.pending_tools[at].ok = ok
@@ -3511,6 +3772,7 @@ priv fn composer_update(
         return .Redraw
     }
     if msg is .ToolResult { call_id, ok, output, error } {
+        finalize_turn_output(mut state)
         let taken = pending_tool_take(mut state, call_id.clone())
         let pending = match taken {
             .Some(item) => item,
@@ -3528,6 +3790,7 @@ priv fn composer_update(
         flush_pending_tools(mut state)
     }
     if msg is .TranscriptReset { text } {
+        thinking_clear_indicator(mut state)
         state.reasoning_live = false
         state.pending_tools = []
         if text.is_empty() {
@@ -3563,9 +3826,23 @@ priv fn composer_update(
         return .Redraw
     }
     if msg is .Reasoning { delta } {
-        if !state.show_reasoning || delta.is_empty() {
+        if delta.is_empty() {
             return .None
         }
+        if !thinking_full(state) {
+            // Minimal display: raw reasoning never reaches the transcript; a
+            // live spinner indicator marks the block while it streams, and
+            // further deltas while live are ignored.
+            if !state.thinking_indicator_live {
+                thinking_begin_indicator(mut state)
+                return .Redraw
+            }
+            return .None
+        }
+        if state.thinking_indicator_live {
+            thinking_settle_indicator(mut state)
+        }
+        flush_pending_text(mut state)
         if !state.reasoning_live {
             push_line(mut state.frame, "  ∴ ${sanitize_text(delta.clone())}")
             state.reasoning_live = true
@@ -3574,17 +3851,40 @@ priv fn composer_update(
         }
         return .Redraw
     }
-    if msg is .Text { .. } {
-        if state.reasoning_live && !state.frame.text.ends_with("\n") {
-            append_state(mut state.frame, "\n".clone())
+    if msg is .Text { delta } {
+        if delta.is_empty() {
+            return .None
         }
-        state.reasoning_live = false
+        if state.thinking_indicator_live {
+            thinking_settle_indicator(mut state)
+        }
+        // Buffer answer text: lines render as they complete, long
+        // newline-free lines flow at word boundaries, and everything is held
+        // back only until the next mandatory flush point. Raw deltas are
+        // buffered; the flush path runs them through the text sanitizer.
+        state.pending_text = "${state.pending_text}${delta}"
+        flush_pending_text_ready(mut state)
+        return .Redraw
+    }
+    if msg is .SpinnerTick {
+        if !state.thinking_indicator_live || thinking_full(state) {
+            return .None
+        }
+        if !thinking_indicator_is_tail(state) {
+            // The transcript moved under the indicator (scroll/reset); stop.
+            state.thinking_indicator_live = false
+            return .None
+        }
+        state.spinner_frame = state.spinner_frame + 1u64
+        thinking_set_indicator(mut state, "${TUI_THINKING_PREFIX} ${spinner_glyph_at(state.spinner_frame)}")
+        return .Redraw
     }
     if msg is .InteractivePrompt { id, kind, prompt, options } {
         // A pending prompt owns the composer until the user answers it: render
         // the question, show suggested options, and arm Enter/Esc handling in
         // composer_on_key. Answering never starts a new turn.
         let parsed_kind = interactive_kind_parse(kind) ?? .Ask
+        finalize_turn_output(mut state)
         state.pending_prompt = .Some(PendingInteractivePrompt { id: id.clone(), kind: parsed_kind, prompt: prompt.clone(), options: options.clone() })
         push_line(mut state.frame, "? ${sanitize_text(prompt.clone())}\n")
         if !options.is_empty() {
@@ -3607,6 +3907,17 @@ priv fn composer_update(
             "answer pending — type your answer, Enter to send · Esc to cancel".clone()
         }
         return .Redraw
+    }
+    // Tool calls, results, errors, and Done all mutate the frame: settle the
+    // thinking indicator and render any buffered answer text first so the
+    // recovery screen and tool boxes never trail behind pending text.
+    if msg is .ToolCall || msg is .ToolCallStarted || msg is .ToolCallEnded || msg is .ToolResult || msg is .Error || msg is .Done || msg is .Status {
+        finalize_turn_output(mut state)
+    }
+    if msg is .Done {
+        // After the flush above: a completed turn never carries a reasoning
+        // block into the next message.
+        state.reasoning_live = false
     }
     update(mut state.frame, move msg)
 }
@@ -4210,6 +4521,7 @@ priv fn composer_on_key(
                     state.scroll_from_bottom = 0u64
                     state.status_note = ""
                     state.metrics.note_user_input(text.len())
+                    finalize_turn_output(mut state)
                     push_line(mut state.frame, "> ${sanitize_text(text)}\n")
                 },
                 .Err(_) => {
@@ -4714,7 +5026,7 @@ pub fn render_resume_recap(conversation: Conversation) -> str {
 /// Renders persisted conversation messages into the TUI transcript form used
 /// on startup/resume, including optional reasoning, tool calls, and bounded
 /// tool-result previews. Copy/selection works over these rendered raw rows.
-pub fn render_conversation_history(conversation: Conversation) -> str {
+pub fn render_conversation_history(conversation: Conversation, thinking_full: bool) -> str {
     let out = std.text.with_capacity(1024u64)
     // Pair each assistant tool call with its role=tool result so resumed
     // transcripts show the same combined call+output boxes as live turns.
@@ -4736,12 +5048,18 @@ pub fn render_conversation_history(conversation: Conversation) -> str {
             }
         } else if message.role == "assistant" {
             if message.reasoning is .Some(reasoning) && !reasoning.is_empty() {
-                let clean = sanitize_text(reasoning.clone())
-                let lines = std.text.split(clean, "\n")
-                for line in lines {
-                    if !line.is_empty() {
-                        out.push("  ∴ ${line}\n")
+                if thinking_full {
+                    let clean = sanitize_text(reasoning.clone())
+                    let lines = std.text.split(clean, "\n")
+                    for line in lines {
+                        if !line.is_empty() {
+                            out.push("  ∴ ${line}\n")
+                        }
                     }
+                } else {
+                    // Minimal display: persisted reasoning never re-enters the
+                    // transcript; one static indicator line per block marks it.
+                    out.push("${TUI_THINKING_PREFIX}\n")
                 }
             }
             if !message.content.is_empty() {
@@ -4849,6 +5167,16 @@ pub fn run_tui() -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWake
     )
 }
 
+/// Poll interval for the per-turn cancel watchdog: short enough that an Esc
+/// press aborts a blocked stream read or tool batch within ~250ms.
+priv const TUI_CANCEL_WATCHDOG_MS: i64 = 10
+
+/// Runs one producer turn inside a lexical scope with a cancel watchdog.
+/// The watchdog polls the shared Esc `cancel_flag`; when set it cancels the
+/// scope's own token, which unblocks the HTTP reactor's read loop and the
+/// tool process poller (both check `std.tasks.scope_cancelled()`) without
+/// touching the persistent producer/UI scope. The scope is fresh per turn,
+/// so cancellation never leaks into the next turn.
 priv fn producer_turn_scoped(
     mut conversation: Conversation,
     run: RunConfig,
@@ -4861,10 +5189,39 @@ priv fn producer_turn_scoped(
     compaction_sink: std.sync.Sink<str>,
     producer_sink: std.sync.Sink<TuiMsg>,
     waker: terminal.Waker,
-    cancel_flag: std.sync.Atomic<u64>
+    cancel_flag: std.sync.Atomic<u64>,
+    prompt_ch: std.sync.Channel<TuiInput>,
+    deferred_ch: std.sync.Channel<TuiInput>,
+    hook_env: std.sys.EnvMap
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
     let _ = cancel_flag.store(0u64, .SeqCst)
-    let _ = producer_turn(mut conversation, run, config, specs, api_key, session_path, mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag)
+    let _ = scope {
+        let tok = std.tasks.scope_token()
+        let done = std.sync.Atomic.new<u64>(0)
+        let watchdog = fork {
+            while done.load(.SeqCst) == 0u64 {
+                if cancel_flag.load(.SeqCst) != 0u64 {
+                    tok.cancel()
+                    break()
+                }
+                let slept = try {
+                    std.tasks.sleep(std.time.millis(TUI_CANCEL_WATCHDOG_MS))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept {
+                    break()
+                }
+            }
+        }
+        let result = producer_turn(mut conversation, run, config, specs, api_key, session_path, mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        // Stop the watchdog before the scope exits so its join is bounded
+        // and no fork outlives the turn.
+        let _ = done.store(1u64, .SeqCst)
+        let _ = std.tasks.Task.join(move watchdog)
+        result
+    }
 }
 
 pub fn run_agent_tui(
@@ -4920,6 +5277,10 @@ pub fn run_agent_tui(
         let producer_sink = sink.share()
         let prompt_ch = std.sync.Channel.new<TuiInput>(TUI_PROMPT_CAPACITY)
         let prompt_sink = prompt_ch.sink()
+        // Mid-turn follow-up stash: the drain closure parks non-prompt
+        // inputs pulled off prompt_ch during a running turn here; the recv
+        // loop processes them before anything still queued.
+        let deferred_ch = std.sync.Channel.new<TuiInput>(TUI_PROMPT_CAPACITY)
         // Broker watcher plumbing: the producer announces the active session's
         // broker directory on every switch; the watcher scans it for request
         // files and publishes each unseen one into the UI inbox. Declared here
@@ -4935,6 +5296,13 @@ pub fn run_agent_tui(
         let compaction_sink = compaction_entries.sink()
         let watcher_sink = sink.share()
         let watcher_stop = std.sync.Atomic.new<u64>(0)
+        // Spinner ticker plumbing: the ticker fiber publishes TuiMsg.SpinnerTick
+        // only while `ticker_active` is set (the live thinking indicator is on
+        // screen), so an idle transcript costs no repaints. Declared here
+        // (like watcher_stop) so the fork borrows end before the outer releases.
+        let ticker_sink = sink.share()
+        let ticker_stop = std.sync.Atomic.new<u64>(0)
+        let ticker_active = std.sync.Atomic.new<u64>(0)
         let ui_status = scope {
         let task = fork {
         let config_path = task_path.clone()
@@ -4961,6 +5329,10 @@ pub fn run_agent_tui(
                 }
                 let specs = tui_agent_specs(config.clone(), std.sys.Env.snapshot())?
                 let plan_mode = false
+                // Session thinking-display override from `/thinking on|off`;
+                // None follows the config. Used when replaying history so
+                // resume/compact/new-session match the live display mode.
+                let thinking_override: Option<bool> = .None
                 let key = runtime_api_key(config.clone())
                 // Persistent prefix guard for this producer session: created
                 // once, observed per provider request, re-anchored on
@@ -5003,7 +5375,7 @@ pub fn run_agent_tui(
                         initial_prompt_ready = true
                     }
                 }
-                let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone()) })
+                let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
                 let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path: active_session_path.clone(), title: conversation_display_title(conversation.clone()) })
                 if startup_error is .Some(reason) {
                     let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
@@ -5011,7 +5383,7 @@ pub fn run_agent_tui(
                 }
                 if initial_prompt_ready {
                     let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag)
+                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                     let _ = publish_event(producer_sink, waker, Event.Done)
                 }
                 // Automatic local-provider poll: expose the models the local
@@ -5023,10 +5395,17 @@ pub fn run_agent_tui(
                 }
                 let running = true
                 while running {
-                    let next: Option<TuiInput> = try {
-                        .Some(std.sync.Channel.recv(prompt_ch)?)
-                    } catch {
-                        std.sync.ChannelClosed {} => .None,
+                    // Inputs parked by a mid-turn follow-up drain are
+                    // processed first: they were pulled off prompt_ch
+                    // before the still-queued items arrived, so checking
+                    // the stash here keeps arrival order.
+                    let next: Option<TuiInput> = match deferred_ch.try_recv() {
+                        .Ok(parked) => .Some(parked),
+                        .Err(_) => try {
+                            .Some(std.sync.Channel.recv(prompt_ch)?)
+                        } catch {
+                            std.sync.ChannelClosed {} => .None,
+                        },
                     }
                     let .Some(input) = next else {
                         running = false
@@ -5067,7 +5446,7 @@ pub fn run_agent_tui(
                                 hooks_append_context_notice(mut conversation, "UserPromptSubmit", prompt_hooks.notes)
                                 last_prompt = text.clone()
                                 let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                                producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag)
+                                producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                                 let _ = publish_event(producer_sink, waker, Event.Done)
                             }
                         },
@@ -5084,6 +5463,9 @@ pub fn run_agent_tui(
                             if conversation.system_prompt != updated_prompt {
                                 conversation.system_prompt = updated_prompt
                             }
+                        },
+                        .ThinkingOverride { full } => {
+                            thinking_override = .Some(full)
                         },
                         .PlanMode { enabled } => {
                             plan_mode = enabled
@@ -5110,7 +5492,7 @@ pub fn run_agent_tui(
                                     // the rewritten body re-anchors instead of
                                     // reporting the compaction as drift.
                                     let _ = prefix_monitor.invalidate_for_compaction(entry_id.clone())
-                                    let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone()) })
+                                    let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
                                     let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "compacted: ${entry_id}".clone() })
                                 },
                                 .Blocked { reason } => {
@@ -5162,7 +5544,7 @@ pub fn run_agent_tui(
                             plan_mode = false
                             run.plan_mode = false
                             last_prompt = "".clone()
-                            let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone()) })
+                            let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title: conversation_display_title(conversation.clone()) })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: render_resume_recap(conversation.clone()) })
                             let _ = publish_event(producer_sink, waker, Event.Done)
@@ -5293,7 +5675,7 @@ pub fn run_agent_tui(
                                         append_user_with_magic_notices(mut conversation, last_prompt.clone(), magic_keyword_tools_from_specs(specs.view_of()))
                                     }
                                     let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag)
+                                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                                 }
                             }
                             let _ = publish_event(producer_sink, waker, Event.Done)
@@ -5322,6 +5704,32 @@ pub fn run_agent_tui(
         let watcher = fork {
             interactive_watcher(interactive_ch, watcher_sink, waker, watcher_stop, initial_interactive_dir)
         }
+        let ticker = fork {
+            loop {
+                if ticker_stop.load(.SeqCst) != 0u64 {
+                    break()
+                }
+                if ticker_active.load(.SeqCst) != 0u64 {
+                    match ticker_sink.try_send(TuiMsg.SpinnerTick) {
+                        .Ok(()) => {
+                            let _ = waker.wake()
+                        },
+                        .Err(_) => {},
+                    }
+                }
+                // Native sleeps come from std.tasks.sleep (fiber_sleep is the
+                // VM-only virtual-time park); a cancelled scope ends the tick.
+                let slept = try {
+                    std.tasks.sleep(std.time.millis(TUI_SPINNER_TICK_MS.to_i64()))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false,
+                }
+                if !slept {
+                    break()
+                }
+            }
+        }
         let state = ComposerState.with_config(config.clone(), config_path.clone())
         state.interactive_dir = interactive_fallback.clone()
         // Seed the OSC 2 window title once; the update/event closures re-emit
@@ -5346,6 +5754,9 @@ pub fn run_agent_tui(
             let done = msg is .Done
             let turn_errored = s.turn_errored
             let action = composer_update(mut s, move msg, quit_requested)
+            // Gate the spinner ticker on the live indicator: ticks only while
+            // a minimal-mode thinking block is streaming on screen.
+            let _ = ticker_active.store(if s.thinking_indicator_live && !thinking_full(s) { 1u64 } else { 0u64 }, .SeqCst)
             // Keep the window title in sync with model/session changes (deduped).
             let _ = note_terminal_title(mut s)
             let body = tui_turn_notification_body(was_busy, if errored { true } else { turn_errored }, done)
@@ -5375,24 +5786,30 @@ pub fn run_agent_tui(
         let _ = quit_requested.fetch_or(1u64, .SeqCst)
     }
     let _ = watcher_stop.store(1u64, .SeqCst)
+    let _ = ticker_stop.store(1u64, .SeqCst)
     std.sync.Channel.close(prompt_ch)
+    std.sync.Channel.close(deferred_ch)
     std.sync.Channel.close(inbox)
     std.sync.Channel.release(move inbox)
     std.sync.Sink.release(move sink)
         if quit_requested.load(.SeqCst) != 0u64 {
             std.tasks.Task.cancel(move task)
             std.tasks.Task.cancel(move watcher)
+            std.tasks.Task.cancel(move ticker)
         } else {
             let _ = std.tasks.Task.join(move task)
             let _ = std.tasks.Task.join(move watcher)
+            let _ = std.tasks.Task.join(move ticker)
         }
         ui_status
         }
         std.sync.Sink.release(move producer_sink)
         std.sync.Sink.release(move watcher_sink)
+        std.sync.Sink.release(move ticker_sink)
         std.sync.Sink.release(move interactive_dir_sink)
         std.sync.Channel.release(move interactive_ch)
         std.sync.Channel.release(move prompt_ch)
+        std.sync.Channel.release(move deferred_ch)
         std.sync.Sink.release(move prompt_sink)
         std.sync.Sink.release(move compaction_sink)
         std.sync.Channel.release(move compaction_entries)
@@ -6807,19 +7224,97 @@ test "slash new starts a new session path and asks producer to switch" {
     }
 }
 
-test "reasoning deltas render separately and toggle hides them" {
+test "minimal mode hides raw reasoning behind a live spinner indicator" {
     provide { std.sys.Env.Test } {
     let state = ComposerState.new()
     let quit = std.sync.Atomic.new<u64>(0)
+    // Minimal is the default: raw reasoning never enters the transcript.
     let _ = composer_update(mut state, TuiMsg.Reasoning { delta: "thinking".clone() }, quit)
-    assert state.frame.text == "  ∴ thinking"
-    let _ = composer_update(mut state, TuiMsg.Text { delta: "answer".clone() }, quit)
-    assert state.frame.text == "  ∴ thinking\nanswer"
-    state.show_reasoning = false
-    let before = state.frame.text.clone()
-    let action = composer_update(mut state, TuiMsg.Reasoning { delta: "hidden".clone() }, quit)
+    assert state.frame.text == "${TUI_THINKING_PREFIX} -"
+    assert state.thinking_indicator_live
+    // Later deltas while live are ignored (no growth, no raw text).
+    let action = composer_update(mut state, TuiMsg.Reasoning { delta: "more".clone() }, quit)
     assert action is .None
-    assert state.frame.text == before
+    assert state.frame.text == "${TUI_THINKING_PREFIX} -"
+    // The spinner ticks cycle the glyph in place.
+    let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
+    assert state.frame.text == "${TUI_THINKING_PREFIX} /"
+    let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
+    let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
+    let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
+    assert state.frame.text == "${TUI_THINKING_PREFIX} -"
+    // Answer text settles the indicator to its static row; the short run
+    // buffers until Done.
+    let _ = composer_update(mut state, TuiMsg.Text { delta: "answer".clone() }, quit)
+    assert state.frame.text == TUI_THINKING_PREFIX
+    assert !state.thinking_indicator_live
+    assert state.pending_text == "answer"
+    let _ = composer_update(mut state, TuiMsg.Done, quit)
+    assert state.frame.text == "${TUI_THINKING_PREFIX}\nanswer"
+    // A fresh reasoning block starts a new live indicator.
+    let _ = composer_update(mut state, TuiMsg.Reasoning { delta: "again".clone() }, quit)
+    assert state.frame.text == "${TUI_THINKING_PREFIX}\nanswer\n${TUI_THINKING_PREFIX} -"
+    }
+}
+
+test "full mode renders raw reasoning deltas" {
+    provide { std.sys.Env.Test } {
+    let state = ComposerState.new()
+    state.thinking_override = .Some(true)
+    let quit = std.sync.Atomic.new<u64>(0)
+    let _ = composer_update(mut state, TuiMsg.Reasoning { delta: "step one".clone() }, quit)
+    let _ = composer_update(mut state, TuiMsg.Reasoning { delta: " more".clone() }, quit)
+    assert state.frame.text == "  ∴ step one more"
+    assert !state.thinking_indicator_live
+    // Short newline-free text buffers until a flush point (Done here).
+    let _ = composer_update(mut state, TuiMsg.Text { delta: "answer".clone() }, quit)
+    assert state.pending_text == "answer"
+    let _ = composer_update(mut state, TuiMsg.Done, quit)
+    assert state.frame.text == "  ∴ step one more\nanswer"
+    }
+}
+
+test "pending text flushes at newlines, word boundaries, and mandatory points" {
+    provide { std.sys.Env.Test } {
+    let state = ComposerState.new()
+    let quit = std.sync.Atomic.new<u64>(0)
+    // Short newline-free runs stay buffered.
+    let _ = composer_update(mut state, TuiMsg.Text { delta: "hello".clone() }, quit)
+    assert state.frame.text == ""
+    assert state.pending_text == "hello"
+    // A newline flushes the whole buffer.
+    let _ = composer_update(mut state, TuiMsg.Text { delta: " world\n".clone() }, quit)
+    assert state.frame.text == "hello world\n"
+    assert state.pending_text == ""
+    // A long newline-free run flows at word boundaries once >= 64 chars.
+    let _ = composer_update(mut state, TuiMsg.Text { delta: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu".clone() }, quit)
+    assert state.pending_text != ""
+    assert state.frame.text.contains("alpha beta")
+    // A tool call flushes whatever remains.
+    let _ = composer_update(mut state, TuiMsg.ToolCallStarted { call_id: "c1".clone(), name: "bash".clone() }, quit)
+    assert state.pending_text == ""
+    assert state.frame.text.contains("zeta")
+    // Done flushes too.
+    let _ = composer_update(mut state, TuiMsg.Text { delta: "tail".clone() }, quit)
+    let _ = composer_update(mut state, TuiMsg.Done, quit)
+    assert state.frame.text.contains("tail")
+    assert state.pending_text == ""
+    }
+}
+
+test "thinking mode follows config and session override precedence" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+    let minimal = ComposerState.new()
+    assert !thinking_full(minimal)
+    let full = ComposerState.with_config(Config { thinking_display: "full".clone(), ..Config.default() }, "".clone())
+    assert thinking_full(full)
+    // Session override wins over config in both directions.
+    let overridden = ComposerState.with_config(Config { thinking_display: "full".clone(), ..Config.default() }, "".clone())
+    overridden.thinking_override = .Some(false)
+    assert !thinking_full(overridden)
+    let underridden = ComposerState.new()
+    underridden.thinking_override = .Some(true)
+    assert thinking_full(underridden)
     }
 }
 
@@ -6995,7 +7490,7 @@ test "history renderer includes user assistant reasoning and tools" {
     let call = ToolCall { id: "c1".clone(), name: "bash".clone(), arguments: "{\"command\":\"echo hi\"}".clone() }
     conversation.messages.push(Message { role: "assistant".clone(), content: "done".clone(), tool_calls: [call], tool_call_id: .None, stop_reason: .None, error_message: .None, reasoning: .Some("step by step".clone()) })
     conversation.messages.push(Message { role: "tool".clone(), content: "hi".clone(), tool_calls: [], tool_call_id: .Some("c1".clone()), stop_reason: .None, error_message: .None })
-    let rendered = render_conversation_history(conversation)
+    let rendered = render_conversation_history(conversation, true)
     assert rendered.contains("> hello")
     assert rendered.contains("  ∴ step by step")
     assert rendered.contains("done")
@@ -8069,4 +8564,122 @@ priv fn collection_distinct(colors: [tui.Color]) -> bool {
         i += 1u64
     }
     true
+}
+
+test "follow-up drain appends gated prompts and parks control inputs" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let hook_env = std.sys.EnvMap.from([("PWD", "/nonexistent-dir")])?
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let deferred_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let _ = sink.try_send(TuiInput.Prompt { text: "follow one" })
+        let _ = sink.try_send(TuiInput.ReloadConfig)
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let msg_ch = std.sync.Channel.new<TuiMsg>(1)
+        let msg_sink = msg_ch.sink()
+        tui_drain_follow_up(mut conversation, prompt_ch, deferred_ch, hook_env, [], msg_sink, waker)
+        // The queued prompt was appended; the control input was parked.
+        let appended = conversation.messages.len() == 2u64
+            && conversation.messages[1].role == "user"
+            && conversation.messages[1].content == "follow one"
+        let parked_reload = match deferred_ch.try_recv() {
+            .Ok(TuiInput.ReloadConfig) => true,
+            _ => false,
+        }
+        let prompt_empty = match prompt_ch.try_recv() {
+            .Err(_) => true,
+            _ => false,
+        }
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.close(deferred_ch)
+        std.sync.Channel.close(msg_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Channel.release(move deferred_ch)
+        std.sync.Channel.release(move msg_ch)
+        std.sync.Sink.release(move sink)
+        std.sync.Sink.release(move msg_sink)
+        terminal.WakeChannel.close(move wake)
+        assert appended
+        assert parked_reload
+        assert prompt_empty
+    }
+}
+
+test "turn cancel watchdog ends the turn gracefully and the next turn runs clean" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, http.Client.Stub(.empty()), terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let hook_env = std.sys.EnvMap.from([("PWD", "/nonexistent-dir")])?
+        let config = Config { provider_url: "http://local/v1/one".clone(), model: "test-model".clone(), ..Config.default() }
+        let next_config = Config { provider_url: "http://local/v1/two".clone(), model: "test-model".clone(), ..Config.default() }
+        let run = config.run_config()
+        let specs: Vec<ToolSpec> = []
+        let session_path = "/cancel-watchdog.json"
+        // A long stream gives the watchdog room to fire mid-turn; the test
+        // accepts either outcome (aborted partial or completed) as long as
+        // the turn terminates gracefully and leaves no sticky state.
+        let body = ""
+        let n = 0u64
+        while n < 400u64 {
+            body.push("data: {\"choices\":[{\"delta\":{\"content\":\"chunk\"}}]}\n\n")
+            n += 1u64
+        }
+        body.push("data: [DONE]\n\n")
+        http.ClientStubCtrl.on_post("/v1/one/chat/completions", 200, body)
+        http.ClientStubCtrl.on_post("/v1/two/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n")
+        let inbox = std.sync.Channel.new<TuiMsg>(512)
+        let producer_sink = inbox.sink()
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let cancel_flag = std.sync.Atomic.new<u64>(0)
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let deferred_ch = std.sync.Channel.new<TuiInput>(4)
+        let compaction_entries = std.sync.Channel.new<str>(4)
+        let compaction_sink = compaction_entries.sink()
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        let _ = scope {
+            // Esc stand-in: raise the cancel flag shortly after the turn
+            // starts; the fork is joined before this scope exits.
+            let setter = fork {
+                let _ = try {
+                    std.tasks.sleep(std.time.millis(20))?
+                } catch {
+                    std.tasks.Cancelled { .. } => (),
+                }
+                let _ = cancel_flag.store(1u64, .SeqCst)
+            }
+            producer_turn_scoped(mut conversation, run, config.clone(), specs.clone(), "".clone(), session_path.clone(), mut PrefixRuntime.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+            let _ = std.tasks.Task.join(move setter)
+        }
+        // The first turn always terminates; whether it aborted or completed
+        // depends on the watchdog racing the stream, so only assert it ran.
+        let saved = load_conversation(session_path) ?? Conversation.new("system", 1)
+        assert saved.messages.len() >= 1u64
+        // The flag was raised during the turn; the next turn must start from
+        // a fresh scope with the flag reset — no sticky cancellation. A
+        // separate session path keeps this turn's assertions deterministic.
+        let next_path = "/cancel-watchdog-next.json"
+        let next_run = next_config.run_config()
+        let next_conversation = Conversation.new("system", 4)
+        next_conversation.append_user("again")
+        producer_turn_scoped(mut next_conversation, next_run, next_config.clone(), specs.clone(), "".clone(), next_path.clone(), mut PrefixRuntime.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        assert cancel_flag.load(.SeqCst) == 0u64
+        let final_saved = load_conversation(next_path) ?? Conversation.new("system", 1)
+        let last = final_saved.messages[final_saved.messages.len() - 1u64]
+        assert last.role == "assistant"
+        assert last.content == "done"
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.close(deferred_ch)
+        std.sync.Channel.close(compaction_entries)
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Channel.release(move deferred_ch)
+        std.sync.Channel.release(move compaction_entries)
+        std.sync.Channel.release(move inbox)
+        std.sync.Sink.release(move producer_sink)
+        std.sync.Sink.release(move compaction_sink)
+        terminal.WakeChannel.close(move wake)
+    }
 }

@@ -890,18 +890,25 @@ priv fn response_failure_replayable(status: u16, kind: http.ResponseError) -> bo
 }
 
 pub fn stream_completion(conversation: view Conversation, config: Config, specs: [ToolSpec], api_key: str) -> std.Result<Vec<StreamEvent>, AgentError> needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
-    stream_completion_observed(conversation, config, specs, api_key, { (_: view StreamEvent) -> std.Result<(), AgentError> => .Ok(()) })
+    stream_completion_observed(conversation, config, specs, api_key, { (_: view StreamEvent) -> std.Result<(), AgentError> => .Ok(()) }, || -> bool { false })
 }
 
+/// Observed streaming completion. `cancel` is the cancellation probe checked
+/// between read-loop iterations (the TUI's shared Esc flag): a true result
+/// stops the attempt promptly with `AgentError.Cancelled`, mirroring native
+/// scope cancellation. The probe fires only between reads — a blocked
+/// `read_body` still returns on the HTTP client's idle timeout or a native
+/// scope cancellation.
 pub fn stream_completion_observed(
     conversation: view Conversation,
     config: Config,
     specs: [ToolSpec],
     api_key: str,
-    emit: (view StreamEvent) -> std.Result<(), AgentError> from {}
+    emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
+    cancel: || -> bool
 ) -> std.Result<Vec<StreamEvent>, AgentError> needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     let events: Vec<StreamEvent> = []
-    let result = stream_completion_into_observed(conversation, config, specs, api_key, emit, mut events)
+    let result = stream_completion_into_observed(conversation, config, specs, api_key, emit, cancel, mut events)
     match result {
         .Ok(()) => .Ok(events),
         .Err(error) => .Err(error),
@@ -914,18 +921,21 @@ pub fn stream_completion_batch(
     specs: [ToolSpec],
     api_key: str
 ) -> StreamBatch needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
-    stream_completion_batch_observed(conversation, config, specs, api_key, { (_: view StreamEvent) -> std.Result<(), AgentError> => .Ok(()) })
+    stream_completion_batch_observed(conversation, config, specs, api_key, { (_: view StreamEvent) -> std.Result<(), AgentError> => .Ok(()) }, || -> bool { false })
 }
 
+/// Observed batch streaming completion; same `emit`/`cancel` contract as
+/// `stream_completion_observed`, with the event record retained even on error.
 pub fn stream_completion_batch_observed(
     conversation: view Conversation,
     config: Config,
     specs: [ToolSpec],
     api_key: str,
-    emit: (view StreamEvent) -> std.Result<(), AgentError> from {}
+    emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
+    cancel: || -> bool
 ) -> StreamBatch needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     let events: Vec<StreamEvent> = []
-    let result = stream_completion_into_observed(conversation, config, specs, api_key, emit, mut events)
+    let result = stream_completion_into_observed(conversation, config, specs, api_key, emit, cancel, mut events)
     match result {
         .Ok(()) => StreamBatch { events, error: .None },
         .Err(error) => StreamBatch { events, error: .Some(error) },
@@ -933,12 +943,14 @@ pub fn stream_completion_batch_observed(
 }
 
 /// Whether a stream event carries meaningful assistant output. Mirrors the
-/// reference's meaningful-completion check: only non-empty text and tool-call
-/// argument deltas commit; protocol markers (`Done`, `Finish`, `Usage`,
-/// id-only tool frames) stay pre-output.
+/// reference's meaningful-completion check: non-empty text, reasoning, and
+/// tool-call argument deltas commit (the reference `thinking_delta` gate);
+/// protocol markers (`Done`, `Finish`, `Usage`, id-only tool frames) stay
+/// pre-output.
 priv fn is_meaningful_stream_event(event: StreamEvent) -> bool {
     match event {
         .Text { delta } => delta.len() > 0u64,
+        .Reasoning { delta } => delta.len() > 0u64,
         .ToolCallDelta { arguments, .. } => arguments.len() > 0u64,
         .ToolCallObjectDelta { arguments, .. } => arguments.len() > 0u64,
         _ => false,
@@ -986,6 +998,7 @@ priv fn stream_attempt(
     policy: TimeoutPolicy,
     responses: bool,
     emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
+    cancel: || -> bool,
 ) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     let buffered: Vec<StreamEvent> = []
     let decoded: Vec<StreamEvent> = []
@@ -1034,7 +1047,7 @@ priv fn stream_attempt(
     live = live_request_headers(live, live.started_ms)
     let _read = try {
         while true {
-            if std.tasks.scope_cancelled() {
+            if std.tasks.scope_cancelled() || cancel() {
                 failed = .Some(AgentError.Cancelled)
                 break
             }
@@ -1100,17 +1113,26 @@ priv fn stream_attempt(
                             }
                             buffered.push(move event)
                         } else {
-                            committed = true
-                            live = live_request_first_event(live, now_ms)
-                            for queued in buffered {
-                                if !observer_failed {
-                                    match emit(queued) {
-                                        .Ok(()) => {},
-                                        .Err(error) => {
-                                            observer_failed = true
-                                            failed = .Some(error)
-                                        },
+                            // Commit once: the held pre-output prefix is
+                            // delivered exactly once, in order, and drained so
+                            // later events cannot re-emit it. Re-emitting the
+                            // prefix on every post-commit event duplicated the
+                            // reasoning channel once per streamed delta.
+                            if !committed {
+                                committed = true
+                                live = live_request_first_event(live, now_ms)
+                                let prefix = std.mem.replace(mut buffered, [])
+                                prefix.drain_with { move queued =>
+                                    if !observer_failed {
+                                        match emit(queued.clone()) {
+                                            .Ok(()) => {},
+                                            .Err(error) => {
+                                                observer_failed = true
+                                                failed = .Some(error)
+                                            },
+                                        }
                                     }
+                                    decoded.push(move queued)
                                 }
                             }
                             if !observer_failed {
@@ -1133,7 +1155,7 @@ priv fn stream_attempt(
             if observer_failed {
                 break
             }
-            if std.tasks.scope_cancelled() {
+            if std.tasks.scope_cancelled() || cancel() {
                 failed = .Some(AgentError.Cancelled)
                 break
             }
@@ -1170,17 +1192,26 @@ priv fn stream_attempt(
                             }
                             buffered.push(move event)
                         } else {
-                            committed = true
-                            live = live_request_first_event(live, now_ms)
-                            for queued in buffered {
-                                if !observer_failed {
-                                    match emit(queued) {
-                                        .Ok(()) => {},
-                                        .Err(error) => {
-                                            observer_failed = true
-                                            failed = .Some(error)
-                                        },
+                            // Commit once: the held pre-output prefix is
+                            // delivered exactly once, in order, and drained so
+                            // later events cannot re-emit it. Re-emitting the
+                            // prefix on every post-commit event duplicated the
+                            // reasoning channel once per streamed delta.
+                            if !committed {
+                                committed = true
+                                live = live_request_first_event(live, now_ms)
+                                let prefix = std.mem.replace(mut buffered, [])
+                                prefix.drain_with { move queued =>
+                                    if !observer_failed {
+                                        match emit(queued.clone()) {
+                                            .Ok(()) => {},
+                                            .Err(error) => {
+                                                observer_failed = true
+                                                failed = .Some(error)
+                                            },
+                                        }
                                     }
+                                    decoded.push(move queued)
                                 }
                             }
                             if !observer_failed {
@@ -1200,7 +1231,7 @@ priv fn stream_attempt(
                 }
             }
             if !observer_failed {
-                if std.tasks.scope_cancelled() {
+                if std.tasks.scope_cancelled() || cancel() {
                     failed = .Some(AgentError.Cancelled)
                 } else {
                     // Empty-completion candidacy (the reference `retryEmpty`
@@ -1283,6 +1314,7 @@ priv fn stream_completion_into_observed(
     specs: [ToolSpec],
     api_key: str,
     emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
+    cancel: || -> bool,
     mut events: Vec<StreamEvent>
 ) -> std.Result<(), AgentError> needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     if wire_kind_gate(config) is .Some(error) {
@@ -1303,7 +1335,13 @@ priv fn stream_completion_into_observed(
     let empty_retries = 0u64
     let provider_error_retries = 0u64
     loop {
-        let outcome = stream_attempt(req, run, policy, responses, emit)
+        // Probe before entering an attempt: a flipped cancel flag skips the
+        // request entirely. Every retry below is uncommitted, so no events
+        // have been delivered yet and nothing needs flushing.
+        if cancel() {
+            return .Err(AgentError.Cancelled)
+        }
+        let outcome = stream_attempt(req, run, policy, responses, emit, cancel)
         let cancelled = match outcome.error {
             .Some(AgentError.Cancelled) => true,
             _ => false,
@@ -1499,12 +1537,128 @@ data: [DONE]
                 _ => {},
             }
             .Ok(())
-        })
+        }, || -> bool { false })
         assert result is .Ok
         if result is .Ok(events) {
             assert events.len() == 3
         }
         assert seen.load(.SeqCst) == 3
+    }
+}
+
+test "observed streaming emits each reasoning delta exactly once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"reasoning_content":"th"}}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"ink"}}]}
+
+data: {"choices":[{"delta":{"content":"a"}}]}
+
+data: {"choices":[{"delta":{"content":"b"}}]}
+
+data: {"choices":[{"finish_reason":"stop"}]}
+
+data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(3)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            ..Config.default()
+        }
+        let seen: Vec<str> = []
+        let result = stream_completion_observed(conversation, config, [], "", { (event: view StreamEvent) -> std.Result<(), AgentError> =>
+            match event {
+                .Reasoning { delta } => seen.push("R:$delta"),
+                .Text { delta } => seen.push("T:$delta"),
+                .Finish { .. } => seen.push("F"),
+                .Usage { .. } => seen.push("U"),
+                .Done => seen.push("D"),
+                _ => {},
+            }
+            .Ok(())
+        }, || -> bool { false })
+        assert result is .Ok
+        // Regression: the buffered pre-output prefix used to be re-emitted on
+        // every post-commit event, duplicating each reasoning delta once per
+        // streamed delta. The prefix must drain exactly once, at commit, and
+        // each reasoning delta must arrive exactly once and in order.
+        assert seen == ["R:th", "R:ink", "T:a", "T:b", "F", "U", "D"]
+        let reasoning_count = 0u64
+        for entry in seen {
+            if entry.starts_with("R:") {
+                reasoning_count += 1u64
+            }
+        }
+        assert reasoning_count == 2u64
+    }
+}
+
+test "observed reasoning stream commits deltas live within the prefill budget" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        // Reasoning-only stream: no text deltas at all. Reasoning deltas must
+        // commit during decode, so the first-event (prefill) budget is cleared
+        // by the first reasoning delta. Each clock read advances 10ms; the
+        // whole stream needs ~32 reads, so if reasoning stayed pre-output the
+        // guard would expire mid-stream and the attempt would fail as a
+        // timeout instead of completing.
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"reasoning_content":"th"}}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"ink"}}]}
+
+data: {"choices":[{"finish_reason":"stop"}]}
+
+data: {"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(8)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            timeout_first_event_ms: 200,
+            timeout_idle_ms: 0,
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let seen: Vec<str> = []
+        let result = stream_completion_observed(conversation, config, [], "", { (event: view StreamEvent) -> std.Result<(), AgentError> =>
+            match event {
+                .Reasoning { delta } => seen.push("R:$delta"),
+                .Text { delta } => seen.push("T:$delta"),
+                .Finish { .. } => seen.push("F"),
+                .Usage { .. } => seen.push("U"),
+                .Done => seen.push("D"),
+                _ => {},
+            }
+            .Ok(())
+        }, || -> bool { false })
+        // Live commit within the prefill budget: the stream completes, and
+        // each reasoning delta arrives exactly once and in order, followed by
+        // the terminal protocol markers — not a terminal-only burst.
+        assert result is .Ok
+        assert seen == ["R:th", "R:ink", "F", "U", "D"]
+        if result is .Ok(events) {
+            let reasoning_count = 0u64
+            for event in events {
+                match event {
+                    .Reasoning { delta } => {
+                        assert delta == "th" || delta == "ink"
+                        reasoning_count += 1u64
+                    },
+                    _ => {},
+                }
+            }
+            assert reasoning_count == 2u64
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
     }
 }
 
@@ -1523,7 +1677,7 @@ data: [DONE]
         }
         let result = stream_completion_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
             .Err(AgentError.Cancelled)
-        })
+        }, || -> bool { false })
         assert match result {
             .Err(AgentError.Cancelled) => true,
             _ => false,
@@ -1546,7 +1700,7 @@ data: [DONE]
         }
         let batch = stream_completion_batch_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
             .Err(AgentError.Cancelled)
-        })
+        }, || -> bool { false })
         assert batch.error is .Some(AgentError.Cancelled)
         assert batch.events.len() > 0
         assert match batch.events[0] {
@@ -1575,7 +1729,7 @@ data: [DONE]
             stream_completion_batch_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
                 parent.cancel()
                 .Ok(())
-            })
+            }, || -> bool { false })
         }
         assert batch.error is .Some(AgentError.Cancelled)
         assert batch.events.len() > 0
@@ -1583,6 +1737,99 @@ data: [DONE]
             .Text { delta } => delta == "a",
             _ => false,
         }
+    }
+}
+
+test "pre-commit cancellation probe stops an in-flight stream before first output" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        // Chunk size 4 keeps the first frame incomplete for ~15 read
+        // iterations, so the counting cancel closure flips the flag while the
+        // stream is in progress but strictly before any meaningful output
+        // could commit (the probe is checked between reads; the flip lands a
+        // couple of checks in, well inside the first frame). The attempt must
+        // stop promptly at the next probe check without retrying.
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"reasoning_content":"th"}}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"ink"}}]}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(4)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let checks = std.sync.Atomic.new<u64>(0u64)
+        let emitted = std.sync.Atomic.new<u64>(0u64)
+        let batch = stream_completion_batch_observed(conversation, config, [], "", { (_: view StreamEvent) -> std.Result<(), AgentError> =>
+            let _ = emitted.fetch_or(1u64, .SeqCst)
+            .Ok(())
+        }, || -> bool {
+            let seen = checks.fetch_add(1u64, .SeqCst) + 1u64
+            seen >= 4u64
+        })
+        assert batch.error is .Some(AgentError.Cancelled)
+        // Nothing meaningful could commit before the flip: the observer saw
+        // no event and the record carries none.
+        assert emitted.load(.SeqCst) == 0u64
+        assert batch.events.len() == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "mid-stream cancellation probe stops after commit without duplication" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        // The observer flips the shared flag on the first committed delta;
+        // the probe must stop the stream at the next read-loop check. Chunk
+        // size 3 completes at most one SSE frame per read, so the delivered
+        // prefix is exactly the first reasoning delta, with no duplication
+        // and no retry.
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"reasoning_content":"th"}}]}
+
+data: {"choices":[{"delta":{"reasoning_content":"ink"}}]}
+
+data: {"choices":[{"delta":{"content":"a"}}]}
+
+data: {"choices":[{"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#)
+        http.ClientStubCtrl.set_chunk_size(3)
+        let conversation = Conversation.new("system", 4)
+        let config = Config {
+            provider_url: "http://local/v1",
+            model: "test-model",
+            retry_max_delay_ms: 0,
+            ..Config.default()
+        }
+        let cancelled = std.sync.Atomic.new<u64>(0u64)
+        let seen: Vec<str> = []
+        let batch = stream_completion_batch_observed(conversation, config, [], "", { (event: view StreamEvent) -> std.Result<(), AgentError> =>
+            match event {
+                .Reasoning { delta } => {
+                    seen.push("R:$delta")
+                    let _ = cancelled.fetch_or(1u64, .SeqCst)
+                },
+                .Text { delta } => seen.push("T:$delta"),
+                _ => {},
+            }
+            .Ok(())
+        }, || -> bool { cancelled.load(.SeqCst) != 0u64 })
+        assert batch.error is .Some(AgentError.Cancelled)
+        // The first reasoning delta commits and is delivered exactly once;
+        // the probe stops the stream before any later event arrives.
+        assert seen == ["R:th"]
+        assert batch.events.len() == 1u64
+        assert match batch.events[0] {
+            .Reasoning { delta } => delta == "th",
+            _ => false,
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
     }
 }
 

@@ -77,19 +77,19 @@ Current verification snapshot (2026-12-26):
 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok
 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1655/1655 passed
 BLOOD_NO_VERDICT_CACHE=1 blood build   # ok
-python3 tests/acceptance/cli_acceptance.py      # 36/36 passed
-python3 tests/acceptance/tui_pty_acceptance.py  # 42/42 passed
-python3 tests/acceptance/check_parity_integrity.py  # ok: 189 capability rows
+python3 tests/acceptance/cli_acceptance.py      # 39/39 passed
+python3 tests/acceptance/tui_pty_acceptance.py  # 55/55 passed
+python3 tests/acceptance/check_parity_integrity.py  # ok: 190 capability rows
 ```
 
 Parity is tracked by two independent inventories, both shipped in `docs/`:
 
 | Inventory | Total | Verified parity | Intentional deviations / improvements | Explicitly out of scope | Missing / unverified |
 |---|---:|---:|---:|---:|---:|
-| Behavioral (`BEHAVIORAL_PARITY_MATRIX.{md,json}`) | 189 | 131 | 43 | 15 | 0 |
+| Behavioral (`BEHAVIORAL_PARITY_MATRIX.{md,json}`) | 190 | 132 | 43 | 15 | 0 |
 | Configuration (`CONFIGURATION_PARITY_MATRIX.{md,json}`) | 46 | 40 | 4 | 2 | 0 |
 
-**In-scope complete: 174 / 174 behavioral capabilities and 44 / 44 configuration capabilities.** Only verified parity and verified intentional deviation/improvement count as complete; the 15 + 2 out-of-scope rows carry documented reasons. See `docs/FEATURE_PARITY.md`, `docs/VERIFICATION.md`, `docs/PARITY_VERIFICATION_REPORT.md`, and `docs/CONFIGURATION_VERIFICATION_REPORT.md`.
+**In-scope complete: 175 / 175 behavioral capabilities and 44 / 44 configuration capabilities.** Only verified parity and verified intentional deviation/improvement count as complete; the 15 + 2 out-of-scope rows carry documented reasons. See `docs/FEATURE_PARITY.md`, `docs/VERIFICATION.md`, `docs/PARITY_VERIFICATION_REPORT.md`, and `docs/CONFIGURATION_VERIFICATION_REPORT.md`.
 
 ## Blood is thicker than YAML: configuration
 
@@ -122,12 +122,14 @@ The default `./bloodpi` launch opens a responsive interactive TUI with OMP's inf
 
 - **Header**: brand, active model, provider, reasoning effort (when set), active profile, turn/status, and KV-fill gauge with cache percentage.
 - **Composer**: focused blinking hardware cursor that follows caret-only moves (arrow/Home/End/word/vertical) immediately, multiline drafting with upward expansion/wrapping, `Enter` submit, `Shift+Enter`/`Alt+Enter`/`Ctrl+J` newline, prompt history (`Up`/`Down` on an empty/single-line draft, `Ctrl+P`/`Ctrl+N`, `Ctrl+R` search), `Tab` UNIX-style file/folder path completion (`src/ma` → `src/main.blood`, `~/Doc` → `~/Documents/`, `/etc/ho` → `/etc/hostname`; ambiguous prefixes extend to the longest common prefix and list candidates) plus `@path` mention completion and slash completion, `Ctrl+B` session list, paste chips (`📄 #N`) preserving full text, kill-ring chords.
+- **Turn control & follow-ups**: `Esc` during a running turn aborts it promptly — the partial reply is kept, the UI returns to ready, and the next prompt works; prompts submitted while the agent is busy are queued and injected into the live conversation once the current tool batch finishes. `Ctrl+C` quits: one press on an empty idle composer; otherwise the first press clears the draft and arms a second press.
 - **Session list**: `Ctrl+B` (or `/sidebar`) toggles a left-hand list of saved sessions beside the transcript. The current session is marked `●` and highlighted; `↑`/`↓` move the selection, `Enter` resumes it, a click selects a row and a second click resumes it, `Esc` closes the list. Narrow terminals (< 72 cols) keep the list hidden so the transcript stays legible.
-- **Transcript**: wrapped rows, visible-tail windowing, OMP-style role-based model-output coloring kept crimson (headings by depth, strong/emphasis crimson-rose, inline code green, fenced code blue with keyword/string/number/function/type/comment syntax hues, links blue, bullets crimson, diff rows green/red, thinking blocks following the reasoning-effort ink ladder, tool cards on pending/success/error surfaces), `PgUp`/`PgDn`/`Home`/`End` and mouse-wheel scrolling, mouse drag selection with OSC 52 auto-copy.
+- **Transcript**: wrapped rows, visible-tail windowing, live streaming that reveals assistant text line-at-a-time as it arrives (word-boundary flushes keep long single-line paragraphs flowing), OMP-style role-based model-output coloring kept crimson (headings by depth, strong/emphasis crimson-rose, inline code green, fenced code blue with keyword/string/number/function/type/comment syntax hues, links blue, bullets crimson, diff rows green/red, thinking blocks following the reasoning-effort ink ladder, tool cards on pending/success/error surfaces), `PgUp`/`PgDn`/`Home`/`End` and mouse-wheel scrolling, mouse drag selection with OSC 52 auto-copy.
 - **Tool flow**: completed tool calls render as full-width bordered boxes with blank-line separation, action title, input preview (`$ command`, path/edit preview), `Output` section and timed footer; edit/write calls use a distinct double-line box on the raised surface, ordinary calls use rounded single-line boxes on the sunken surface. Resumed transcripts reconstruct the same boxes from assistant calls + tool results.
 - **Settings menu**: page tabs (Models · Agents · Context · Tools · Perf · Security · Advanced), section sidebar, effective values/origin tags, provenance description, choice submenus, text editors, reset-to-default (`Ctrl+D`), advanced toggle (`Ctrl+A`), and live search.
 - **Slash commands**: `/help`, `/model`, `/provider`, `/effort`, `/settings`, `/sessions`, `/sidebar`, `/new`, `/clear`, `/compact`, `/status`, `/tools`, `/skills`, `/agents`, `/roles`, `/profile`, `/profiles`, `/prompt`, `/advisor`, `/thinking`, `/tasks`, `/retry`, `/commit`, `/usage`, `/plan`, `/mode`, `/mcp`, `/export [PATH]`, `/quit` — plus project custom Markdown commands.
 - **Reasoning effort switch**: `/effort` opens a picker over `off · minimal · low · medium · high · xhigh · max` (plus `(default)`/inherit), `/effort <level>` sets it directly, `/effort next|prev` cycles, `/effort status` reports the effective value. The choice persists as `reasoning_effort` (clearing a masking model-profile override so the wire value really changes) and reaches the provider as `reasoning_effort` (`off` is sent as `none`).
+- **Thinking display**: `thinking_display` (`minimal` default · `full`) controls how reasoning renders: `minimal` replaces each thinking block with a `∴ Thinking...` indicator plus a spinner while it streams (settling to a static indicator and replayed per block on resume), `full` shows the complete thinking text. `/thinking on|off|status` overrides the mode for the session, `/status` reports it, and the Tools → Display settings row plus `HARNESS_THINKING_DISPLAY` set the default.
 - **Background tasks**: `/tasks` tracks background subagents; Enter or `/tasks cancel ID` requests SIGTERM and reports honestly if nothing was signalled.
 - **Terminal title**: deduped OSC `2` title tracks model/session updates; `HARNESS_NOTIFY` enables OSC 9/777 notifications when desired.
 

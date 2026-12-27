@@ -41,7 +41,7 @@ Explicit `--config PATH` / `HARNESS_CONFIG_PATH` targets remain supported for au
 | Generation | `temperature`, `top_p`, `seed`, `stop[]`, `reasoning_effort`, `request_params` |
 | Prompts/context | `system_prompt_override`, `system_prompt_file`, `system_prompt_append`, `system_prompt_append_file`, `prompt_context_enabled`, `context_files[]`, `context_disabled[]` |
 | Tools/skills | `tools_enabled[]`, `tools_disabled[]`, `skills_dirs[]`, `skills_enabled[]`, `skills_disabled[]`, individual tool gates (`ask_enabled`, `web_search_enabled`, `github_enabled`, `ast_grep_enabled`, `lsp_enabled`, `debug_enabled`, `memory_enabled`), `custom_tools[]` |
-| Runtime | `max_turns` (0 = unlimited, default), `max_output_bytes`, `workers`, staged timeouts (`timeout_ms`, `timeout_connect_ms`, `timeout_headers_ms`, `timeout_first_event_ms`, `timeout_idle_ms`, `timeout_stream_total_ms`, `timeout_tool_ms`), `retry_attempts`, `retry_max_delay_ms`, `edit_mode`, `read_*`, `grep_*` |
+| Runtime | `max_turns` (0 = unlimited, default), `max_output_bytes`, `workers`, staged timeouts (`timeout_ms`, `timeout_connect_ms`, `timeout_headers_ms`, `timeout_first_event_ms`, `timeout_idle_ms`, `timeout_stream_total_ms`, `timeout_tool_ms`), `retry_attempts`, `retry_max_delay_ms`, `edit_mode`, `thinking_display`, `read_*`, `grep_*` |
 | Compaction | `compaction_enabled`, `compaction_threshold_percent`, `compaction_reserve_tokens`, `compaction_output_reserve_tokens`, `compaction_template_overhead_tokens`, `compaction_model` |
 | Advisor | `advisor_enabled` (default **false**), `advisor_model` |
 | Security/auth | `api_key_env`, `api_key_file`, `allow_http`, `allow_private_ips`, `tool_approval` |

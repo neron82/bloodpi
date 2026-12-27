@@ -1,6 +1,6 @@
 # Bloodpi Verification — Blood Test
 
-Current repository verification snapshot (2026-12-26), run against the freshly built binary from this package.
+Current repository verification snapshot (2026-12-27), run against the freshly built binary from this package.
 
 ## 1. Blood suite
 
@@ -18,9 +18,9 @@ The `.blood` test suite is inline in the source package (no external test fixtur
 From the repository root, using the built binary at `./bloodpi` (or set `BLOODPI_BIN`):
 
 ```sh
-python3 tests/acceptance/cli_acceptance.py       # 36/36 passed
-python3 tests/acceptance/tui_pty_acceptance.py   # 42/42 passed
-python3 tests/acceptance/check_parity_integrity.py  # ok: 189 capability rows
+python3 tests/acceptance/cli_acceptance.py       # 39/39 passed
+python3 tests/acceptance/tui_pty_acceptance.py   # 55/55 passed
+python3 tests/acceptance/check_parity_integrity.py  # ok: 190 capability rows
 ```
 
 - **CLI acceptance** drives the real binary against a deterministic local SSE stub: version/help/command help, exit codes, `--print` text/JSON/NDJSON, request/journal creation, `--model` wire override without persistence, piped stdin, `agent`, session verbs, settings persistence and rejection, web-search round trip, approval deny before HTTP, resume and fork.
@@ -31,10 +31,10 @@ python3 tests/acceptance/check_parity_integrity.py  # ok: 189 capability rows
 
 | Inventory | Total rows | Verified parity | Verified intentional deviation / improvement | Explicitly out of scope | Missing / unverified |
 |---|---:|---:|---:|---:|---:|
-| Behavioral (`docs/BEHAVIORAL_PARITY_MATRIX.json`) | 189 | 131 | 43 | 15 | 0 |
+| Behavioral (`docs/BEHAVIORAL_PARITY_MATRIX.json`) | 190 | 132 | 43 | 15 | 0 |
 | Configuration (`docs/CONFIGURATION_PARITY_MATRIX.json`) | 46 | 40 | 4 | 2 | 0 |
 
-In-scope complete: **174 / 174** behavioral capabilities and **44 / 44** configuration capabilities. Historical campaign evidence is in `docs/PARITY_VERIFICATION_REPORT.md` and `docs/CONFIGURATION_VERIFICATION_REPORT.md`; the authoritative machine-readable inventories are the JSON files.
+In-scope complete: **175 / 175** behavioral capabilities and **44 / 44** configuration capabilities. Historical campaign evidence is in `docs/PARITY_VERIFICATION_REPORT.md` and `docs/CONFIGURATION_VERIFICATION_REPORT.md`; the authoritative machine-readable inventories are the JSON files.
 
 ## 4. Performance verification
 

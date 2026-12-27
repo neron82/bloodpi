@@ -118,6 +118,136 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         try:
+            # --- Thinking-display, streaming, abort, and follow-up fixtures ---
+            # Keyword branches are checked in order; keep the new fixtures ahead
+            # of the generic "slow" branch so "slow lines" is not swallowed.
+            # "recover now" is the deterministic post-abort recovery probe: it
+            # answers regardless of any cancelled-tool state an aborted turn
+            # may have left in the conversation.
+            if "recover now" in last_user:
+                for piece in ["recovery ", "answer", " ok"]:
+                    self._sse({"id": "stub", "choices": [{"index": 0, "delta": {"content": piece}}]})
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if "think stall" in last_user:
+                # Reasoning deltas then a long stall: models a slow thinker /
+                # pre-first-token wait so Esc-during-reasoning can be tested.
+                for piece in ["WADDLING ", "thought ", "sequence "]:
+                    chunk = {"id": "stub-stall", "choices": [{"index": 0, "delta": {"reasoning_content": piece}}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.15)
+                time.sleep(10.0)
+                self._sse({"id": "stub-stall", "choices": [{"index": 0, "delta": {"content": "stall finished"}}]})
+                self._sse({"id": "stub-stall", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if "think stream" in last_user:
+                # Reasoning deltas carry unique markers that minimal mode must
+                # never render; full mode renders them, then the answer follows.
+                for piece in ["ZEBRA ", "QUANTUM ", "WAFFLE ", "step ", "one ", "step ", "two ", "done "]:
+                    chunk = {"id": "stub-think", "choices": [{"index": 0, "delta": {"reasoning_content": piece}}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.18)
+                for piece in ["reasoning ", "demo ", "complete"]:
+                    self._sse({"id": "stub-think", "choices": [{"index": 0, "delta": {"content": piece}}]})
+                    time.sleep(0.02)
+                self._sse({"id": "stub-think", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if "tool hang" in last_user:
+                has_tool_msg = any(isinstance(m, dict) and m.get("role") == "tool" for m in messages)
+                if has_tool_msg:
+                    self._sse({"id": "stub", "choices": [{"index": 0, "delta": {"content": "tool hang finished"}}]})
+                    self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                args = json.dumps({"command": "sleep 20"})
+                self._sse(
+                    {
+                        "id": "stub",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_hang_1",
+                                            "type": "function",
+                                            "function": {"name": "bash", "arguments": args},
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                )
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            user_texts = " ".join(
+                str(m.get("content", "")) for m in messages if isinstance(m, dict) and m.get("role") == "user"
+            )
+            if "tool then followup" in user_texts:
+                has_tool_msg = any(isinstance(m, dict) and m.get("role") == "tool" for m in messages)
+                if not has_tool_msg:
+                    args = json.dumps({"command": "sleep 4"})
+                    self._sse(
+                        {
+                            "id": "stub",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_followup_1",
+                                                "type": "function",
+                                                "function": {"name": "bash", "arguments": args},
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                # Second request: a prompt typed during the tool call must have
+                # been appended as a user message after the tool result. Answer
+                # differently so a late/separate-turn follow-up fails loudly.
+                text = "followup accepted" if "followup-marker-77" in user_texts else "followup missing"
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {"content": text}}]})
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if "slow lines" in last_user:
+                # Newline-separated chunks: each line must render as it arrives
+                # (line-at-a-time streaming) well before the stream ends.
+                for i in range(10):
+                    chunk = {
+                        "id": "stub-lines",
+                        "choices": [{"index": 0, "delta": {"content": f"progress line {i} payload-{i * 13}\n"}}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.5)
+                self._sse({"id": "stub-lines", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
             if "after cap" in last_user:
                 for piece in ["after-cap answer"]:
                     self._sse({"id": "stub", "choices": [{"index": 0, "delta": {"content": piece}}]})
@@ -423,6 +553,27 @@ class PtySession:
                 return target in re.sub(r"\s+", "", self.normalized())
         return False
 
+    def fresh_text(self) -> str:
+        """Normalized text of output produced since the last ``raw.clear()``."""
+        decoded = bytes(self.raw).decode("utf-8", "replace")
+        clean = ANSI_RE.sub("", decoded)
+        clean = clean.replace("\r", "\n")
+        return re.sub(r"[ \t]+", " ", clean)
+
+    def wait_for_fresh(self, needle: str, timeout: float = 8.0) -> bool:
+        """Like ``wait_for`` but only matches output produced after the last
+        ``raw.clear()`` — needed when the needle already appeared earlier in
+        the session (e.g. the idle footer's ``ready`` state)."""
+        end = time.time() + timeout
+        while time.time() < end:
+            self.pump(0.15)
+            if needle in self.fresh_text():
+                return True
+            if self.proc.poll() is not None:
+                self.pump(0.1)
+                return needle in self.fresh_text()
+        return False
+
     def send_text(self, text: str, delay: float = 0.025) -> None:
         for ch in text:
             os.write(self.master, ch.encode("utf-8"))
@@ -512,6 +663,41 @@ def make_config(tmp: Path, port: int) -> Path:
     path = tmp / "config.json"
     path.write_text(json.dumps(base, indent=2), encoding="utf-8")
     return path
+
+
+def derived_config(tmp: Path, shared: Path, name: str, **overrides: object) -> Path:
+    """Config file derived from the shared fixture with its own session path.
+
+    Keeps feature checks isolated from the shared config's journal and from
+    whatever earlier checks mutated it with.
+    """
+    data = json.loads(shared.read_text(encoding="utf-8"))
+    data["session_path"] = str(tmp / "sessions" / f"{name}.jsonl")
+    data.update(overrides)
+    path = tmp / f"{name}-config.json"
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return path
+
+
+def pgrep_pids(pattern: str) -> list[int]:
+    try:
+        out = subprocess.check_output(["pgrep", "-f", pattern], text=True, stderr=subprocess.DEVNULL)
+    except (subprocess.CalledProcessError, OSError):
+        return []
+    return [int(line) for line in out.split() if line.strip().isdigit()]
+
+
+def pids_alive(pids: list[int]) -> list[int]:
+    """Pids that still exist and are not zombies (a reaped-but-unwaited child)."""
+    alive: list[int] = []
+    for pid in pids:
+        try:
+            stat = subprocess.check_output(["ps", "-p", str(pid), "-o", "stat="], text=True).strip()
+        except Exception:
+            stat = ""
+        if stat and not stat.startswith("Z"):
+            alive.append(pid)
+    return alive
 
 
 def start_stub() -> tuple[http.server.ThreadingHTTPServer, StubState, int]:
@@ -1177,6 +1363,316 @@ def main() -> int:
                 "output-colors-pty",
                 bool(ok_colors),
                 f"rendered output carries distinct SGR roles including the crimson accent (answer={ok_colors_answer} styles={len(distinct)})",
+            )
+        )
+        s.quit()
+
+        # 7. Thinking display modes, incremental answer streaming, Esc abort,
+        # and mid-turn follow-up prompts.
+        # 7a. Default (minimal) thinking: raw reasoning never renders; a
+        # "Thinking..." indicator with a cycling spinner glyph replaces the
+        # block; resume replays the settled indicator per reasoning block.
+        think_cfg = derived_config(tmp, config, "thinking-minimal")
+        think_session = Path(json.loads(think_cfg.read_text(encoding="utf-8"))["session_path"])
+        s = launch(think_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("think stream")
+        s.send_raw(b"\r", 0.1)
+        glyphs: set[str] = set()
+        prev_raw = len(s.raw)
+        deadline = time.time() + 5.0
+        answer_seen = False
+        while time.time() < deadline and not answer_seen:
+            s.pump(0.1)
+            frag = bytes(s.raw[prev_raw:]).decode("utf-8", "replace")
+            prev_raw = len(s.raw)
+            stripped = ANSI_RE.sub("", frag).strip()
+            if len(stripped) == 1 and stripped in {"-", "/", "|", "\\"}:
+                glyphs.add(stripped)
+            if "reasoning demo complete" in s.normalized():
+                answer_seen = True
+        # Whole-line redraws leave one "Thinking... X" fragment per spinner
+        # tick; also accept char-level in-place updates (the tiny deltas above).
+        glyphs |= set(re.findall(r"Thinking\.\.\.[^\n]{0,4}?([-/|\\])", s.text()))
+        ok_ind = "Thinking..." in s.text()
+        ok_hidden = not any(marker in s.text() for marker in ("ZEBRA", "QUANTUM", "WAFFLE"))
+        checks.append(
+            (
+                "thinking-minimal-default",
+                bool(answer_seen and ok_ind and ok_hidden and len(glyphs) >= 2),
+                f"default minimal mode hides reasoning text and shows a Thinking indicator with cycling glyph (answer={answer_seen} indicator={ok_ind} hidden={ok_hidden} glyphs={''.join(sorted(glyphs))})",
+            )
+        )
+        # Let the turn finish so persist_turn flushes the journal before --resume.
+        s.raw.clear()
+        s.wait_for_fresh("ready", 4.0)
+        s.pump(0.2)
+        s.quit()
+        s = launch(think_cfg, cwd, ["--resume", str(think_session)])
+        ok_resume_ind = s.wait_for("Thinking...", 8.0)
+        ok_resume_hidden = not any(marker in s.text() for marker in ("ZEBRA", "QUANTUM", "WAFFLE"))
+        ok_resume_answer = s.wait_for("reasoning demo complete", 8.0)
+        checks.append(
+            (
+                "thinking-resume-minimal",
+                bool(ok_resume_ind and ok_resume_hidden and ok_resume_answer),
+                f"resumed session replays the settled Thinking indicator per reasoning block (indicator={ok_resume_ind} hidden={ok_resume_hidden} answer={ok_resume_answer})",
+            )
+        )
+        s.quit()
+
+        # 7b. Full thinking display: config file and HARNESS_THINKING_DISPLAY
+        # env override both surface the raw reasoning text.
+        full_cfg = derived_config(tmp, config, "thinking-full", thinking_display="full")
+        s = launch(full_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("think stream")
+        s.send_raw(b"\r", 0.1)
+        ok_full_text = s.wait_for("ZEBRA", 8.0)
+        ok_full_answer = s.wait_for("reasoning demo complete", 8.0)
+        checks.append(
+            (
+                "thinking-full-config",
+                bool(ok_full_text and ok_full_answer),
+                f"thinking_display=full renders reasoning text (text={ok_full_text} answer={ok_full_answer})",
+            )
+        )
+        s.quit()
+
+        env_cfg = derived_config(tmp, config, "thinking-env")
+        os.environ["HARNESS_THINKING_DISPLAY"] = "full"
+        ok_env_text = False
+        try:
+            s = launch(env_cfg, cwd)
+            s.wait_for("BLOOD", 8.0)
+            s.send_text("think stream")
+            s.send_raw(b"\r", 0.1)
+            ok_env_text = s.wait_for("ZEBRA", 8.0)
+        finally:
+            os.environ.pop("HARNESS_THINKING_DISPLAY", None)
+            s.quit()
+        checks.append(
+            (
+                "thinking-env-override",
+                bool(ok_env_text),
+                f"HARNESS_THINKING_DISPLAY=full renders reasoning text (text={ok_env_text})",
+            )
+        )
+
+        # 7c. /thinking on overrides to full for the session; /thinking status
+        # prints the active mode; /status reports the thinking mode.
+        cmd_cfg = derived_config(tmp, config, "thinking-cmd")
+        s = launch(cmd_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("/thinking on")
+        s.send_raw(b"\r", 0.15)
+        s.send_text("think stream")
+        s.send_raw(b"\r", 0.1)
+        ok_cmd_text = s.wait_for("ZEBRA", 8.0)
+        s.wait_for("reasoning demo complete", 8.0)
+        s.pump(0.3)
+        s.raw.clear()
+        s.send_text("/thinking status")
+        s.send_raw(b"\r", 0.1)
+        ok_cmd_mode = s.wait_for_fresh("full", 3.0) or bool(re.search(r"(?i)full", s.fresh_text()))
+        s.raw.clear()
+        s.send_text("/status")
+        s.send_raw(b"\r", 0.1)
+        ok_status_wait = s.wait_for_fresh("model=stub-model", 5.0)
+        s.pump(0.4)
+        ok_status_mode = ok_status_wait and bool(re.search(r"(?i)thinking", s.fresh_text()))
+        checks.append(
+            (
+                "thinking-cmd-override",
+                bool(ok_cmd_text and ok_cmd_mode and ok_status_mode),
+                f"/thinking on shows reasoning; /thinking status and /status report the mode (text={ok_cmd_text} cmd_status={ok_cmd_mode} status_line={ok_status_mode})",
+            )
+        )
+        s.quit()
+
+        # 7d. Settings menu exposes the "Thinking display" row; /thinking off
+        # keeps reasoning hidden with the Thinking indicator. The row's own
+        # description mentions "Thinking..."/"minimal"/"full", so every check
+        # after the menu closes is scoped to fresh output.
+        set_cfg = derived_config(tmp, config, "thinking-settings")
+        s = launch(set_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("/settings")
+        s.send_raw(b"\r", 0.1)
+        ok_menu = s.wait_for("bloodpi settings", 5.0)
+        s.send_raw(b"/", 0.1)
+        s.send_text("thinking_display")
+        ok_row = ok_menu and s.wait_for("Thinking display", 5.0)
+        s.send_raw(b"\x1b", 0.15)
+        s.send_raw(b"\x1b", 0.15)
+        s.pump(0.3)
+        s.send_text("/thinking off")
+        s.send_raw(b"\r", 0.15)
+        s.pump(0.2)
+        s.raw.clear()
+        s.send_text("think stream")
+        s.send_raw(b"\r", 0.1)
+        ok_off_ind = s.wait_for_fresh("Thinking...", 8.0)
+        s.wait_for("reasoning demo complete", 8.0)
+        ok_off_hidden = not any(marker in s.text() for marker in ("ZEBRA", "QUANTUM", "WAFFLE"))
+        s.raw.clear()
+        s.send_text("/thinking status")
+        s.send_raw(b"\r", 0.1)
+        ok_off_mode = s.wait_for_fresh("minimal", 3.0) or bool(re.search(r"(?i)minimal", s.fresh_text()))
+        checks.append(
+            (
+                "settings-thinking-row",
+                bool(ok_row),
+                "settings menu search finds the Thinking display row",
+            )
+        )
+        checks.append(
+            (
+                "thinking-cmd-off",
+                bool(ok_off_ind and ok_off_hidden and ok_off_mode),
+                f"/thinking off keeps reasoning hidden with the Thinking indicator (indicator={ok_off_ind} hidden={ok_off_hidden} mode_print={ok_off_mode})",
+            )
+        )
+        s.quit()
+
+        # 7e. Incremental answer rendering: newline-separated chunks appear
+        # line-at-a-time while streaming, and a long space-separated line
+        # flushes at word boundaries before the stream finishes. Esc aborts
+        # mid-stream and the session recovers.
+        stream_cfg = derived_config(tmp, config, "streaming")
+        s = launch(stream_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("slow lines")
+        s.send_raw(b"\r", 0.1)
+        ok_early = s.wait_for("progress line 2", 2.5)
+        ok_notyet = "progress line 6" not in s.text()
+        s.raw.clear()
+        s.send_raw(b"\x1b", 0.2)
+        ok_ready_lines = s.wait_for_fresh("ready", 4.0)
+        s.send_text("recover now")
+        s.send_raw(b"\r", 0.1)
+        ok_rec_lines = s.wait_for_fresh("recovery answer ok", 8.0)
+        checks.append(
+            (
+                "stream-progressive-lines",
+                bool(ok_early and ok_notyet and ok_ready_lines and ok_rec_lines),
+                f"newline chunks render progressively before stream end; Esc recovers (early={ok_early} not_yet={ok_notyet} ready={ok_ready_lines} recover={ok_rec_lines})",
+            )
+        )
+        s.send_text("slow")
+        s.send_raw(b"\r", 0.1)
+        ok_word = s.wait_for("partial-20", 6.0)
+        ok_notdone = "partial-119" not in s.text()
+        s.raw.clear()
+        s.send_raw(b"\x1b", 0.2)
+        ok_ready_word = s.wait_for_fresh("ready", 4.0)
+        s.send_text("hello")
+        s.send_raw(b"\r", 0.1)
+        ok_rec_word = s.wait_for_fresh("tui answer ok", 8.0)
+        checks.append(
+            (
+                "stream-word-flush-and-esc",
+                bool(ok_word and ok_notdone and ok_ready_word and ok_rec_word),
+                f"long space-separated line flushes at word boundaries mid-stream; Esc recovers (word={ok_word} not_done={ok_notdone} ready={ok_ready_word} recover={ok_rec_word})",
+            )
+        )
+        s.quit()
+
+        # 7f. Esc aborts a turn that is waiting on reasoning/pre-first-token
+        # output; the UI recovers to ready and the next prompt works.
+        stall_cfg = derived_config(tmp, config, "esc-thinking")
+        s = launch(stall_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("think stall")
+        s.send_raw(b"\r", 0.1)
+        ok_stall_ind = s.wait_for("Thinking...", 6.0)
+        s.raw.clear()
+        s.send_raw(b"\x1b", 0.15)
+        ok_stall_ready = s.wait_for_fresh("ready", 4.0)
+        s.send_text("recover now")
+        s.send_raw(b"\r", 0.1)
+        ok_stall_rec = s.wait_for_fresh("recovery answer ok", 8.0)
+        ok_stall_hidden = "WADDLING" not in s.text()
+        checks.append(
+            (
+                "esc-abort-thinking",
+                bool(ok_stall_ind and ok_stall_ready and ok_stall_rec and ok_stall_hidden),
+                f"Esc aborts a stalled reasoning turn and the session recovers (indicator={ok_stall_ind} ready={ok_stall_ready} recover={ok_stall_rec} hidden={ok_stall_hidden})",
+            )
+        )
+        s.quit()
+
+        # 7g. Esc while a tool call runs kills the child process and the
+        # session recovers.
+        hang_cfg = derived_config(tmp, config, "esc-tool")
+        s = launch(hang_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("tool hang")
+        s.send_raw(b"\r", 0.1)
+        # A running tool is represented by the status line; its command text
+        # only enters the transcript box when the result arrives (or the turn
+        # is cancelled).
+        ok_hang_box = s.wait_for("running bash", 8.0)
+        hang_pids: list[int] = []
+        deadline = time.time() + 2.5
+        while time.time() < deadline and not hang_pids:
+            hang_pids = pgrep_pids("sleep 20")
+            if not hang_pids:
+                time.sleep(0.1)
+        s.raw.clear()
+        s.send_raw(b"\x1b", 0.15)
+        child_killed = False
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if not pids_alive(hang_pids):
+                child_killed = True
+                break
+            time.sleep(0.1)
+        ok_hang_ready = s.wait_for_fresh("ready", 4.0)
+        s.send_text("recover now")
+        s.send_raw(b"\r", 0.1)
+        ok_hang_rec = s.wait_for_fresh("recovery answer ok", 8.0)
+        checks.append(
+            (
+                "esc-abort-tool",
+                bool(ok_hang_box and hang_pids and child_killed and ok_hang_ready and ok_hang_rec),
+                f"Esc during a running tool kills the child and recovers (box={ok_hang_box} child_pids={hang_pids} killed={child_killed} ready={ok_hang_ready} recover={ok_hang_rec})",
+            )
+        )
+        s.quit()
+
+        # 7h. A prompt typed while a tool call runs is queued and injected
+        # into the next model request; the transcript echoes it exactly once.
+        fu_cfg = derived_config(tmp, config, "followup")
+        s = launch(fu_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        before_fu = state.count()
+        s.send_text("tool then followup")
+        s.send_raw(b"\r", 0.1)
+        ok_fu_box = s.wait_for("running bash", 8.0)
+        s.send_text("followup-marker-77 please continue", delay=0.01)
+        s.send_raw(b"\r", 0.1)
+        ok_fu_echo = s.wait_for("> followup-marker-77", 3.0)
+        ok_fu_accept = s.wait_for("followup accepted", 12.0)
+        ok_fu_no_missing = "followup missing" not in s.text()
+        with state.lock:
+            fu_reqs = state.requests[before_fu:]
+        ok_fu_wire = False
+        for req in fu_reqs:
+            msgs = req.get("messages", []) if isinstance(req, dict) else []
+            if any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs):
+                ok_fu_wire = any(
+                    isinstance(m, dict) and m.get("role") == "user" and "followup-marker-77" in str(m.get("content", ""))
+                    for m in msgs
+                )
+                break
+        norm = s.normalized()
+        ok_fu_single = norm.count("> followup-marker-77") == 1 and norm.count("> tool then followup") == 1
+        checks.append(
+            (
+                "followup-during-tool",
+                bool(ok_fu_box and ok_fu_echo and ok_fu_accept and ok_fu_no_missing and ok_fu_wire and ok_fu_single),
+                f"busy prompt queues into the post-tool request with a single transcript echo (box={ok_fu_box} echo={ok_fu_echo} accepted={ok_fu_accept} no_missing={ok_fu_no_missing} wire={ok_fu_wire} single_echo={ok_fu_single})",
             )
         )
         s.quit()
