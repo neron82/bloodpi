@@ -477,6 +477,39 @@ pub fn probe_all_provider_models(config: Config) -> Vec<ModelProfile> needs { st
     roster
 }
 
+/// Live roster for one configured provider: the models the server's
+/// /v1/models (or /api/tags for Ollama) endpoint currently serves, stamped
+/// with the provider id. Used to refresh a provider's picker subtree so a
+/// stale configured roster does not outlive the model it named.
+pub fn provider_live_roster(config: Config, profile: ProviderProfile) -> Vec<ModelProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    match probe_provider_models(config, profile) {
+        .Ok(models) => models,
+        .Err(_) => [],
+    }
+}
+
+/// Live rosters for the implicit local-engine sweep (ollama, llama.cpp, LM
+/// Studio, vLLM). Each engine is keyed by its candidate name, which doubles
+/// as the picker group id for the implicit group. Unreachable engines simply
+/// contribute no rows.
+pub fn local_engine_roster(config: Config) -> Vec<(str, Vec<ModelProfile>)> needs { http.Client, std.sys.Env } {
+    let out: Vec<(str, Vec<ModelProfile>)> = []
+    let candidates = local_probe_candidates()
+    for candidate in candidates {
+        let base_url = candidate_base_url(candidate)
+        let probed = match candidate.kind {
+            .Ollama => probe_ollama_models(config.clone(), base_url),
+            _ => probe_openai_models(config, base_url, true),
+        }
+        match probed {
+            .Ok(models) if models.len() > 0u64 => out.push((candidate.name.clone(), models)),
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
 /// One-shot local discovery: configured local providers plus the implicit
 /// local-engine sweep, merged into `config.models`.
 pub fn discover_local_models(move config: Config) -> Config needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {

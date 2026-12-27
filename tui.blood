@@ -50,6 +50,11 @@ pub enum TuiInput {
     DiscoverProviders,
     DiscoverLocalProviders,
     RefreshProviders,
+    /// Re-probe the live roster for the model picker: an empty (or "local")
+    /// provider sweeps the implicit local engines, a named provider probes
+    /// its catalog. The answer lands as TuiMsg.ModelRoster naming the group
+    /// (ephemeral, never written back to the config file).
+    RefreshModelRoster { provider: str },
     RetryLast,
     PlanMode { enabled: bool },
     /// Session thinking-display override from `/thinking on|off`: `full`
@@ -102,6 +107,15 @@ pub struct OverlayState {
     /// scrolls line-by-line instead of clipping; see `help_scroll_window`.
     pub help_scroll: u64,
     pub settings_menu: SettingsMenuState,
+    /// Tree picker: collapsed provider group ids (model picker).
+    pub collapsed_groups: Vec<str>,
+    /// Tree picker: the group whose children are shown when a filter is
+    /// active (Tab cycles the filter-visible groups).
+    pub group_expanded: str,
+    /// Provider group the live-roster probe targets: seeded to the current
+    /// model's group when the model picker opens, re-targeted as the
+    /// selection moves (empty = no probe pending).
+    pub roster_provider: str,
 }
 
 pub fn OverlayState.new() -> OverlayState {
@@ -112,6 +126,9 @@ pub fn OverlayState.new() -> OverlayState {
         source_items: [],
         items: [],
         selected: 0u64,
+        collapsed_groups: [],
+        group_expanded: "",
+        roster_provider: "",
         filter: tui.TextInputState.single_line(),
         filter_query: "".clone(),
         help_text: "".clone(),
@@ -1709,15 +1726,223 @@ priv fn overlay_close(mut state: ComposerState) {
     state.overlay = OverlayState.new()
 }
 
-pub fn overlay_refresh_filter(mut state: ComposerState) {
-    let query = state.overlay.filter.text()
-    state.overlay.filter_query = query.clone()
-    state.overlay.items = picker_filter_items(state.overlay.source_items.clone(), query)
+/// Flatten named local-engine rosters into one model list for the legacy
+/// merge path (the per-group tree refresh consumes the roster directly).
+pub fn flatten_local_engine_roster(groups: Vec<(str, Vec<ModelProfile>)>) -> Vec<ModelProfile> {
+    let out: Vec<ModelProfile> = []
+    for group in groups {
+        for model in group.1 {
+            out.push(model.clone())
+        }
+    }
+    out
+}
+
+/// True when `group`'s children are visible under the current filter state:
+/// with no query the collapsed set decides; with a query only the filtered
+/// group (set by Tab) shows its children.
+priv fn tree_group_open(state: ComposerState, group: str) -> bool {
+    if !state.overlay.filter_query.is_empty() {
+        return state.overlay.group_expanded == group
+    }
+    let i = 0u64
+    while i < state.overlay.collapsed_groups.len() {
+        if state.overlay.collapsed_groups[i] == group {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Toggle one group's collapsed state (Tab/Enter on a header row).
+pub fn tree_toggle_group(mut state: ComposerState, group: str) {
+    let i = 0u64
+    while i < state.overlay.collapsed_groups.len() {
+        if state.overlay.collapsed_groups[i] == group {
+            let removed: Vec<str> = []
+            let k = 0u64
+            while k < state.overlay.collapsed_groups.len() {
+                if k != i {
+                    removed.push(state.overlay.collapsed_groups[k].clone())
+                }
+                k += 1u64
+            }
+            state.overlay.collapsed_groups = removed
+            state.overlay.group_expanded = group.clone()
+            overlay_reproject(mut state)
+            return
+        }
+        i += 1u64
+    }
+    state.overlay.collapsed_groups.push(group.clone())
+    if state.overlay.group_expanded == group {
+        state.overlay.group_expanded = "".clone()
+    }
+    overlay_reproject(mut state)
+}
+
+/// Point the live-roster probe at the selected row's provider group and ask
+/// the producer to re-probe it, so the group under the cursor shows what the
+/// server currently serves. Model pickers only; the probe result lands as
+/// TuiMsg.ModelRoster naming the group.
+priv fn retarget_model_roster(mut state: ComposerState, prompt_sink: std.sync.Sink<TuiInput>) {
+    if !(state.overlay.kind is OverlayKind.Picker) || !(state.overlay.target is .Model) {
+        return
+    }
+    if state.overlay.items.len() == 0u64 || state.overlay.selected >= state.overlay.items.len() {
+        return
+    }
+    let selected_item = state.overlay.items[state.overlay.selected].clone()
+    let group = selected_item.group.clone()
+    if group.is_empty() || group == state.overlay.roster_provider {
+        return
+    }
+    state.overlay.roster_provider = group.clone()
+    let _ = prompt_sink.try_send(TuiInput.RefreshModelRoster { provider: group })
+}
+
+/// Swap one provider group's rows in an open model picker with a live
+/// roster: the rebuilt header comes first, then one row per live model.
+/// Other groups keep their rows. When the live roster no longer serves the
+/// active model, the group's previous active row is kept (flagged active)
+/// so the current model stays visible. A group absent from the picker (the
+/// implicit local group before any local model was discovered) is appended.
+/// The selection re-points at the same row value when it survived, else the
+/// projection clamps it.
+priv fn apply_model_roster_swap(mut state: ComposerState, group: str, models: Vec<ModelProfile>) {
+    // The group's previous active row and header marker, captured before
+    // the swap so the active model can stay visible.
+    let kept_active: Vec<PickerItem> = []
+    let header_current = false
+    let source = state.overlay.source_items.clone()
+    let i = 0u64
+    while i < source.len() {
+        let item = source[i]
+        if item.group == group {
+            if item.expandable && item.current {
+                header_current = true
+            }
+            if item.current && !item.expandable {
+                kept_active.push(item.clone())
+            }
+        }
+        i += 1
+    }
+    let child_rows: Vec<PickerItem> = []
+    let live_current = false
+    let mi = 0u64
+    while mi < models.len() {
+        let row = live_model_picker_item(state.config.clone(), group.clone(), models[mi].clone())
+        if row.current {
+            live_current = true
+        }
+        child_rows.push(row)
+        mi += 1
+    }
+    let header = model_group_header(state.config.clone(), group.clone(), child_rows.len(), live_current || header_current)
+    let group_rows: Vec<PickerItem> = []
+    group_rows.push(header.clone())
+    let ci = 0u64
+    while ci < child_rows.len() {
+        group_rows.push(child_rows[ci].clone())
+        ci += 1
+    }
+    if !live_current && kept_active.len() > 0u64 {
+        let active_row = kept_active[0].clone()
+        active_row.detail = "${active_row.detail} · active".clone()
+        group_rows.push(active_row)
+    }
+    let out: Vec<PickerItem> = []
+    let swapped = false
+    let si = 0u64
+    while si < source.len() {
+        let item = source[si]
+        si += 1
+        if item.group == group {
+            if !swapped {
+                swapped = true
+                let gi = 0u64
+                while gi < group_rows.len() {
+                    out.push(group_rows[gi].clone())
+                    gi += 1
+                }
+            }
+            continue()
+        }
+        out.push(item.clone())
+    }
+    if !swapped {
+        let gi = 0u64
+        while gi < group_rows.len() {
+            out.push(group_rows[gi].clone())
+            gi += 1
+        }
+    }
+    state.overlay.source_items = out
+    // Re-point the selection at the same row value when it survived.
+    let selected_value = match state.overlay.items.get_cloned(state.overlay.selected) {
+        .Some(item) => item.value,
+        .None => "".clone(),
+    }
+    overlay_refresh_filter(mut state)
+    let k = 0u64
+    while k < state.overlay.items.len() {
+        if !selected_value.is_empty() && state.overlay.items[k].value == selected_value {
+            state.overlay.selected = k
+            break()
+        }
+        k += 1
+    }
+}
+
+/// Expand/collapse the group of the selected row (Tab): headers toggle
+/// their own group; child rows toggle the group they belong to.
+pub fn tree_toggle_selected_group(mut state: ComposerState) {
+    if state.overlay.items.len() == 0u64 {
+        return
+    }
+    if state.overlay.selected >= state.overlay.items.len() {
+        return
+    }
+    let item = state.overlay.items[state.overlay.selected]
+    if item.group.is_empty() {
+        return
+    }
+    tree_toggle_group(mut state, item.group.clone())
+}
+
+/// Re-project the visible rows from the source list and the current filter
+/// and collapse state, without touching the selection. The filter match is
+/// group-aware (a header match keeps its whole group visible), so the whole
+/// list is filtered once and only the collapse projection runs per row.
+priv fn overlay_reproject(mut state: ComposerState) {
+    let query = state.overlay.filter_query.clone()
+    let filtered = picker_filter_items(state.overlay.source_items.clone(), query)
+    let out: Vec<PickerItem> = []
+    for item in filtered {
+        if !item.group.is_empty() && item.depth > 0u64 && !tree_group_open(state, item.group.clone()) {
+            continue()
+        }
+        out.push(item.clone())
+    }
+    state.overlay.items = out
+}
+
+/// Clamp the selection into the visible rows.
+priv fn overlay_clamp_selection(mut state: ComposerState) {
     if state.overlay.items.len() == 0u64 {
         state.overlay.selected = 0u64
     } else if state.overlay.selected >= state.overlay.items.len() {
         state.overlay.selected = state.overlay.items.len() - 1u64
     }
+}
+
+pub fn overlay_refresh_filter(mut state: ComposerState) {
+    let query = state.overlay.filter.text()
+    state.overlay.filter_query = query.clone()
+    overlay_reproject(mut state)
+    overlay_clamp_selection(mut state)
 }
 
 /// Rebuild an open picker's source rows after config or auto-discovered model
@@ -1800,7 +2025,19 @@ priv fn overlay_open_effort_picker(mut state: ComposerState) {
 }
 
 priv fn overlay_open_model_picker(mut state: ComposerState) {
-    overlay_open_items(mut state, PickerTarget.Model, "Select model".clone(), model_picker_items(state.config.clone()))
+    let items = model_picker_items(state.config.clone())
+    overlay_open_items(mut state, PickerTarget.Model, "Select model".clone(), items.clone())
+    // The initial live-roster probe targets the group holding the current
+    // model; moving the selection re-targets it (see overlay_on_event).
+    state.overlay.roster_provider = "".clone()
+    let i = 0u64
+    while i < items.len() {
+        if items[i].current && !items[i].group.is_empty() {
+            state.overlay.roster_provider = items[i].group.clone()
+            break()
+        }
+        i += 1u64
+    }
 }
 
 priv fn overlay_open_provider_picker(mut state: ComposerState) {
@@ -2303,6 +2540,27 @@ priv fn overlay_activate_item(
     let item = state.overlay.items[state.overlay.selected].clone()
     let target = state.overlay.target
     if target is PickerTarget.Model {
+        // Enter on a provider header: a collapsed group opens and the
+        // cursor descends onto its first model row. A second Enter (or Tab)
+        // on the header toggles it closed. Either way nothing is picked yet.
+        if item.expandable {
+            let group = item.group.clone()
+            let was_open = tree_group_open(state, group.clone())
+            if !was_open {
+                // `item` is a clone, so the group string stays owned while
+                // `mut state` is written through below.
+                tree_toggle_group(mut state, group.clone())
+            }
+            let i = 0u64
+            while i < state.overlay.items.len() {
+                if state.overlay.items[i].group == group && state.overlay.items[i].depth > 0u64 {
+                    state.overlay.selected = i
+                    return
+                }
+                i += 1u64
+            }
+            return
+        }
         let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), item.value.clone())
         let saved = apply_composer_config(mut state, updated, "model: ${item.value}".clone(), prompt_sink)
         if saved {
@@ -2518,16 +2776,42 @@ priv fn overlay_on_event(
                 return .None
             }
             if mods == 0u8 && code == terminal.KEY_UP {
-                if state.overlay.selected > 0u64 {
-                    state.overlay.selected = state.overlay.selected - 1u64
+                let sel = state.overlay.selected
+                if sel > 0u64 {
+                    state.overlay.selected = sel - 1u64
                 }
+                retarget_model_roster(mut state, prompt_sink)
                 return .Redraw
             }
             if mods == 0u8 && code == terminal.KEY_DOWN {
-                if state.overlay.selected + 1u64 < state.overlay.items.len() {
-                    state.overlay.selected = state.overlay.selected + 1u64
+                let sel = state.overlay.selected
+                if sel + 1u64 < state.overlay.items.len() {
+                    state.overlay.selected = sel + 1u64
                 }
+                retarget_model_roster(mut state, prompt_sink)
                 return .Redraw
+            }
+            // Tree pickers (model list): Tab or → toggles the selected
+            // row's provider group, ← collapses it. Tab is inert on the
+            // Settings overlay (handled earlier) and other flat pickers.
+            if state.overlay.kind is OverlayKind.Picker && state.overlay.target is .Model {
+                if mods == 0u8 && code == terminal.KEY_TAB {
+                    tree_toggle_selected_group(mut state)
+                    return .Redraw
+                }
+                if mods == 0u8 && code == terminal.KEY_RIGHT {
+                    tree_toggle_selected_group(mut state)
+                    return .Redraw
+                }
+                if mods == 0u8 && code == terminal.KEY_LEFT {
+                    if state.overlay.items.len() > 0u64 && state.overlay.selected < state.overlay.items.len() {
+                        let item = state.overlay.items[state.overlay.selected]
+                        if !item.group.is_empty() {
+                            tree_toggle_group(mut state, item.group.clone())
+                            return .Redraw
+                        }
+                    }
+                }
             }
             if mods == 0u8 && code == terminal.KEY_PAGE_UP {
                 let n = if state.overlay.items.len() > 8u64 { 8u64 } else { state.overlay.items.len() }
@@ -2629,8 +2913,19 @@ priv fn process_slash_command(
         .Model => {
             let query = std.text.ascii_lower_str(args.trim())
             if query.is_empty() {
-                let _ = prompt_sink.try_send(TuiInput.DiscoverLocalProviders)
                 overlay_open_model_picker(mut state)
+                // Live refresh: re-probe the group holding the current model
+                // and sweep the implicit local engines, so the picker shows
+                // what the servers currently serve. The answers land as
+                // TuiMsg.ModelRoster, which swaps the named group's rows in
+                // place. The pseudo-groups ("active"/"default") have no
+                // endpoint of their own, and the engine sweep covers the
+                // implicit local group, so neither gets a separate probe.
+                let seeded = state.overlay.roster_provider.clone()
+                if !seeded.is_empty() && seeded != "local" && seeded != "active" && seeded != "default" {
+                    let _ = prompt_sink.try_send(TuiInput.RefreshModelRoster { provider: seeded.clone() })
+                }
+                let _ = prompt_sink.try_send(TuiInput.RefreshModelRoster { provider: "".clone() })
                 .Some(.Redraw)
             } else if query == "refresh" {
                 match prompt_sink.try_send(TuiInput.RefreshProviders) {
@@ -3335,6 +3630,9 @@ priv fn draw_overlay(state: ComposerState, mut v: tui.View<TuiMsg>) {
         0u64
     }
     let end = if start + max_visible < total { start + max_visible } else { total }
+    // Tree rows render with provider headers and indented children; flat
+    // pickers keep the plain two-marker prefix.
+    let tree = ov.target is .Model
     let i = start
     while i < end {
         let item = ov.items[i]
@@ -3343,9 +3641,24 @@ priv fn draw_overlay(state: ComposerState, mut v: tui.View<TuiMsg>) {
         let bg = if is_selected { th.selected } else { th.base }
         let marker = if is_selected { "❯" } else { " " }
         let current_mark = if item.current { "●" } else { " " }
-        let text = "${marker} ${current_mark} ${item.label}  ${item.detail}"
+        let text = "".clone()
+        if tree && !item.group.is_empty() {
+            let cur = if item.current { "● ".clone() } else { "".clone() }
+            if item.expandable {
+                let open = tree_group_open(state, item.group.clone())
+                let glyph = if open { "▾" } else { "▸" }
+                text = "${marker} ${glyph} ${cur}${item.label}  ${item.detail}"
+            } else {
+                text = "${marker}   ${cur}${item.label}  ${item.detail}"
+            }
+        } else {
+            text = "${marker} ${current_mark} ${item.label}  ${item.detail}"
+        }
         v.text(text, foreground: fg, background: bg, attributes: th.text.attributes, width: .Fill, height: .fixed(1), cut: .Right)
         i = i + 1u64
+    }
+    if tree {
+        v.text("Tab/→ toggle provider group · ← collapse · Enter select", foreground: th.faint.foreground, attributes: th.faint.attributes, width: .Fill, height: .fixed(1), cut: .Right)
     }
 }
 
@@ -3833,6 +4146,18 @@ priv fn composer_update(
     }
     if msg is .AutoModels { models } {
         state.config = merge_discovered_models(state.config.clone(), models)
+        refresh_overlay_for_config(mut state)
+        return .Redraw
+    }
+    if msg is .ModelRoster { group, models } {
+        // Fold the live roster into the effective config view so picking a
+        // live row carries its provider binding and metadata; the config
+        // file is never touched by a roster probe.
+        state.config = merge_discovered_models(state.config.clone(), models.clone())
+        if state.overlay.kind is .Picker && state.overlay.target is .Model {
+            apply_model_roster_swap(mut state, group, models)
+            return .Redraw
+        }
         refresh_overlay_for_config(mut state)
         return .Redraw
     }
@@ -5400,7 +5725,7 @@ pub fn run_agent_tui(
                 // Automatic local-provider poll: expose the models the local
                 // backends currently serve in the picker without rewriting the
                 // config file. Manual refresh/discover persists results.
-                let startup_local = probe_local_discovery_models(config.clone())
+                let startup_local = flatten_local_engine_roster(local_engine_roster(config.clone()))
                 if startup_local.len() > 0u64 {
                     let _ = publish_ui(producer_sink, waker, TuiMsg.AutoModels { models: startup_local })
                 }
@@ -5646,8 +5971,43 @@ pub fn run_agent_tui(
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .DiscoverLocalProviders => {
-                            let local_models = probe_local_discovery_models(config.clone())
+                            let local_models = flatten_local_engine_roster(local_engine_roster(config.clone()))
                             let _ = publish_ui(producer_sink, waker, TuiMsg.AutoModels { models: local_models })
+                        },
+                        .RefreshModelRoster { provider } => {
+                            // Live roster probe for the model picker. The
+                            // answer names each refreshed group so the picker
+                            // swaps the right subtree in place; a group the
+                            // probe cannot reach is left out, so the picker
+                            // keeps its configured rows instead of wiping
+                            // them. Disabled providers are never probed.
+                            let probed = false
+                            let i = 0u64
+                            while i < config.providers.len() {
+                                let profile = config.providers[i].clone()
+                                if profile.id == provider {
+                                    probed = true
+                                    if !profile.disabled {
+                                        let live = provider_live_roster(config.clone(), profile)
+                                        if live.len() > 0u64 {
+                                            let _ = publish_ui(producer_sink, waker, TuiMsg.ModelRoster { group: provider.clone(), models: live })
+                                        }
+                                    }
+                                    break()
+                                }
+                                i += 1u64
+                            }
+                            if !probed && (provider.is_empty() || provider == "local") {
+                                // Implicit local engines: sweep the loopback
+                                // candidates and fold the reachable rosters
+                                // into the picker's implicit "local" group.
+                                let roster = local_engine_roster(config.clone())
+                                if roster.len() > 0u64 {
+                                    let models = flatten_local_engine_roster(roster)
+                                    let _ = publish_ui(producer_sink, waker, TuiMsg.ModelRoster { group: "local".clone(), models: models })
+                                }
+                            }
+                            let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .RefreshProviders => {
                             let before = config.models.len()
@@ -6638,11 +6998,11 @@ test "slash commands dispatch overlays, advisor status, compact, retry and provi
         let got_model_refresh = match prompt_ch.try_recv() { .Ok(TuiInput.RefreshProviders) => true, .Ok(_) => false, .Err(_) => false }
         assert got_model_refresh
 
-        // Opening the model picker requests an automatic local-provider poll.
+        // Opening the model picker requests a live local-roster re-probe.
         state.composer.set_text("/model".clone())
         let _ = composer_on_key(mut state, enter, sink)
         assert state.overlay.kind is .Picker && state.overlay.target is .Model
-        let got_auto_poll = match prompt_ch.try_recv() { .Ok(TuiInput.DiscoverLocalProviders) => true, .Ok(_) => false, .Err(_) => false }
+        let got_auto_poll = match prompt_ch.try_recv() { .Ok(TuiInput.RefreshModelRoster { .. }) => true, .Ok(_) => false, .Err(_) => false }
         assert got_auto_poll
         overlay_close(mut state)
         std.sync.Channel.release(move prompt_ch)
@@ -7163,17 +7523,102 @@ test "slash help and model picker switch active model" {
         let enter2 = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, enter2, sink)
         assert state.overlay.kind is .Picker && state.overlay.target is .Model
-        assert state.overlay.items.len() == 2u64
+        // Tree shape: one provider header plus the two model rows.
+        assert state.overlay.items.len() == 3u64
+        assert state.overlay.items[0u64].expandable
         let app = tui.TestApp.new<TuiMsg>(80, 24)
         app.draw { mut v => composer_draw(mut state, mut v) }
         assert app.contains("Select model")
         assert app.contains("m1")
+        // First Enter descends from the provider header onto the group's
+        // first model row instead of picking.
         let enter3 = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, enter3, sink)
+        assert state.overlay.kind is .Picker && state.overlay.target is .Model
+        assert state.overlay.items[state.overlay.selected].value == "m1"
+        // A second Enter on the model row picks it.
+        let enter4 = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, enter4, sink)
         assert state.config.model == "m1"
         assert state.config.context_window == 8192u64
         assert state.metrics.model == "m1"
         assert state.overlay.kind is .None
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "model picker tree collapses groups and refreshes a provider roster live" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(16)
+        let sink = prompt_ch.sink()
+        let config = Config {
+            model: "alpha/m-a".clone(),
+            providers: [
+                ProviderProfile { id: "alpha".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1".clone(), api_key_env: .None },
+                ProviderProfile { id: "beta".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1".clone(), api_key_env: .None },
+            ],
+            models: [
+                ModelProfile { id: "m-a".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("alpha".clone()) },
+                ModelProfile { id: "m-b".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("beta".clone()) },
+            ],
+            ..Config.default()
+        }
+        let quit_requested = std.sync.Atomic.new<u64>(0)
+        let state = ComposerState.with_config(config, "".clone())
+        let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        overlay_open_model_picker(mut state)
+        assert state.overlay.roster_provider == "alpha"
+        // Two provider headers plus one model each.
+        assert state.overlay.items.len() == 4u64
+        assert state.overlay.items[0u64].label == "alpha" && state.overlay.items[0u64].expandable
+        assert state.overlay.items[2u64].label == "beta"
+        // Tab on the alpha header collapses its group: beta's model row is
+        // all that remains visible after alpha's children hide.
+        tree_toggle_selected_group(mut state)
+        assert state.overlay.items.len() == 3u64
+        assert state.overlay.items[0u64].label == "alpha"
+        assert state.overlay.items[1u64].label == "beta"
+        assert state.overlay.items[2u64].group == "beta"
+        // Cursor down onto beta's header row while alpha is collapsed: the
+        // live handler re-targets the roster probe at the row's provider
+        // group and queues the re-probe.
+        let _ = composer_on_key(mut state, down, sink)
+        assert state.overlay.selected == 1u64
+        assert state.overlay.items[1].group == "beta"
+        assert state.overlay.roster_provider == "beta"
+        let retarget = match prompt_ch.try_recv() { .Ok(TuiInput.RefreshModelRoster { provider }) => provider, .Ok(_) => "".clone(), .Err(_) => "".clone() }
+        assert retarget == "beta"
+        // Tab collapses beta as well; Tab again expands it back.
+        tree_toggle_selected_group(mut state)
+        assert state.overlay.items.len() == 2u64
+        tree_toggle_selected_group(mut state)
+        assert state.overlay.items.len() == 3u64
+        // Expanding alpha restores the full tree.
+        tree_toggle_group(mut state, "alpha".clone())
+        assert state.overlay.items.len() == 4u64
+        // A roster refresh for alpha replaces its configured rows with the
+        // live ones (header first), leaving other groups untouched.
+        let live: Vec<ModelProfile> = [
+            ModelProfile { id: "fresh-a".clone(), context_window: 16384u64, max_output_tokens: 2048u64, local: false, provider: .Some("alpha".clone()) },
+        ]
+        let msg = TuiMsg.ModelRoster { group: "alpha".clone(), models: live }
+        let action = composer_update(mut state, msg, quit_requested)
+        assert action is .Redraw
+        // The live roster no longer serves the active model (alpha/m-a), so
+        // the previous active row is kept beneath the live row.
+        assert state.overlay.items.len() == 5u64
+        assert state.overlay.items[0u64].label == "alpha" && state.overlay.items[0u64].expandable
+        assert state.overlay.items[1u64].label == "fresh-a"
+        assert state.overlay.items[1u64].detail.contains("live")
+        assert state.overlay.items[2u64].label == "m-a" && state.overlay.items[2u64].current
+        assert state.overlay.items[2u64].detail.contains("active")
+        assert state.overlay.items[3u64].label == "beta"
+        assert state.overlay.items[4u64].group == "beta"
+        // The live model is folded into the effective config so picking it
+        // carries its metadata; the config file was never touched.
+        assert state.config.models.len() == 3u64
+        assert state.file_config.models.len() == 2u64
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -8132,7 +8577,7 @@ test "TUI warns when the active profile masks a file-level model pick" {
         let target_index = 0u64
         let index = 0u64
         while index < state.overlay.items.len() {
-            if state.overlay.items[index].value == "second-model" {
+            if state.overlay.items[index].value == "second-model" && !state.overlay.items[index].expandable {
                 target_index = index
                 break()
             }

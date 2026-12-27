@@ -5,6 +5,10 @@ namespace bloodpi
 // filterable selection rows with enough detail to make local/cloud choices
 // and task-profile routing legible.
 
+/// One row of a picker overlay. Flat rows (most pickers) leave `depth`,
+/// `group`, and `expandable` at their defaults; the model picker sets
+/// `group`/`expandable` on provider header rows and `depth: 1` on the model
+/// rows beneath them, so the overlay can render a collapsible tree.
 @derive(std.Eq, std.Show)
 pub struct PickerItem {
     pub id: str
@@ -12,17 +16,33 @@ pub struct PickerItem {
     pub detail: str
     pub value: str
     pub current: bool
+    /// Tree indent level (0 = top level).
+    pub depth: u64 = 0
+    /// Tree grouping: equal non-empty values place rows in one collapsible
+    /// provider group; the first row of a group renders as its header.
+    pub group: str = ""
+    /// True on a group header row that can expand/collapse (Tab or Enter).
+    pub expandable: bool = false
 }
 
+/// Filter picker rows against a query. Tree-aware: when the query matches a
+/// group header, the whole group survives so children never surface without
+/// their header; children that match individually are kept beneath it.
 pub fn picker_filter_items(items: Vec<PickerItem>, query: str) -> Vec<PickerItem> {
     let q = std.text.ascii_lower_str(query.trim())
     if q.is_empty() {
         return items.clone()
     }
     let out: Vec<PickerItem> = []
+    let in_group = false
     for item in items {
-        let hay = std.text.ascii_lower_str("${item.label} ${item.detail} ${item.id}".clone())
-        if std.text.contains(hay, q.clone()) {
+        if !item.group.is_empty() && item.depth == 0u64 {
+            let header_hay = std.text.ascii_lower_str("${item.label} ${item.detail} ${item.id}".clone())
+            in_group = std.text.contains(header_hay, q.clone())
+        }
+        let child_hay = std.text.ascii_lower_str("${item.label} ${item.detail} ${item.id}".clone())
+        let keep = in_group || std.text.contains(child_hay, q.clone())
+        if keep {
             out.push(item.clone())
         }
     }
@@ -44,6 +64,11 @@ priv fn picker_model_provider(config: Config, model: ModelProfile) -> str {
     match model.provider {
         .Some(provider) if !provider.is_empty() => provider.clone(),
         _ => {
+            // An unbound row flagged `local` files under the implicit local
+            // group; everything else follows the active provider.
+            if model.local {
+                return "local".clone()
+            }
             if !config.active_provider.is_empty() {
                 config.active_provider.clone()
             } else {
@@ -110,6 +135,36 @@ priv fn entry_matches_current(config: Config, entry: ModelPickEntry) -> bool {
     false
 }
 
+/// Display name of one picker group. Models flagged `local` file their
+/// unbound group under "local" (they are served by a local engine), named
+/// providers show their display_name when set, else the id.
+priv fn picker_group_label(config: Config, group_id: str) -> str {
+    if group_id == "local" {
+        return "local".clone()
+    }
+    let i = 0u64
+    while i < config.providers.len() {
+        if config.providers[i].id == group_id && !config.providers[i].display_name.is_empty() {
+            return config.providers[i].display_name.clone()
+        }
+        i += 1u64
+    }
+    group_id.clone()
+}
+
+/// Short endpoint hint for a group header: the configured provider base URL
+/// or, for the implicit group, the conventional engine port.
+priv fn picker_group_endpoint(config: Config, group_id: str) -> str {
+    let i = 0u64
+    while i < config.providers.len() {
+        if config.providers[i].id == group_id {
+            return config.providers[i].base_url.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
 /// One provider group's header row: display label, endpoint hint, model
 /// count, and the active-group marker. Shared by the tree builder and the
 /// live-roster swap so both render the same header shape.
@@ -158,30 +213,77 @@ pub fn live_model_picker_item(config: Config, group: str, model: ModelProfile) -
     }
 }
 
+/// Tree-structured model picker rows: one collapsible header per provider
+/// (top level), then that provider's models as children. Headers render the
+/// model count and the active-model marker; the group holding the active
+/// model is marked `current`. A live model that matches no configured
+/// provider lands in its own implicit group; the active model that matches
+/// no row anywhere keeps its own group at the end.
 pub fn model_picker_items(config: Config) -> Vec<PickerItem> {
-    let out: Vec<PickerItem> = []
+    let entries = sorted_model_pick_entries(config.clone())
+    // Group ids in first appearance order (entries are provider-sorted).
+    let group_ids: Vec<str> = []
     let seen_current = false
-    for entry in sorted_model_pick_entries(config.clone()) {
-        let current = entry_matches_current(config.clone(), entry.clone())
-        if current { seen_current = true }
-        let locality = if entry.model.local { "local" } else { "configured" }
-        out.push(PickerItem {
-            id: entry.model.id.clone(),
-            label: entry.model.id.clone(),
-            detail: "provider ${entry.provider} · ctx ${format_token_count(entry.model.context_window)} · out ${format_token_count(entry.model.max_output_tokens)} · ${locality}",
-            value: entry.value.clone(),
-            current,
-        })
-    }
-    if !config.model.is_empty() && !seen_current {
-        let current_window = config.resolved_context_window()
-        let current_out = config.resolved_max_tokens()
-        let detail = if current_window > 0u64 || current_out > 0u64 {
-            "ctx ${format_token_count(current_window)} · out ${format_token_count(current_out)} · active"
-        } else {
-            "active model (not in model profiles)".clone()
+    let current_group = "".clone()
+    for entry in entries {
+        if entry_matches_current(config.clone(), entry.clone()) {
+            seen_current = true
+            current_group = entry.provider.clone()
         }
-        out.push(PickerItem { id: config.model.clone(), label: config.model.clone(), detail, value: config.model.clone(), current: true })
+        if !group_ids.contains(entry.provider.clone()) {
+            group_ids.push(entry.provider.clone())
+        }
+    }
+    // The active model outside the roster gets its own group so it stays
+    // visible with its metadata instead of floating in a flat list.
+    let current_parsed = parse_model_ref(config.model.clone())
+    if !config.model.is_empty() && !seen_current {
+        let fallback_group = if current_parsed.provider is .Some(provider) && !provider.is_empty() {
+            provider.clone()
+        } else {
+            "active".clone()
+        }
+        if !group_ids.contains(fallback_group.clone()) {
+            group_ids.push(fallback_group.clone())
+        }
+    }
+    let out: Vec<PickerItem> = []
+    for group_id in group_ids {
+        let count = 0u64
+        for entry in entries {
+            if entry.provider == group_id {
+                count += 1u64
+            }
+        }
+        out.push(model_group_header(config.clone(), group_id.clone(), count, group_id == current_group))
+        for entry in entries {
+            if entry.provider != group_id {
+                continue()
+            }
+            let current = entry_matches_current(config.clone(), entry.clone())
+            let locality = if entry.model.local { "local" } else { "configured" }
+            out.push(PickerItem {
+                id: entry.model.id.clone(),
+                label: entry.model.id.clone(),
+                detail: "ctx ${format_token_count(entry.model.context_window)} · out ${format_token_count(entry.model.max_output_tokens)} · ${locality}",
+                value: entry.value.clone(),
+                current,
+                depth: 1u64,
+                group: group_id.clone(),
+                expandable: false,
+            })
+        }
+        // Active-model row when it is not part of the configured roster.
+        if !config.model.is_empty() && !seen_current && group_id == current_group {
+            let current_window = config.resolved_context_window()
+            let current_out = config.resolved_max_tokens()
+            let detail = if current_window > 0u64 || current_out > 0u64 {
+                "ctx ${format_token_count(current_window)} · out ${format_token_count(current_out)} · active"
+            } else {
+                "active model (not in model profiles)".clone()
+            }
+            out.push(PickerItem { id: config.model.clone(), label: config.model.clone(), detail, value: config.model.clone(), current: true, depth: 1u64, group: group_id.clone(), expandable: false })
+        }
     }
     out
 }
@@ -355,8 +457,11 @@ test "model picker marks active profile and applies metadata" {
         ..Config.default()
     }
     let items = model_picker_items(config.clone())
-    assert items.len() == 2u64
-    assert items[1u64].current && items[1u64].id == "m2"
+    // One default-provider header plus the two model rows beneath it.
+    assert items.len() == 3u64
+    assert items[0u64].expandable && items[0u64].depth == 0u64
+    assert items[1u64].depth == 1u64 && !items[1u64].current
+    assert items[2u64].depth == 1u64 && items[2u64].current && items[2u64].id == "m2"
     let applied = apply_model_picker_choice(config.clone(), "m1".clone())
     assert applied.model == "m1"
     assert applied.context_window == 8192u64
@@ -423,13 +528,16 @@ test "model picker sorts by provider then model id and qualifies values" {
         ..Config.default()
     }
     let items = model_picker_items(config.clone())
-    assert items.len() == 4u64
-    assert items[0u64].value == "alpha/m-a"
-    assert items[0u64].detail.contains("provider alpha")
-    assert items[1u64].value == "beta/shared"
-    assert items[1u64].current
-    assert items[2u64].value == "zeta/m-z"
-    assert items[3u64].value == "zeta/shared"
+    // Tree shape: alpha header + 1 model, beta header + 1 model, zeta
+    // header + 2 models.
+    assert items.len() == 7u64
+    assert items[0u64].label == "alpha" && items[0u64].expandable
+    assert items[1u64].value == "alpha/m-a" && items[1u64].group == "alpha"
+    assert items[2u64].label == "beta" && items[2u64].expandable
+    assert items[3u64].value == "beta/shared" && items[3u64].current
+    assert items[4u64].label == "zeta"
+    assert items[5u64].value == "zeta/m-z"
+    assert items[6u64].value == "zeta/shared"
     // Provider picker rows are sorted by provider id as well.
     let providers = provider_picker_items(config)
     assert providers[0u64].id == "alpha" && providers[2u64].id == "zeta"
