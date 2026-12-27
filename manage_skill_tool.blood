@@ -1,0 +1,359 @@
+namespace bloodpi
+
+// manage_skill tool ported from oh-my-pi/packages/coding-agent/src/tools/manage-skill.ts
+// (autolearn managed skills). The reference writes an isolated
+// `~/.omp/agent/managed-skills/<name>/SKILL.md`; this harness writes into the
+// skills root shared with skills.blood (`HARNESS_SKILLS_DIR` or `skills`), so a
+// managed skill is discovered like any other skill immediately.
+//
+// Schema mirrors the reference: `action` (create|update|delete, required),
+// `name` (required), `description?` and `body?` (both required for
+// create/update). Name safety reuses `skill_name_valid` (one path component
+// from `[A-Za-z0-9._-]`, no separators, no `..`, no leading dot), so the
+// composed `<root>/<name>/SKILL.md` path can never escape the root — no path
+// traversal is representable.
+//
+// Reference semantics kept:
+//   - create fails when the skill already exists ("already exists. Use action
+//     \"update\""); update fails when the skill is absent; delete fails when
+//     the skill is absent and removes the skill directory recursively;
+//   - create/update require a non-empty description and body (after trim) and
+//     cap the FINAL rendered file at {@link MANAGE_SKILL_MAX_FILE_BYTES}
+//     (the reference's 64_000-byte cap, rounded to 64 KiB);
+//   - the file is `---\nname: <name>\ndescription: <description>\n---\n\n<body>\n`;
+//     frontmatter is generated, never taken from the body.
+//
+// Intentional deviations (documented, not emulated):
+//   - no provenance (`x-omp-provenance`) frontmatter: this harness has no
+//     autolearn session/project tracking to stamp;
+//   - name policy is the skills.blood allowlist (`[A-Za-z0-9._-]`, up to 255
+//     characters) rather than the reference's kebab-case 64-char policy, so
+//     names here stay consistent with skill discovery in skills.blood;
+//   - the description is collapsed to one line (newlines become spaces, the
+//     same cleaning `parse_skill_document` applies) instead of the full
+//     control/angle-bracket sanitize pass;
+//   - writes go through `std.sys.Fs.write_atomic` / `make_dir_all` /
+//     `remove_tree`, not the reference's O_EXCL/O_NOFOLLOW hardening.
+
+/// Hard cap on the FINAL rendered SKILL.md (frontmatter + body), matching the
+/// reference's `MAX_MANAGED_SKILL_BYTES` (64_000, rounded to 64 KiB).
+pub const MANAGE_SKILL_MAX_FILE_BYTES: u64 = 65536
+
+// ── schema, description ────────────────────────────────────────────────────
+
+/// The manage_skill tool's wire schema (JSON Schema object).
+pub fn manage_skill_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"action":{"type":"string","enum":["create","update","delete"],"description":"create a new skill, update an existing one, or delete one"},"name":{"type":"string","description":"skill name: one safe path component (letters, digits, dot, underscore, hyphen)"},"description":{"type":"string","description":"one-line description of when to use the skill (required for create/update)"},"body":{"type":"string","description":"the SKILL.md body in markdown, without frontmatter (required for create/update)"}},"required":["action","name"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Model-facing manage_skill tool description, condensed from the reference
+/// prompt (prompts/tools/manage-skill.md).
+pub fn manage_skill_tool_description() -> str {
+    r#"Create, update, or delete a reusable skill (`SKILL.md`) under the skills directory; it is discovered like any other skill in future sessions.
+- `action`: "create" (fails if the skill already exists), "update" (fails if the skill is absent), or "delete" (fails if the skill is absent).
+- `name`: one safe path component — letters, digits, `.`, `_`, `-`; no separators or `..`.
+- `description`: specific one-line description of when to use the skill; required for create/update.
+- `body`: the SKILL.md markdown body WITHOUT frontmatter (frontmatter is generated from name and description); required for create/update."#
+}
+
+// ── validation ─────────────────────────────────────────────────────────────
+
+/// Validates the parsed manage_skill arguments: `action` is a required member
+/// of create/update/delete, `name` a required valid skill name, and
+/// create/update additionally require non-empty `description` and `body`
+/// strings. .Some(message) is the specific failure; .None means valid.
+pub fn manage_skill_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(action_value) = args.get_view("action") else {
+        return .Some("missing required argument: action")
+    }
+    if !action_value.is_str() {
+        return .Some("argument 'action' must be a string")
+    }
+    let action = action_value.as_str() ?? ""
+    if action != "create" && action != "update" && action != "delete" {
+        return .Some("argument 'action' must be one of create, update, delete")
+    }
+    let .Some(name_value) = args.get_view("name") else {
+        return .Some("missing required argument: name")
+    }
+    if !name_value.is_str() {
+        return .Some("argument 'name' must be a string")
+    }
+    let name = name_value.as_str() ?? ""
+    if !skill_name_valid(name.clone()) {
+        return .Some("invalid skill name '${name}': use letters, digits, '.', '_', or '-' (no separators, '..', or leading dot)")
+    }
+    if action == "delete" {
+        return .None
+    }
+    let fields: [str; 2] = ["description", "body"]
+    for field in fields {
+        match args.get_view(field) {
+            .Some(value) => {
+                if !value.is_str() {
+                    return .Some("argument '${field}' must be a string")
+                }
+                let text = value.as_str() ?? ""
+                if std.text.trim_matches(text.clone(), " \t\n\r").len() == 0u64 {
+                    return .Some("argument '${field}' must be a non-empty string")
+                }
+            },
+            .None => return .Some("argument '${field}' must be a non-empty string"),
+        }
+    }
+    .None
+}
+
+// ── helpers ────────────────────────────────────────────────────────────────
+
+priv fn manage_skill_arg_text(args: view std.json.Value, key: str) -> str {
+    match args.get_view(key) {
+        .Some(field) => field.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// One-line, trimmed description for the frontmatter: newlines collapse to
+/// spaces (the same cleaning `parse_skill_document` applies on read) so the
+/// generated frontmatter never spans multiple lines.
+priv fn manage_skill_clean_description(raw: str) -> str {
+    let flattened = std.text.replace(raw.clone(), "\n", " ")
+    std.text.trim(flattened)
+}
+
+/// Render the managed skill document: generated frontmatter plus the trimmed
+/// body, capped at {@link MANAGE_SKILL_MAX_FILE_BYTES}.
+priv fn manage_skill_render(name: str, description: str, body: str) -> Result<str, str> {
+    let trimmed_body = std.text.trim(body.clone())
+    if trimmed_body.len() == 0u64 {
+        return .Err("skill '${name}' needs a non-empty body")
+    }
+    let content = "---\nname: ${name}\ndescription: ${description}\n---\n\n${trimmed_body}\n"
+    if content.len() > MANAGE_SKILL_MAX_FILE_BYTES {
+        return .Err("skill is ${content.len()} bytes; the limit is ${MANAGE_SKILL_MAX_FILE_BYTES}. Trim the body or description.")
+    }
+    .Ok(content)
+}
+
+// ── run ────────────────────────────────────────────────────────────────────
+
+/// Execute one manage_skill call against the skills root resolved from the
+/// dispatch env (`skills_root`). I/O failures propagate through `fails`;
+/// validation and existence/size failures come back as failed ToolResults.
+pub fn manage_skill_run(move call_id: str, args: view std.json.Value, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    if manage_skill_validate_arguments(args) is .Some(message) {
+        return ToolResult { call_id: call_id, ok: false, output: "", error: message, details: .None, useless: .None }
+    }
+    let action = manage_skill_arg_text(args, "action")
+    let name = manage_skill_arg_text(args, "name")
+    let root = skills_root(env)
+    let .Some(path) = skill_file_path(root.clone(), name.clone()) else {
+        // Validation already rejected any invalid name; unreachable.
+        return ToolResult {
+            call_id: call_id,
+            ok: false,
+            output: "",
+            error: "invalid skill name: ${name}",
+            details: .None,
+            useless: .None,
+        }
+    }
+    let dir = std.path.join(root.clone(), name.clone())
+    if action == "delete" {
+        if !std.sys.Fs.exists(path.clone())? {
+            return ToolResult {
+                call_id: call_id,
+                ok: false,
+                output: "",
+                error: "skill '${name}' does not exist. Use action \"create\" to add it.",
+                details: .None,
+                useless: .None,
+            }
+        }
+        std.sys.Fs.remove_tree(dir.clone())?
+        return ToolResult {
+            call_id: call_id,
+            ok: true,
+            output: "Deleted skill '${name}' (${path}).",
+            error: "",
+            details: .None,
+            useless: .None,
+        }
+    }
+    let description = manage_skill_clean_description(manage_skill_arg_text(args, "description"))
+    if description.len() == 0u64 {
+        return ToolResult {
+            call_id: call_id,
+            ok: false,
+            output: "",
+            error: "skill '${name}' needs a non-empty description",
+            details: .None,
+            useless: .None,
+        }
+    }
+    let body = manage_skill_arg_text(args, "body")
+    match manage_skill_render(name.clone(), description.clone(), body.clone()) {
+        .Ok { value: content } => {
+            let exists = std.sys.Fs.exists(path.clone())?
+            if action == "create" && exists {
+                return ToolResult {
+                    call_id: call_id,
+                    ok: false,
+                    output: "",
+                    error: "skill '${name}' already exists. Use action \"update\" to change it.",
+                    details: .None,
+                    useless: .None,
+                }
+            }
+            if action == "update" && !exists {
+                return ToolResult {
+                    call_id: call_id,
+                    ok: false,
+                    output: "",
+                    error: "skill '${name}' does not exist. Use action \"create\" to add it.",
+                    details: .None,
+                    useless: .None,
+                }
+            }
+            std.sys.Fs.make_dir_all(dir.clone())?
+            std.sys.Fs.write_atomic(path.clone(), content)?
+            let verb = if action == "create" { "Created" } else { "Updated" }
+            return ToolResult {
+                call_id: call_id,
+                ok: true,
+                output: "${verb} skill '${name}' (${path}).",
+                error: "",
+                details: .None,
+                useless: .None,
+            }
+        },
+        .Err { error } => ToolResult { call_id: call_id, ok: false, output: "", error: error, details: .None, useless: .None },
+    }
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "manage_skill validation enforces schema and required fields" {
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert manage_skill_validate_arguments(not_object) is .Some("tool arguments must be a JSON object")
+    let no_action: std.json.Value = std.json.Value.parse(r#"{"name":"x"}"#)?
+    assert manage_skill_validate_arguments(no_action) is .Some("missing required argument: action")
+    let bad_action: std.json.Value = std.json.Value.parse(r#"{"action":"list","name":"x"}"#)?
+    assert manage_skill_validate_arguments(bad_action) is .Some("argument 'action' must be one of create, update, delete")
+    let non_str_action: std.json.Value = std.json.Value.parse(r#"{"action":1,"name":"x"}"#)?
+    assert manage_skill_validate_arguments(non_str_action) is .Some("argument 'action' must be a string")
+    let no_name: std.json.Value = std.json.Value.parse(r#"{"action":"delete"}"#)?
+    assert manage_skill_validate_arguments(no_name) is .Some("missing required argument: name")
+    let bad_name: std.json.Value = std.json.Value.parse(r#"{"action":"delete","name":"a/b"}"#)?
+    let name_error: Option<str> = manage_skill_validate_arguments(bad_name)
+    assert name_error is .Some(message) && message.contains("invalid skill name")
+    let missing_desc: std.json.Value = std.json.Value.parse(r#"{"action":"create","name":"x"}"#)?
+    assert manage_skill_validate_arguments(missing_desc) is .Some("argument 'description' must be a non-empty string")
+    let missing_body: std.json.Value = std.json.Value.parse(r#"{"action":"create","name":"x","description":"d"}"#)?
+    assert manage_skill_validate_arguments(missing_body) is .Some("argument 'body' must be a non-empty string")
+    let blank_desc: std.json.Value = std.json.Value.parse(r#"{"action":"create","name":"x","description":"   ","body":"b"}"#)?
+    assert manage_skill_validate_arguments(blank_desc) is .Some("argument 'description' must be a non-empty string")
+    let non_str_body: std.json.Value = std.json.Value.parse(r#"{"action":"update","name":"x","description":"d","body":7}"#)?
+    assert manage_skill_validate_arguments(non_str_body) is .Some("argument 'body' must be a string")
+    let ok_create: std.json.Value = std.json.Value.parse(r#"{"action":"create","name":"good_1","description":"d","body":"b"}"#)?
+    assert manage_skill_validate_arguments(ok_create) is .None
+    let ok_delete: std.json.Value = std.json.Value.parse(r#"{"action":"delete","name":"good_1"}"#)?
+    assert manage_skill_validate_arguments(ok_delete) is .None
+}
+
+test "manage_skill creates, updates, and deletes a skill file" {
+    provide { std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([("HARNESS_SKILLS_DIR", "/skills")])?
+        let create_args = std.json.Value.parse("{\"action\":\"create\",\"name\":\"debug-recipe\",\"description\":\"Use when debugging\",\"body\":\"# Debug\\nSteps\"}")?
+        let created = manage_skill_run("c1", create_args, env)?
+        assert created.ok
+        assert created.output.contains("Created skill 'debug-recipe'")
+        let text = std.sys.Fs.read_text("/skills/debug-recipe/SKILL.md")?
+        assert text.starts_with("---\nname: debug-recipe\ndescription: Use when debugging\n---\n\n# Debug\nSteps\n")
+        // The written file is discovered like any authored skill.
+        let skills = discover_skills("/skills")
+        assert skills.len() == 1u64
+        assert skills[0].name == "debug-recipe"
+        assert skills[0].description == "Use when debugging"
+        // create again fails: the skill already exists.
+        let again = manage_skill_run("c2", create_args, env)?
+        assert !again.ok
+        assert again.error.contains("already exists")
+        // update overwrites wholesale.
+        let update_args = std.json.Value.parse("{\"action\":\"update\",\"name\":\"debug-recipe\",\"description\":\"Updated\",\"body\":\"# New\"}")?
+        let updated = manage_skill_run("c3", update_args, env)?
+        assert updated.ok
+        assert updated.output.contains("Updated skill 'debug-recipe'")
+        let new_text = std.sys.Fs.read_text("/skills/debug-recipe/SKILL.md")?
+        assert new_text.contains("description: Updated")
+        assert new_text.contains("# New")
+        assert !new_text.contains("Steps")
+        // delete removes the skill directory.
+        let delete_args = std.json.Value.parse(r#"{"action":"delete","name":"debug-recipe"}"#)?
+        let deleted = manage_skill_run("c4", delete_args, env)?
+        assert deleted.ok
+        assert deleted.output.contains("Deleted skill 'debug-recipe'")
+        assert !std.sys.Fs.exists("/skills/debug-recipe/SKILL.md")?
+        assert !std.sys.Fs.exists("/skills/debug-recipe")?
+    }
+}
+
+test "manage_skill enforces existence rules and rejects traversal names" {
+    provide { std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([("HARNESS_SKILLS_DIR", "/skills")])?
+        let update_missing: std.json.Value = std.json.Value.parse("{\"action\":\"update\",\"name\":\"ghost\",\"description\":\"d\",\"body\":\"b\"}")?
+        let update_result = manage_skill_run("c1", update_missing, env)?
+        assert !update_result.ok
+        assert update_result.error.contains("does not exist")
+        let delete_missing: std.json.Value = std.json.Value.parse("{\"action\":\"delete\",\"name\":\"ghost\"}")?
+        let delete_result = manage_skill_run("c2", delete_missing, env)?
+        assert !delete_result.ok
+        assert delete_result.error.contains("does not exist")
+        // A traversal-shaped name never reaches the filesystem.
+        let traversal: std.json.Value = std.json.Value.parse("{\"action\":\"create\",\"name\":\"../evil\",\"description\":\"d\",\"body\":\"b\"}")?
+        let validation: Option<str> = manage_skill_validate_arguments(traversal)
+        assert validation is .Some(message) && message.contains("invalid skill name")
+        let refused = manage_skill_run("c3", traversal, env)?
+        assert !refused.ok
+        assert !std.sys.Fs.exists("/evil/SKILL.md")?
+        let dotted: std.json.Value = std.json.Value.parse(r#"{"action":"delete","name":".hidden"}"#)?
+        assert manage_skill_validate_arguments(dotted) is .Some(message) && message.contains("invalid skill name")
+    }
+}
+
+test "manage_skill caps the final rendered file size" {
+    provide { std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([("HARNESS_SKILLS_DIR", "/skills")])?
+        let big = std.text.with_capacity(70000u64)
+        let i = 0u64
+        while i < 70000u64 {
+            big.push("a")
+            i += 1u64
+        }
+        let payload = std.text.concat(std.text.concat("{\"action\":\"create\",\"name\":\"big\",\"description\":\"d\",\"body\":\"", big), "\"}")
+        let big_args: std.json.Value = std.json.Value.parse(payload)?
+        let big_result = manage_skill_run("c1", big_args, env)?
+        assert !big_result.ok
+        assert big_result.error.contains("65536")
+        assert !std.sys.Fs.exists("/skills/big/SKILL.md")?
+    }
+}
+
+test "manage_skill collapses description newlines into one frontmatter line" {
+    provide { std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([("HARNESS_SKILLS_DIR", "/skills")])?
+        let args = std.json.Value.parse(r#"{"action":"create","name":"multi","description":"first\nsecond","body":"b"}"#)?
+        let result = manage_skill_run("c1", args, env)?
+        assert result.ok
+        let text = std.sys.Fs.read_text("/skills/multi/SKILL.md")?
+        assert text.starts_with("---\nname: multi\ndescription: first second\n---\n\nb\n")
+    }
+}

@@ -3,7 +3,9 @@ namespace bloodpi
 // Bounded regex search backed by ripgrep. The first pass collects matching file
 // names; the second searches only the requested page. This keeps both process
 // output and the number of files searched bounded. Archive members, URLs, and
-// internal selectors are deliberately not emulated by this slice.
+// internal selectors are deliberately not emulated by this slice. Ripgrep is
+// resolved from the dispatch env's PATH via find_binary before any spawn; when
+// it is absent the tool returns an honest error instead of an opaque I/O failure.
 priv const GREP_FILE_PAGE_SIZE: u64 = 20u64
 priv const GREP_SINGLE_FILE_MATCHES: u64 = 50u64
 priv const GREP_MULTI_FILE_MATCHES: u64 = 10u64
@@ -12,6 +14,9 @@ priv const GREP_MAX_BYTES: u64 = 51200u64
 // search that found nothing; mirrors GITIGNORE_PROBE_TIMEOUT_MS in the
 // reference.
 priv const GREP_GITIGNORE_PROBE_TIMEOUT_MS: u64 = 5000u64
+// Honest tool error when ripgrep cannot be resolved from the dispatch env's
+// PATH, mirroring bash_notify's missing-rg wording.
+priv const GREP_RIPGREP_MISSING_MESSAGE: str = "grep requires ripgrep (rg) on PATH; install it and retry."
 
 priv struct GrepHeadTruncation {
     content: str,
@@ -111,6 +116,7 @@ priv struct GrepDetails {
 // that times out, fails, or finds nothing leaves the plain no-match
 // result, matching the reference's swallow-on-probe-failure.
 priv fn grep_gitignore_probe_note(
+    rg_path: str,
     eligible: bool,
     pattern: str,
     scope: view GrepScope,
@@ -124,7 +130,7 @@ priv fn grep_gitignore_probe_note(
     let note = ""
     for target in scope.targets {
         let paths_arr: [str] = [target.base.clone()]
-        let probe_cmd = grep_command(pattern.clone(), paths_arr, true, case_sensitive, false, 1u64, 0u64, 0u64, false)
+        let probe_cmd = grep_command(rg_path.clone(), pattern.clone(), paths_arr, true, case_sensitive, false, 1u64, 0u64, 0u64, false)
         probe_cmd.timeout_ns = GREP_GITIGNORE_PROBE_TIMEOUT_MS * 1000000u64
         let probed: Option<ToolResult> = try {
             .Some(run_process_cancellable(probe_cmd, config, call_id.clone(), true)?)
@@ -935,6 +941,7 @@ priv fn grep_skip_index(skip: f64, total_files: u64) -> u64 {
 }
 
 priv fn grep_command(
+    rg_path: str,
     pattern: str,
     paths: [str],
     files_only: bool,
@@ -945,7 +952,7 @@ priv fn grep_command(
     context_after: u64,
     search_binary: bool
 ) -> std.sys.Command {
-    let cmd = std.sys.command("rg")
+    let cmd = std.sys.command(rg_path)
     std.sys.arg(mut cmd, "--no-config")
     std.sys.arg(mut cmd, "--color")
     std.sys.arg(mut cmd, "never")
@@ -1004,8 +1011,10 @@ priv fn grep_timeout(config: RunConfig) -> u64 {
 }
 
 /// Executes an already parsed grep call. Validation is repeated here so direct
-/// callers get the same structured errors as dispatch callers.
-pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+/// callers get the same structured errors as dispatch callers. Ripgrep is
+/// resolved from `env`'s PATH; when it is absent the call returns an honest tool
+/// error instead of an opaque I/O failure.
+pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if validate_tool_arguments("grep", args) is .Some(error) {
         return failure(call_id.clone(), error)
     }
@@ -1023,6 +1032,12 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
     }
     if !std.f64.is_finite(skip) || skip < 0.0 {
         return failure(call_id.clone(), "Skip must be a non-negative number")
+    }
+    // Resolve ripgrep from the dispatch env's PATH before any spawn work: a
+    // missing binary is an honest tool error, and every rg command below runs
+    // the resolved path instead of relying on the spawn-time PATH search.
+    let .Some(rg_path) = find_binary("rg", env) else {
+        return failure(call_id.clone(), GREP_RIPGREP_MISSING_MESSAGE.clone())
     }
 
     let entries = grep_expand_paths(raw_path)
@@ -1053,7 +1068,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
     let file_keys: Vec<str> = []
     for target in scope.targets {
         let paths_arr: [str] = [target.base.clone()]
-        let list_cmd = grep_command(pattern.clone(), paths_arr, true, case_sensitive, use_gitignore, 0u64, 0u64, 0u64, target.is_file)
+        let list_cmd = grep_command(rg_path.clone(), pattern.clone(), paths_arr, true, case_sensitive, use_gitignore, 0u64, 0u64, 0u64, target.is_file)
         list_cmd.timeout_ns = grep_timeout(config) * 1000000u64
         let listed = run_process_cancellable(list_cmd, config, call_id.clone(), true)?
         if !listed.ok {
@@ -1079,7 +1094,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
     for target in scope.targets {
         if target.is_dir {
             let paths_arr: [str] = [target.base.clone()]
-            let probe_cmd = grep_command(pattern.clone(), paths_arr, true, case_sensitive, use_gitignore, 0u64, 0u64, 0u64, true)
+            let probe_cmd = grep_command(rg_path.clone(), pattern.clone(), paths_arr, true, case_sensitive, use_gitignore, 0u64, 0u64, 0u64, true)
             probe_cmd.timeout_ns = grep_timeout(config) * 1000000u64
             let probed = run_process_cancellable(probe_cmd, config, call_id.clone(), true)?
             if probed.ok {
@@ -1142,7 +1157,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
         } else {
             "No matches found".clone()
         }
-        let ignored_note = grep_gitignore_probe_note(ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
+        let ignored_note = grep_gitignore_probe_note(rg_path.clone(), ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
         if !ignored_note.is_empty() {
             message.push("\n${ignored_note}")
         }
@@ -1187,7 +1202,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
             fetch_cap = cap
         }
     }
-    let search_cmd = grep_command(pattern, selected.view_of(), false, case_sensitive, use_gitignore, fetch_cap, config.grep_context_before, config.grep_context_after, true)
+    let search_cmd = grep_command(rg_path.clone(), pattern, selected.view_of(), false, case_sensitive, use_gitignore, fetch_cap, config.grep_context_before, config.grep_context_after, true)
     search_cmd.timeout_ns = grep_timeout(config) * 1000000u64
     let searched = run_process_cancellable(search_cmd, config, call_id.clone(), true)?
     if !searched.ok {
@@ -1201,7 +1216,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
         } else {
             "No matches found".clone()
         }
-        let ignored_note = grep_gitignore_probe_note(ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
+        let ignored_note = grep_gitignore_probe_note(rg_path.clone(), ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
         if !ignored_note.is_empty() {
             message.push("\n${ignored_note}")
         }
@@ -1299,7 +1314,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
         } else {
             "No matches found".clone()
         }
-        let ignored_note = grep_gitignore_probe_note(ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
+        let ignored_note = grep_gitignore_probe_note(rg_path.clone(), ignored_probe_eligible, pattern, scope, case_sensitive, config, call_id.clone())
         if !ignored_note.is_empty() {
             message.push("\n${ignored_note}")
         }
@@ -1396,7 +1411,7 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig) -> T
     grep_result(call_id.clone(), true, output, "", .Some(details), false)
 }
 
-pub fn execute_grep(call: ToolCall, config: RunConfig) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub fn execute_grep(call: ToolCall, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     if std.tasks.scope_cancelled() {
         return failure(call.id.clone(), "cancelled")
     }
@@ -1404,7 +1419,7 @@ pub fn execute_grep(call: ToolCall, config: RunConfig) -> ToolResult needs { std
         return failure(call.id.clone(), "tool arguments are not valid JSON")
     }
     let result = try {
-        grep_run(call.id, args, config)?
+        grep_run(call.id, args, config, env)?
     } catch {
         std.sys.IoError { kind, .. } => {
             if std.tasks.scope_cancelled() {
@@ -1443,7 +1458,7 @@ test "grep skip-past-end notice reports total files and normalized skip" {
 test "grep rejects whitespace-only patterns before spawning" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs } {
         let parsed: std.json.Value = std.json.Value.parse(r#"{"pattern":" \t"}"#)?
-        let result = grep_run("blank", parsed, RunConfig {})?
+        let result = grep_run("blank", parsed, RunConfig {}, std.sys.EnvMap.empty())?
         assert !result.ok && result.error == "Pattern must not be empty"
     }
 }
@@ -1476,6 +1491,11 @@ test "grep gitignore example picks the first eligible probe hit" {
 
 test "grep notes gitignored matches on empty directory searches" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test } {
+        // grep resolves ripgrep from the dispatch env; skip where it is absent.
+        let rg_env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+        if find_binary("rg", rg_env) is .None {
+            return
+        }
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         let root = std.r#test.TempDir.keep(std.r#test.TempDir.new_in("/tmp", "grep-gitignore-note")?)
         std.sys.Fs.make_dir_all("${root}/build")?
@@ -1487,7 +1507,7 @@ test "grep notes gitignored matches on empty directory searches" {
         std.sys.write_text("${root}/main.txt", "clean\n")?
         let needle_json = std.text.concat(std.text.concat(r#"{"pattern":"needle","path":""#, root), r#""}"#)
         let parsed: std.json.Value = std.json.Value.parse(needle_json)?
-        let result = grep_run("gitignore-note", parsed, RunConfig {})?
+        let result = grep_run("gitignore-note", parsed, RunConfig {}, rg_env)?
         assert result.ok
         assert result.output.starts_with("No matches found\n")
         assert result.output.contains("Gitignored files match (e.g. ")
@@ -1496,23 +1516,43 @@ test "grep notes gitignored matches on empty directory searches" {
         // gitignore: false searches ignored files directly; the probe never runs
         let raw_json = std.text.concat(std.text.concat(r#"{"pattern":"needle","path":""#, root), r#"","gitignore":false}"#)
         let raw_parsed: std.json.Value = std.json.Value.parse(raw_json)?
-        let raw_result = grep_run("gitignore-raw", raw_parsed, RunConfig {})?
+        let raw_result = grep_run("gitignore-raw", raw_parsed, RunConfig {}, rg_env)?
         assert raw_result.ok
         assert raw_result.output.contains("needle here")
         assert !raw_result.output.contains("Gitignored files match")
         // A pattern matching nothing anywhere leaves the plain notice
         let absent_json = std.text.concat(std.text.concat(r#"{"pattern":"zzz-absent","path":""#, root), r#""}"#)
         let absent_parsed: std.json.Value = std.json.Value.parse(absent_json)?
-        let absent_result = grep_run("gitignore-absent", absent_parsed, RunConfig {})?
+        let absent_result = grep_run("gitignore-absent", absent_parsed, RunConfig {}, rg_env)?
         assert absent_result.ok
         assert absent_result.output == "No matches found"
         // File scopes never probe
         let file_json = std.text.concat(std.text.concat(r#"{"pattern":"needle","path":""#, root), r#"/main.txt"}"#)
         let file_parsed: std.json.Value = std.json.Value.parse(file_json)?
-        let file_result = grep_run("gitignore-file", file_parsed, RunConfig {})?
+        let file_result = grep_run("gitignore-file", file_parsed, RunConfig {}, rg_env)?
         assert file_result.ok
         assert file_result.output == "No matches found"
         std.sys.Fs.remove_tree(root)?
     }
+}
+
+test "grep reports missing ripgrep honestly before spawning" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs } {
+        let parsed: std.json.Value = std.json.Value.parse(r#"{"pattern":"needle"}"#)?
+        // An env without PATH has no ripgrep to resolve.
+        let empty = grep_run("rg-absent-empty", parsed, RunConfig {}, std.sys.EnvMap.empty())?
+        assert !empty.ok && empty.error == GREP_RIPGREP_MISSING_MESSAGE
+        // A PATH without an rg binary resolves to nothing either.
+        let nowhere = std.sys.EnvMap.from([("PATH", "/nowhere")])?
+        let missing = grep_run("rg-absent-path", parsed, RunConfig {}, nowhere)?
+        assert !missing.ok && missing.error == GREP_RIPGREP_MISSING_MESSAGE
+    }
+}
+
+test "grep builds commands around the resolved ripgrep path" {
+    let paths: [str] = ["src".clone()]
+    let cmd = grep_command("/fakebin/rg".clone(), "needle".clone(), paths, false, true, false, 10u64, 0u64, 0u64, false)
+    assert cmd.program == "/fakebin/rg"
+    assert cmd.args[0u64] == "--no-config"
 }
 

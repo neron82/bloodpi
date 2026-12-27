@@ -38,7 +38,7 @@ priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError
 }
 
 /// The built-in base system prompt used when no override is configured.
-pub const BASE_SYSTEM_PROMPT: str = "You are a coding assistant. Use the available tools when useful."
+pub const BASE_SYSTEM_PROMPT: str = "You are a coding assistant. Use the available tools when useful.\n\n- Prefer dedicated tools over shell equivalents: use `edit` for file modifications instead of sed or python patching, and `grep`, `glob`, and `read` for search and navigation instead of shell pipelines.\n- Read a file before editing it; edit anchors must match the current content.\n- For `bash`, `timeout` is in seconds (0 disables the deadline) while the legacy `timeout_ms` is in milliseconds; never pass a small `timeout_ms` for a long-running command.\n- Issue independent tool calls in parallel when possible.\n- Use `todo` to track multi-step work, and report only verification you actually ran."
 
 /// Build the agent system prompt: the configured base prompt (built-in or
 /// override), the configured append text, and the project-context block
@@ -293,6 +293,11 @@ pub fn assemble_agent_prompt(config: Config, config_path: str) -> PromptAssembly
         prompt_push_section(mut sections, "skills", skill_catalog.clone())
         let memory_block = if config.memory_enabled { memory_prompt_block(config.clone()) } else { "".clone() }
         prompt_push_section(mut sections, "memory", memory_block.clone())
+        // The session context notes (context_management_enabled) are injected
+        // as their own section; a missing journal, empty notes, or a reset
+        // boundary all render "" so nothing is injected.
+        let context_notes_block = if config.context_management_enabled { context_notes_injection(config.session_path.clone()) } else { "".clone() }
+        prompt_push_section(mut sections, "context_notes", context_notes_block.clone())
         if !block.is_empty() {
             combined_block = block.clone()
         }
@@ -307,6 +312,12 @@ pub fn assemble_agent_prompt(config: Config, config_path: str) -> PromptAssembly
                 combined_block.push("\n\n")
             }
             combined_block.push(memory_block.clone())
+        }
+        if !context_notes_block.is_empty() {
+            if !combined_block.is_empty() {
+                combined_block.push("\n\n")
+            }
+            combined_block.push(context_notes_block.clone())
         }
     }
     let prompt = assemble_system_prompt(base, append, combined_block)
@@ -457,6 +468,9 @@ pub fn setting_value_text(config: Config, id: str) -> Option<str> {
     if id == "github_enabled" {
         return .Some(if config.github_enabled { "true" } else { "false" })
     }
+    if id == "gitlab_enabled" {
+        return .Some(if config.gitlab_enabled { "true" } else { "false" })
+    }
     if id == "ast_grep_enabled" {
         return .Some(if config.ast_grep_enabled { "true" } else { "false" })
     }
@@ -471,6 +485,18 @@ pub fn setting_value_text(config: Config, id: str) -> Option<str> {
     }
     if id == "memory_enabled" {
         return .Some(if config.memory_enabled { "true" } else { "false" })
+    }
+    if id == "ast_edit_enabled" {
+        return .Some(if config.ast_edit_enabled { "true" } else { "false" })
+    }
+    if id == "manage_skill_enabled" {
+        return .Some(if config.manage_skill_enabled { "true" } else { "false" })
+    }
+    if id == "context_management_enabled" {
+        return .Some(if config.context_management_enabled { "true" } else { "false" })
+    }
+    if id == "checkpoint_enabled" {
+        return .Some(if config.checkpoint_enabled { "true" } else { "false" })
     }
     if id == "read_line_numbers" {
         return .Some(if config.read_line_numbers { "true" } else { "false" })
@@ -631,6 +657,9 @@ pub fn apply_setting(move config: Config, id: str, text: str) -> Option<Config> 
     if id == "github_enabled" {
         let value = parse_setting_bool(text)?; config.github_enabled = value; return .Some(config)
     }
+    if id == "gitlab_enabled" {
+        let value = parse_setting_bool(text)?; config.gitlab_enabled = value; return .Some(config)
+    }
     if id == "ast_grep_enabled" {
         let value = parse_setting_bool(text)?; config.ast_grep_enabled = value; return .Some(config)
     }
@@ -645,6 +674,18 @@ pub fn apply_setting(move config: Config, id: str, text: str) -> Option<Config> 
     }
     if id == "memory_enabled" {
         let value = parse_setting_bool(text)?; config.memory_enabled = value; return .Some(config)
+    }
+    if id == "ast_edit_enabled" {
+        let value = parse_setting_bool(text)?; config.ast_edit_enabled = value; return .Some(config)
+    }
+    if id == "manage_skill_enabled" {
+        let value = parse_setting_bool(text)?; config.manage_skill_enabled = value; return .Some(config)
+    }
+    if id == "context_management_enabled" {
+        let value = parse_setting_bool(text)?; config.context_management_enabled = value; return .Some(config)
+    }
+    if id == "checkpoint_enabled" {
+        let value = parse_setting_bool(text)?; config.checkpoint_enabled = value; return .Some(config)
     }
     if id == "read_line_numbers" {
         let value = parse_setting_bool(text)?; config.read_line_numbers = value; return .Some(config)
@@ -2914,6 +2955,16 @@ data: [DONE]
     }
 }
 
+test "base prompt carries tool-use guidance" {
+    assert std.text.starts_with(BASE_SYSTEM_PROMPT, "You are a coding assistant")
+    assert BASE_SYSTEM_PROMPT.contains("edit")
+    assert BASE_SYSTEM_PROMPT.contains("grep")
+    assert BASE_SYSTEM_PROMPT.contains("timeout_ms")
+    assert BASE_SYSTEM_PROMPT.contains("milliseconds")
+    assert BASE_SYSTEM_PROMPT.contains("parallel")
+    assert BASE_SYSTEM_PROMPT.contains("todo")
+}
+
 test "CLI usage is available without arguments" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Fs.Empty, std.sys.Process.Test, std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
         assert run_cli()? == 0
@@ -3456,6 +3507,65 @@ test "memory setting round-trips through the settings surface" {
     assert apply_setting(Config.default(), "memory_enabled", "maybe") is .None
 }
 
+test "agent system prompt injects the context notes section when enabled" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let header = JournalSessionHeader {
+            r#type: "session",
+            version: .Some(3),
+            id: "prompt-session",
+            timestamp: "2026-12-27T00:00:00Z",
+            cwd: "/work",
+            title: .None,
+            parent_session: .None,
+            generation: .None,
+        }
+        write_journal_file_atomic("/cn-prompt.jsonl", header, [])?
+        // Enabled with no notes yet: nothing is injected.
+        let empty = agent_system_prompt(Config { context_management_enabled: true, session_path: "/cn-prompt.jsonl", ..Config.default() }, "/config.json")
+        assert !empty.contains(CONTEXT_NOTES_INJECTION_HEADER)
+        // A stored note is injected verbatim under the section header.
+        let note_args: std.json.Value = std.json.Value.parse(r#"{"text":"remember the pivot"}"#)?
+        let stored = context_notes_run("cn-prompt-write", note_args, "/cn-prompt.jsonl")
+        assert stored.ok
+        let prompt = agent_system_prompt(Config { context_management_enabled: true, session_path: "/cn-prompt.jsonl", ..Config.default() }, "/config.json")
+        assert prompt.contains(CONTEXT_NOTES_INJECTION_HEADER)
+        assert prompt.contains("remember the pivot")
+        // The disabled knob adds nothing even with stored notes.
+        let plain = agent_system_prompt(Config { session_path: "/cn-prompt.jsonl", ..Config.default() }, "/config.json")
+        assert !plain.contains(CONTEXT_NOTES_INJECTION_HEADER)
+        // A reset boundary stops re-injection of earlier notes.
+        assert context_notes_append_reset_marker("/cn-prompt.jsonl")
+        let after_reset = agent_system_prompt(Config { context_management_enabled: true, session_path: "/cn-prompt.jsonl", ..Config.default() }, "/config.json")
+        assert !after_reset.contains("remember the pivot")
+    }
+}
+
+test "ast_edit manage_skill and context management settings round-trip" {
+    let config = Config { ast_edit_enabled: true, manage_skill_enabled: true, context_management_enabled: true, ..Config.default() }
+    assert setting_value_text(config, "ast_edit_enabled") is .Some(value) && value == "true"
+    assert setting_value_text(config, "manage_skill_enabled") is .Some(value) && value == "true"
+    assert setting_value_text(config, "context_management_enabled") is .Some(value) && value == "true"
+    let off = apply_setting(config.clone(), "ast_edit_enabled", "false")
+    assert off is .Some(updated) && !updated.ast_edit_enabled
+    let off2 = apply_setting(config.clone(), "manage_skill_enabled", "false")
+    assert off2 is .Some(updated) && !updated.manage_skill_enabled
+    let off3 = apply_setting(config.clone(), "context_management_enabled", "false")
+    assert off3 is .Some(updated) && !updated.context_management_enabled
+    assert apply_setting(Config.default(), "ast_edit_enabled", "maybe") is .None
+}
+
+test "gitlab and checkpoint settings round-trip through the settings surface" {
+    let config = Config { gitlab_enabled: true, checkpoint_enabled: true, ..Config.default() }
+    assert setting_value_text(config, "gitlab_enabled") is .Some(value) && value == "true"
+    assert setting_value_text(config, "checkpoint_enabled") is .Some(value) && value == "true"
+    let off = apply_setting(config.clone(), "gitlab_enabled", "false")
+    assert off is .Some(updated) && !updated.gitlab_enabled
+    let off2 = apply_setting(config.clone(), "checkpoint_enabled", "false")
+    assert off2 is .Some(updated) && !updated.checkpoint_enabled
+    assert apply_setting(Config.default(), "gitlab_enabled", "maybe") is .None
+    assert apply_setting(Config.default(), "checkpoint_enabled", "maybe") is .None
+}
+
 test "thinking display setting round-trips through the settings surface" {
     let config = Config { thinking_display: "full".clone(), ..Config.default() }
     let text = setting_value_text(config, "thinking_display")
@@ -3956,7 +4066,7 @@ test "prompt configuration composes files, context filters, configured skills, a
         assert !assembly.prompt.contains("DISABLED CLAUDE CONTEXT")
         assert assembly.prompt.contains("On Skill") && assembly.prompt.contains("Extra Skill")
         assert !assembly.prompt.contains("Off Skill")
-        assert !assembly.prompt.contains("You are a coding assistant. Use the available tools when useful.")
+        assert !assembly.prompt.contains("Prefer dedicated tools over shell equivalents")
         let section_names: Vec<str> = []
         for section in assembly.sections {
             section_names.push(section.name.clone())

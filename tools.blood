@@ -106,6 +106,17 @@ pub fn run_process_cancellable(
     run_process_internal(cmd, config, call_id, no_match_ok, "", false, "", { (move _: str) -> std.Result<(), AgentError> => .Ok(()) })?
 }
 
+/// Formats a process deadline for the timeout failure message: whole-second
+/// budgets render as seconds, everything else as milliseconds.
+priv fn format_budget_duration(budget_ns: u64) -> str {
+    let ms = budget_ns / 1_000_000u64
+    if ms >= 1000u64 && ms % 1000u64 == 0u64 {
+        "${ms / 1000u64}s"
+    } else {
+        "${ms}ms"
+    }
+}
+
 priv fn run_process_internal(
     cmd: std.sys.Command,
     config: RunConfig,
@@ -143,7 +154,7 @@ priv fn run_process_internal(
             let now = std.sys.Clock.now()
             if now >= started_ns && now - started_ns >= budget_ns {
                 child.abort()
-                return output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+                return output_failure(call_id.clone(), "timed out after ${format_budget_duration(budget_ns)}", move stdout, move stderr, cap)
             }
         }
         let step_error: Option<std.sys.IoError> = try {
@@ -186,7 +197,7 @@ priv fn run_process_internal(
         }
         if budget_expired {
             child.abort()
-            return output_failure(call_id.clone(), "timed out", move stdout, move stderr, cap)
+            return output_failure(call_id.clone(), "timed out after ${format_budget_duration(budget_ns)}", move stdout, move stderr, cap)
         }
         if wait_error is .Some(error) {
             child.abort()
@@ -285,6 +296,40 @@ priv fn bash_timeout_ms(args: view std.json.Value, config: RunConfig) -> u64 {
         .None => config.timeout_ms,
     }
     if timeout_ms > ceiling { ceiling } else { timeout_ms }
+}
+
+/// Expands a leading `~` or `~/` against the resolved home directory (glob
+/// tool parity). Absolute paths, relative paths, and `~user` forms are
+/// returned unchanged; without a home root a tilde stays literal.
+priv fn expand_tilde_path(value: str, home: Option<str>) -> str {
+    if value.len() > 0u64 && value.byte(0u64) == 126u8 {
+        if value.len() == 1u64 || std.path.is_sep_in(std.path.host_flavor(), value.byte(1u64)) {
+            if home is .Some(home_dir) {
+                return std.text.concat(home_dir, value[1u64..])
+            }
+        }
+    }
+    value.clone()
+}
+
+/// The home directory used to expand leading `~` in tool paths: `HOME` on
+/// POSIX, `USERPROFILE` falling back to `HOME` on Windows (glob parity).
+priv fn tool_home_dir(env: view std.sys.EnvMap) -> Option<str> {
+    if std.path.host_flavor() is .Windows {
+        let profile: Option<str> = env.get("USERPROFILE")
+        if profile is .Some(value) {
+            if value.len() > 0u64 {
+                return .Some(value)
+            }
+        }
+    }
+    let home: Option<str> = env.get("HOME")
+    if home is .Some(value) {
+        if value.len() > 0u64 {
+            return .Some(value)
+        }
+    }
+    .None
 }
 
 /// Builds the `sh -c` command for the bash tool with an explicit, filtered
@@ -387,6 +432,9 @@ priv fn bash_impl(
     let ready_present = !ready.log.is_empty() || ready.port > 0u64
     let pty_arg = opt_arg_bool(args, "pty")
     let timeout_was_set = args.get_view("timeout") is .Some(_) || args.get_view("timeout_ms") is .Some(_)
+    // A deadline armed only through the legacy millisecond argument is the
+    // classic unit-confusion trap; the timeout message gets an explicit hint.
+    let timeout_ms_only = args.get_view("timeout") is .None && args.get_view("timeout_ms") is .Some(_)
     let notify_raw: str = match opt_arg_str(args, "notify") {
         .Some(value) => value,
         .None => "",
@@ -443,6 +491,9 @@ priv fn bash_impl(
     }
     let result = run_process_cancellable_notify(cmd, config, call.id.clone(), false, matcher, notify)?
     let updated = result
+    if !updated.ok && std.text.starts_with(updated.error, "timed out") && timeout_ms_only {
+        updated.error = "${updated.error} (timeout_ms is milliseconds; use timeout in seconds for longer budgets, or timeout: 0 to disable the deadline)"
+    }
     if ready_raw_present {
         updated = append_result_notice(move updated, "[ready ignored: needs name]")
     }
@@ -644,8 +695,8 @@ priv fn read_selected_path_impl(
     make_result(call.id.clone(), true, move capped, "")
 }
 
-priv fn read_impl(call: view ToolCall, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    let raw_path = arg_str(args, "path")
+priv fn read_impl(call: view ToolCall, args: view std.json.Value, config: RunConfig, home: Option<str>) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let raw_path = expand_tilde_path(arg_str(args, "path"), home)
     let strict_split = split_path_and_sel(raw_path.clone(), true)
     let chosen: PathSelector = if strict_split.sel is .None {
         strict_split
@@ -1145,8 +1196,8 @@ priv fn write_read_projection_guard(path: str, content: str) -> Option<str> need
     .Some("Refusing to overwrite '${path}' with an incomplete read projection: the content ends with an omp read truncation notice and covers less than the current source, so it would discard unseen content. Re-read the omitted ranges and write the complete file, or use edit for a partial change.")
 }
 
-priv fn write_impl(call: view ToolCall, args: view std.json.Value) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = arg_str(args, "path")
+priv fn write_impl(call: view ToolCall, args: view std.json.Value, home: Option<str>) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = expand_tilde_path(arg_str(args, "path"), home)
     let content = arg_str(args, "content")
     if write_uri_guard(path) is .Some(message) {
         return failure(call.id.clone(), message)
@@ -1227,12 +1278,21 @@ priv fn artifact_read_path(artifact_dir: view str, url: str) -> Option<str> {
 /// instead of getting a not-found.
 priv const WEB_SEARCH_DISABLED_MESSAGE: str = "web_search is disabled in this run; enable web_search_enabled (or HARNESS_WEB_SEARCH_ENABLED=1) to use it"
 priv const GITHUB_DISABLED_MESSAGE: str = "github is disabled in this run; enable github_enabled (or HARNESS_GITHUB_ENABLED=1) to use it"
+priv const GITLAB_DISABLED_MESSAGE: str = "gitlab is disabled in this run; enable gitlab_enabled (or HARNESS_GITLAB_ENABLED=1) to use it; the glab CLI must be on PATH"
 priv const LSP_DISABLED_MESSAGE: str = "lsp is disabled in this run; enable lsp_enabled (or HARNESS_LSP_ENABLED=1) to use it"
 priv const AST_GREP_DISABLED_MESSAGE: str = "ast_grep is disabled in this run; enable ast_grep_enabled (or HARNESS_AST_GREP_ENABLED=1) to use it"
 // `ask`'s disabled message lives in ask_tool.blood (ASK_DISABLED_MESSAGE).
 // The five memory tools (retain/recall/memory_edit/reflect/learn) share one
 // knob, so they share one disabled message.
 priv const MEMORY_DISABLED_MESSAGE: str = "retain, recall, memory_edit, reflect, and learn are disabled in this run; enable memory_enabled (or HARNESS_MEMORY_ENABLED=1) to use them"
+priv const AST_EDIT_DISABLED_MESSAGE: str = "ast_edit is disabled in this run; enable ast_edit_enabled (or HARNESS_AST_EDIT_ENABLED=1) to use it; the ast-grep CLI must be on PATH"
+priv const MANAGE_SKILL_DISABLED_MESSAGE: str = "manage_skill is disabled in this run; enable manage_skill_enabled (or HARNESS_MANAGE_SKILL_ENABLED=1) to use it"
+// `context_notes` and `new_context` share one knob, so they share one disabled
+// message.
+priv const CONTEXT_MANAGEMENT_DISABLED_MESSAGE: str = "context_notes and new_context are disabled in this run; enable context_management_enabled (or HARNESS_CONTEXT_MANAGEMENT_ENABLED=1) to use them"
+// `checkpoint` and `rewind` share one knob, so they share one disabled
+// message.
+priv const CHECKPOINT_DISABLED_MESSAGE: str = "checkpoint and rewind are disabled in this run; enable checkpoint_enabled (or HARNESS_CHECKPOINT_ENABLED=1) to use them"
 
 /// Suggestion candidates for not-found diagnostics: the implemented tools in
 /// builtin presentation order, minus gated tools whose knob is off — a
@@ -1241,7 +1301,7 @@ priv const MEMORY_DISABLED_MESSAGE: str = "retain, recall, memory_edit, reflect,
 priv fn tool_suggestion_candidates(config: RunConfig) -> Vec<str> {
     let names: Vec<str> = []
     for name in implemented_tool_names() {
-        let gated_off = (name == "web_search" && !config.web_search_enabled) || (name == "github" && !config.github_enabled) || (name == "ast_grep" && !config.ast_grep_enabled) || (name == "lsp" && !config.lsp_enabled) || (name == "debug" && !config.debug_enabled) || (name == "ask" && !config.ask_enabled) || ((name == "retain" || name == "recall" || name == "memory_edit" || name == "reflect" || name == "learn") && !config.memory_enabled)
+        let gated_off = (name == "web_search" && !config.web_search_enabled) || (name == "github" && !config.github_enabled) || (name == "gitlab" && !config.gitlab_enabled) || (name == "ast_grep" && !config.ast_grep_enabled) || (name == "ast_edit" && !config.ast_edit_enabled) || (name == "lsp" && !config.lsp_enabled) || (name == "debug" && !config.debug_enabled) || (name == "ask" && !config.ask_enabled) || (name == "manage_skill" && !config.manage_skill_enabled) || ((name == "retain" || name == "recall" || name == "memory_edit" || name == "reflect" || name == "learn") && !config.memory_enabled) || ((name == "context_notes" || name == "new_context") && !config.context_management_enabled) || ((name == "checkpoint" || name == "rewind") && !config.checkpoint_enabled)
         if !gated_off {
             names.push(name.clone())
         }
@@ -1819,10 +1879,10 @@ priv fn web_search_execute_options(config: RunConfig) -> WebSearchExecuteOptions
 /// already-parsed arguments. Two gates run before parsing: the approval policy
 /// ({@link approval_gate_outcome}, fail-closed; `prompt` resolutions confirm
 /// through the interactive broker when a channel exists) and the config knobs
-/// of the gated tools (`ask`, `web_search`, `github`, `ast_grep`, `lsp`,
-/// `retain` + `recall` + `memory_edit` + `reflect` + `learn`), whose names
-/// stay known so a stray call gets the honest disabled error instead of a
-/// not-found.
+/// of the gated tools (`ask`, `web_search`, `github`, `gitlab`, `ast_grep`,
+/// `lsp`, `checkpoint` + `rewind`, `manage_skill`, `retain` + `recall` +
+/// `memory_edit` + `reflect` + `learn`), whose names stay known so a stray
+/// call gets the honest disabled error instead of a not-found.
 priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap, notify: (move str) -> std.Result<(), AgentError> from {}) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } fails { std.sys.IoError, std.Malformed } {
     let is_mcp = call.name.starts_with("mcp__")
     let name = if is_mcp { call.name.clone() } else { resolve_tool_name(call.name) }
@@ -1866,8 +1926,23 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
     if name == "github" && !config.github_enabled {
         return failure(call.id.clone(), GITHUB_DISABLED_MESSAGE.clone())
     }
+    if name == "gitlab" && !config.gitlab_enabled {
+        return failure(call.id.clone(), GITLAB_DISABLED_MESSAGE.clone())
+    }
     if name == "ast_grep" && !config.ast_grep_enabled {
         return failure(call.id.clone(), AST_GREP_DISABLED_MESSAGE.clone())
+    }
+    if name == "ast_edit" && !config.ast_edit_enabled {
+        return failure(call.id.clone(), AST_EDIT_DISABLED_MESSAGE.clone())
+    }
+    if name == "manage_skill" && !config.manage_skill_enabled {
+        return failure(call.id.clone(), MANAGE_SKILL_DISABLED_MESSAGE.clone())
+    }
+    if (name == "context_notes" || name == "new_context") && !config.context_management_enabled {
+        return failure(call.id.clone(), CONTEXT_MANAGEMENT_DISABLED_MESSAGE.clone())
+    }
+    if (name == "checkpoint" || name == "rewind") && !config.checkpoint_enabled {
+        return failure(call.id.clone(), CHECKPOINT_DISABLED_MESSAGE.clone())
     }
     if name == "lsp" && !config.lsp_enabled {
         return failure(call.id.clone(), LSP_DISABLED_MESSAGE.clone())
@@ -1881,6 +1956,9 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
     if is_mcp {
         return mcp_bridge_dispatch(call, config, env)
     }
+    // Tool paths may start with `~`; resolve the home root once for the
+    // read/write/edit arms below (absolute and relative paths are unchanged).
+    let home = tool_home_dir(env)
     let .Some(parsed) = parse_tool_arguments(call.arguments) else {
         return failure(call.id.clone(), "tool arguments are not valid JSON")
     }
@@ -1942,13 +2020,13 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
     if name == "bash" {
         bash_impl(call, parsed, config, env, notify)?
     } else if name == "read" {
-        read_impl(call, parsed, config)?
+        read_impl(call, parsed, config, home)?
     } else if name == "write" {
-        write_impl(call, parsed)?
+        write_impl(call, parsed, home)?
     } else if name == "glob" {
         glob_run_with_artifact_dir_env(call.id, parsed, config, artifact_dir, env)
     } else if name == "grep" {
-        grep_run(call.id, parsed, config)?
+        grep_run(call.id, parsed, config, env)?
     } else if name == "todo" {
         todo_run(call.id.clone(), parsed, artifact_dir)
     } else if name == "task" {
@@ -1963,8 +2041,37 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
         web_search_execute(call.id.clone(), parsed, web_search_execute_options(config))
     } else if name == "github" {
         github_run(call, parsed, config, env)?
+    } else if name == "gitlab" {
+        // The disabled gate above already returned; the glab CLI adapter
+        // runs the read/exec ops and a missing binary is an honest failure.
+        gitlab_run(call, parsed, config, env)?
     } else if name == "ast_grep" {
         ast_grep_run(call, parsed, config, env)?
+    } else if name == "ast_edit" {
+        // The disabled gate above already returned; the rewrite runs through
+        // the external ast-grep CLI and a missing binary is an honest failure.
+        ast_edit_run(call, parsed, config, env)?
+    } else if name == "manage_skill" {
+        // The disabled gate above already returned; the skill write is bounded
+        // and the skills root comes from the dispatch env.
+        manage_skill_run(call.id.clone(), parsed, env)?
+    } else if name == "context_notes" {
+        // The disabled gate above already returned; notes live in the session
+        // journal. An empty session path is refused honestly by the tool.
+        context_notes_run(call.id.clone(), parsed, config.session_path.clone())
+    } else if name == "new_context" {
+        // The disabled gate above already returned; the tool acknowledges the
+        // request. The forced reset itself is loop-side.
+        new_context_run(call.id.clone())
+    } else if name == "checkpoint" {
+        // The disabled gate above already returned; the tool acks the
+        // checkpoint. The loop-side state machine records it from this
+        // result.
+        checkpoint_run(call.id.clone(), parsed)
+    } else if name == "rewind" {
+        // The disabled gate above already returned; the tool acks the
+        // rewind. The loop-side state machine applies the truncation.
+        rewind_run(call.id.clone(), parsed)
     } else if name == "lsp" {
         let workspace_root = match env.get("PWD") {
             .Some(value) => if value.starts_with("/") { value } else { "/".clone() },
@@ -2000,7 +2107,7 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
     } else {
         // is_known_tool and the gated arms above guarantee "edit" is the
         // only remaining registry name.
-        edit_run(call.id, parsed, config)?
+        edit_run(call.id, parsed, config, home)?
     }
 }
 
@@ -2060,6 +2167,36 @@ priv fn io_kind_failure(move call_id: str, kind: std.sys.IoKind) -> ToolResult {
     failure(call_id, message)
 }
 
+/// Names the failing tool and its primary target (`path` or `file` argument,
+/// when present) in a generic I/O failure so the model sees what failed. Only
+/// routing fields are included; full arguments (which may carry secrets)
+/// never leak into the message.
+priv fn tool_io_error_context(tool_name: str, tool_arguments: str) -> str {
+    let context: str = tool_name.clone()
+    let .Some(parsed) = parse_tool_arguments(tool_arguments) else {
+        return context
+    }
+    if parsed.get_view("path") is .Some(field) {
+        if field.as_str() is .Some(value) && !value.is_empty() {
+            context = "${context} ${value}"
+        }
+    } else if parsed.get_view("file") is .Some(field) {
+        if field.as_str() is .Some(value) && !value.is_empty() {
+            context = "${context} ${value}"
+        }
+    }
+    context
+}
+
+priv fn io_kind_failure_context(move call_id: str, kind: std.sys.IoKind, context: str) -> ToolResult {
+    let message = if kind is std.sys.IoKind.TimedOut {
+        "timed out"
+    } else {
+        "tool I/O error: ${context}"
+    }
+    failure(call_id, message)
+}
+
 priv fn execute_tool_internal(call: ToolCall, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap, notify: (move str) -> std.Result<(), AgentError> from {}) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let call_id: str = call.id.clone()
     let tool_name: str = call.name.clone()
@@ -2091,7 +2228,7 @@ priv fn execute_tool_internal(call: ToolCall, config: RunConfig, artifact_dir: v
             if std.tasks.scope_cancelled() {
                 failure(call_id.clone(), "cancelled")
             } else {
-                io_kind_failure(call_id.clone(), kind)
+                io_kind_failure_context(call_id.clone(), kind, tool_io_error_context(tool_name.clone(), tool_arguments.clone()))
             }
         },
         std.Malformed { .. } => failure(call_id.clone(), "tool output is not UTF-8"),
@@ -2177,6 +2314,51 @@ test "timeout I/O errors have a specific tool result" {
     assert !result.ok && result.error == "timed out"
     let other = io_kind_failure("c2", std.sys.IoKind.NotFound)
     assert !other.ok && other.error == "tool I/O error"
+    assert format_budget_duration(30_000_000_000u64) == "30s"
+    assert format_budget_duration(315_000_000u64) == "315ms"
+    assert format_budget_duration(1_000_000u64) == "1ms"
+}
+
+test "generic I/O failures name the tool and its target path" {
+    let context = tool_io_error_context("edit".clone(), "{\"path\":\"/tmp/x.txt\"}".clone())
+    assert context == "edit /tmp/x.txt"
+    let file_context = tool_io_error_context("lsp".clone(), "{\"file\":\"/tmp/y.blood\"}".clone())
+    assert file_context == "lsp /tmp/y.blood"
+    let plain = tool_io_error_context("bash".clone(), "{}".clone())
+    assert plain == "bash"
+    let failed = io_kind_failure_context("c4", std.sys.IoKind.NotFound, "edit /tmp/x.txt".clone())
+    assert !failed.ok && failed.error == "tool I/O error: edit /tmp/x.txt"
+    let timed_out = io_kind_failure_context("c5", std.sys.IoKind.TimedOut, "grep /work".clone())
+    assert !timed_out.ok && timed_out.error == "timed out"
+}
+
+test "bash timeout reports the applied deadline and the milliseconds hint" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        let env0 = std.sys.Env.snapshot()
+        if bloodpi.find_binary("sh", env0) is .None {
+            return
+        }
+        let result = execute_tool(ToolCall { id: "bt-timeout", name: "bash", arguments: "{\"command\":\"sleep 30\",\"timeout_ms\":100}" }, RunConfig {})
+        assert !result.ok
+        assert std.text.starts_with(result.error, "timed out after 100ms")
+        assert result.error.contains("timeout_ms is milliseconds")
+        assert result.error.contains("use timeout in seconds")
+    }
+}
+
+test "read and write expand a leading tilde against HOME" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.write_atomic("/home/u/note.txt", "hello")?
+        let result = execute_tool(ToolCall { id: "tilde-read", name: "read", arguments: "{\"path\":\"~/note.txt\"}" }, RunConfig {})
+        assert result.ok && result.output == "hello"
+        let written = execute_tool(ToolCall { id: "tilde-write", name: "write", arguments: "{\"path\":\"~/out.txt\",\"content\":\"bye\"}" }, RunConfig {})
+        assert written.ok
+        let check = execute_tool(ToolCall { id: "tilde-check", name: "read", arguments: "{\"path\":\"/home/u/out.txt\"}" }, RunConfig {})
+        assert check.ok && check.output == "bye"
+        std.sys.Env.Test.unset("HOME")
+    }
 }
 
 test "read lists directories deterministically with line selectors" {
@@ -2586,13 +2768,134 @@ test "gated tool dispatch refuses disabled tools with the honest knob error" {
     }
 }
 
+test "gated tool dispatch refuses disabled ast_edit manage_skill and context tools" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // The gate answers before argument parsing: even "{}" gets the knob
+        // error, not a validation failure.
+        let ae = execute_tool(ToolCall { id: "x1", name: "ast_edit", arguments: "{}" }, RunConfig {})
+        assert !ae.ok && ae.error == AST_EDIT_DISABLED_MESSAGE
+        let ms = execute_tool(ToolCall { id: "x2", name: "manage_skill", arguments: "{}" }, RunConfig {})
+        assert !ms.ok && ms.error == MANAGE_SKILL_DISABLED_MESSAGE
+        let cn = execute_tool(ToolCall { id: "x3", name: "context_notes", arguments: "{}" }, RunConfig {})
+        assert !cn.ok && cn.error == CONTEXT_MANAGEMENT_DISABLED_MESSAGE
+        let nc = execute_tool(ToolCall { id: "x4", name: "new_context", arguments: "{}" }, RunConfig {})
+        assert !nc.ok && nc.error == CONTEXT_MANAGEMENT_DISABLED_MESSAGE
+    }
+}
+
+test "gitlab dispatch refuses the disabled gate and reports a missing binary honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // The gate answers before argument parsing: even "{}" gets the knob
+        // error, not a validation failure.
+        let off = execute_tool(ToolCall { id: "gl1", name: "gitlab", arguments: "{}" }, RunConfig {})
+        assert !off.ok && off.error == GITLAB_DISABLED_MESSAGE
+        // With the gate open and no PATH entry for glab, the CLI lookup
+        // fails honestly through gitlab_run.
+        let env = std.sys.EnvMap.from([("PATH", "/nonexistent-dir")])?
+        let missing = execute_tool_with_artifact_dir_env(ToolCall { id: "gl2", name: "GitLab", arguments: "{\"op\":\"repo_view\",\"repo\":\"group/project\"}" }, RunConfig { gitlab_enabled: true }, "", env)
+        assert !missing.ok && missing.error == GITLAB_INSTALL_MESSAGE
+        // Validation runs through gitlab_validate_arguments before execution.
+        let bad = execute_tool_with_artifact_dir_env(ToolCall { id: "gl3", name: "gitlab", arguments: "{}" }, RunConfig { gitlab_enabled: true }, "", env)
+        assert !bad.ok && bad.error.contains("op")
+    }
+}
+
+test "checkpoint and rewind dispatch through the shared gate" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // The gate answers before argument parsing: even "{}" gets the knob
+        // error, not a validation failure.
+        let cp_off = execute_tool(ToolCall { id: "cp1", name: "checkpoint", arguments: "{}" }, RunConfig {})
+        assert !cp_off.ok && cp_off.error == CHECKPOINT_DISABLED_MESSAGE
+        let rw_off = execute_tool(ToolCall { id: "rw1", name: "rewind", arguments: "{}" }, RunConfig {})
+        assert !rw_off.ok && rw_off.error == CHECKPOINT_DISABLED_MESSAGE
+        let enabled = RunConfig { checkpoint_enabled: true }
+        // Validation runs through the module validators before execution.
+        let no_goal = execute_tool(ToolCall { id: "cp2", name: "checkpoint", arguments: "{}" }, enabled)
+        assert !no_goal.ok && no_goal.error.contains("goal")
+        let ack = execute_tool(ToolCall { id: "cp3", name: "checkpoint", arguments: "{\"goal\":\"explore the parser\"}" }, enabled)
+        assert ack.ok && ack.output.contains("Checkpoint recorded: explore the parser")
+        let rw_ack = execute_tool(ToolCall { id: "rw2", name: "rewind", arguments: "{\"report\":\"the parser is fine\"}" }, enabled)
+        assert rw_ack.ok && rw_ack.output.contains("Rewind requested")
+        let bad_report = execute_tool(ToolCall { id: "rw3", name: "rewind", arguments: "{\"report\":\"  \"}" }, enabled)
+        assert !bad_report.ok && bad_report.error.contains("report")
+    }
+}
+
+test "ast_edit dispatch runs through the gate and reports a missing binary honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // Env.Empty has no PATH, so the ast-grep lookup fails once the gate is open.
+        let missing = execute_tool(ToolCall { id: "ae1", name: "ast_edit", arguments: r#"{"ops":[{"pat":"console.log($$$A)","out":"log($$$A)"}],"paths":["src"]}"# }, RunConfig { ast_edit_enabled: true })
+        assert !missing.ok && missing.error == AST_GREP_INSTALL_MESSAGE
+        // Validation runs through ast_edit_validate_arguments before execution.
+        let bad = execute_tool(ToolCall { id: "ae2", name: "ast_edit", arguments: "{}" }, RunConfig { ast_edit_enabled: true })
+        assert !bad.ok && bad.error.contains("ops")
+    }
+}
+
+test "manage_skill dispatch creates and deletes skills through the env skills root" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let env = std.sys.EnvMap.from([("HARNESS_SKILLS_DIR", "/skills")])?
+        let enabled = RunConfig { manage_skill_enabled: true }
+        let created = execute_tool_with_artifact_dir_env(ToolCall { id: "ms1", name: "manage_skill", arguments: r#"{"action":"create","name":"my-skill","description":"A skill","body":"Do the thing."}"# }, enabled, "", env)
+        assert created.ok && created.output == "Created skill 'my-skill' (/skills/my-skill/SKILL.md)."
+        assert std.sys.Fs.exists("/skills/my-skill/SKILL.md")?
+        let dup = execute_tool_with_artifact_dir_env(ToolCall { id: "ms2", name: "manage_skill", arguments: r#"{"action":"create","name":"my-skill","description":"A skill","body":"Do the thing."}"# }, enabled, "", env)
+        assert !dup.ok && dup.error.contains("already exists")
+        let deleted = execute_tool_with_artifact_dir_env(ToolCall { id: "ms3", name: "manage_skill", arguments: r#"{"action":"delete","name":"my-skill"}"# }, enabled, "", env)
+        assert deleted.ok && deleted.output.contains("Deleted skill 'my-skill'")
+        assert !std.sys.Fs.exists("/skills/my-skill/SKILL.md")?
+        let missing = execute_tool_with_artifact_dir_env(ToolCall { id: "ms4", name: "manage_skill", arguments: r#"{"action":"delete","name":"my-skill"}"# }, enabled, "", env)
+        assert !missing.ok && missing.error.contains("does not exist")
+    }
+}
+
+test "context_notes and new_context dispatch through the session journal" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let header = JournalSessionHeader {
+            r#type: "session",
+            version: .Some(3),
+            id: "tools-test-session",
+            timestamp: "2026-12-27T00:00:00Z",
+            cwd: "/work",
+            title: .None,
+            parent_session: .None,
+            generation: .None,
+        }
+        write_journal_file_atomic("/tools-test.jsonl", header, [])?
+        let enabled = RunConfig { context_management_enabled: true, session_path: "/tools-test.jsonl" }
+        let empty_read = execute_tool(ToolCall { id: "cn1", name: "context_notes", arguments: "{}" }, RunConfig { context_management_enabled: true, session_path: "/tools-test.jsonl" })
+        assert empty_read.ok && empty_read.output == "No context notes stored for this session."
+        let written = execute_tool(ToolCall { id: "cn2", name: "context_notes", arguments: r#"{"text":"remember the pivot"}"# }, enabled)
+        assert written.ok && written.output == "Stored context notes (18 bytes)."
+        let reread = execute_tool(ToolCall { id: "cn3", name: "context_notes", arguments: "{}" }, enabled)
+        assert reread.ok && reread.output == "remember the pivot"
+        // A blank session path is refused honestly by the tool itself.
+        let no_session = execute_tool(ToolCall { id: "cn4", name: "context_notes", arguments: "{}" }, RunConfig { context_management_enabled: true })
+        assert !no_session.ok && no_session.error == "context_notes requires a session journal path"
+        let fresh = execute_tool(ToolCall { id: "nc1", name: "new_context", arguments: "{}" }, enabled)
+        assert fresh.ok && fresh.output.contains("Context will be reset after this turn")
+        // The reset marker stops re-injection of the stored notes.
+        assert context_notes_append_reset_marker("/tools-test.jsonl")
+        let injection = context_notes_injection("/tools-test.jsonl")
+        assert !injection.contains("remember the pivot")
+    }
+}
+
 test "suggestion candidates exclude memory tools when the knob is off" {
     let off = tool_suggestion_candidates(RunConfig {})
     assert !off.contains("retain".clone()) && !off.contains("recall".clone())
     assert !off.contains("memory_edit".clone()) && !off.contains("reflect".clone()) && !off.contains("learn".clone())
+    // The new gates are off by default too.
+    assert !off.contains("ast_edit".clone()) && !off.contains("manage_skill".clone())
+    assert !off.contains("context_notes".clone()) && !off.contains("new_context".clone())
+    assert !off.contains("gitlab".clone()) && !off.contains("checkpoint".clone()) && !off.contains("rewind".clone())
     let on = tool_suggestion_candidates(RunConfig { memory_enabled: true })
     assert on.contains("retain".clone()) && on.contains("recall".clone())
     assert on.contains("memory_edit".clone()) && on.contains("reflect".clone()) && on.contains("learn".clone())
+    let all_on = tool_suggestion_candidates(RunConfig { memory_enabled: true, ast_edit_enabled: true, manage_skill_enabled: true, context_management_enabled: true, gitlab_enabled: true, checkpoint_enabled: true })
+    assert all_on.contains("ast_edit".clone()) && all_on.contains("manage_skill".clone())
+    assert all_on.contains("context_notes".clone()) && all_on.contains("new_context".clone())
+    assert all_on.contains("gitlab".clone()) && all_on.contains("checkpoint".clone()) && all_on.contains("rewind".clone())
 }
 
 test "suggestion candidates include enabled custom tools" {

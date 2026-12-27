@@ -1,0 +1,737 @@
+namespace bloodpi
+
+// The `checkpoint`/`rewind` tool surface plus the session-journal helpers for
+// checkpoint/rewind state (checkpoint_state.blood owns the pure state layer;
+// loop.blood owns detection, conversation truncation, and the error rewrites).
+//
+// Wire shapes (journal side):
+// - A recorded checkpoint appends one `custom` entry with
+//   `customType: "checkpoint"` and
+//   `data: {"version": 1, "goal": ..., "startedAt": ..., "messageCount": N}`.
+//   `messageCount` is the conversation message count at the checkpoint
+//   (counting the checkpoint tool-result message itself).
+// - A completed rewind appends one `custom` entry with
+//   `customType: "rewind-report"` and
+//   `data: {"version": 1, "report": ..., "startedAt": ..., "rewoundAt": ...}`,
+//   plus one `message` entry carrying the retained report as a user message.
+// - `checkpoint_restore_from_journal` scans those entries plus reset boundaries
+//   (both shapes: the `reset_boundary` entry type and the lenient
+//   `reset-boundary` customType) and rebuilds `CheckpointRewindRestore`: a
+//   checkpoint marker clears a completed rewind, a rewind-report clears the
+//   active checkpoint, and a reset boundary zeroes everything counted so far.
+//   Newest wins, mirroring `rewind_state_from_records`.
+//
+// Journal rewrites after a rewind/reset are best effort: a missing or
+// unwritable journal leaves the live conversation changes intact. The rewind
+// rewrite counts message entries positionally; a compaction between checkpoint
+// and rewind renumbers journal ids, so only the on-disk journal rewrite is
+// approximate in that case (the live conversation truncation stays exact).
+
+/// `customType` of the journal entry recording an active checkpoint.
+pub const CHECKPOINT_CUSTOM_TYPE: str = "checkpoint"
+/// Schema version of the checkpoint/rewind marker payloads.
+pub const CHECKPOINT_MARKER_VERSION: u64 = 1
+
+/// The honest error a duplicate checkpoint result is rewritten to by the loop.
+pub const CHECKPOINT_ALREADY_ACTIVE_MESSAGE: str = "Checkpoint already active; rewind the current checkpoint before starting a new one."
+/// The honest error a rewind without an active checkpoint is rewritten to.
+pub const REWIND_NO_CHECKPOINT_MESSAGE: str = "No active checkpoint; call checkpoint first."
+
+/// Tool-facing description for `checkpoint`.
+pub fn checkpoint_tool_description() -> str {
+    "Mark the current conversation state as a checkpoint.\nCall this before exploration you may want to discard; a later `rewind` truncates the conversation back to this point and retains your report.\nOne argument: `goal`, a short description of what you are exploring."
+}
+
+/// JSON schema for `checkpoint` arguments: `goal` is a required non-empty string.
+pub fn checkpoint_tool_parameters() -> std.json.Value {
+    let schema: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","required":["goal"],"properties":{"goal":{"type":"string","description":"Short description of what is being explored."}}}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    schema
+}
+
+/// Validate `checkpoint` arguments: `goal` must be a non-blank string. Unknown
+/// keys are ignored (repo-wide validation convention).
+pub fn checkpoint_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    match args.get_view("goal") {
+        .Some(value) => {
+            if !value.is_str() {
+                return .Some("argument 'goal' must be a string")
+            }
+            if (value.as_str() ?? "").trim().len() == 0u64 {
+                return .Some("argument 'goal' must not be empty")
+            }
+        },
+        .None => return .Some("argument 'goal' is required"),
+    }
+    .None
+}
+
+/// Execute `checkpoint`: a stateless ack. The loop-side state machine records
+/// the active checkpoint and journals the marker when this result succeeds.
+pub fn checkpoint_run(move call_id: str, args: view std.json.Value) -> ToolResult {
+    let validation: Option<str> = checkpoint_validate_arguments(args)
+    match validation {
+        .Some(message) => return ToolResult { call_id: call_id, ok: false, output: "", error: message },
+        .None => (),
+    }
+    let goal: str = ""
+    match args.get_view("goal") {
+        .Some(value) => goal = value.as_str() ?? "",
+        .None => (),
+    }
+    ToolResult {
+        call_id: call_id,
+        ok: true,
+        output: "Checkpoint recorded: ${goal}\nFinish exploration and formulate findings, then call rewind with the report to restore this state.",
+        error: "",
+    }
+}
+
+/// Tool-facing description for `rewind`.
+pub fn rewind_tool_description() -> str {
+    "Rewind the conversation to the active checkpoint.\nRequires an active `checkpoint`; `report` is the retained findings summary (non-empty). After the rewind the conversation is truncated to the checkpoint, the report is appended, and a new checkpoint is required before rewinding again."
+}
+
+/// JSON schema for `rewind` arguments: `report` is a required non-empty string.
+pub fn rewind_tool_parameters() -> std.json.Value {
+    let schema: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","required":["report"],"properties":{"report":{"type":"string","description":"Findings report retained after the rewind."}}}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    schema
+}
+
+/// Validate `rewind` arguments: `report` must be a non-blank string. Unknown
+/// keys are ignored (repo-wide validation convention).
+pub fn rewind_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    match args.get_view("report") {
+        .Some(value) => {
+            if !value.is_str() {
+                return .Some("argument 'report' must be a string")
+            }
+            if (value.as_str() ?? "").trim().len() == 0u64 {
+                return .Some("argument 'report' must not be empty")
+            }
+        },
+        .None => return .Some("argument 'report' is required"),
+    }
+    .None
+}
+
+/// Execute `rewind`: a stateless ack. The loop-side state machine applies the
+/// truncation and journals the report when this result succeeds.
+pub fn rewind_run(move call_id: str, args: view std.json.Value) -> ToolResult {
+    let validation: Option<str> = rewind_validate_arguments(args)
+    match validation {
+        .Some(message) => return ToolResult { call_id: call_id, ok: false, output: "", error: message },
+        .None => (),
+    }
+    ToolResult {
+        call_id: call_id,
+        ok: true,
+        output: "Rewind requested.\nReport captured for context replacement.",
+        error: "",
+    }
+}
+
+/// The user-message content appended after a rewind (the reference's
+/// `rewind-report` template, ported).
+pub fn rewind_report_message_content(report: str) -> str {
+    "Checkpoint called and rewound. Report retained below. Need explore again -> new `checkpoint`.\n\nReport:\n${report}"
+}
+
+/// Build a checkpoint marker journal entry (`custom` / `customType: "checkpoint"`).
+pub fn checkpoint_marker_entry(move id: str, move parent: Option<str>, timestamp: str, goal: str, started_at: str, message_count: u64) -> JournalEntry {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("version", .Number { value: std.json.Number { text: "${CHECKPOINT_MARKER_VERSION}" } })
+    data.push("goal", .Str { value: goal.clone() })
+    data.push("startedAt", .Str { value: started_at.clone() })
+    data.push("messageCount", .Number { value: std.json.Number { text: "${message_count}" } })
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: CHECKPOINT_CUSTOM_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id: id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: std.json.ObjectBuilder.finish(payload),
+    }
+}
+
+/// Build a rewind-report journal entry (`custom` / `customType: "rewind-report"`).
+pub fn rewind_report_entry(move id: str, move parent: Option<str>, timestamp: str, report: str, started_at: str, rewound_at: str) -> JournalEntry {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("version", .Number { value: std.json.Number { text: "${CHECKPOINT_MARKER_VERSION}" } })
+    data.push("report", .Str { value: report.clone() })
+    data.push("startedAt", .Str { value: started_at.clone() })
+    data.push("rewoundAt", .Str { value: rewound_at.clone() })
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: REWIND_REPORT_MESSAGE_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id: id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: std.json.ObjectBuilder.finish(payload),
+    }
+}
+
+/// Append a checkpoint marker to the session journal. Returns the entry id on
+/// success; `.None` (gracefully) for an empty path, a missing/unreadable
+/// journal, or any append error.
+pub fn checkpoint_append_marker(session_path: str, goal: str, started_at: str, message_count: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.is_empty() {
+        return .None
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else {
+        return .None
+    }
+    let marker_count: u64 = checkpoint_marker_count(journal.entries)
+    let entry_id: str = "checkpoint-${marker_count}"
+    let parent: Option<str> = checkpoint_last_entry_id(journal.entries)
+    let timestamp: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let entry: JournalEntry = checkpoint_marker_entry(entry_id.clone(), parent, timestamp, goal, started_at, message_count)
+    let appended: bool = try {
+        append_journal_entry_file(session_path, entry)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    if appended { .Some(entry_id) } else { .None }
+}
+
+/// Parse tool-call arguments text and return the string at `key`, or `.None`
+/// for malformed JSON, a missing key, or a non-string value.
+pub fn checkpoint_tool_argument_str(arguments_text: str, key: str) -> Option<str> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(arguments_text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => checkpoint_str_at(value, key),
+        .None => .None,
+    }
+}
+
+/// Rebuild checkpoint/rewind state from session journal entries: scan for
+/// `checkpoint` markers, `rewind-report` entries, and reset boundaries (both
+/// shapes), newest wins. A checkpoint clears a completed rewind; a rewind
+/// clears the active checkpoint; a reset boundary zeroes everything counted
+/// so far. Message-type entries are counted (the running message count).
+pub fn checkpoint_restore_from_journal(entries: Vec<JournalEntry>) -> CheckpointRewindRestore {
+    let message_count: u64 = 0
+    let active: Option<CheckpointState> = .None
+    let completed: Option<CompletedRewindState> = .None
+    for entry in entries {
+        if entry.r#type == CONTEXT_NOTES_RESET_BOUNDARY_TYPE {
+            message_count = 0
+            active = .None
+            completed = .None
+            continue()
+        }
+        if entry.r#type == MESSAGE_ENTRY_TYPE {
+            message_count = message_count + 1
+            continue()
+        }
+        if entry.r#type != CUSTOM_ENTRY_TYPE {
+            continue()
+        }
+        let kind: str = checkpoint_str_at(entry.payload, "customType") ?? ""
+        if kind == CONTEXT_NOTES_RESET_CUSTOM_TYPE {
+            // Lenient reset shape: custom entry with customType "reset-boundary".
+            message_count = 0
+            active = .None
+            completed = .None
+            continue()
+        }
+        if kind == CHECKPOINT_CUSTOM_TYPE {
+            let data: Option<std.json.Value> = checkpoint_field(entry.payload, "data")
+            let goal: Option<str> = checkpoint_opt_str(data, "goal")
+            let started_at: str = checkpoint_data_str(data, "startedAt")
+            let count: u64 = checkpoint_data_u64(data, "messageCount")
+            active = .Some(CheckpointState {
+                goal: checkpoint_opt_str(data, "goal"),
+                checkpoint_message_count: count,
+                checkpoint_entry_id: .Some(entry.id.clone()),
+                started_at: started_at,
+            })
+            // A new checkpoint clears any completed rewind.
+            completed = .None
+            continue()
+        }
+        if kind == REWIND_REPORT_MESSAGE_TYPE {
+            let data: Option<std.json.Value> = checkpoint_field(entry.payload, "data")
+            let report: str = checkpoint_data_str(data, "report")
+            let started_at: str = checkpoint_data_str(data, "startedAt")
+            let rewound_at: str = checkpoint_data_str(data, "rewoundAt")
+            if report.len() > 0 && started_at.len() > 0 && rewound_at.len() > 0 {
+                completed = .Some(CompletedRewindState {
+                    report: report,
+                    started_at: started_at,
+                    rewound_at: rewound_at,
+                })
+                // A completed rewind clears the pending checkpoint.
+                active = .None
+            }
+        }
+    }
+    CheckpointRewindRestore {
+        active: active,
+        completed: completed,
+        message_count: message_count,
+    }
+}
+
+/// Rewrite the session journal after a forced context reset (`new_context`
+/// without a compaction pass): drop every message entry, compaction entry, and
+/// checkpoint marker; keep the header, init/title/note custom entries, rewind
+/// reports, and the reset marker already appended. Returns false (gracefully)
+/// when the journal is missing or unwritable; the live conversation changes are
+/// unaffected either way.
+pub fn checkpoint_journal_after_reset(session_path: str, session_id: str, cwd: str, timestamp: str) -> bool needs { std.sys.Fs } {
+    if session_path.is_empty() {
+        return false
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else {
+        return false
+    }
+    let header: JournalSessionHeader = checkpoint_fresh_header(session_id, cwd, timestamp)
+    match journal.header {
+        .Some(existing) => {
+            header.version = existing.version
+            header.timestamp = existing.timestamp.clone()
+            header.cwd = existing.cwd.clone()
+            header.title = existing.title.clone()
+            header.parent_session = existing.parent_session.clone()
+            header.generation = existing.generation
+        },
+        .None => {},
+    }
+    let kept: Vec<JournalEntry> = []
+    for entry in move journal.entries {
+        if entry.r#type == MESSAGE_ENTRY_TYPE || entry.r#type == COMPACTION_ENTRY_TYPE {
+            continue()
+        }
+        if entry.r#type == CUSTOM_ENTRY_TYPE {
+            let kind: str = checkpoint_str_at(entry.payload, "customType") ?? ""
+            if kind == CHECKPOINT_CUSTOM_TYPE {
+                // The reset cancels the checkpoint.
+                continue()
+            }
+        }
+        kept.push(entry)
+    }
+    let written: bool = try {
+        write_journal_file_atomic(session_path, header, kept)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    written
+}
+
+/// Rewrite the session journal after a successful rewind: drop message entries
+/// at or past the checkpoint boundary, compaction entries (the truncation
+/// supersedes them), and the consumed checkpoint marker, then append the
+/// retained report as one user `message` entry plus one `rewind-report` custom
+/// entry. Returns false (gracefully) when the journal is missing or unwritable;
+/// the live conversation truncation is unaffected either way.
+///
+/// Approximation: message entries are counted positionally. A compaction
+/// between checkpoint and rewind renumbers journal ids; the filter then keeps
+/// the wrong tail. The live conversation stays exact; only the on-disk journal
+/// rewrite is approximate in that case.
+pub fn checkpoint_journal_after_rewind(
+    session_path: str,
+    session_id: str,
+    cwd: str,
+    timestamp: str,
+    keep: u64,
+    drop_entry_id: Option<str>,
+    report: str,
+    started_at: str,
+    rewound_at: str
+) -> bool needs { std.sys.Fs } {
+    if session_path.is_empty() {
+        return false
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else {
+        return false
+    }
+    let header: JournalSessionHeader = checkpoint_fresh_header(session_id, cwd, timestamp)
+    match journal.header {
+        .Some(existing) => {
+            header.version = existing.version
+            header.timestamp = existing.timestamp.clone()
+            header.cwd = existing.cwd.clone()
+            header.title = existing.title.clone()
+            header.parent_session = existing.parent_session.clone()
+            header.generation = existing.generation
+        },
+        .None => {},
+    }
+    let kept: Vec<JournalEntry> = []
+    let message_index: u64 = 0
+    for entry in move journal.entries {
+        if entry.r#type == MESSAGE_ENTRY_TYPE {
+            if message_index >= keep {
+                message_index = message_index + 1
+                continue()
+            }
+            message_index = message_index + 1
+        }
+        if entry.r#type == COMPACTION_ENTRY_TYPE {
+            continue()
+        }
+        if drop_entry_id is .Some(dropped) && entry.id == dropped {
+            continue()
+        }
+        kept.push(entry)
+    }
+    // The retained report rides the conversation as one user message; journal
+    // it under the positional id the next conversation sync expects.
+    let report_content: str = rewind_report_message_content(report)
+    let inner: std.json.ObjectBuilder = std.json.object()
+    inner.push("role", .Str { value: "user" })
+    inner.push("content", .Str { value: report_content })
+    let message_payload: std.json.ObjectBuilder = std.json.object()
+    message_payload.push("message", std.json.ObjectBuilder.finish(inner))
+    let last_id: Option<str> = checkpoint_last_entry_id(kept)
+    let message_entry_id: str = "msg-${keep}"
+    kept.push(JournalEntry {
+        r#type: MESSAGE_ENTRY_TYPE,
+        id: message_entry_id.clone(),
+        parent_id: last_id,
+        timestamp: timestamp.clone(),
+        payload: std.json.ObjectBuilder.finish(message_payload),
+    })
+    let report_count: u64 = checkpoint_rewind_report_count(kept)
+    let report_entry: JournalEntry = rewind_report_entry("rewind-report-${report_count}", .Some(message_entry_id), timestamp, report, started_at, rewound_at)
+    kept.push(report_entry)
+    let written: bool = try {
+        write_journal_file_atomic(session_path, header, kept)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    written
+}
+
+/// A fresh session header for a journal rewrite (the loaded header's optional
+/// fields win when present).
+priv fn checkpoint_fresh_header(session_id: str, cwd: str, timestamp: str) -> JournalSessionHeader {
+    JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: session_id.clone(),
+        timestamp: timestamp.clone(),
+        cwd: cwd.clone(),
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+}
+
+/// Count existing checkpoint markers (any shape claiming the customType), so
+/// marker entry ids stay unique among live entries.
+priv fn checkpoint_marker_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type != CUSTOM_ENTRY_TYPE {
+            continue()
+        }
+        let kind: str = checkpoint_str_at(entry.payload, "customType") ?? ""
+        if kind == CHECKPOINT_CUSTOM_TYPE {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Count existing rewind-report entries, so report entry ids stay unique.
+priv fn checkpoint_rewind_report_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type != CUSTOM_ENTRY_TYPE {
+            continue()
+        }
+        let kind: str = checkpoint_str_at(entry.payload, "customType") ?? ""
+        if kind == REWIND_REPORT_MESSAGE_TYPE {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Id of the last entry, used as the parent for the next appended entry.
+priv fn checkpoint_last_entry_id(entries: Vec<JournalEntry>) -> Option<str> {
+    let last: Option<str> = .None
+    for entry in entries {
+        last = .Some(entry.id.clone())
+    }
+    last
+}
+
+/// The string at `key` in a JSON object value when present and a string;
+/// `.None` otherwise (conversation_journal idiom).
+priv fn checkpoint_str_at(value: std.json.Value, key: str) -> Option<str> {
+    match checkpoint_field(value, key) {
+        .Some(inner) => match inner {
+            .Str { value: text } => .Some(text.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The optional string at `key`, `.None` when missing or not a string.
+priv fn checkpoint_opt_str(data: Option<std.json.Value>, key: str) -> Option<str> {
+    match data {
+        .Some(inner) => checkpoint_str_at(inner, key),
+        .None => .None,
+    }
+}
+
+/// The string at `key`, or the empty string when missing or not a string.
+priv fn checkpoint_data_str(data: Option<std.json.Value>, key: str) -> str {
+    checkpoint_opt_str(data, key) ?? ""
+}
+
+/// The `u64` at `key`, or 0 when missing, not a number, or out of range.
+priv fn checkpoint_data_u64(data: Option<std.json.Value>, key: str) -> u64 {
+    match data {
+        .Some(inner) => match checkpoint_field(inner, key) {
+            .Some(field) => match field {
+                .Number { value: number } => {
+                    let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+                        std.Malformed { .. } => .None,
+                        std.Overflow { .. } => .None,
+                    }
+                    parsed ?? 0
+                },
+                _ => 0,
+            },
+            .None => 0,
+        },
+        .None => 0,
+    }
+}
+
+/// A child value by key, tolerating a missing key (conversation_journal idiom).
+priv fn checkpoint_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+priv fn checkpoint_test_header() -> JournalSessionHeader {
+    JournalSessionHeader {
+        r#type: "session",
+        version: .Some(3),
+        id: "cp-session",
+        timestamp: "2026-12-27T00:00:00Z",
+        cwd: "/work",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+}
+
+test "checkpoint tool validates goal and acks a valid call" {
+    let good = std.json.Value.parse(r#"{"goal":"map the retry paths"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert checkpoint_validate_arguments(good) is .None
+    let result = checkpoint_run("c1", good)
+    assert result.ok
+    assert result.call_id == "c1"
+    assert result.output.contains("Checkpoint recorded: map the retry paths")
+    // Missing, non-string, and blank goals are rejected.
+    assert checkpoint_validate_arguments(std.json.Value.parse(r#"{}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) is .Some(message) && message.contains("goal")
+    assert checkpoint_validate_arguments(std.json.Value.parse(r#"{"goal":7}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) is .Some(message2) && message2.contains("string")
+    assert checkpoint_validate_arguments(std.json.Value.parse(r#"{"goal":"   "}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) is .Some(message3) && message3.contains("empty")
+    let invalid = checkpoint_run("c2", std.json.Value.parse(r#"{"goal":""}"#) catch { std.json.Bad { .. } => std.json.Value.Null })
+    assert !invalid.ok
+    assert invalid.error.len() > 0
+    // The schema advertises goal as required.
+    let schema = checkpoint_tool_parameters()
+    let text = std.json.encode(schema)
+    assert text.contains("\"required\":[\"goal\"]")
+    assert checkpoint_tool_description().contains("checkpoint")
+}
+
+test "rewind tool validates report and acks a valid call" {
+    let good = std.json.Value.parse(r#"{"report":"all retry paths converge"}"#) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert rewind_validate_arguments(good) is .None
+    let result = rewind_run("c1", good)
+    assert result.ok
+    assert result.output.contains("Rewind requested")
+    assert rewind_validate_arguments(std.json.Value.parse(r#"{}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) is .Some(message) && message.contains("report")
+    assert rewind_validate_arguments(std.json.Value.parse(r#"{"report":" "}"#) catch { std.json.Bad { .. } => std.json.Value.Null }) is .Some(message2) && message2.contains("empty")
+    let schema = std.json.encode(rewind_tool_parameters())
+    assert schema.contains("\"required\":[\"report\"]")
+    // The report message content carries the report after the marker.
+    let content = rewind_report_message_content("found the fix")
+    assert content.contains("Report:\nfound the fix")
+    assert report_from_rewind_report_content(content) == "found the fix"
+}
+
+test "checkpoint marker and rewind report entries carry the wire shape" {
+    let marker = checkpoint_marker_entry("checkpoint-0", .None, "t0", "map retries", "t-start", 4)
+    assert marker.r#type == CUSTOM_ENTRY_TYPE
+    assert marker.id == "checkpoint-0"
+    let marker_text = std.json.encode(marker.payload)
+    assert marker_text.contains("\"customType\":\"checkpoint\"")
+    assert marker_text.contains("\"messageCount\":4")
+    assert marker_text.contains("\"startedAt\":\"t-start\"")
+    let report = rewind_report_entry("rewind-report-0", .Some("msg-3"), "t1", "the report", "t-start", "t1")
+    let report_text = std.json.encode(report.payload)
+    assert report_text.contains("\"customType\":\"rewind-report\"")
+    assert report_text.contains("\"report\":\"the report\"")
+    assert report_text.contains("\"rewoundAt\":\"t1\"")
+}
+
+test "checkpoint append marker journals the entry and returns its id" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_journal_file_atomic("/cp-marker.jsonl", checkpoint_test_header(), [])?
+        let entry_id = checkpoint_append_marker("/cp-marker.jsonl", "map retries", "t-start", 4)
+        match entry_id {
+            .Some(id) => assert id == "checkpoint-0",
+            .None => assert false,
+        }
+        // A second marker chains with a unique id.
+        let second = checkpoint_append_marker("/cp-marker.jsonl", "second goal", "t1", 6)
+        match second {
+            .Some(id) => assert id == "checkpoint-1",
+            .None => assert false,
+        }
+        // Empty paths and missing journals degrade gracefully.
+        assert checkpoint_append_marker("", "g", "t", 0) is .None
+        assert checkpoint_append_marker("/cp-absent.jsonl", "g", "t", 0) is .None
+    }
+}
+
+test "checkpoint restore scans markers, reports, and reset boundaries" {
+    // An empty journal restores nothing.
+    let empty = checkpoint_restore_from_journal([])
+    assert empty.active is .None
+    assert empty.completed is .None
+    assert empty.message_count == 0
+    // A checkpoint marker restores the active state with its goal and count.
+    let with_checkpoint: Vec<JournalEntry> = []
+    with_checkpoint.push(JournalEntry { r#type: MESSAGE_ENTRY_TYPE, id: "msg-0", parent_id: .None, timestamp: "t", payload: std.json.Value.parse(r#"{"message":{"role":"user","content":"hi"}}"#) catch { std.json.Bad { .. } => std.json.Value.Null } })
+    with_checkpoint.push(checkpoint_marker_entry("checkpoint-0", .Some("msg-0"), "t1", "map retries", "t-start", 2))
+    let restored = checkpoint_restore_from_journal(with_checkpoint)
+    assert restored.active is .Some(state) && state.goal == .Some("map retries")
+    assert restored.active is .Some(state2) && state2.checkpoint_message_count == 2
+    assert restored.active is .Some(state3) && state3.checkpoint_entry_id == .Some("checkpoint-0")
+    assert restored.completed is .None
+    // A rewind-report after the checkpoint clears the active state.
+    let with_rewind: Vec<JournalEntry> = []
+    with_rewind.push(checkpoint_marker_entry("checkpoint-0", .None, "t1", "goal", "t-start", 2))
+    with_rewind.push(rewind_report_entry("rewind-report-0", .Some("checkpoint-0"), "t2", "the report", "t-start", "t2"))
+    let rewound = checkpoint_restore_from_journal(with_rewind)
+    assert rewound.active is .None
+    assert rewound.completed is .Some(completed) && completed.report == "the report"
+    // A new checkpoint after a rewind clears the completed rewind.
+    let after_new: Vec<JournalEntry> = []
+    after_new.push(checkpoint_marker_entry("checkpoint-0", .None, "t1", "first", "t-start", 2))
+    after_new.push(rewind_report_entry("rewind-report-0", .None, "t2", "report", "t-start", "t2"))
+    after_new.push(checkpoint_marker_entry("checkpoint-1", .None, "t3", "second", "t2", 3))
+    let newer = checkpoint_restore_from_journal(after_new)
+    assert newer.active is .Some(state4) && state4.goal == .Some("second")
+    assert newer.completed is .None
+    // A reset boundary zeroes everything before it.
+    let with_reset: Vec<JournalEntry> = []
+    with_reset.push(checkpoint_marker_entry("checkpoint-0", .None, "t1", "goal", "t-start", 2))
+    with_reset.push(rewind_report_entry("rewind-report-0", .None, "t2", "report", "t-start", "t2"))
+    with_reset.push(JournalEntry { r#type: CONTEXT_NOTES_RESET_BOUNDARY_TYPE, id: "reset-boundary", parent_id: .None, timestamp: "t3", payload: std.json.Value.Null })
+    let reset = checkpoint_restore_from_journal(with_reset)
+    assert reset.active is .None
+    assert reset.completed is .None
+    assert reset.message_count == 0
+    // A malformed marker (missing data) does not crash the scan.
+    let malformed: Vec<JournalEntry> = []
+    malformed.push(JournalEntry { r#type: CUSTOM_ENTRY_TYPE, id: "bad", parent_id: .None, timestamp: "t", payload: std.json.Value.parse(r#"{"customType":"checkpoint"}"#) catch { std.json.Bad { .. } => std.json.Value.Null } })
+    let lenient = checkpoint_restore_from_journal(malformed)
+    assert lenient.active is .Some(state5) && state5.checkpoint_message_count == 0
+}
+
+test "checkpoint journal rewrite drops messages and keeps the boundary entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Seed a journal: init + two messages + a checkpoint marker.
+        let seed: Vec<JournalEntry> = []
+        seed.push(checkpoint_marker_entry("checkpoint-0", .None, "t1", "goal", "t-start", 2))
+        write_journal_file_atomic("/cp-rewrite.jsonl", checkpoint_test_header(), seed)?
+        append_journal_entry_file("/cp-rewrite.jsonl", JournalEntry { r#type: MESSAGE_ENTRY_TYPE, id: "msg-0", parent_id: .Some("checkpoint-0"), timestamp: "t1", payload: std.json.Value.parse(r#"{"message":{"role":"user","content":"one"}}"#) catch { std.json.Bad { .. } => std.json.Value.Null } })?
+        append_journal_entry_file("/cp-rewrite.jsonl", JournalEntry { r#type: MESSAGE_ENTRY_TYPE, id: "msg-1", parent_id: .Some("msg-0"), timestamp: "t1", payload: std.json.Value.parse(r#"{"message":{"role":"user","content":"two"}}"#) catch { std.json.Bad { .. } => std.json.Value.Null } })?
+        // Rewind keeping one message and consuming the marker.
+        assert checkpoint_journal_after_rewind("/cp-rewrite.jsonl", "cp-session", "/work", "t2", 1, .Some("checkpoint-0"), "the report", "t-start", "t2")
+        let text: str = std.sys.Fs.read_text("/cp-rewrite.jsonl")?
+        assert !text.contains("\"customType\":\"checkpoint\"")
+        assert !text.contains("\"content\":\"two\"")
+        assert text.contains("msg-1")
+        assert text.contains("rewind-report")
+        // The report message entry survives with the positional id.
+        let reloaded = load_journal_file("/cp-rewrite.jsonl", SESSION_STORE_JOURNAL_MAX_BYTES)?
+        match reloaded {
+            .Some(journal) => {
+                let message_entries: u64 = checkpoint_count_type(journal.entries, MESSAGE_ENTRY_TYPE)
+                assert message_entries == 2
+                let restore = checkpoint_restore_from_journal(journal.entries)
+                assert restore.active is .None
+                assert restore.completed is .Some(completed) && completed.report == "the report"
+            },
+            .None => assert false,
+        }
+        // Reset rewrite drops every message entry but keeps the reset marker.
+        assert context_notes_append_reset_marker("/cp-rewrite.jsonl")
+        assert checkpoint_journal_after_reset("/cp-rewrite.jsonl", "cp-session", "/work", "t3")
+        let reset_text: str = std.sys.Fs.read_text("/cp-rewrite.jsonl")?
+        assert reset_text.contains("reset_boundary")
+        assert !reset_text.contains("\"role\":\"user\"")
+        // Missing journals and empty paths degrade gracefully.
+        assert !checkpoint_journal_after_reset("/cp-absent.jsonl", "x", "/work", "t")
+        assert !checkpoint_journal_after_rewind("", "x", "/work", "t", 1, .None, "r", "a", "b")
+    }
+}
+
+priv fn checkpoint_count_type(entries: Vec<JournalEntry>, r#type: str) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type == r#type {
+            count += 1
+        }
+    }
+    count
+}

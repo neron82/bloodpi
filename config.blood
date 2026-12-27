@@ -34,6 +34,10 @@ pub struct Config {
     pub web_search_searxng_url: str = ""
     pub tool_approval: str = ""
     pub github_enabled: bool = false
+    /// GitLab toggle: gates the `gitlab` tool spec and dispatch (default off).
+    /// The tool adapts the external `glab` CLI (gitlab_tool.blood); the binary
+    /// must be on PATH.
+    pub gitlab_enabled: bool = false
     /// AST-grep toggle: gates the `ast_grep` tool spec and dispatch, mirroring
     /// OMP's `astGrep.enabled` (default off); the tool adapts the external
     /// ast-grep CLI (ast_grep_tool.blood).
@@ -50,6 +54,24 @@ pub struct Config {
     /// use the project memory store `<project>/.blood/memory.jsonl`
     /// (memory_store.blood), rooted at `PWD` from the run env (fallback ".").
     pub memory_enabled: bool = false
+    /// AST-edit toggle: gates the `ast_edit` tool spec and dispatch (default
+    /// off). Structural multi-file rewrites through the external ast-grep CLI
+    /// (ast_edit_tool.blood); the binary must be on PATH.
+    pub ast_edit_enabled: bool = false
+    /// Manage-skill toggle: gates the `manage_skill` tool spec and dispatch
+    /// (default off). Creates/updates/deletes managed `SKILL.md` files under
+    /// the skills root (manage_skill_tool.blood).
+    pub manage_skill_enabled: bool = false
+    /// Context-management toggle: gates the `context_notes` and `new_context`
+    /// tool specs and dispatch and the system-prompt context-notes injection
+    /// (default off). Notes live in the session journal
+    /// (context_notes_tool.blood).
+    pub context_management_enabled: bool = false
+    /// Checkpoint/rewind toggle: gates the `checkpoint` and `rewind` tool
+    /// specs and dispatch (default off). The tools ack the marker/report
+    /// calls; the loop-side state machine does the truncation
+    /// (checkpoint_tool.blood).
+    pub checkpoint_enabled: bool = false
     /// User-defined local executable tools (custom_tools.blood): each entry
     /// declares a local tool the harness runs through `sh -c` with the call
     /// arguments as JSON on stdin. Valid, enabled entries advertise after the
@@ -590,11 +612,17 @@ pub fn Config.run_config(config: Config) -> RunConfig {
         web_search_timeout: web_search_request_timeout(config),
         tool_approval: config.tool_approval.clone(),
         github_enabled: config.github_enabled,
+        gitlab_enabled: config.gitlab_enabled,
         ast_grep_enabled: config.ast_grep_enabled,
         lsp_enabled: config.lsp_enabled,
         debug_enabled: config.debug_enabled,
         ask_enabled: config.ask_enabled,
         memory_enabled: config.memory_enabled,
+        ast_edit_enabled: config.ast_edit_enabled,
+        manage_skill_enabled: config.manage_skill_enabled,
+        context_management_enabled: config.context_management_enabled,
+        checkpoint_enabled: config.checkpoint_enabled,
+        session_path: config.session_path.clone(),
         custom_tools: config.custom_tools.clone(),
         tools_enabled: config.tools_enabled.clone(),
         tools_disabled: config.tools_disabled.clone(),
@@ -692,6 +720,10 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     if github_enabled is .Some(value) {
         config.github_enabled = is_truthy_env_flag(value)
     }
+    let gitlab_enabled = std.sys.Env.var("HARNESS_GITLAB_ENABLED")
+    if gitlab_enabled is .Some(value) {
+        config.gitlab_enabled = is_truthy_env_flag(value)
+    }
     let ast_grep_enabled = std.sys.Env.var("HARNESS_AST_GREP_ENABLED")
     if ast_grep_enabled is .Some(value) {
         config.ast_grep_enabled = is_truthy_env_flag(value)
@@ -711,6 +743,22 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     let memory_enabled = std.sys.Env.var("HARNESS_MEMORY_ENABLED")
     if memory_enabled is .Some(value) {
         config.memory_enabled = is_truthy_env_flag(value)
+    }
+    let ast_edit_enabled = std.sys.Env.var("HARNESS_AST_EDIT_ENABLED")
+    if ast_edit_enabled is .Some(value) {
+        config.ast_edit_enabled = is_truthy_env_flag(value)
+    }
+    let manage_skill_enabled = std.sys.Env.var("HARNESS_MANAGE_SKILL_ENABLED")
+    if manage_skill_enabled is .Some(value) {
+        config.manage_skill_enabled = is_truthy_env_flag(value)
+    }
+    let context_management_enabled = std.sys.Env.var("HARNESS_CONTEXT_MANAGEMENT_ENABLED")
+    if context_management_enabled is .Some(value) {
+        config.context_management_enabled = is_truthy_env_flag(value)
+    }
+    let checkpoint_enabled = std.sys.Env.var("HARNESS_CHECKPOINT_ENABLED")
+    if checkpoint_enabled is .Some(value) {
+        config.checkpoint_enabled = is_truthy_env_flag(value)
     }
     let read_line_numbers = std.sys.Env.var("HARNESS_READ_LINE_NUMBERS")
     if read_line_numbers is .Some(value) {
@@ -842,11 +890,16 @@ pub fn config_env_overrides() -> Vec<str> {
         "HARNESS_WEB_SEARCH_SEARXNG_URL",
         "HARNESS_TOOL_APPROVAL",
         "HARNESS_GITHUB_ENABLED",
+        "HARNESS_GITLAB_ENABLED",
         "HARNESS_AST_GREP_ENABLED",
         "HARNESS_LSP_ENABLED",
         "HARNESS_DEBUG_ENABLED",
         "HARNESS_ASK_ENABLED",
         "HARNESS_MEMORY_ENABLED",
+        "HARNESS_AST_EDIT_ENABLED",
+        "HARNESS_MANAGE_SKILL_ENABLED",
+        "HARNESS_CONTEXT_MANAGEMENT_ENABLED",
+        "HARNESS_CHECKPOINT_ENABLED",
         "HARNESS_READ_LINE_NUMBERS",
         "HARNESS_READ_DEFAULT_LIMIT",
         "HARNESS_GREP_CONTEXT_BEFORE",
@@ -1453,8 +1506,9 @@ test "fresh Config snapshot retains all documented defaults" {
     assert config.thinking_display == "minimal"
     assert !config.web_search_enabled && config.web_search_searxng_url == ""
     assert config.tool_approval == ""
-    assert !config.github_enabled && !config.ast_grep_enabled && !config.lsp_enabled
+    assert !config.github_enabled && !config.gitlab_enabled && !config.ast_grep_enabled && !config.lsp_enabled
     assert config.debug_enabled && config.ask_enabled && !config.memory_enabled
+    assert !config.ast_edit_enabled && !config.manage_skill_enabled && !config.context_management_enabled && !config.checkpoint_enabled
     assert config.custom_tools.len() == 0u64
     assert config.providers.len() == 0u64 && config.models.len() == 0u64
     assert config.active_provider == "" && config.context_window == 0u64 && config.max_tokens == 0u64
@@ -1532,19 +1586,39 @@ test "run_config carries the tool-gating knobs from Config" {
         std.sys.Env.Test.set("HARNESS_WEB_SEARCH_SEARXNG_URL", "http://127.0.0.1:8888")
         std.sys.Env.Test.set("HARNESS_TOOL_APPROVAL", "{\"mode\":\"write\"}")
         std.sys.Env.Test.set("HARNESS_GITHUB_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_GITLAB_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_AST_GREP_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_LSP_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_DEBUG_ENABLED", "false")
         std.sys.Env.Test.set("HARNESS_MEMORY_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_AST_EDIT_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_MANAGE_SKILL_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_CONTEXT_MANAGEMENT_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_CHECKPOINT_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_SESSION_PATH", "/env-session.jsonl")
         let run = config.with_env().run_config()
         assert run.web_search_enabled
         assert run.web_search_searxng_url == "http://127.0.0.1:8888"
         assert run.tool_approval == "{\"mode\":\"write\"}"
         assert run.github_enabled
+        assert run.gitlab_enabled
         assert run.ast_grep_enabled
         assert run.lsp_enabled
         assert !run.debug_enabled
         assert run.memory_enabled
+        assert !default_run.ast_edit_enabled
+        assert !default_run.manage_skill_enabled
+        assert !default_run.context_management_enabled
+        assert !default_run.gitlab_enabled
+        assert !default_run.checkpoint_enabled
+        assert run.ast_edit_enabled
+        assert run.manage_skill_enabled
+        assert run.context_management_enabled
+        assert run.checkpoint_enabled
+        // The session journal path carries into the RunConfig for the
+        // session-scoped context tools.
+        assert run.session_path == "/env-session.jsonl"
+        assert default_run.session_path == ""
     }
 }
 
@@ -2054,10 +2128,15 @@ test "with_env applies every documented HARNESS_* knob" {
         std.sys.Env.Test.set("HARNESS_WEB_SEARCH_SEARXNG_URL", "http://127.0.0.1:8888")
         std.sys.Env.Test.set("HARNESS_TOOL_APPROVAL", "{\"mode\":\"write\"}")
         std.sys.Env.Test.set("HARNESS_GITHUB_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_GITLAB_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_AST_GREP_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_LSP_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_DEBUG_ENABLED", "false")
         std.sys.Env.Test.set("HARNESS_MEMORY_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_AST_EDIT_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_MANAGE_SKILL_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_CONTEXT_MANAGEMENT_ENABLED", "true")
+        std.sys.Env.Test.set("HARNESS_CHECKPOINT_ENABLED", "true")
         std.sys.Env.Test.set("HARNESS_READ_LINE_NUMBERS", "true")
         std.sys.Env.Test.set("HARNESS_READ_DEFAULT_LIMIT", "4321")
         std.sys.Env.Test.set("HARNESS_GREP_CONTEXT_BEFORE", "7")
@@ -2114,10 +2193,15 @@ test "with_env applies every documented HARNESS_* knob" {
         assert c.web_search_searxng_url == "http://127.0.0.1:8888"
         assert c.tool_approval == "{\"mode\":\"write\"}"
         assert c.github_enabled
+        assert c.gitlab_enabled
         assert c.ast_grep_enabled
         assert c.lsp_enabled
         assert !c.debug_enabled
         assert c.memory_enabled
+        assert c.ast_edit_enabled
+        assert c.manage_skill_enabled
+        assert c.context_management_enabled
+        assert c.checkpoint_enabled
         assert c.read_line_numbers
         assert c.read_default_limit == 4321u64
         assert c.grep_context_before == 7u64

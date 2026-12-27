@@ -412,7 +412,7 @@ priv struct StagedSloppyFile {
     content: str,
 }
 
-priv fn sloppy_run(call_id: str, input: str) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn sloppy_run(call_id: str, input: str, home: Option<str>) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let parsed = sloppy_parse(input)
     if !parsed.error.is_empty() {
         return failure(call_id.clone(), parsed.error)
@@ -422,10 +422,22 @@ priv fn sloppy_run(call_id: str, input: str) -> ToolResult needs { std.sys.Fs } 
     }
     let staged: Vec<StagedSloppyFile> = []
     for section in move parsed.sections {
+        // Leading `~` expands against the resolved home root (tool parity);
+        // absolute and relative paths pass through unchanged.
+        let section_path = expand_tilde_path(section.path.clone(), home)
         // Whole-file edit reads use the documented safe bound (FILE_READ_MAX_BYTES in
         // tools.blood), not the output cap: a file may be far larger than `max_output_bytes`
         // and still be editable. Output capping does not apply to edit summaries.
-        let bytes = std.sys.Fs.read_regular_bounded(section.path.clone(), FILE_READ_MAX_BYTES)?
+        let bytes_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(section_path.clone(), FILE_READ_MAX_BYTES)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            error => fail error
+        };
+        let bytes = match bytes_opt {
+            .Some(value) => value,
+            .None => return failure(call_id.clone(), "file not found: ${section_path}"),
+        };
         let raw = bytes.to_str()?
         let bom = raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8
         let crlf = edit_detect_crlf(raw.clone())
@@ -433,10 +445,10 @@ priv fn sloppy_run(call_id: str, input: str) -> ToolResult needs { std.sys.Fs } 
         let normalized = std.text.replace(body, "\r\n", "\n")
         let applied = sloppy_apply_operations(normalized, section.operations)
         if !applied.error.is_empty() {
-            return failure(call_id.clone(), "${section.path}: ${applied.error}")
+            return failure(call_id.clone(), "${section_path}: ${applied.error}")
         }
         if applied.content.len() > FILE_READ_MAX_BYTES {
-            return failure(call_id.clone(), "${section.path}: edited content exceeds limit")
+            return failure(call_id.clone(), "${section_path}: edited content exceeds limit")
         }
         let restored: str = if crlf { std.text.replace(applied.content, "\n", "\r\n") } else { applied.content }
         let persisted: str = if bom {
@@ -448,7 +460,7 @@ priv fn sloppy_run(call_id: str, input: str) -> ToolResult needs { std.sys.Fs } 
         } else {
             restored
         }
-        staged.push(StagedSloppyFile { path: section.path, content: persisted })
+        staged.push(StagedSloppyFile { path: section_path, content: persisted })
     }
     for file in staged {
         std.sys.Fs.write_atomic(file.path, file.content)?
@@ -456,9 +468,9 @@ priv fn sloppy_run(call_id: str, input: str) -> ToolResult needs { std.sys.Fs } 
     make_result(call_id.clone(), true, "edited ${staged.len()} file(s)", "")
 }
 
-pub fn execute_sloppy(call_id: str, input: str, config: RunConfig) -> ToolResult needs { std.sys.Fs } {
+pub fn execute_sloppy(call_id: str, input: str, config: RunConfig, home: Option<str>) -> ToolResult needs { std.sys.Fs } {
     let result = try {
-        sloppy_run(call_id.clone(), input)?
+        sloppy_run(call_id.clone(), input, home)?
     } catch {
         std.sys.IoError { kind, .. } => io_kind_failure(call_id.clone(), kind),
         std.Malformed { .. } => failure(call_id.clone(), "file content is not valid UTF-8"),
@@ -466,15 +478,30 @@ pub fn execute_sloppy(call_id: str, input: str, config: RunConfig) -> ToolResult
     result
 }
 
+test "sloppy edit expands a leading tilde and names a missing file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.write_atomic("/home/u/note.txt", "hello world")?
+        let home: Option<str> = .Some("/home/u".clone())
+        let input = "@@:open ~/note.txt\n@@:find\nhello\n@@:rep\nhello there\n"
+        let result = execute_sloppy("tilde-s1", input, RunConfig {}, home)
+        assert result.ok
+        assert std.sys.Fs.read_text("/home/u/note.txt")? == "hello there world"
+        let missing_input = "@@:open ~/gone.txt\n@@:find\na\n@@:rep\nb\n"
+        let missing = execute_sloppy("tilde-s2", missing_input, RunConfig {}, home)
+        assert !missing.ok && missing.error == "file not found: /home/u/gone.txt"
+    }
+}
+
 test "sloppy parser and replacement apply find/rep and repn" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write_atomic("/sloppy.txt", "alpha\nbeta\nalpha\n")?
         let input = "@@:open /sloppy.txt\n@@:find\nbeta\n@@:rep\nBETA\n"
-        let result = execute_sloppy("s1", input, RunConfig {})
+        let result = execute_sloppy("s1", input, RunConfig {}, .None)
         assert result.ok && result.error == ""
         assert std.sys.Fs.read_text("/sloppy.txt")? == "alpha\nBETA\nalpha\n"
         let all = "@@:open /sloppy.txt\n@@:find\nalpha\n@@:repn\nA\n"
-        let result_all = execute_sloppy("s2", all, RunConfig {})
+        let result_all = execute_sloppy("s2", all, RunConfig {}, .None)
         assert result_all.ok
         assert std.sys.Fs.read_text("/sloppy.txt")? == "A\nBETA\nA\n"
     }
@@ -484,7 +511,7 @@ test "sloppy parser supports before and after insertion" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write_atomic("/insert.txt", "one\ntwo\n")?
         let input = "@@:open /insert.txt\n@@:find\ntwo\n@@:before\nbefore\n@@:find\ntwo\n@@:after\nafter\n"
-        let result = execute_sloppy("i1", input, RunConfig {})
+        let result = execute_sloppy("i1", input, RunConfig {}, .None)
         assert result.ok
         assert std.sys.Fs.read_text("/insert.txt")? == "one\nbefore\ntwo\nafter\n"
     }
@@ -494,7 +521,7 @@ test "sloppy parser decodes escaped and defused headers as text" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write_atomic("/defuse.txt", "old\n")?
         let input = "@@:open /defuse.txt\n@@:find\nold\n@@:rep\n\\@@:open other.txt\n@@\u{200b}:find\n"
-        let result = execute_sloppy("d1", input, RunConfig {})
+        let result = execute_sloppy("d1", input, RunConfig {}, .None)
         assert result.ok
         assert std.sys.Fs.read_text("/defuse.txt")? == "@@:open other.txt\n@@:find\n"
     }
@@ -502,9 +529,9 @@ test "sloppy parser decodes escaped and defused headers as text" {
 
 test "sloppy parser rejects missing target and empty insertion" {
     provide { std.sys.MemFs } {
-    let missing = execute_sloppy("m1", "hello", RunConfig {})
+    let missing = execute_sloppy("m1", "hello", RunConfig {}, .None)
     assert !missing.ok && missing.error.contains("Missing file target")
-    let empty = execute_sloppy("m2", "@@:open /x.txt\n@@:find\na\n@@:before\n", RunConfig {})
+    let empty = execute_sloppy("m2", "@@:open /x.txt\n@@:find\na\n@@:before\n", RunConfig {}, .None)
     assert !empty.ok && empty.error.contains("insertion needs")
     }
 }
@@ -528,7 +555,7 @@ test "sloppy edit handles files above the output cap" {
         // The file is well above the small output cap; editing must still work
         // because whole-file reads use FILE_READ_MAX_BYTES, not the cap.
         let input = "@@:open /large_sloppy.txt\n@@:find\nneedle line\n@@:rep\nNEEDLE line\n"
-        let result = execute_sloppy("s3", input, RunConfig { max_output_bytes: 1024u64 })
+        let result = execute_sloppy("s3", input, RunConfig { max_output_bytes: 1024u64 }, .None)
         assert result.ok && result.error == ""
         let updated = std.sys.Fs.read_text("/large_sloppy.txt")?
         assert updated.contains("NEEDLE line") && !updated.contains("needle line")

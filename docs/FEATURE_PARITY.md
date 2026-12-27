@@ -4,7 +4,7 @@ Reference: Oh My Pi (OMP) v19.8.12. Bloodpi is an independent rewrite in Blood, 
 
 This page summarizes the two authoritative parity inventories shipped in `docs/`:
 
-- `docs/BEHAVIORAL_PARITY_MATRIX.md` / `.json` — 190 independently observable user-facing capabilities across CLI, TUI, slash commands, sessions, models/providers, configuration, agent runtime, tools, subagents, extensibility, and operational quality-of-life.
+- `docs/BEHAVIORAL_PARITY_MATRIX.md` / `.json` — 198 independently observable user-facing capabilities across CLI, TUI, slash commands, sessions, models/providers, configuration, agent runtime, tools, subagents, extensibility, and operational quality-of-life.
 - `docs/CONFIGURATION_PARITY_MATRIX.md` / `.json` — 46 independently configurable capabilities across schema, scopes/precedence, profiles, providers/models, prompts/context, tools/skills, runtime, persistence, validation, CLI/TUI inspection, and OMP migration.
 
 Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabilityParity`, and `VerifiedImprovement` count as completed in-scope capabilities.
@@ -13,20 +13,20 @@ Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabi
 
 | Status | Count | Counted complete? |
 |---|---:|---|
-| VerifiedBehavioralParity | 132 | yes |
-| VerifiedIntentionalDeviation | 43 | yes |
+| VerifiedBehavioralParity | 138 | yes |
+| VerifiedIntentionalDeviation | 45 | yes |
 | ExplicitlyOutOfScope | 15 | no (documented boundary) |
 | Missing / InternalOnly / PartiallyImplemented / ImplementedNotIntegrated / IntegratedNotDiscoverable / AccessibleBehaviorMismatch / AccessibleUnverified | 0 | — |
 
-**In-scope complete: 175 / 175.** 15 rows are explicitly out of scope with documented reasons (image pipeline, RPC/ACP server modes, Anthropic/Gemini wire refusal, model-driven `find`, Claude command compatibility, marketplace/collab, subagent batch/steps/speculative/IRC, vim mode, themes/keybinding customization, and a few QoL polish items).
+**In-scope complete: 183 / 183.** 15 rows are explicitly out of scope with documented reasons (image pipeline, RPC/ACP server modes, Anthropic/Gemini wire refusal, model-driven `find`, Claude command compatibility, marketplace/collab, parallel/speculative subagent batch orchestration — the task tool's sequential batch shape is in scope — vim mode, themes/keybinding customization, and a few QoL polish items).
 
 ### Domain coverage (behavioral matrix)
 
 | Domain | Rows | Domain | Rows |
 |---|---:|---|---:|
 | A. CLI & entry points | 13 | G. Agent runtime | 14 |
-| B. Interactive TUI | 36 | H. Tool ecosystem | 25 |
-| C. Slash commands | 24 | I. Subagents & orchestration | 11 |
+| B. Interactive TUI | 37 | H. Tool ecosystem | 31 |
+| C. Slash commands | 24 | I. Subagents & orchestration | 12 |
 | D. Session management | 15 | J. Extensibility & integrations | 12 |
 | E. Models & providers | 16 | K. Operational QoL | 9 |
 | F. Configuration & settings | 15 | | |
@@ -52,7 +52,8 @@ Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabi
 - **Single-binary / zero-extra-parameters launch**: `./bloodpi` opens the TUI by default; no mandatory env vars or config files.
 - **No model-driven `find`**: `find` is not faked with a static search; OMP's model-driven `find` remains out of scope.
 - **MCP**: local stdio one-shot sessions only; HTTP/SSE/OAuth transports and persistent sessions are intentional omissions.
-- **Subagent orchestration**: task profiles, agent roles, model routing, background task tracking/cancel, and batch model replacement are exposed; OMP's speculative/steps/IRC batch modes remain out of scope.
+- **Subagent orchestration**: task profiles, agent roles, model routing, background task tracking/cancel, and batch model replacement are exposed; the task tool accepts OMP's batch argument shape (shared context plus up to 16 tasks) but fans out sequentially, and OMP's speculative/steps/IRC parallel batch modes remain out of scope.
+- **External-CLI tool adapters**: `github`/`gitlab`/`ast_grep`/`ast_edit` require `gh`/`glab`/`ast-grep` on PATH and fail honestly when the binary is missing; `gitlab` defers checkout/push ops behind an explicit unsupported error; `grep` resolves `ripgrep` via PATH lookup with the same honest error.
 
 ## Evidence and verification
 

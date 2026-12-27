@@ -1,0 +1,838 @@
+namespace bloodpi
+
+// AST-aware rewrite ported from oh-my-pi/packages/coding-agent/src/tools/ast-edit.ts.
+//
+// The reference rewrites through in-process tree-sitter (pi-natives `astEdit`)
+// with a dry-run/preview pass and a `resolve`-gated apply. This harness has no
+// tree-sitter tables, so the tool is an honest adapter over the external
+// `ast-grep` CLI (the same binary the ast_grep tool uses): when it is on the
+// dispatch env's PATH (bin_find.find_binary) every rewrite runs as real argv
+// (never through a shell); when it is absent the call fails with the explicit
+// install message. No regex is ever substituted for AST semantics.
+//
+// Reference semantics kept:
+//   - arguments `ops` (required, at least one `{pat, out}` entry, `pat`
+//     non-empty after trim, `out` a string — empty deletes the match, duplicate
+//     `pat` rejected), `paths` (required, at least one entry; each entry may
+//     itself be a semicolon-delimited list, a JSON-array-encoded string, or a
+//     glob), `lang?` (language override, bloodpi extension — the reference
+//     infers per extension);
+//   - stage every target/op before writing any: a per-op/per-target dry-run
+//     count pass (`ast-grep run --pattern <pat> --json=compact`, parsed with
+//     the ast_grep tool's match parser) runs first and the call aborts with no
+//     writes if any op or target fails or the tool errors;
+//   - the file cap: at most AST_EDIT_MAX_FILES (1000, the reference's
+//     `PI_MAX_AST_FILES` default) distinct files may be touched;
+//   - aggregated reporting: total replacements and files touched, with
+//     per-file replacement counts rendered through the shared grouped-output
+//     tree (grouped_output.blood).
+//
+// Intentional deviations (external CLI, local-first):
+//   - no preview/resolve staging: the reference mints a pending proposal the
+//     user finalizes with `resolve`; this adapter applies directly after the
+//     dry-run count pass, since the harness has no resolve machinery for it.
+//   - the cap refuses rather than truncates: more than 1000 distinct files
+//     fails the call with no writes (a partial codemod is unsafe); the
+//     reference applies up to the cap and reports `limitReached`.
+//   - replacement/file counts come from the dry-run search pass; the CLI's
+//     rewrite output is not parsed for counts (its JSON shape under
+//     `--update-all` is not a stable contract).
+//   - one CLI invocation per (op, target); the reference batches all rewrites
+//     per target through the native layer.
+//   - internal URLs (`local://` and friends) are not rewrite targets: the CLI
+//     reads the filesystem only.
+//   - parse-error and missing-grammar diagnostics are not emulated (the CLI's
+//     JSON mode does not report them).
+//
+// CLI flags assumed (documented here because the binary is not installed on
+// this host, so nothing below is verified against a real invocation):
+//   - dry-run/search: `run --pattern <pat> [--lang <L>] --json=compact
+//     [--globs <G> | <PATH>]` — the exact shape ast_grep_tool.blood uses;
+//   - apply: `run --pattern <pat> --rewrite <out> --update-all --silent
+//     [--lang <L>] [--globs <G> | <PATH>]` — `--rewrite` and `--update-all`
+//     per the ast-grep CLI reference ("Apply all rewrite without
+//     confirmation"); `--silent` per the wiring directive. Neither is
+//     verified against an installed binary (none on this host), so an
+//     unknown or unsupported flag fails the call honestly with the CLI's
+//     stderr rather than being silently swallowed.
+//
+// Sandboxing: no shell is used; argv is a plain list. Output is captured to
+// stdout/stderr separately, capped at max_output_bytes, bounded by a shared
+// deadline (max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms) across all
+// invocations), and aborted on scope cancellation with the same
+// own-process-group discipline as the ast_grep tool. The child env is the
+// filtered dispatch env (ast_grep_child_env: provider secrets, the
+// operator-configured secret, and git repo-location pins stripped).
+//
+// Wiring (owned by the parent, following the ast_grep precedent):
+//   - wire.blood: "ast_edit" tool_fields entry; tool_schema_for returns
+//     ast_edit_tool_parameters(); validate_tool_arguments delegates to
+//     ast_edit_validate_arguments; build_default_tool_specs_for advertises the
+//     spec only when an `ast_edit_enabled` gate is on.
+//   - tools.blood: dispatch arm `ast_edit_run(call, parsed, config, env)`.
+//   - config.blood / settings_schema.blood / main.blood / types.blood: an
+//     `ast_edit_enabled` gate would live there (not this file).
+
+/// The rewrite CLI is the same external binary as the ast_grep tool; the
+/// install message is shared for the same reason.
+pub const AST_EDIT_MAX_FILES: u64 = 1000
+
+// ── schema, description ────────────────────────────────────────────────────
+
+/// The ast_edit tool's wire schema (JSON Schema object, matching the reference
+/// astEditSchema field names: `ops` array of `{pat, out}`, `paths` array, plus
+/// the optional bloodpi `lang` override).
+pub fn ast_edit_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"ops":{"type":"array","minItems":1,"items":{"type":"object","properties":{"pat":{"type":"string","description":"ast-grep pattern, e.g. console.log($$$ARGS)"},"out":{"type":"string","description":"replacement template; metavariables like $A and $$$ARGS substitute; empty string deletes the match"}},"required":["pat","out"]},"description":"rewrite ops applied in order; each pat is one AST pattern, duplicate patterns are rejected"},"paths":{"type":"array","minItems":1,"items":{"type":"string","description":"file, directory, or glob to rewrite; several may be packed into one entry as a semicolon-delimited list (\"src; tests\")"},"description":"files, directories, or globs to rewrite"},"lang":{"type":"string","description":"language override, e.g. cpp for ambiguous .h files"}},"required":["ops","paths"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Model-facing ast_edit tool description, condensed from the reference prompt
+/// (prompts/tools/ast-edit.md) with the external-CLI facts stated honestly.
+/// Raw string: the pattern metacharacter examples (`$A`, `$_`, `$$$ARGS`) are
+/// verbatim text, never interpolation.
+pub fn ast_edit_tool_description() -> str {
+    r#"Perform AST-aware code edits (SHOULD be preferred for codemods). Runs the external ast-grep CLI; the binary must be on PATH.
+- `ops`: rewrite ops, each `{pat, out}` — `pat` is ONE ast-grep pattern, `out` the replacement template (metavariables like `$A`/`$$$ARGS` substitute; empty `out` deletes the match). At least one op; duplicate patterns are rejected.
+- `paths`: files, directories, or globs to rewrite; several may be packed into one entry as a semicolon-delimited list (`src; tests`).
+- `lang`: language override when extension inference is ambiguous (e.g. `cpp` for `.h`).
+Patterns match AST structure, not text: `$NAME` = one node, `$_` unbound, `$$$NAME` zero-or-more; the same metavariable twice must match identical code. A dry-run count pass runs first and nothing is written if any op or target fails. Use for structural multi-file refactors; for one-off text edits prefer the edit tool."#
+}
+
+// ── validation ─────────────────────────────────────────────────────────────
+
+/// Validates the parsed ast_edit arguments: `ops` is a required non-empty
+/// array of `{pat, out}` objects (non-empty `pat`, string `out`, no duplicate
+/// `pat`), `paths` is a required non-empty array of non-empty strings, and
+/// `lang` is an optional string. .Some(message) is the specific failure;
+/// .None means valid.
+pub fn ast_edit_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let .Some(ops_value) = args.get_view("ops") else {
+        return .Some("missing required argument: ops")
+    }
+    if !ops_value.is_array() {
+        return .Some("argument 'ops' must be an array")
+    }
+    if ops_value.len() == 0u64 {
+        return .Some("`ops` must include at least one op entry")
+    }
+    let seen: Vec<str> = []
+    let i = 0u64
+    while i < ops_value.len() {
+        let .Some(op) = ops_value.at_view(i) else {
+            return .Some("argument 'ops' must be an array of objects")
+        }
+        if !op.is_object() {
+            return .Some("argument 'ops[${i}]' must be an object")
+        }
+        let .Some(pat_value) = op.get_view("pat") else {
+            return .Some("missing required argument: ops[${i}].pat")
+        }
+        if !pat_value.is_str() {
+            return .Some("argument 'ops[${i}].pat' must be a string")
+        }
+        let pat = pat_value.as_str() ?? ""
+        if std.text.trim(pat.clone()).len() == 0u64 {
+            return .Some("`ops[${i}].pat` must be a non-empty pattern")
+        }
+        match op.get_view("out") {
+            .Some(out_value) => {
+                if !out_value.is_str() {
+                    return .Some("argument 'ops[${i}].out' must be a string")
+                }
+            },
+            .None => return .Some("missing required argument: ops[${i}].out"),
+        }
+        let duplicate = false
+        for other in seen {
+            if other == pat {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            return .Some("Duplicate rewrite pattern: ${pat}")
+        }
+        seen.push(pat)
+        i += 1u64
+    }
+    let .Some(paths_value) = args.get_view("paths") else {
+        return .Some("missing required argument: paths")
+    }
+    if !paths_value.is_array() {
+        return .Some("argument 'paths' must be an array")
+    }
+    if paths_value.len() == 0u64 {
+        return .Some("`paths` must include at least one entry")
+    }
+    let j = 0u64
+    while j < paths_value.len() {
+        let .Some(item) = paths_value.at_view(j) else {
+            return .Some("argument 'paths' must be an array of strings")
+        }
+        if !item.is_str() {
+            return .Some("argument 'paths[${j}]' must be a string")
+        }
+        let text = item.as_str() ?? ""
+        if std.text.trim(text.clone()).len() == 0u64 {
+            return .Some("paths[${j}] must be a non-empty path")
+        }
+        j += 1u64
+    }
+    if args.get_view("lang") is .Some(value) {
+        if !value.is_str() {
+            return .Some("argument 'lang' must be a string")
+        }
+    }
+    .None
+}
+
+// ── argument extraction ────────────────────────────────────────────────────
+
+/// The validated `(pat, out)` pairs in order. Validation guarantees the shape;
+/// extraction never fails.
+priv fn ast_edit_op_pairs(args: view std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match args.get_view("ops") {
+        .Some(list) if list.is_array() => {
+            let i = 0u64
+            while i < list.len() {
+                match list.at_view(i) {
+                    .Some(op) => {
+                        let pat = match op.get_view("pat") {
+                            .Some(value) => value.as_str() ?? "",
+                            .None => "",
+                        }
+                        let replacement = match op.get_view("out") {
+                            .Some(value) => value.as_str() ?? "",
+                            .None => "",
+                        }
+                        out.push((pat, replacement))
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The raw `paths` array items as strings. Validation guarantees the shape.
+priv fn ast_edit_path_items(args: view std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match args.get_view("paths") {
+        .Some(list) if list.is_array() => {
+            let i = 0u64
+            while i < list.len() {
+                match list.at_view(i) {
+                    .Some(item) => out.push(item.as_str() ?? ""),
+                    .None => {},
+                }
+                i += 1u64
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Flattens the `paths` items into search entries: each item goes through the
+/// ast_grep tool's entry splitter (semicolon lists, JSON-array-encoded strings,
+/// quote stripping), so `["src; tests", "src/*.ts"]` yields three entries.
+/// Validation rejects empty items, so the splitter's "." default only appears
+/// when the caller literally passed "." (the workspace root).
+pub fn ast_edit_path_entries(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        let expanded = ast_grep_path_entries(item)
+        for entry in expanded {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// True when the distinct-file count exceeds the reference's cap
+/// (`PI_MAX_AST_FILES`, default 1000): the call refuses rather than partially
+/// rewriting.
+pub fn ast_edit_over_file_cap(files: u64) -> bool {
+    files > AST_EDIT_MAX_FILES
+}
+
+/// "1 replacement" / "2 replacements"-style count wording.
+priv fn ast_edit_plurals(count: u64, noun: str) -> str {
+    if count == 1u64 {
+        "${count} ${noun}"
+    } else {
+        "${count} ${noun}s"
+    }
+}
+
+// ── command construction ───────────────────────────────────────────────────
+
+/// Builds the apply argv for one (op, target): `run --pattern <pat> --rewrite
+/// <out> --update-all --silent` with the optional `--lang` override, and either the
+/// `--globs` include filter or the plain PATHS entry. Plain arguments, never a
+/// shell string. The flags follow the ast-grep CLI reference; they are not
+/// verified against an installed binary (none on this host), so an unknown
+/// flag surfaces as the CLI's stderr, not a silent fallback.
+pub fn ast_edit_build_apply_argv(pat: view str, out: view str, lang: view Option<str>, target: view AstGrepTarget) -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("run".clone())
+    argv.push("--pattern".clone())
+    argv.push(pat.to_owned())
+    argv.push("--rewrite".clone())
+    argv.push(out.to_owned())
+    argv.push("--update-all".clone())
+    argv.push("--silent".clone())
+    match lang {
+        .Some(value) => {
+            argv.push("--lang".clone())
+            argv.push(value.clone())
+        },
+        .None => {},
+    }
+    if target.glob.len() > 0u64 {
+        argv.push("--globs".clone())
+        argv.push(target.glob.clone())
+    } else if target.base.len() > 0u64 {
+        argv.push(target.base.clone())
+    }
+    argv
+}
+
+/// A short human-readable description of a target for error messages.
+priv fn ast_edit_target_desc(target: view AstGrepTarget) -> str {
+    if target.glob.len() > 0u64 {
+        return target.glob.clone()
+    }
+    if target.base.len() > 0u64 {
+        return target.base.clone()
+    }
+    ".".clone()
+}
+
+// ── process execution ──────────────────────────────────────────────────────
+
+/// One ast-grep invocation outcome: `ok` for a clean zero exit, `message` for
+/// spawn/cancellation/timeout/output-limit failures, and the captured streams
+/// for the caller's exit-status handling. Same shape as the ast_grep tool's.
+pub struct AstEditProcOutcome {
+    pub ok: bool,
+    pub message: str,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Runs one ast-grep command with the same bounded discipline as the ast_grep
+/// tool: own process group, separate stdout/stderr capture, a wall-clock
+/// budget, scope cancellation, and an output cap.
+priv fn ast_edit_exec(cmd: std.sys.Command, config: view RunConfig) -> AstEditProcOutcome needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return AstEditProcOutcome { ok: false, message: "could not start ast-grep: ${message}", stdout: "", stderr: "" }
+        },
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return AstEditProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return AstEditProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 {
+                    stdout_eof = true
+                }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 {
+                    stderr_eof = true
+                }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return AstEditProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return AstEditProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return AstEditProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return AstEditProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return AstEditProcOutcome { ok: false, message: "output limit reached", stdout: "", stderr: "" }
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof {
+            break
+        }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return AstEditProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+    }
+    let exit = child.close_exit()?
+    let exit_ok = match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    AstEditProcOutcome { ok: exit_ok, message: "", stdout: stdout.into_str_lossy(), stderr: stderr.into_str_lossy() }
+}
+
+// ── outcome mapping ────────────────────────────────────────────────────────
+
+/// Maps one dry-run (search) invocation outcome onto parsed matches:
+/// process-level failures (spawn/cancel/timeout/cap) report their message; a
+/// non-zero exit still parses its stdout (JSON mode prints `[]` for no matches
+/// and exits 1); only an empty stdout with diagnostic stderr is a hard
+/// failure. Mirrors the ast_grep tool's search mapping.
+priv fn ast_edit_search_matches(outcome: AstEditProcOutcome, base: str) -> Result<Vec<AstGrepMatch>, str> {
+    if outcome.message.len() > 0u64 {
+        return .Err(outcome.message.clone())
+    }
+    if outcome.ok {
+        return ast_grep_parse_matches(outcome.stdout.clone(), base)
+    }
+    let stdout_text = std.text.trim(outcome.stdout.clone())
+    if stdout_text.len() > 0u64 {
+        return ast_grep_parse_matches(outcome.stdout.clone(), base)
+    }
+    let stderr_text = std.text.trim(outcome.stderr.clone())
+    if stderr_text.len() > 0u64 {
+        return .Err(stderr_text)
+    }
+    .Err("ast-grep search failed")
+}
+
+/// Maps one apply (rewrite) invocation outcome: .None means success; .Some is
+/// the failure message. Process-level failures report their message; a zero
+/// exit is success; a non-zero exit with diagnostic stderr is that stderr; a
+/// non-zero exit with only empty/`[]` stdout means no match remained (the
+/// dry-run pass counted matches, so this is a race or a no-op target) and is
+/// treated as success rather than failing the whole call; anything else is the
+/// generic rewrite failure.
+priv fn ast_edit_apply_outcome(outcome: AstEditProcOutcome) -> Option<str> {
+    if outcome.message.len() > 0u64 {
+        return .Some(outcome.message.clone())
+    }
+    if outcome.ok {
+        return .None
+    }
+    let stderr_text = std.text.trim(outcome.stderr.clone())
+    if stderr_text.len() > 0u64 {
+        return .Some(stderr_text)
+    }
+    let stdout_text = std.text.trim(outcome.stdout.clone())
+    if stdout_text.len() == 0u64 || stdout_text == "[]" {
+        return .None
+    }
+    .Some("ast-grep rewrite failed")
+}
+
+// ── details and result ─────────────────────────────────────────────────────
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct AstEditFileDetail {
+    path: str,
+    count: u64,
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, std.Eq, std.Show)
+priv struct AstEditDetails {
+    total_replacements: u64,
+    files_touched: u64,
+    files: Vec<AstEditFileDetail>,
+    applied: bool,
+}
+
+priv fn ast_edit_failure(move call_id: str, move message: str) -> ToolResult {
+    ToolResult { call_id: call_id, ok: false, output: "", error: message }
+}
+
+priv fn ast_edit_result(
+    move call_id: str,
+    ok: bool,
+    move output: str,
+    move error: str,
+    move details: AstEditDetails,
+    useless: Option<bool>
+) -> ToolResult {
+    let encoded = std.json.encode(details)
+    let value: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(encoded)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    ToolResult { call_id: call_id, ok: ok, output: output, error: error, details: value, useless: useless }
+}
+
+// ── execution ──────────────────────────────────────────────────────────────
+
+/// Runs one ast_edit call: validates, resolves `ast-grep` from the env PATH
+/// (explicit install message when absent), runs a dry-run count pass over
+/// every (op, target) pair under a shared deadline — aborting with no writes
+/// if any pair fails or the file cap is exceeded — then applies each op per
+/// target with `--update-all`, and reports the aggregated replacements and
+/// files touched.
+pub fn ast_edit_run(call: view ToolCall, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let call_id = call.id.clone()
+    if std.tasks.scope_cancelled() {
+        return ast_edit_failure(call_id, "cancelled")
+    }
+    if ast_edit_validate_arguments(args) is .Some(message) {
+        return ast_edit_failure(call_id, message)
+    }
+    let ops = ast_edit_op_pairs(args)
+    let entries = ast_edit_path_entries(ast_edit_path_items(args))
+    let lang_text = match args.get_view("lang") {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+    let lang: Option<str> = if lang_text.len() > 0u64 { .Some(lang_text) } else { .None }
+    let .Some(binary) = find_binary(AST_GREP_BINARY_NAME, env) else {
+        return ast_edit_failure(call_id, AST_GREP_INSTALL_MESSAGE.clone())
+    }
+    let targets = ast_grep_targets(entries)
+    let ceiling = ast_grep_timeout_ceiling_ms(config)
+    let started = std.sys.Clock.now()
+
+    // Dry-run count pass: every (op, target) pair is searched first; nothing
+    // is written until all of them succeed.
+    let counts: Vec<AstEditFileDetail> = []
+    let total = 0u64
+    for op in ops {
+        let (pat, _out) = op
+        for target in targets {
+            if std.tasks.scope_cancelled() {
+                return ast_edit_failure(call_id, "cancelled")
+            }
+            let now = std.sys.Clock.now()
+            let elapsed = if now >= started { now - started } else { 0u64 }
+            if ceiling > 0u64 && elapsed >= ceiling {
+                return ast_edit_failure(call_id, "timed out")
+            }
+            let budget = if ceiling > 0u64 { ceiling - elapsed } else { 0u64 }
+            let argv = ast_grep_build_argv(pat, lang, target)
+            let cmd = ast_grep_build_command(binary, argv, budget, .Some(ast_grep_child_env(env)))
+            let outcome = ast_edit_exec(cmd, config)?
+            let desc = ast_edit_target_desc(target)
+            match ast_edit_search_matches(outcome, target.base) {
+                .Err(message) => {
+                    return ast_edit_failure(call_id, "ast_edit pre-check failed for pattern '${pat}' on ${desc}: ${message}")
+                },
+                .Ok(matches) => {
+                    for m in matches {
+                        total += 1u64
+                        let found = u64.MAX
+                        let ci = 0u64
+                        while ci < counts.len() {
+                            if counts[ci].path == m.path {
+                                found = ci
+                                break
+                            }
+                            ci += 1u64
+                        }
+                        if found != u64.MAX {
+                            counts[found].count = counts[found].count + 1u64
+                        } else {
+                            counts.push(AstEditFileDetail { path: m.path.clone(), count: 1u64 })
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if ast_edit_over_file_cap(counts.len()) {
+        let cap_word = ast_edit_plurals(AST_EDIT_MAX_FILES, "file")
+        return ast_edit_failure(call_id, "too many files to rewrite (${counts.len()} files; cap is ${cap_word}); narrow paths")
+    }
+    if total == 0u64 {
+        let details = AstEditDetails { total_replacements: 0u64, files_touched: 0u64, files: [], applied: false }
+        return ast_edit_result(call_id, true, "No replacements made".clone(), "", details, .Some(true))
+    }
+
+    // Apply pass: every (op, target) pair is rewritten with --update-all.
+    let applied_any = false
+    for op in ops {
+        let (pat, out) = op
+        for target in targets {
+            if std.tasks.scope_cancelled() {
+                return ast_edit_failure(call_id, "cancelled")
+            }
+            let now = std.sys.Clock.now()
+            let elapsed = if now >= started { now - started } else { 0u64 }
+            if ceiling > 0u64 && elapsed >= ceiling {
+                return ast_edit_failure(call_id, "timed out")
+            }
+            let budget = if ceiling > 0u64 { ceiling - elapsed } else { 0u64 }
+            let argv = ast_edit_build_apply_argv(pat, out, lang, target)
+            let cmd = ast_grep_build_command(binary, argv, budget, .Some(ast_grep_child_env(env)))
+            let outcome = ast_edit_exec(cmd, config)?
+            let desc = ast_edit_target_desc(target)
+            if ast_edit_apply_outcome(outcome) is .Some(message) {
+                let partial = if applied_any { "; earlier targets may already have been rewritten" } else { "" }
+                return ast_edit_failure(call_id, "ast_edit rewrite failed for pattern '${pat}' on ${desc}: ${message}${partial}")
+            }
+            applied_any = true
+        }
+    }
+
+    counts.sort_by(|a: AstEditFileDetail, b: AstEditFileDetail| -> Ordering { a.path.cmp(b.path) })
+    let sections: Vec<GroupedSection> = []
+    for c in counts {
+        let count_word = ast_edit_plurals(c.count, "replacement")
+        let line = "* ${count_word}"
+        let lines: Vec<str> = []
+        lines.push(line)
+        sections.push(GroupedSection { path: c.path.clone(), lines: lines, tag: .None })
+    }
+    let body = format_grouped_sections(sections, true)
+    let total_word = ast_edit_plurals(total, "replacement")
+    let file_word = ast_edit_plurals(counts.len(), "file")
+    let output = "Applied ${total_word} in ${file_word}.\n${body}"
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let capped = cap_output_text(output, cap)
+    let details = AstEditDetails {
+        total_replacements: total,
+        files_touched: counts.len(),
+        files: counts,
+        applied: true,
+    }
+    ast_edit_result(call_id, true, capped, "", details, .None)
+}
+
+// ── tests ──────────────────────────────────────────────────────────────────
+
+test "ast_edit validation rejects missing, empty, malformed, and duplicate ops" {
+    let missing: std.json.Value = std.json.Value.parse("{}")?
+    assert ast_edit_validate_arguments(missing) is .Some("missing required argument: ops")
+    let root_str: std.json.Value = std.json.Value.parse(r#""ops""#)?
+    assert ast_edit_validate_arguments(root_str) is .Some("tool arguments must be a JSON object")
+    let not_array: std.json.Value = std.json.Value.parse(r#"{"ops":"x","paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(not_array) is .Some("argument 'ops' must be an array")
+    let empty_ops: std.json.Value = std.json.Value.parse(r#"{"ops":[],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(empty_ops) is .Some("`ops` must include at least one op entry")
+    let op_not_object: std.json.Value = std.json.Value.parse(r#"{"ops":["x"],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(op_not_object) is .Some("argument 'ops[0]' must be an object")
+    let no_pat: std.json.Value = std.json.Value.parse(r#"{"ops":[{"out":"x"}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(no_pat) is .Some("missing required argument: ops[0].pat")
+    let pat_number: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":42,"out":"x"}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(pat_number) is .Some("argument 'ops[0].pat' must be a string")
+    let pat_blank: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"   ","out":"x"}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(pat_blank) is .Some("`ops[0].pat` must be a non-empty pattern")
+    let no_out: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x"}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(no_out) is .Some("missing required argument: ops[0].out")
+    let out_number: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":1}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(out_number) is .Some("argument 'ops[0].out' must be a string")
+    let duplicate: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"a"},{"pat":"x","out":"b"}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(duplicate) is .Some("Duplicate rewrite pattern: x")
+    let ok: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"console.log($$$ARGS)","out":"logger.info($$$ARGS)"}],"paths":["src"],"lang":"typescript"}"#)?
+    assert ast_edit_validate_arguments(ok) is .None
+    // Empty `out` is a valid deletion op.
+    let delete_op: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"console.log($$$)","out":""}],"paths":["src"]}"#)?
+    assert ast_edit_validate_arguments(delete_op) is .None
+    let bad_lang: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}],"paths":["src"],"lang":7}"#)?
+    assert ast_edit_validate_arguments(bad_lang) is .Some("argument 'lang' must be a string")
+}
+
+test "ast_edit validation rejects missing, empty, and malformed paths" {
+    let missing: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}]}"#)?
+    assert ast_edit_validate_arguments(missing) is .Some("missing required argument: paths")
+    let not_array: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}],"paths":"src"}"#)?
+    assert ast_edit_validate_arguments(not_array) is .Some("argument 'paths' must be an array")
+    let empty: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}],"paths":[]}"#)?
+    assert ast_edit_validate_arguments(empty) is .Some("`paths` must include at least one entry")
+    let item_number: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}],"paths":[42]}"#)?
+    assert ast_edit_validate_arguments(item_number) is .Some("argument 'paths[0]' must be a string")
+    let item_blank: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}],"paths":["  "]}"#)?
+    assert ast_edit_validate_arguments(item_blank) is .Some("paths[0] must be a non-empty path")
+    let ok: std.json.Value = std.json.Value.parse(r#"{"ops":[{"pat":"x","out":"y"}],"paths":["src","tests/*.ts"]}"#)?
+    assert ast_edit_validate_arguments(ok) is .None
+}
+
+test "ast_edit path entries flatten per-item semicolon lists and arrays" {
+    let entries = ast_edit_path_entries(["src; tests".clone(), "src/*.ts".clone()])
+    assert entries.len() == 3u64
+    assert entries[0] == "src" && entries[1] == "tests" && entries[2] == "src/*.ts"
+    let encoded = ast_edit_path_entries(["[\"a\", \"b\"]".clone()])
+    assert encoded.len() == 2u64 && encoded[0] == "a" && encoded[1] == "b"
+    let quoted = ast_edit_path_entries(["\"src/a.ts\"".clone()])
+    assert quoted.len() == 1u64 && quoted[0] == "src/a.ts"
+    let root = ast_edit_path_entries([".".clone()])
+    assert root.len() == 1u64 && root[0] == "."
+}
+
+test "ast_edit rewrite argv is plain and carries the update-all flag" {
+    // Raw literals: the pattern metavariables are verbatim text.
+    let no_lang: Option<str> = .None
+    let plain = AstGrepTarget { base: "src".clone(), glob: "".clone() }
+    let argv = ast_edit_build_apply_argv(r#"console.log($$$ARGS)"#, r#"logger.info($$$ARGS)"#, no_lang, plain)
+    assert std.text.join(argv, " ") == r#"run --pattern console.log($$$ARGS) --rewrite logger.info($$$ARGS) --update-all --silent src"#
+    let ts_lang: Option<str> = .Some("typescript".clone())
+    let with_lang = ast_edit_build_apply_argv("foo", "bar", ts_lang, plain)
+    assert std.text.join(with_lang, " ") == "run --pattern foo --rewrite bar --update-all --silent --lang typescript src"
+    let glob_target = AstGrepTarget { base: "".clone(), glob: "src/*.ts".clone() }
+    let glob_argv = ast_edit_build_apply_argv("foo", "bar", no_lang, glob_target)
+    assert std.text.join(glob_argv, " ") == "run --pattern foo --rewrite bar --update-all --silent --globs src/*.ts"
+    // The dry-run pass reuses the ast_grep tool's search argv shape.
+    let dry = ast_grep_build_argv("foo", no_lang, plain)
+    assert std.text.join(dry, " ") == "run --pattern foo --json=compact src"
+}
+
+test "ast_edit file cap refuses beyond the reference limit" {
+    assert AST_EDIT_MAX_FILES == 1000u64
+    assert !ast_edit_over_file_cap(1000u64)
+    assert ast_edit_over_file_cap(1001u64)
+    assert !ast_edit_over_file_cap(0u64)
+}
+
+test "ast_edit summary pluralizes counts" {
+    assert ast_edit_plurals(1u64, "replacement") == "1 replacement"
+    assert ast_edit_plurals(2u64, "replacement") == "2 replacements"
+    assert ast_edit_plurals(0u64, "file") == "0 files"
+    assert ast_edit_plurals(1u64, "file") == "1 file"
+}
+
+test "ast_edit apply outcome mapping is honest about exits and streams" {
+    // A zero exit is success.
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: true, message: "".clone(), stdout: "".clone(), stderr: "".clone() }) is .None
+    // A process-level failure (cancel/timeout/cap) reports its message verbatim.
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "cancelled".clone(), stdout: "".clone(), stderr: "".clone() }) is .Some("cancelled")
+    // A non-zero exit with a diagnostic stderr is that stderr (e.g. an
+    // unknown flag the CLI rejected).
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "".clone(), stdout: "".clone(), stderr: "error: unexpected argument '--bogus' found".clone() }) is .Some("error: unexpected argument '--bogus' found")
+    // A non-zero exit with only empty/[] stdout means no match remained.
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "".clone(), stdout: "[]".clone(), stderr: "".clone() }) is .None
+    // A non-zero exit with other stdout and no stderr is the generic failure.
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "".clone(), stdout: "diff output".clone(), stderr: "".clone() }) is .Some("ast-grep rewrite failed")
+}
+
+test "ast_edit reports the missing binary honestly and validates before running" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.MemFs } {
+        // Env without PATH: the binary lookup fails once the arguments validate.
+        let env = std.sys.EnvMap.empty()
+        let .Some(ok_args) = parse_tool_arguments(r#"{"ops":[{"pat":"console.log($$$ARGS)","out":"logger.info($$$ARGS)"}],"paths":["src"]}"#) else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing = ast_edit_run(ToolCall { id: "ae1", name: "ast_edit", arguments: "" }, ok_args, RunConfig {}, env)?
+        assert !missing.ok
+        assert missing.error == AST_GREP_INSTALL_MESSAGE
+        let .Some(empty_ops) = parse_tool_arguments(r#"{"ops":[],"paths":["src"]}"#) else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let invalid = ast_edit_run(ToolCall { id: "ae2", name: "ast_edit", arguments: "" }, empty_ops, RunConfig {}, env)?
+        assert !invalid.ok
+        assert invalid.error == "`ops` must include at least one op entry"
+        let .Some(no_paths) = parse_tool_arguments(r#"{"ops":[{"pat":"x","out":"y"}]}"#) else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing_paths = ast_edit_run(ToolCall { id: "ae3", name: "ast_edit", arguments: "" }, no_paths, RunConfig {}, env)?
+        assert !missing_paths.ok
+        assert missing_paths.error == "missing required argument: paths"
+    }
+}
+
+test "ast_edit probes the installed CLI when available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        let .Some(binary) = find_binary(AST_GREP_BINARY_NAME, env) else {
+            return
+        }
+        let argv: Vec<str> = ["--version"]
+        let cmd = ast_grep_build_command(binary, argv, 10_000u64, .None)
+        let outcome = ast_edit_exec(cmd, RunConfig {})?
+        assert outcome.ok
+        assert outcome.message == ""
+        assert outcome.stdout.contains("ast-grep")
+    }
+}
+
+test "ast_edit rewrites a real file end to end when the CLI is available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.Env.snapshot()
+        if find_binary(AST_GREP_BINARY_NAME, env) is .None {
+            return
+        }
+        let root = std.r#test.TempDir.keep(std.r#test.TempDir.new_in("/tmp", "ast-edit-live")?)
+        std.sys.write_text("${root}/sample.ts", "console.log(1);\nconst two = 2;\nconsole.log(two);\n")?
+        let args_json = std.text.concat(std.text.concat(r#"{"ops":[{"pat":"console.log($$$ARGS)","out":"logger.info($$$ARGS)"}],"paths":["#, root), r#"]}"#)
+        let parsed: std.json.Value = std.json.Value.parse(args_json)?
+        let result = ast_edit_run(ToolCall { id: "ae-live", name: "ast_edit", arguments: "" }, parsed, RunConfig {}, env)?
+        assert result.ok
+        let updated = std.sys.Fs.read_text("${root}/sample.ts")?
+        assert updated.contains("logger.info(1);")
+        assert updated.contains("logger.info(two);")
+        assert !updated.contains("console.log(")
+        assert result.output.contains("2 replacements")
+        assert result.output.contains("1 file")
+        std.sys.Fs.remove_tree(root)?
+    }
+}

@@ -71,25 +71,25 @@ The benchmark script has a deterministic local stub server and no user config/cr
 
 ## Blood test: verification and parity
 
-Current verification snapshot (2026-12-26):
+Current verification snapshot (2026-12-27):
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok
-BLOOD_NO_VERDICT_CACHE=1 blood test    # 1655/1655 passed
+BLOOD_NO_VERDICT_CACHE=1 blood test    # 1750/1750 passed
 BLOOD_NO_VERDICT_CACHE=1 blood build   # ok
 python3 tests/acceptance/cli_acceptance.py      # 39/39 passed
 python3 tests/acceptance/tui_pty_acceptance.py  # 55/55 passed
-python3 tests/acceptance/check_parity_integrity.py  # ok: 190 capability rows
+python3 tests/acceptance/check_parity_integrity.py  # ok: 198 capability rows
 ```
 
 Parity is tracked by two independent inventories, both shipped in `docs/`:
 
 | Inventory | Total | Verified parity | Intentional deviations / improvements | Explicitly out of scope | Missing / unverified |
 |---|---:|---:|---:|---:|---:|
-| Behavioral (`BEHAVIORAL_PARITY_MATRIX.{md,json}`) | 190 | 132 | 43 | 15 | 0 |
+| Behavioral (`BEHAVIORAL_PARITY_MATRIX.{md,json}`) | 198 | 138 | 45 | 15 | 0 |
 | Configuration (`CONFIGURATION_PARITY_MATRIX.{md,json}`) | 46 | 40 | 4 | 2 | 0 |
 
-**In-scope complete: 175 / 175 behavioral capabilities and 44 / 44 configuration capabilities.** Only verified parity and verified intentional deviation/improvement count as complete; the 15 + 2 out-of-scope rows carry documented reasons. See `docs/FEATURE_PARITY.md`, `docs/VERIFICATION.md`, `docs/PARITY_VERIFICATION_REPORT.md`, and `docs/CONFIGURATION_VERIFICATION_REPORT.md`.
+**In-scope complete: 183 / 183 behavioral capabilities and 44 / 44 configuration capabilities.** Only verified parity and verified intentional deviation/improvement count as complete; the 15 + 2 out-of-scope rows carry documented reasons. See `docs/FEATURE_PARITY.md`, `docs/VERIFICATION.md`, `docs/PARITY_VERIFICATION_REPORT.md`, and `docs/CONFIGURATION_VERIFICATION_REPORT.md`.
 
 ## Blood is thicker than YAML: configuration
 
@@ -108,7 +108,7 @@ One canonical, versioned JSON configuration lives at `~/.bloodpi/config.json` (o
 Precedence (low → high): built-in defaults < global < project < explicit target < active user-profile chain < default agent chain < `HARNESS_*` env < launch flags. Named collections (`providers`/`models` by id, `profiles`/`agents`/`task_profiles` by name, `model_prices` by model) merge by identity across layers; unnamed arrays replace wholesale; `disabled: true` entries are tombstones (their own validation is skipped, but referencing a disabled profile/agent fails closed). Missing global/project files are inert; malformed files fail closed with location/field diagnostics.
 
 - **Profiles and agents**: `profiles[]` and `agents[]` are named, inheritable (`extends`) overlays validated against the same schema; `active_profile` / `default_agent` select them. Use `bloodpi profile ...` and `bloodpi agents ...` CLI verbs or `/profiles` and `/agents` in the TUI.
-- **Local providers first-class**: named providers, custom endpoints, API-key env/file references, Codex OAuth credential files, custom headers, multiple models per provider, aliases, context/output limits, reasoning effort, request params, retries and timeouts all live in the same config. The model selector sorts models by provider; local providers are polled automatically against `/v1/models` so the currently running model appears in the list, and `/provider refresh` (or `/model refresh`) manually refreshes every configured provider plus implicit local engines. `/provider discover` persists local discovery results.
+- **Local providers first-class**: named providers, custom endpoints, API-key env/file references, Codex OAuth credential files, custom headers, multiple models per provider, aliases, context/output limits, reasoning effort, request params, retries and timeouts all live in the same config. The model selector is a collapsible provider/model tree (Up/Down to move, Left/Right or Tab to collapse/expand, Enter to descend) that live-refreshes rosters when the picker opens: the configured current provider is probed against `/v1/models` and implicit local engines are probed too, while other provider groups stay intact and a failed or empty probe never wipes the list. `/provider refresh` (or `/model refresh`) manually refreshes every configured provider plus implicit local engines. `/provider discover` persists local discovery results.
 - **Bulk model replacement**: `bloodpi replace-model CONFIG_PATH FROM TO [--yes]` rewrites matching model references across profiles, agents, task profiles, compaction/advisor/subagent assignments and defaults, with preview and validation.
 - **Advisor off by default**: global persistent switch; re-enable explicitly with `advisor ... on` or `settings set advisor_enabled true`.
 - **Interactive settings**: `/settings` opens the OMP-style menu with page tabs, section sidebar, effective values, origin tags (`default`/`config`/`project`/`global`/`profile`/`env`), provenance block, and live search (`/` or start typing). `settings` and `settings-tui` provide the same operations from CLI / standalone TUI.
@@ -135,9 +135,9 @@ The default `./bloodpi` launch opens a responsive interactive TUI with OMP's inf
 
 ## The circulatory system: tools and runtime
 
-Always-advertised tools: `bash`, `read`, `write`, `search` (legacy alias of `grep` for prompt-prefix stability), `edit`, `glob`, `grep`, `todo`, `task`, `wait`, `eval`.
+Always-advertised tools: `bash`, `read`, `write`, `search` (legacy alias of `grep` for prompt-prefix stability), `edit`, `glob`, `grep`, `todo`, `task`, `wait`, `eval`. `task` accepts both the flat single-prompt shape and a batch shape (`context` plus up to 16 `tasks`) that fans out sequentially with one aggregated report. Advertised tool schemas carry per-field documentation, including `bash`'s `timeout` in seconds (1–3600; `0` disables) versus the legacy `timeout_ms` in milliseconds.
 
-Config-gated tools activate only when enabled: `web_search` (keyless SearXNG or Hacker News; cloud/grounded refused), `github` (`gh` CLI adapter; PR writes explicit unsupported), `lsp` (stdlib server discovery), `debug` (28-action DAP debugger via Python broker, default enabled), `ast_grep` (external `ast-grep` CLI), edit mode `patch`, memory tools (`retain`/`recall`/`memory_edit`/`reflect`/`learn`), MCP stdio tools (`mcp__<server>_<tool>`), and custom tools declared in config.
+Config-gated tools activate only when enabled: `web_search` (keyless SearXNG or Hacker News; cloud/grounded refused), `github` (`gh` CLI adapter; PR writes explicit unsupported), `gitlab` (`glab` CLI adapter for projects, issues, merge requests, search, and CI pipelines; checkout/push ops report an explicit unsupported error), `lsp` (stdlib server discovery), `debug` (28-action DAP debugger via Python broker, default enabled), `ast_grep` and `ast_edit` (external `ast-grep` CLI; `ast_edit` stages every rewrite through a dry-run pass before writing), `manage_skill` (create/update/delete managed `SKILL.md` files under the skills root), `context_notes`/`new_context` (journal-backed session notes plus forced fresh-context rollover), `checkpoint`/`rewind` (mark conversation state and roll back with a findings report), edit mode `patch`, memory tools (`retain`/`recall`/`memory_edit`/`reflect`/`learn`), MCP stdio tools (`mcp__<server>_<tool>`), and custom tools declared in config.
 
 Bash supports PTY execution, live `notify` patterns, named project-local services with readiness probes/logs/restart/stop/detach, and `o2ctl services` control. Approval policy defaults to auto-run (`yolo`); deny/prompt fail closed without an interactive UI. Large tool outputs spill to `local://<id>.log` artifacts with `:raw` readback. Session journals are bounded append-only JSONL under `~/.bloodpi/sessions/<timestamp>/`.
 
@@ -153,7 +153,8 @@ Bloodpi deliberately refuses or omits some OMP surfaces rather than faking them:
 - **Services**: project-local `.blood/services` records and util-linux `script` PTY; `restart` reuses command/cwd/PTY but not readiness conditions.
 - **`find`**: not faked with a static search; OMP's model-driven `find` remains out of scope.
 - **Compaction/advisor**: concrete-request validation against effective context limits; advisor defaults off and performs one review per run.
-- **Subagents**: task profiles, agent roles, model routing, background tracking/cancel and batch replacement are exposed; OMP speculative/steps/IRC batch modes remain out of scope.
+- **Subagents**: task profiles, agent roles, model routing, background tracking/cancel and batch replacement are exposed; the task tool's batch argument shape fans out sequentially, and OMP speculative/steps/IRC parallel batch modes remain out of scope.
+- **External CLI tools**: `github`/`gitlab`/`ast_grep`/`ast_edit` delegate to `gh`/`glab`/`ast-grep` on PATH and report an honest install error when the binary is missing; `grep` resolves `ripgrep` the same way.
 
 Full list with row-level evidence is in `docs/BEHAVIORAL_PARITY_MATRIX.md` and `docs/CONFIGURATION_PARITY_MATRIX.md`.
 

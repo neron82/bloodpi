@@ -30,6 +30,15 @@ pub const HARNESS_SESSION_PATH_ENV: str = "HARNESS_SESSION_PATH"
 /// Largest prompt accepted by the task tool, in bytes.
 pub const MAX_SUBAGENT_PROMPT_BYTES: u64 = 32u64 * 1024u64
 
+/// Largest number of task items accepted in one batch task call.
+pub const MAX_TASK_BATCH_ITEMS: u64 = 16u64
+
+/// JSON Schema for the batch shape of the task tool arguments, for the wire
+/// layer to advertise alongside (or instead of) the flat schema. The flat
+/// shape keeps whatever schema the wire layer already derives; `task` is the
+/// per-item prompt key (`prompt` is accepted as an alias by the parser).
+pub const TASK_BATCH_SCHEMA_JSON: str = r#"{"type":"object","properties":{"context":{"type":"string","description":"Shared background for every task in the batch: the goal, constraints, and any contract the tasks share."},"tasks":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task."},"name":{"type":"string","description":"Label for this task in the batch report."},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile."},"background":{"type":"boolean"}},"required":["task"]}},"required":["tasks"]}"#
+
 /// Largest subagent tracker file read back, in bytes.
 pub const SUBAGENT_TRACKER_MAX_BYTES: u64 = 1024u64 * 1024u64
 
@@ -141,6 +150,176 @@ priv fn parse_optional_trimmed_str(args: view std.json.Value, name: str) -> std.
         return std.Result.Err { error: "argument '${name}' must be a string" }
     }
     std.Result.Ok { value: std.text.trim_matches(text, " \t\n\r") }
+}
+
+/// One item of a batch task request: the work plus its per-item overrides.
+pub struct TaskBatchItem {
+    pub prompt: str
+    pub name: str
+    pub description: str
+    pub model: str
+    pub profile: str
+    pub background: bool
+}
+
+/// A batch task request: the optional shared context plus the task items.
+pub struct TaskBatchRequest {
+    pub context: str
+    pub items: Vec<TaskBatchItem>
+}
+
+/// Either accepted shape of the task tool arguments.
+pub enum TaskRequest {
+    /// The flat single-prompt shape, validated by [[parse_subagent_request]].
+    Flat { request: SubagentRequest }
+    /// The batch shape: shared context plus task items.
+    Batch { batch: TaskBatchRequest }
+}
+
+/// Parses the task tool arguments in either shape. A present `tasks` field
+/// selects the batch shape; otherwise the arguments go through
+/// [[parse_subagent_request]] unchanged, so the flat shape keeps its exact
+/// acceptance and error texts.
+pub fn parse_task_request(args: view std.json.Value) -> std.Result<TaskRequest, str> {
+    if !args.is_object() {
+        return std.Result.Err { error: "tool arguments must be a JSON object" }
+    }
+    let .Some(tasks_field) = args.get_view("tasks") else {
+        return match parse_subagent_request(args) {
+            std.Result.Ok(value) => std.Result.Ok { value: TaskRequest.Flat { request: value } },
+            std.Result.Err(message) => std.Result.Err { error: message },
+        }
+    }
+    parse_task_batch(args, tasks_field)
+}
+
+/// Parses the batch shape: `tasks` must be a non-empty array of at most
+/// [[MAX_TASK_BATCH_ITEMS]] items; `context` is an optional shared prompt
+/// prefix. Per-spawn routing fields at the top level are rejected instead of
+/// silently ignored (the OMP `guardBatchAgent` analog), and a `tasks` given
+/// as a JSON string is rejected with an actionable message.
+priv fn parse_task_batch(args: view std.json.Value, tasks_field: view std.json.Value) -> std.Result<TaskRequest, str> {
+    if args.get_view("profile") is std.Option.Some(_) {
+        return std.Result.Err { error: "top-level `profile` is not part of the batch shape; set `profile` on each task item" }
+    }
+    if args.get_view("agent") is std.Option.Some(_) {
+        return std.Result.Err { error: "top-level `agent` is not part of the batch shape; this harness routes with `profile` on each task item" }
+    }
+    if args.get_view("prompt") is std.Option.Some(_) {
+        return std.Result.Err { error: "top-level `prompt` is not part of the batch shape; put the work in `tasks[]` items" }
+    }
+    let context = match parse_optional_trimmed_str(args, "context") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    if context.len() > MAX_SUBAGENT_PROMPT_BYTES {
+        return std.Result.Err { error: "argument 'context' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes" }
+    }
+    if tasks_field.is_str() {
+        return std.Result.Err { error: "`tasks` must be an array of task items, not a JSON string; pass a real JSON array of task objects" }
+    }
+    if !tasks_field.is_array() {
+        return std.Result.Err { error: "argument 'tasks' must be an array of task items" }
+    }
+    let count = tasks_field.len()
+    if count == 0u64 {
+        return std.Result.Err { error: "argument 'tasks' must not be empty; provide at least one task item" }
+    }
+    if count > MAX_TASK_BATCH_ITEMS {
+        return std.Result.Err { error: "argument 'tasks' must not exceed ${MAX_TASK_BATCH_ITEMS} items" }
+    }
+    let items: Vec<TaskBatchItem> = []
+    let index = 0u64
+    while index < count {
+        match tasks_field.at_view(index) {
+            std.Option.Some(item_field) => match parse_task_batch_item(item_field, index) {
+                std.Result.Ok(value) => items.push(value),
+                std.Result.Err(message) => return std.Result.Err { error: message },
+            },
+            std.Option.None => return std.Result.Err { error: "argument 'tasks' must be an array of task items" },
+        }
+        index += 1u64
+    }
+    std.Result.Ok { value: TaskRequest.Batch { batch: TaskBatchRequest { context, items } } }
+}
+
+/// Parses one batch item. The prompt key is `task` (the OMP-compatible name)
+/// or `prompt`; `agent` is accepted as an alias of `profile` (bloodpi routes
+/// child agents through task profiles), and both set at once is rejected.
+/// Fields this harness does not implement are rejected with an honest message
+/// instead of being silently dropped.
+priv fn parse_task_batch_item(item: view std.json.Value, index: u64) -> std.Result<TaskBatchItem, str> {
+    if !item.is_object() {
+        return std.Result.Err { error: "argument 'tasks[${index}]' must be an object" }
+    }
+    let at: str = "tasks[${index}]"
+    let unsupported: [str; 5] = ["outputSchema", "schemaMode", "steps", "wake", "isolated"]
+    let unsupported_index = 0u64
+    while unsupported_index < unsupported.len() {
+        let field = unsupported[unsupported_index]
+        if item.get_view(field) is std.Option.Some(_) {
+            return std.Result.Err { error: "argument '${at}.${field}' is not supported by this harness" }
+        }
+        unsupported_index += 1u64
+    }
+    let prompt_key: str = "task"
+    if item.get_view("task") is std.Option.None {
+        prompt_key = "prompt"
+    }
+    let .Some(prompt_field) = item.get_view(prompt_key) else {
+        return std.Result.Err { error: "argument '${at}' is missing a task prompt; provide 'task' (or 'prompt')" }
+    }
+    let .Some(prompt_text) = prompt_field.as_str() else {
+        return std.Result.Err { error: "argument '${at}.${prompt_key}' must be a string" }
+    }
+    let trimmed = std.text.trim_matches(prompt_text, " \t\n\r")
+    if trimmed.len() == 0u64 {
+        return std.Result.Err { error: "argument '${at}.${prompt_key}' must not be empty" }
+    }
+    if trimmed.len() > MAX_SUBAGENT_PROMPT_BYTES {
+        return std.Result.Err { error: "argument '${at}.${prompt_key}' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes" }
+    }
+    let name = match parse_task_item_str(item, index, "name") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let description = match parse_task_item_str(item, index, "description") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let model = match parse_task_item_str(item, index, "model") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let profile = match parse_task_item_str(item, index, "profile") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let agent = match parse_task_item_str(item, index, "agent") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    if profile.len() > 0u64 && agent.len() > 0u64 && profile != agent {
+        return std.Result.Err { error: "argument '${at}' sets both `profile` and `agent`; they must agree" }
+    }
+    let resolved_profile = profile
+    if resolved_profile.len() == 0u64 {
+        resolved_profile = agent
+    }
+    let background = match item.get_view("background") {
+        std.Option.Some(value) => value.as_bool() ?? false,
+        std.Option.None => false,
+    }
+    std.Result.Ok { value: TaskBatchItem { prompt: trimmed, name, description, model, profile: resolved_profile, background } }
+}
+
+/// Parses one optional string field of a batch item, naming the item-indexed
+/// field path when the type is wrong.
+priv fn parse_task_item_str(item: view std.json.Value, index: u64, field: str) -> std.Result<str, str> {
+    match parse_optional_trimmed_str(item, field) {
+        std.Result.Ok(value) => std.Result.Ok { value },
+        std.Result.Err(_) => std.Result.Err { error: "argument 'tasks[${index}].${field}' must be a string" },
+    }
 }
 
 /// Parses the optional `timeout_ms` of the wait tool. Absent means 0 (settle
@@ -683,6 +862,10 @@ priv fn subagent_failure(move call_id: str, move message: str) -> ToolResult {
 /// foreground (bounded by the run/tool timeout ceiling) or detached in the
 /// background with its output captured to a file and tracked for `wait`.
 /// Depth-guarded: a subagent may not spawn subagents.
+///
+/// Accepts both the flat single-prompt shape and the batch shape
+/// ([[parse_task_request]]); batch items run in order and their results are
+/// aggregated into one report.
 pub fn task_run(
     move call_id: str,
     args: view std.json.Value,
@@ -694,10 +877,26 @@ pub fn task_run(
     if subagent_depth_message(depth) is std.Option.Some(message) {
         return subagent_failure(call_id, message)
     }
-    let request = match parse_subagent_request(args) {
+    let parsed = match parse_task_request(args) {
         std.Result.Ok(value) => value,
         std.Result.Err(message) => return subagent_failure(call_id, message),
     }
+    match parsed {
+        TaskRequest.Flat { request } => task_run_flat(call_id, request, config, artifact_dir, env, depth)?,
+        TaskRequest.Batch { batch } => task_batch_run(call_id, batch, config, artifact_dir, env, depth),
+    }
+}
+
+/// Runs the flat single-prompt shape: the shared setup checks, then one child
+/// call. The setup failure texts are unchanged from the pre-batch runner.
+priv fn task_run_flat(
+    move call_id: str,
+    request: SubagentRequest,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+    depth: u64,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let .Some(binary) = subagent_binary_with_self(env) else {
         return subagent_failure(call_id, "task requires a harness binary: set ${HARNESS_BIN_ENV} or run the harness from an executable path")
     }
@@ -708,6 +907,23 @@ pub fn task_run(
         std.Result.Err(message) => return subagent_failure(call_id, "task child config: $message"),
         std.Result.Ok(value) => value,
     }
+    task_exec(call_id, request, config, artifact_dir, env, depth, binary, parent_config)?
+}
+
+/// Shared per-item core: resolves the child model, writes an isolated child
+/// config, and runs the child harness in the foreground or background. Used
+/// by the flat shape and by each batch item; `call_id` names this item's
+/// config file, output file, and tracker record.
+priv fn task_exec(
+    move call_id: str,
+    request: SubagentRequest,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+    depth: u64,
+    binary: view str,
+    parent_config: view Config,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let child_config = apply_task_profile_to_child_config(parent_config.clone(), env, request)
     let effective_config = match resolve_effective_config(child_config.clone()) {
         .Ok(value) => value,
@@ -741,6 +957,139 @@ pub fn task_run(
         defer subagent_remove_quiet(child_config_path.clone())
         run_process_cancellable(cmd, config, call_id, false)?
     }
+}
+
+/// Builds one batch item's child prompt: the shared context first, then the
+/// item's own instructions (the OMP shared-context + task shape). An empty
+/// context leaves the item prompt untouched.
+pub fn task_batch_item_prompt(context: view str, prompt: view str) -> str {
+    if context.len() == 0u64 {
+        return prompt.to_owned()
+    }
+    "$context\n\n$prompt"
+}
+
+/// The per-item child request: the shared context is prepended to the item
+/// prompt, and `name` doubles as the tracker description when the item
+/// carries none.
+pub fn task_batch_item_request(context: view str, item: view TaskBatchItem) -> SubagentRequest {
+    let description = item.name.clone()
+    if description.len() == 0u64 {
+        description = item.description.clone()
+    }
+    SubagentRequest { prompt: task_batch_item_prompt(context, item.prompt), description, model: item.model.clone(), profile: item.profile.clone(), background: item.background }
+}
+
+/// The aggregation label for one item: `name`, else `description`, else a
+/// clipped prompt.
+pub fn task_batch_item_label(item: view TaskBatchItem) -> str {
+    if item.name.len() > 0u64 {
+        return item.name.clone()
+    }
+    if item.description.len() > 0u64 {
+        return item.description.clone()
+    }
+    subagent_clip(item.prompt, SUBAGENT_STATUS_TASK_CLIP)
+}
+
+/// One aggregated section: `Task <i> (<label>):` plus the item's output or
+/// failure status.
+pub fn task_batch_section(index: u64, item: view TaskBatchItem, result: view ToolResult) -> str {
+    let label = task_batch_item_label(item)
+    let body = result.output.clone()
+    if !result.ok {
+        body = "failed: ${result.error}"
+    } else {
+        if body.len() == 0u64 {
+            body = "(no output)"
+        }
+    }
+    let number = index + 1u64
+    "Task ${number} (${label}):\n${body}"
+}
+
+/// Aggregates the per-item batch sections into one tool result: the sections
+/// in item order, then an overall summary line. The call succeeds only when
+/// every item succeeded.
+pub fn task_batch_result(move call_id: str, sections: Vec<str>, succeeded: u64, failed: u64) -> ToolResult {
+    let total = succeeded + failed
+    let summary = "batch summary: ${total} task(s), ${succeeded} succeeded, ${failed} failed"
+    let body = ""
+    let index = 0u64
+    while index < sections.len() {
+        if index > 0u64 {
+            body = "$body\n\n"
+        }
+        let section = sections[index]
+        body = "$body$section"
+        index += 1u64
+    }
+    let output = "${body}\n\n${summary}"
+    let ok = failed == 0u64
+    let error = ""
+    if !ok {
+        error = "${failed} of ${total} task(s) failed; see output"
+    }
+    subagent_result(call_id, ok, output, error)
+}
+
+/// Runs the batch shape: the shared setup runs once, then every item in
+/// order through [[task_exec]]. Each item gets its own child call id
+/// (`<call_id>-b<n>`) so its config file, output file, and tracker record
+/// stay unique, and its own resolved model/profile. A failing item is
+/// reported in its section and never aborts the remaining items; items run
+/// sequentially in item order (the foreground runner blocks, and background
+/// items detach per item through the existing tracker path). Cancellation
+/// stops further items from starting; the depth guard ran in [[task_run]].
+priv fn task_batch_run(
+    move call_id: str,
+    batch: TaskBatchRequest,
+    config: RunConfig,
+    artifact_dir: view str,
+    env: view std.sys.EnvMap,
+    depth: u64,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(binary) = subagent_binary_with_self(env) else {
+        return subagent_failure(call_id, "task requires a harness binary: set ${HARNESS_BIN_ENV} or run the harness from an executable path")
+    }
+    let .Some(parent_config_path) = subagent_config_path(env) else {
+        return subagent_failure(call_id, "task requires ${HARNESS_CONFIG_PATH_ENV} to point at the harness config file")
+    }
+    let parent_config = match load_subagent_child_config(parent_config_path) {
+        std.Result.Err(message) => return subagent_failure(call_id, "task child config: $message"),
+        std.Result.Ok(value) => value,
+    }
+    let total = batch.items.len()
+    let sections: Vec<str> = []
+    let succeeded = 0u64
+    let failed = 0u64
+    let index = 0u64
+    while index < total {
+        let number = index + 1u64
+        let item_id = "${call_id}-b${number}"
+        let item_result = if std.tasks.scope_cancelled() {
+            subagent_failure(item_id, "cancelled before start")
+        } else {
+            let request = task_batch_item_request(batch.context, batch.items[index])
+            let outcome: std.Result<ToolResult, str> = try {
+                std.Result.Ok(task_exec(item_id.clone(), request, config, artifact_dir, env, depth, binary, parent_config)?)
+            } catch {
+                std.sys.IoError { .. } => std.Result.Err { error: "the subagent run failed" },
+            }
+            match outcome {
+                std.Result.Ok(value) => value,
+                std.Result.Err(message) => subagent_failure(item_id, message),
+            }
+        }
+        if item_result.ok {
+            succeeded += 1u64
+        } else {
+            failed += 1u64
+        }
+        sections.push(task_batch_section(index, batch.items[index], item_result))
+        index += 1u64
+    }
+    task_batch_result(call_id, sections, succeeded, failed)
 }
 
 /// Spawns a detached background subagent, records it in the tracker, and
@@ -1104,6 +1453,224 @@ test "task request parsing rejects missing, empty, oversized, and mistyped promp
     assert test_request_error(not_object) is .Some("tool arguments must be a JSON object")
     let bad_optional: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"model\":5}")?
     assert test_request_error(bad_optional) is .Some("argument 'model' must be a string")
+}
+
+/// Test helper: the parse_task_request error message, or .None on success.
+priv fn test_task_request_error(args: view std.json.Value) -> std.Option<str> {
+    match parse_task_request(args) {
+        std.Result.Ok(_) => std.Option.None,
+        std.Result.Err(message) => std.Option.Some(message),
+    }
+}
+
+/// Test helper: the batch request when parse_task_request accepted the batch
+/// shape, else .None (flat acceptance or a parse error).
+priv fn test_task_batch(args: view std.json.Value) -> std.Option<TaskBatchRequest> {
+    match parse_task_request(args) {
+        std.Result.Ok(value) => {
+            match value {
+                TaskRequest.Flat { request } => std.Option.None,
+                TaskRequest.Batch { batch } => std.Option.Some(batch),
+            }
+        },
+        std.Result.Err(_) => std.Option.None,
+    }
+}
+
+/// Test helper: the flat request when parse_task_request accepted the flat
+/// shape, else .None (batch acceptance or a parse error).
+priv fn test_task_flat(args: view std.json.Value) -> std.Option<SubagentRequest> {
+    match parse_task_request(args) {
+        std.Result.Ok(value) => {
+            match value {
+                TaskRequest.Flat { request } => std.Option.Some(request),
+                TaskRequest.Batch { batch } => std.Option.None,
+            }
+        },
+        std.Result.Err(_) => std.Option.None,
+    }
+}
+
+test "parse_task_request keeps the flat shape byte-compatible" {
+    let ok: std.json.Value = std.json.Value.parse("{\"prompt\":\"  do work  \",\"description\":\"  d  \",\"model\":\"  m  \",\"profile\":\" p \",\"background\":true}")?
+    let .Some(request) = test_task_flat(ok) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert request.prompt == "do work"
+    assert request.description == "d"
+    assert request.model == "m"
+    assert request.profile == "p"
+    assert request.background
+    let missing: std.json.Value = std.json.Value.parse("{}")?
+    assert test_task_request_error(missing) is .Some("missing required argument: prompt")
+    let empty: std.json.Value = std.json.Value.parse("{\"prompt\":\"   \"}")?
+    assert test_task_request_error(empty) is .Some("argument 'prompt' must not be empty")
+    let long_prompt = "x".repeat(MAX_SUBAGENT_PROMPT_BYTES + 1u64)
+    let oversized: std.json.Value = std.json.Value.parse("{\"prompt\":\"$long_prompt\"}")?
+    let .Some(oversized_message) = test_task_request_error(oversized) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert oversized_message == "argument 'prompt' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes"
+    let typed: std.json.Value = std.json.Value.parse("{\"prompt\":5}")?
+    assert test_task_request_error(typed) is .Some("argument 'prompt' must be a string")
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert test_task_request_error(not_object) is .Some("tool arguments must be a JSON object")
+}
+
+test "parse_task_request accepts the batch shape with shared context" {
+    let args: std.json.Value = std.json.Value.parse("{\"context\":\"shared goal\",\"tasks\":[{\"task\":\"first\",\"name\":\"Alpha\"},{\"prompt\":\"second\",\"description\":\"Beta\",\"model\":\"m\",\"profile\":\"p\",\"background\":true}]}")?
+    let .Some(batch) = test_task_batch(args) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert batch.context == "shared goal"
+    assert batch.items.len() == 2u64
+    assert batch.items[0].prompt == "first" && batch.items[0].name == "Alpha"
+    assert batch.items[1].prompt == "second" && batch.items[1].description == "Beta"
+    assert batch.items[1].model == "m" && batch.items[1].profile == "p" && batch.items[1].background
+}
+
+test "parse_task_request rejects malformed batches" {
+    let string_tasks: std.json.Value = std.json.Value.parse("{\"tasks\":\"not an array\"}")?
+    assert test_task_request_error(string_tasks) is .Some("`tasks` must be an array of task items, not a JSON string; pass a real JSON array of task objects")
+    let empty_tasks: std.json.Value = std.json.Value.parse("{\"tasks\":[]}")?
+    assert test_task_request_error(empty_tasks) is .Some("argument 'tasks' must not be empty; provide at least one task item")
+    let scalar_tasks: std.json.Value = std.json.Value.parse("{\"tasks\":5}")?
+    assert test_task_request_error(scalar_tasks) is .Some("argument 'tasks' must be an array of task items")
+    let scalar_item: std.json.Value = std.json.Value.parse("{\"tasks\":[5]}")?
+    assert test_task_request_error(scalar_item) is .Some("argument 'tasks[0]' must be an object")
+    let missing_prompt: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"name\":\"x\"}]}")?
+    assert test_task_request_error(missing_prompt) is .Some("argument 'tasks[0]' is missing a task prompt; provide 'task' (or 'prompt')")
+    let blank_prompt: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"   \"}]}")?
+    assert test_task_request_error(blank_prompt) is .Some("argument 'tasks[0].task' must not be empty")
+    let long_prompt = "x".repeat(MAX_SUBAGENT_PROMPT_BYTES + 1u64)
+    let oversized: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"$long_prompt\"}]}")?
+    let .Some(oversized_message) = test_task_request_error(oversized) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert oversized_message == "argument 'tasks[0].task' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes"
+    let typed_prompt: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":5}]}")?
+    assert test_task_request_error(typed_prompt) is .Some("argument 'tasks[0].task' must be a string")
+    let top_profile: std.json.Value = std.json.Value.parse("{\"profile\":\"p\",\"tasks\":[{\"task\":\"t\"}]}")?
+    assert test_task_request_error(top_profile) is .Some("top-level `profile` is not part of the batch shape; set `profile` on each task item")
+    let top_agent: std.json.Value = std.json.Value.parse("{\"agent\":\"a\",\"tasks\":[{\"task\":\"t\"}]}")?
+    assert test_task_request_error(top_agent) is .Some("top-level `agent` is not part of the batch shape; this harness routes with `profile` on each task item")
+    let top_prompt: std.json.Value = std.json.Value.parse("{\"prompt\":\"p\",\"tasks\":[{\"task\":\"t\"}]}")?
+    assert test_task_request_error(top_prompt) is .Some("top-level `prompt` is not part of the batch shape; put the work in `tasks[]` items")
+    let bad_context: std.json.Value = std.json.Value.parse("{\"context\":5,\"tasks\":[{\"task\":\"t\"}]}")?
+    assert test_task_request_error(bad_context) is .Some("argument 'context' must be a string")
+}
+
+test "parse_task_request caps the batch item count" {
+    let commas = "{\"task\":\"t\"},".repeat(16u64)
+    let body = "${commas}{\"task\":\"t\"}"
+    let too_many: std.json.Value = std.json.Value.parse("{\"tasks\":[${body}]}")?
+    let .Some(caps_message) = test_task_request_error(too_many) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert caps_message == "argument 'tasks' must not exceed ${MAX_TASK_BATCH_ITEMS} items"
+    let sixteen = "{\"task\":\"t\"},".repeat(15u64)
+    let at_cap: std.json.Value = std.json.Value.parse("{\"tasks\":[${sixteen}{\"task\":\"t\"}]}")?
+    assert test_task_request_error(at_cap) is std.Option.None
+}
+
+test "parse_task_request rejects unsupported item fields and profile/agent conflicts" {
+    let structured: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"outputSchema\":{\"type\":\"object\"}}]}")?
+    assert test_task_request_error(structured) is .Some("argument 'tasks[0].outputSchema' is not supported by this harness")
+    let stepped: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"steps\":2}]}")?
+    assert test_task_request_error(stepped) is .Some("argument 'tasks[0].steps' is not supported by this harness")
+    let woke: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"wake\":true}]}")?
+    assert test_task_request_error(woke) is .Some("argument 'tasks[0].wake' is not supported by this harness")
+    let isolated: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"isolated\":true}]}")?
+    assert test_task_request_error(isolated) is .Some("argument 'tasks[0].isolated' is not supported by this harness")
+    let schema_mode: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"schemaMode\":\"strict\"}]}")?
+    assert test_task_request_error(schema_mode) is .Some("argument 'tasks[0].schemaMode' is not supported by this harness")
+    let both: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"profile\":\"p\",\"agent\":\"a\"}]}")?
+    assert test_task_request_error(both) is .Some("argument 'tasks[0]' sets both `profile` and `agent`; they must agree")
+}
+
+test "parse_task_request accepts agent as a profile alias" {
+    let args: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"agent\":\"researcher\"}]}")?
+    let .Some(batch) = test_task_batch(args) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert batch.items[0].profile == "researcher"
+    let same: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"profile\":\"p\",\"agent\":\"p\"}]}")?
+    let .Some(same_batch) = test_task_batch(same) else {
+        fail std.Malformed { at: 0 }
+    }
+    assert same_batch.items[0].profile == "p"
+}
+
+test "batch item prompts carry the shared context" {
+    assert task_batch_item_prompt("goal", "work") == "goal\n\nwork"
+    assert task_batch_item_prompt("", "work") == "work"
+    let item = TaskBatchItem { prompt: "work", name: "Alpha", description: "Beta", model: "m", profile: "p", background: false }
+    let request = task_batch_item_request("goal", item)
+    assert request.prompt == "goal\n\nwork"
+    assert request.description == "Alpha"
+    assert request.model == "m" && request.profile == "p" && !request.background
+    let bare = TaskBatchItem { prompt: "work", name: "", description: "Beta", model: "", profile: "", background: false }
+    let bare_request = task_batch_item_request("", bare)
+    assert bare_request.prompt == "work"
+    assert bare_request.description == "Beta"
+}
+
+test "batch aggregation reports one section per item in order" {
+    let first = TaskBatchItem { prompt: "p1", name: "Alpha", description: "", model: "", profile: "", background: false }
+    let second = TaskBatchItem { prompt: "p2", name: "", description: "Beta", model: "", profile: "", background: false }
+    let third = TaskBatchItem { prompt: "p3", name: "", description: "", model: "", profile: "", background: false }
+    let ok_result = ToolResult { call_id: "c", ok: true, output: "done", error: "", details: .None, useless: .None }
+    let bad_result = ToolResult { call_id: "c", ok: false, output: "", error: "boom", details: .None, useless: .None }
+    let quiet_result = ToolResult { call_id: "c", ok: true, output: "", error: "", details: .None, useless: .None }
+    assert task_batch_section(0u64, first, ok_result) == "Task 1 (Alpha):\ndone"
+    assert task_batch_section(1u64, second, bad_result) == "Task 2 (Beta):\nfailed: boom"
+    assert task_batch_section(2u64, third, quiet_result) == "Task 3 (p3):\n(no output)"
+    let sections: Vec<str> = [
+        task_batch_section(0u64, first, ok_result),
+        task_batch_section(1u64, second, bad_result),
+    ]
+    let failed_batch = task_batch_result("call-1", sections, 1u64, 1u64)
+    assert !failed_batch.ok
+    assert failed_batch.output == "Task 1 (Alpha):\ndone\n\nTask 2 (Beta):\nfailed: boom\n\nbatch summary: 2 task(s), 1 succeeded, 1 failed"
+    assert failed_batch.error == "1 of 2 task(s) failed; see output"
+    let ok_batch = task_batch_result("call-2", sections, 2u64, 0u64)
+    assert ok_batch.ok && ok_batch.error.len() == 0u64
+    assert ok_batch.output.contains("batch summary: 2 task(s), 2 succeeded, 0 failed")
+}
+
+test "task batch fails the whole call without a harness binary" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let args: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"go\"}]}")?
+        let result = task_run("batch-2", args, RunConfig {}, "", std.sys.EnvMap.empty())?
+        assert !result.ok && result.error.starts_with("task requires a harness binary")
+    }
+}
+
+test "task batch refuses to nest past the subagent depth limit" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        let env = std.sys.EnvMap.from([("HARNESS_SUBAGENT_DEPTH", "1")])?
+        let args: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"go\"}]}")?
+        let result = task_run("batch-depth", args, RunConfig {}, "", env)?
+        assert !result.ok && result.error.starts_with("subagent nesting limit reached")
+    }
+}
+
+test "task batch runs every item in order and isolates per-item failures" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, std.sys.Env.Empty } {
+        std.sys.Fs.write_atomic("cfg.json", std.json.encode(Config.default()))?
+        let env = std.sys.EnvMap.from([("HARNESS_BIN", "/bin/true"), ("HARNESS_CONFIG_PATH", "cfg.json")])?
+        let args: std.json.Value = std.json.Value.parse("{\"context\":\"shared goal\",\"tasks\":[{\"task\":\"one\",\"name\":\"First\",\"background\":true},{\"task\":\"two\",\"background\":true}]}")?
+        let result = task_run("batch-1", args, RunConfig {}, "", env)?
+        // Under the test process provider the spawn fails for every item, so
+        // both sections report the honest failure and the call overall fails.
+        assert !result.ok
+        assert result.output.contains("Task 1 (First):")
+        assert result.output.contains("Task 2 (two):")
+        assert result.output.contains("batch summary: 2 task(s), 0 succeeded, 2 failed")
+        assert result.error.contains("2 of 2 task(s) failed")
+        // Spawn failures record nothing; per-item ids never reached the tracker.
+        assert load_subagent_records(subagent_tracker_path("")).len() == 0u64
+    }
 }
 
 test "wait timeout parsing accepts absent and non-negative integers only" {

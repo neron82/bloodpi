@@ -9,6 +9,11 @@ pub enum TuiMsg {
     // Ephemeral models from automatic local-provider polling; merged into the
     // effective picker config without rewriting the config file.
     AutoModels { models: Vec<ModelProfile> },
+    /// Live roster probe result for the model picker: `group` names the
+    /// provider group whose rows `models` replaces (ephemeral; never written
+    /// back to the config file). A group missing from an answer keeps its
+    /// current rows, so a failed probe never wipes them.
+    ModelRoster { group: str, models: Vec<ModelProfile> },
     // Provider token accounting for one completed call; `model` names the
     // model that made the call so the session ledger can attribute it (the
     // composer can switch models while a turn is in flight).
@@ -372,6 +377,7 @@ priv fn update(mut state: RenderFrame, move msg: TuiMsg) -> tui.Action {
         .SessionChanged { .. } => .None,
         .ConfigUpdated { .. } => .None,
         .AutoModels { .. } => .None,
+        .ModelRoster { .. } => .None,
         .ToolCall { name, arguments, .. } => {
             let summary = tool_call_summary(name.clone(), arguments)
             let label = sanitize_text(name)
@@ -1866,6 +1872,11 @@ priv fn profile_model_picker_items(config: Config) -> Vec<PickerItem> {
     let out: Vec<PickerItem> = []
     out.push(PickerItem { id: "clear".clone(), label: "(inherit — clear profile model)".clone(), detail: "profile falls back to subagent/main defaults".clone(), value: "".clone(), current: false })
     for item in model_picker_items(config) {
+        // The /model tree's group headers are navigation affordances of that
+        // picker only; profile assignment offers flat model rows.
+        if item.expandable {
+            continue()
+        }
         out.push(item.clone())
     }
     out
@@ -5416,6 +5427,12 @@ pub fn run_agent_tui(
                             let refreshed = reload_producer_config(config_path.clone(), config.clone())
                             config = refreshed
                             apply_launch_overrides(mut config, launch_overrides)
+                            // The file never carries the runtime session path;
+                            // keep the live journal for prompt injection and
+                            // the gated context tools.
+                            if !active_session_path.is_empty() {
+                                config.session_path = active_session_path.clone()
+                            }
                             // An effective model/provider change in the
                             // reloaded config sanctions the next observation
                             // as a model-switch re-anchor; unchanged identity
@@ -5453,6 +5470,9 @@ pub fn run_agent_tui(
                         .ReloadConfig => {
                             config = reload_producer_config(config_path.clone(), config.clone())
                             apply_launch_overrides(mut config, launch_overrides)
+                            if !active_session_path.is_empty() {
+                                config.session_path = active_session_path.clone()
+                            }
                             let _ = reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config)
                             run = config.run_config()
                             run.plan_mode = plan_mode
@@ -5505,6 +5525,12 @@ pub fn run_agent_tui(
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .ClearContext => {
+                            // Record the reset boundary in the session journal so
+                            // context notes written before /clear stop being
+                            // re-injected into the rebuilt system prompt.
+                            if config.context_management_enabled {
+                                let _ = context_notes_append_reset_marker(active_session_path.clone())
+                            }
                             let fresh_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             conversation = Conversation.new(fresh_prompt, run.max_turns)
                             // The reset replaces the guarded message list:
@@ -5517,6 +5543,11 @@ pub fn run_agent_tui(
                         },
                         .NewSession { path, title } => {
                             active_session_path = path.clone()
+                            // Keep the config session path (which feeds both the
+                            // context-notes prompt injection and the gated
+                            // context tools' RunConfig) on the new journal.
+                            config.session_path = path.clone()
+                            run.session_path = path.clone()
                             let _ = interactive_dir_sink.try_send(interactive_dir_for_session(active_session_path.clone(), interactive_fallback.clone()))
                             let fresh_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             conversation = Conversation.new(fresh_prompt, run.max_turns)
@@ -5534,6 +5565,11 @@ pub fn run_agent_tui(
                         },
                         .ResumeSession { path } => {
                             active_session_path = path.clone()
+                            // Keep the config session path (which feeds both the
+                            // context-notes prompt injection and the gated
+                            // context tools' RunConfig) on the resumed journal.
+                            config.session_path = path.clone()
+                            run.session_path = path.clone()
                             let _ = interactive_dir_sink.try_send(interactive_dir_for_session(active_session_path.clone(), interactive_fallback.clone()))
                             let prompt_for_session = agent_system_prompt(config.clone(), config_path.clone())
                             conversation = load_or_new_conversation(path.clone(), prompt_for_session, run.max_turns)?
@@ -5592,6 +5628,9 @@ pub fn run_agent_tui(
                             }
                             config = reload_producer_config(config_path.clone(), saved_config.clone())
                             apply_launch_overrides(mut config, launch_overrides)
+                            if !active_session_path.is_empty() {
+                                config.session_path = active_session_path.clone()
+                            }
                             let _ = reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config)
                             run = config.run_config()
                             run.plan_mode = plan_mode
@@ -5640,6 +5679,9 @@ pub fn run_agent_tui(
                             }
                             config = reload_producer_config(config_path.clone(), saved_config.clone())
                             apply_launch_overrides(mut config, launch_overrides)
+                            if !active_session_path.is_empty() {
+                                config.session_path = active_session_path.clone()
+                            }
                             let _ = reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config)
                             run = config.run_config()
                             run.plan_mode = plan_mode

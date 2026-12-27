@@ -401,6 +401,9 @@ priv struct ToolField {
     pub name: str,
     pub r#type: ToolFieldType,
     pub required: bool,
+    /// Model-facing parameter documentation emitted into the wire schema when
+    /// the field is advertised. Empty means no `description` key is emitted.
+    pub description: str = "",
     pub nullable: bool = false,
     /// Execution-only arguments are validated but not advertised to providers.
     pub advertised: bool = true,
@@ -420,8 +423,9 @@ priv fn field_type_name(field_type: ToolFieldType) -> str {
 /// provider prompts and specs keep working; dispatch and validation normalize it
 /// (and any casing/alias variant) to `grep` via {@link resolve_tool_name}, so the
 /// advertised `search` schema is only a wire-format surface: a `search` call runs
-/// as `grep`, and its legacy `timeout_ms` argument is not applied (the global
-/// `RunConfig.timeout_ms` governs grep execution instead).
+/// as `grep` under the grep schema. The legacy `search` `timeout_ms` argument is
+/// deliberately not advertised and not applied (unknown arguments are ignored,
+/// and the global `RunConfig.timeout_ms` governs grep execution instead).
 priv const ADVERTISED_TOOL_NAMES: [str; 11] = [
     "bash", "read", "write", "search", "edit", "glob", "grep", "todo", "task", "wait", "eval",
 ]
@@ -440,41 +444,40 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
         ])
     } else if name == ADVERTISED_TOOL_NAMES[1] {
         .Some([
-            ToolField { name: "path", r#type: .Str, required: true },
+            ToolField { name: "path", r#type: .Str, required: true, description: "File path, optionally with a line selector: :N, :N-M, :N+K, :-N, a :M,N,K list, or :raw. A directory path lists its tree" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[2] {
         .Some([
-            ToolField { name: "path", r#type: .Str, required: true },
-            ToolField { name: "content", r#type: .Str, required: true },
+            ToolField { name: "path", r#type: .Str, required: true, description: "File path to create or overwrite" },
+            ToolField { name: "content", r#type: .Str, required: true, description: "Complete file content" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[3] {
         .Some([
-            ToolField { name: "pattern", r#type: .Str, required: true },
-            ToolField { name: "path", r#type: .Str, required: false },
-            ToolField { name: "timeout_ms", r#type: .Int, required: false },
+            ToolField { name: "pattern", r#type: .Str, required: true, description: "Regular expression to search for" },
+            ToolField { name: "path", r#type: .Str, required: false, description: "File, directory, or glob to search; omitted searches the workspace" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[4] {
         .Some([
-            ToolField { name: "path", r#type: .Str, required: true },
-            ToolField { name: "old_string", r#type: .Str, required: true },
-            ToolField { name: "new_string", r#type: .Str, required: true },
-            ToolField { name: "replace_all", r#type: .Bool, required: false },
+            ToolField { name: "path", r#type: .Str, required: true, description: "File to edit" },
+            ToolField { name: "old_string", r#type: .Str, required: true, description: "Exact text to replace; must be unique unless replace_all is set" },
+            ToolField { name: "new_string", r#type: .Str, required: true, description: "Replacement text" },
+            ToolField { name: "replace_all", r#type: .Bool, required: false, description: "Replace every occurrence instead of requiring a unique match" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[5] {
         .Some([
-            ToolField { name: "path", r#type: .Str, required: false },
-            ToolField { name: "hidden", r#type: .Bool, required: false },
-            ToolField { name: "gitignore", r#type: .Bool, required: false },
-            ToolField { name: "limit", r#type: .Int, required: false },
+            ToolField { name: "path", r#type: .Str, required: false, description: "Glob pattern or directory to search; omitted searches the workspace root" },
+            ToolField { name: "hidden", r#type: .Bool, required: false, description: "Include hidden (dot) files and directories (default false)" },
+            ToolField { name: "gitignore", r#type: .Bool, required: false, description: "Respect .gitignore rules (default true)" },
+            ToolField { name: "limit", r#type: .Int, required: false, description: "Maximum number of entries to return" },
             ToolField { name: "pattern", r#type: .Str, required: false, advertised: false },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[6] {
         .Some([
-            ToolField { name: "pattern", r#type: .Str, required: true },
-            ToolField { name: "path", r#type: .Str, required: false },
-            ToolField { name: "case", r#type: .Bool, required: false },
-            ToolField { name: "gitignore", r#type: .Bool, required: false },
-            ToolField { name: "skip", r#type: .Number, required: false, nullable: true },
+            ToolField { name: "pattern", r#type: .Str, required: true, description: "Regular expression to search for (Rust regex syntax, ripgrep engine)" },
+            ToolField { name: "path", r#type: .Str, required: false, description: "File, directory, or glob to search; omitted searches the workspace" },
+            ToolField { name: "case", r#type: .Bool, required: false, description: "Case-sensitive match (default true)" },
+            ToolField { name: "gitignore", r#type: .Bool, required: false, description: "Respect .gitignore rules (default true)" },
+            ToolField { name: "skip", r#type: .Number, required: false, nullable: true, description: "Matches to skip for pagination" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[7] {
         // The todo schema is hand-built below; this entry exists for registry
@@ -484,15 +487,15 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
         ])
     } else if name == ADVERTISED_TOOL_NAMES[8] {
         .Some([
-            ToolField { name: "prompt", r#type: .Str, required: true },
-            ToolField { name: "description", r#type: .Str, required: false },
-            ToolField { name: "model", r#type: .Str, required: false },
-            ToolField { name: "profile", r#type: .Str, required: false },
-            ToolField { name: "background", r#type: .Bool, required: false },
+            ToolField { name: "prompt", r#type: .Str, required: true, description: "Task instructions for the subagent" },
+            ToolField { name: "description", r#type: .Str, required: false, description: "Short label describing the task" },
+            ToolField { name: "model", r#type: .Str, required: false, description: "Model override for the subagent" },
+            ToolField { name: "profile", r#type: .Str, required: false, description: "Agent profile to run" },
+            ToolField { name: "background", r#type: .Bool, required: false, description: "Run in the background; collect results later with wait" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[9] {
         .Some([
-            ToolField { name: "timeout_ms", r#type: .Int, required: false },
+            ToolField { name: "timeout_ms", r#type: .Int, required: false, description: "Milliseconds to wait for background tasks" },
         ])
     } else if name == ADVERTISED_TOOL_NAMES[10] {
         .Some([
@@ -519,6 +522,17 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
         // known dispatch name. Validation delegates to github_validate_arguments
         // and the wire schema comes from github_tool_parameters(); this entry
         // exists for registry membership and tool-name suggestions.
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+        ])
+    } else if name == "gitlab" {
+        // Gated tool: advertised only when `gitlab_enabled`, but always a
+        // known dispatch name so a stray call gets the explicit disabled
+        // error instead of "not found". Validation delegates to
+        // gitlab_validate_arguments and the wire schema comes from
+        // gitlab_tool_parameters() (the op enum and the anyOf `mr` field
+        // ToolField cannot express); this entry exists for registry
+        // membership and tool-name suggestions.
         .Some([
             ToolField { name: "op", r#type: .Str, required: true },
         ])
@@ -574,8 +588,8 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
         // ToolField cannot express); this entry exists for registry
         // membership and suggestions.
         .Some([
-            ToolField { name: "query", r#type: .Str, required: true },
-            ToolField { name: "limit", r#type: .Int, required: false },
+            ToolField { name: "query", r#type: .Str, required: true, description: "Search query over long-term memory" },
+            ToolField { name: "limit", r#type: .Int, required: false, description: "Maximum memories to return" },
         ])
     } else if name == "memory_edit" {
         // Gated tool: advertised only when `memory_enabled`, but always a
@@ -609,6 +623,59 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
             ToolField { name: "memory", r#type: .Str, required: true },
             ToolField { name: "context", r#type: .Str, required: false },
         ])
+    } else if name == "ast_edit" {
+        // Gated tool: advertised only when `ast_edit_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // ast_edit_validate_arguments and the wire schema comes from
+        // ast_edit_tool_parameters() (the `ops`/`paths` arrays ToolField
+        // cannot express); this entry exists for registry membership and
+        // tool-name suggestions.
+        .Some([
+            ToolField { name: "ops", r#type: .Str, required: true, advertised: false },
+        ])
+    } else if name == "manage_skill" {
+        // Gated tool: advertised only when `manage_skill_enabled`, but always
+        // a known dispatch name. Validation delegates to
+        // manage_skill_validate_arguments and the wire schema comes from
+        // manage_skill_tool_parameters(); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "action", r#type: .Str, required: true, advertised: false },
+        ])
+    } else if name == "context_notes" {
+        // Gated tool: advertised only when `context_management_enabled`, but
+        // always a known dispatch name. Validation delegates to
+        // context_notes_validate_arguments and the wire schema comes from
+        // context_notes_tool_parameters(); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "text", r#type: .Str, required: false, advertised: false },
+        ])
+    } else if name == "new_context" {
+        // Gated tool: advertised only when `context_management_enabled`, but
+        // always a known dispatch name. Validation delegates to
+        // new_context_validate_arguments; this entry exists for registry
+        // membership and suggestions.
+        .Some([])
+    } else if name == "checkpoint" {
+        // Gated tool: advertised only when `checkpoint_enabled`, but always a
+        // known dispatch name. Validation delegates to
+        // checkpoint_validate_arguments (goal must be a non-blank string,
+        // which ToolField cannot express) and the wire schema comes from
+        // checkpoint_tool_parameters(); this entry exists for registry
+        // membership and suggestions.
+        .Some([
+            ToolField { name: "goal", r#type: .Str, required: true },
+        ])
+    } else if name == "rewind" {
+        // Gated tool: advertised only when `checkpoint_enabled` (checkpoint
+        // and rewind share one knob), but always a known dispatch name.
+        // Validation delegates to rewind_validate_arguments (report must be a
+        // non-blank string); this entry exists for registry membership and
+        // suggestions.
+        .Some([
+            ToolField { name: "report", r#type: .Str, required: true },
+        ])
     } else {
         .None
     }
@@ -618,8 +685,13 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
 /// single `input` script; legacy replace keeps its path/old/new fields.
 priv fn tool_fields_for(name: str, edit_mode: str) -> Option<Vec<ToolField>> {
     if name == ADVERTISED_TOOL_NAMES[4] && (edit_mode == "sloppy" || edit_mode == "hashline") {
+        let description = if edit_mode == "hashline" {
+            "Edit script: one [path#TAG] header per file, then PUT/CUT line operations"
+        } else {
+            "Edit script: @@:open <path> opens a file; @@:find starts anchor lines, then @@:rep (replace one match), @@:repn (replace all), @@:before or @@:after (insert around the anchor)"
+        };
         .Some([
-            ToolField { name: "input", r#type: .Str, required: true },
+            ToolField { name: "input", r#type: .Str, required: true, description },
         ])
     } else {
         tool_fields(name)
@@ -645,7 +717,7 @@ pub fn is_known_tool(name: str) -> bool {
 /// recency and provider enums are not expressible as {@link ToolField}s.
 priv fn web_search_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"query":{"type":"string"},"recency":{"type":"string","enum":["day","week","month","year"]},"limit":{"type":"integer"},"provider":{"type":"string","enum":["searxng","hackernews"]}},"required":["query"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"recency":{"type":"string","enum":["day","week","month","year"],"description":"Limit to recent results: day, week, month, or year"},"limit":{"type":"integer","description":"Maximum number of results"},"provider":{"type":"string","enum":["searxng","hackernews"],"description":"Force a provider: searxng or hackernews"}},"required":["query"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -663,7 +735,7 @@ priv fn web_search_tool_description() -> str {
 /// express.
 priv fn retain_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"content":{"type":"string"},"kind":{"type":"string"},"context":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["content"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"content":{"type":"string","description":"Fact or lesson to store"},"kind":{"type":"string","description":"Memory kind, e.g. note or lesson"},"context":{"type":"string","description":"Where the memory applies"},"tags":{"type":"array","items":{"type":"string"},"description":"Keywords for retrieval"}},"required":["content"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -675,7 +747,7 @@ priv fn retain_schema_value() -> std.json.Value {
 /// web_search schema because the op enum is not expressible as ToolFields.
 priv fn memory_edit_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["update","forget","invalidate"]},"id":{"type":"string"},"content":{"type":"string"},"importance":{"type":"number"},"replacement_id":{"type":"string"}},"required":["op","id"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["update","forget","invalidate"],"description":"update, forget, or invalidate a memory"},"id":{"type":"string","description":"Memory id"},"content":{"type":"string","description":"New content (for update)"},"importance":{"type":"number","description":"Relevance 0-1 (for update)"},"replacement_id":{"type":"string","description":"Memory that replaces an invalidated one"}},"required":["op","id"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -686,7 +758,7 @@ priv fn memory_edit_schema_value() -> std.json.Value {
 /// {@link reflect_validate_arguments}.
 priv fn reflect_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"query":{"type":"string"},"context":{"type":"string"}},"required":["query"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"query":{"type":"string","description":"Question to answer from long-term memory"},"context":{"type":"string","description":"Additional context for the synthesis"}},"required":["query"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -697,7 +769,7 @@ priv fn reflect_schema_value() -> std.json.Value {
 /// {@link learn_validate_arguments}.
 priv fn learn_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"memory":{"type":"string"},"context":{"type":"string"}},"required":["memory"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"memory":{"type":"string","description":"Lesson or fact to capture"},"context":{"type":"string","description":"Where the lesson applies"}},"required":["memory"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -730,7 +802,7 @@ priv fn learn_tool_description() -> str {
 
 priv fn todo_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["init","start","done","rm","drop","append","view"]},"list":{"type":"array","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["phase","items"]}},"task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"}}},"required":["op"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["init","start","done","rm","drop","append","view"],"description":"Todo operation: init, start, done, rm, drop, append, or view"},"list":{"type":"array","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["phase","items"]},"description":"Phases with their items (for init/append)"},"task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"Task name, or a list of names"},"phase":{"type":"string","description":"Phase name within a task"},"items":{"type":"array","items":{"type":"string"},"description":"Item strings"}},"required":["op"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -739,7 +811,19 @@ priv fn todo_schema_value() -> std.json.Value {
 
 priv fn edit_patch_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string","description":"Target file path"},"edits":{"type":"array","items":{"type":"object","properties":{"op":{"type":"string","enum":["create","delete","update"]},"rename":{"type":"string"},"diff":{"type":"string"}}}}}},"required":["path","edits"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string","description":"Target file path"},"edits":{"type":"array","items":{"type":"object","properties":{"op":{"type":"string","enum":["create","delete","update"]},"rename":{"type":"string"},"diff":{"type":"string"}}},"description":"Atomic edit plan entries"}},"required":["path","edits"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Task accepts either the flat single-prompt shape or the batch shape
+/// (`context` + `tasks[]`). Both are described together so the model can pick
+/// the right shape without changing the stable base tool list.
+priv fn task_schema_value() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete, self-contained instructions for one subagent (flat shape)"},"description":{"type":"string","description":"Short label describing the task"},"model":{"type":"string","description":"Model override for the subagent"},"profile":{"type":"string","description":"Agent profile to run"},"background":{"type":"boolean","description":"Run in the background; collect results later with wait"},"context":{"type":"string","description":"Shared background prepended to every task in a batch: goal, constraints, and shared contract"},"tasks":{"type":"array","minItems":1,"maxItems":16,"description":"Batch shape: task items to run; each has task (or prompt) plus optional name/description/model/profile/agent/background","items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task"},"name":{"type":"string","description":"Label for this task in the batch report"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean"}},"required":["task"]}}},"anyOf":[{"required":["prompt"]},{"required":["tasks"]}]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -750,7 +834,7 @@ priv fn edit_patch_schema_value() -> std.json.Value {
 /// addition to the flat declared fields, so its wire schema is hand-built.
 priv fn bash_tool_parameters() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"},"timeout":{"type":"number"},"pty":{"type":"boolean"},"notify":{"type":"string"},"name":{"type":"string"},"ready":{"type":"object","properties":{"log":{"type":"string"},"port":{"type":"number"},"host":{"type":"string"},"timeout":{"type":"number"}}}},"required":["command"]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"cwd":{"type":"string","description":"Working directory for the command"},"timeout_ms":{"type":"integer","description":"Legacy deadline in milliseconds. Prefer timeout (seconds); when both are given, timeout wins"},"timeout":{"type":"number","description":"Deadline in seconds, clamped to 1-3600. 0 disables the deadline"},"pty":{"type":"boolean","description":"Run under a pseudo-terminal instead of plain pipes"},"notify":{"type":"string","description":"Regex; matching output lines are sent as notices while the command runs"},"name":{"type":"string","description":"Service name for a long-running process; enables readiness probing and service control"},"ready":{"type":"object","properties":{"log":{"type":"string","description":"Log line pattern that signals readiness"},"port":{"type":"number","description":"Port to probe for readiness"},"host":{"type":"string","description":"Host to probe; defaults to localhost"},"timeout":{"type":"number","description":"Seconds to wait for readiness; 0 uses the default 30s"}}}},"required":["command"]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -761,6 +845,9 @@ priv fn bash_tool_parameters() -> std.json.Value {
 priv fn tool_schema_for(name: str, edit_mode: str) -> std.json.Value {
     if name == "bash" {
         return bash_tool_parameters()
+    }
+    if name == "task" {
+        return task_schema_value()
     }
     if name == "todo" {
         return todo_schema_value()
@@ -773,6 +860,9 @@ priv fn tool_schema_for(name: str, edit_mode: str) -> std.json.Value {
     }
     if name == "github" {
         return github_tool_parameters()
+    }
+    if name == "gitlab" {
+        return gitlab_tool_parameters()
     }
     if name == "ast_grep" {
         return ast_grep_tool_parameters()
@@ -798,6 +888,24 @@ priv fn tool_schema_for(name: str, edit_mode: str) -> std.json.Value {
     if name == "learn" {
         return learn_schema_value()
     }
+    if name == "ast_edit" {
+        return ast_edit_tool_parameters()
+    }
+    if name == "manage_skill" {
+        return manage_skill_tool_parameters()
+    }
+    if name == "context_notes" {
+        return context_notes_tool_parameters()
+    }
+    if name == "new_context" {
+        return new_context_tool_parameters()
+    }
+    if name == "checkpoint" {
+        return checkpoint_tool_parameters()
+    }
+    if name == "rewind" {
+        return rewind_tool_parameters()
+    }
     if name == "edit" && edit_mode == "patch" {
         return edit_patch_schema_value()
     }
@@ -813,6 +921,9 @@ priv fn tool_schema_for(name: str, edit_mode: str) -> std.json.Value {
                 property.push("type", .List { items: types })
             } else {
                 property.push("type", .Str { value: field_type_name(field.r#type) })
+            }
+            if !field.description.is_empty() {
+                property.push("description", .Str { value: field.description.clone() })
             }
             properties.push(field.name, std.json.ObjectBuilder.finish(property))
         }
@@ -836,12 +947,12 @@ priv fn build_default_tool_specs_for(edit_mode: str) -> Vec<ToolSpec> {
     let specs = []
     specs.push(ToolSpec {
         name: ADVERTISED_TOOL_NAMES[0].clone(),
-        description: "Execute a shell command with bounded output and timeout",
+        description: "Execute a shell command with bounded output; timeout is in seconds, timeout_ms is legacy milliseconds",
         parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[0], edit_mode.clone()),
     })
     specs.push(ToolSpec {
         name: ADVERTISED_TOOL_NAMES[1].clone(),
-        description: "Read a UTF-8 file range with bounded output",
+        description: "Read a file or list a directory with bounded output; line selectors bound the range",
         parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[1], edit_mode.clone()),
     })
     specs.push(ToolSpec {
@@ -854,12 +965,14 @@ priv fn build_default_tool_specs_for(edit_mode: str) -> Vec<ToolSpec> {
         description: "Search files with regular expressions (legacy alias of grep)",
         parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[3], edit_mode.clone()),
     })
-    let edit_description = if edit_mode == "sloppy" || edit_mode == "hashline" {
-        "Edit files with a script starting with @@:open <path> (sloppy) or [path#TAG] (hashline)"
+    let edit_description = if edit_mode == "sloppy" {
+        "Preferred file-editing tool. Sloppy script: @@:open <path>, @@:find + anchor lines, then @@:rep (replace one), @@:repn (replace all), @@:before/@@:after (insert)"
+    } else if edit_mode == "hashline" {
+        "Preferred file-editing tool. Hashline script: one [path#TAG] header per file, then PUT/CUT line operations"
     } else if edit_mode == "patch" {
         "Edit one file with an atomic edits array: create/delete/update with unified diff hunks and optional rename"
     } else {
-        "Replace text in a UTF-8 file with bounded atomic writes"
+        "Replace text in a file; read it first. old_string must match uniquely unless replace_all is set"
     }
     specs.push(ToolSpec {
         name: ADVERTISED_TOOL_NAMES[4].clone(),
@@ -868,12 +981,12 @@ priv fn build_default_tool_specs_for(edit_mode: str) -> Vec<ToolSpec> {
     })
     specs.push(ToolSpec {
         name: ADVERTISED_TOOL_NAMES[5].clone(),
-        description: "Find files and directories with bounded glob traversal",
+        description: "Find files and directories with bounded glob traversal; prefer it over shell find/ls",
         parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[5], edit_mode.clone()),
     })
     specs.push(ToolSpec {
         name: ADVERTISED_TOOL_NAMES[6].clone(),
-        description: "Search files with regular expressions and bounded pagination",
+        description: "Search file contents with ripgrep-backed regular expressions and bounded pagination",
         parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[6], edit_mode.clone()),
     })
     specs.push(ToolSpec {
@@ -883,7 +996,7 @@ priv fn build_default_tool_specs_for(edit_mode: str) -> Vec<ToolSpec> {
     })
     specs.push(ToolSpec {
         name: ADVERTISED_TOOL_NAMES[8].clone(),
-        description: "Run a subagent harness process on a prompt, in the foreground or background",
+        description: "Run one subagent on a prompt, or a batch of subagents (context + tasks[]), in the foreground or background",
         parameters: tool_schema_for(ADVERTISED_TOOL_NAMES[8], edit_mode.clone()),
     })
     specs.push(ToolSpec {
@@ -936,12 +1049,14 @@ pub fn tool_lists_allow(enabled: Vec<str>, disabled: Vec<str>, name: str) -> boo
 }
 
 /// Tool schemas for the configured edit mode. Gated tools (`ask`,
-/// `web_search`, `github`, `ast_grep`, `lsp`, and the memory family
-/// `retain` + `recall` + `memory_edit` + `reflect` + `learn`) are advertised
-/// only when their config knob is enabled, and they append after the stable
-/// base list so toggling one cannot shift the cached request prefix of the
-/// base tools. A disabled gate still resolves at dispatch (the names stay
-/// known) and answers with an explicit disabled error rather than a silent
+/// `web_search`, `github`, `gitlab`, `ast_grep`, `ast_edit`, `lsp`, the
+/// memory family `retain` + `recall` + `memory_edit` + `reflect` + `learn`,
+/// `manage_skill`, `context_notes` + `new_context`, and `checkpoint` +
+/// `rewind`) are advertised only when their config knob is enabled, and they
+/// append after the stable base
+/// list so toggling one cannot shift the cached request prefix of the base
+/// tools. A disabled gate still resolves at dispatch (the names stay known)
+/// and answers with an explicit disabled error rather than a silent
 /// not-found.
 pub fn default_tool_specs_for(config: Config) -> Vec<ToolSpec> fails { std.json.Bad } {
     let specs = build_default_tool_specs_for(config.edit_mode)
@@ -964,6 +1079,13 @@ pub fn default_tool_specs_for(config: Config) -> Vec<ToolSpec> fails { std.json.
             name: "github".clone(),
             description: github_tool_description(),
             parameters: tool_schema_for("github", config.edit_mode.clone()),
+        })
+    }
+    if config.gitlab_enabled {
+        specs.push(ToolSpec {
+            name: "gitlab".clone(),
+            description: gitlab_tool_description(),
+            parameters: tool_schema_for("gitlab", config.edit_mode.clone()),
         })
     }
     if config.ast_grep_enabled {
@@ -1005,6 +1127,44 @@ pub fn default_tool_specs_for(config: Config) -> Vec<ToolSpec> fails { std.json.
             name: "learn".clone(),
             description: learn_tool_description(),
             parameters: tool_schema_for("learn", config.edit_mode.clone()),
+        })
+    }
+    if config.ast_edit_enabled {
+        specs.push(ToolSpec {
+            name: "ast_edit".clone(),
+            description: ast_edit_tool_description(),
+            parameters: tool_schema_for("ast_edit", config.edit_mode.clone()),
+        })
+    }
+    if config.manage_skill_enabled {
+        specs.push(ToolSpec {
+            name: "manage_skill".clone(),
+            description: manage_skill_tool_description(),
+            parameters: tool_schema_for("manage_skill", config.edit_mode.clone()),
+        })
+    }
+    if config.context_management_enabled {
+        specs.push(ToolSpec {
+            name: "context_notes".clone(),
+            description: context_notes_tool_description(),
+            parameters: tool_schema_for("context_notes", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "new_context".clone(),
+            description: new_context_tool_description(),
+            parameters: tool_schema_for("new_context", config.edit_mode.clone()),
+        })
+    }
+    if config.checkpoint_enabled {
+        specs.push(ToolSpec {
+            name: "checkpoint".clone(),
+            description: checkpoint_tool_description(),
+            parameters: tool_schema_for("checkpoint", config.edit_mode.clone()),
+        })
+        specs.push(ToolSpec {
+            name: "rewind".clone(),
+            description: rewind_tool_description(),
+            parameters: tool_schema_for("rewind", config.edit_mode.clone()),
         })
     }
     if config.debug_enabled {
@@ -1159,6 +1319,9 @@ pub fn validate_tool_arguments(name: str, arguments: view std.json.Value) -> Opt
     if resolved == "github" {
         return github_validate_arguments(arguments)
     }
+    if resolved == "gitlab" {
+        return gitlab_validate_arguments(arguments)
+    }
     if resolved == "ast_grep" {
         return ast_grep_validate_arguments(arguments)
     }
@@ -1186,6 +1349,24 @@ pub fn validate_tool_arguments(name: str, arguments: view std.json.Value) -> Opt
     if resolved == "learn" {
         return learn_validate_arguments(arguments)
     }
+    if resolved == "ast_edit" {
+        return ast_edit_validate_arguments(arguments)
+    }
+    if resolved == "manage_skill" {
+        return manage_skill_validate_arguments(arguments)
+    }
+    if resolved == "context_notes" {
+        return context_notes_validate_arguments(arguments)
+    }
+    if resolved == "new_context" {
+        return new_context_validate_arguments(arguments)
+    }
+    if resolved == "checkpoint" {
+        return checkpoint_validate_arguments(arguments)
+    }
+    if resolved == "rewind" {
+        return rewind_validate_arguments(arguments)
+    }
     if !arguments.is_object() {
         return .Some("tool arguments must be a JSON object")
     }
@@ -1212,6 +1393,12 @@ pub fn validate_tool_arguments(name: str, arguments: view std.json.Value) -> Opt
         }
     }
     if resolved == "task" {
+        if arguments.get_view("tasks") is .Some(_) {
+            match parse_task_request(arguments) {
+                .Ok(_) => return .None,
+                .Err(message) => return .Some(message),
+            }
+        }
         let prompt = arguments.get_view("prompt")
         if prompt is .Some(value) {
             if value.is_str() {
@@ -1350,20 +1537,37 @@ test "default tool specs cover the executable tool registry" {
 
 test "declared schemas pin the provider wire format" {
     let specs = default_tool_specs()?
-    assert std.json.Value.encode(specs[0].parameters) == r#"{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"},"timeout":{"type":"number"},"pty":{"type":"boolean"},"notify":{"type":"string"},"name":{"type":"string"},"ready":{"type":"object","properties":{"log":{"type":"string"},"port":{"type":"number"},"host":{"type":"string"},"timeout":{"type":"number"}}}},"required":["command"]}"#
-    assert std.json.Value.encode(specs[1].parameters) == r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#
-    assert std.json.Value.encode(specs[2].parameters) == r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#
-    assert std.json.Value.encode(specs[3].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["pattern"]}"#
-    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}"#
-    assert std.json.Value.encode(specs[5].parameters) == r#"{"type":"object","properties":{"path":{"type":"string"},"hidden":{"type":"boolean"},"gitignore":{"type":"boolean"},"limit":{"type":"integer"}},"required":[]}"#
-    assert std.json.Value.encode(specs[6].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"case":{"type":"boolean"},"gitignore":{"type":"boolean"},"skip":{"type":["number","null"]}},"required":["pattern"]}"#
-    assert std.json.Value.encode(specs[8].parameters) == r#"{"type":"object","properties":{"prompt":{"type":"string"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"background":{"type":"boolean"}},"required":["prompt"]}"#
-    assert std.json.Value.encode(specs[9].parameters) == r#"{"type":"object","properties":{"timeout_ms":{"type":"integer"}},"required":[]}"#
+    assert std.json.Value.encode(specs[0].parameters) == r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"cwd":{"type":"string","description":"Working directory for the command"},"timeout_ms":{"type":"integer","description":"Legacy deadline in milliseconds. Prefer timeout (seconds); when both are given, timeout wins"},"timeout":{"type":"number","description":"Deadline in seconds, clamped to 1-3600. 0 disables the deadline"},"pty":{"type":"boolean","description":"Run under a pseudo-terminal instead of plain pipes"},"notify":{"type":"string","description":"Regex; matching output lines are sent as notices while the command runs"},"name":{"type":"string","description":"Service name for a long-running process; enables readiness probing and service control"},"ready":{"type":"object","properties":{"log":{"type":"string","description":"Log line pattern that signals readiness"},"port":{"type":"number","description":"Port to probe for readiness"},"host":{"type":"string","description":"Host to probe; defaults to localhost"},"timeout":{"type":"number","description":"Seconds to wait for readiness; 0 uses the default 30s"}}}},"required":["command"]}"#
+    assert std.json.Value.encode(specs[1].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File path, optionally with a line selector: :N, :N-M, :N+K, :-N, a :M,N,K list, or :raw. A directory path lists its tree"}},"required":["path"]}"#
+    assert std.json.Value.encode(specs[2].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to create or overwrite"},"content":{"type":"string","description":"Complete file content"}},"required":["path","content"]}"#
+    assert std.json.Value.encode(specs[3].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for"},"path":{"type":"string","description":"File, directory, or glob to search; omitted searches the workspace"}},"required":["pattern"]}"#
+    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"old_string":{"type":"string","description":"Exact text to replace; must be unique unless replace_all is set"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence instead of requiring a unique match"}},"required":["path","old_string","new_string"]}"#
+    assert std.json.Value.encode(specs[5].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"Glob pattern or directory to search; omitted searches the workspace root"},"hidden":{"type":"boolean","description":"Include hidden (dot) files and directories (default false)"},"gitignore":{"type":"boolean","description":"Respect .gitignore rules (default true)"},"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#
+    assert std.json.Value.encode(specs[6].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for (Rust regex syntax, ripgrep engine)"},"path":{"type":"string","description":"File, directory, or glob to search; omitted searches the workspace"},"case":{"type":"boolean","description":"Case-sensitive match (default true)"},"gitignore":{"type":"boolean","description":"Respect .gitignore rules (default true)"},"skip":{"type":["number","null"],"description":"Matches to skip for pagination"}},"required":["pattern"]}"#
+    assert std.json.Value.encode(specs[8].parameters) == r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete, self-contained instructions for one subagent (flat shape)"},"description":{"type":"string","description":"Short label describing the task"},"model":{"type":"string","description":"Model override for the subagent"},"profile":{"type":"string","description":"Agent profile to run"},"background":{"type":"boolean","description":"Run in the background; collect results later with wait"},"context":{"type":"string","description":"Shared background prepended to every task in a batch: goal, constraints, and shared contract"},"tasks":{"type":"array","minItems":1,"maxItems":16,"description":"Batch shape: task items to run; each has task (or prompt) plus optional name/description/model/profile/agent/background","items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task"},"name":{"type":"string","description":"Label for this task in the batch report"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean"}},"required":["task"]}}},"anyOf":[{"required":["prompt"]},{"required":["tasks"]}]}"#
+    assert std.json.Value.encode(specs[9].parameters) == r#"{"type":"object","properties":{"timeout_ms":{"type":"integer","description":"Milliseconds to wait for background tasks"}},"required":[]}"#
+}
+
+test "advertised schemas carry parameter documentation and drop the ignored search timeout" {
+    let specs = default_tool_specs()?
+    let bash = std.json.Value.encode(specs[0].parameters)
+    assert bash.contains("\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Legacy deadline in milliseconds")
+    assert bash.contains("\"timeout\":{\"type\":\"number\",\"description\":\"Deadline in seconds")
+    let search = std.json.Value.encode(specs[3].parameters)
+    // The legacy `search` timeout_ms argument is ignored at dispatch, so the
+    // advertised schema must not advertise it.
+    assert !search.contains("timeout_ms")
+    assert search.contains("\"pattern\":{\"type\":\"string\",\"description\"")
+    let sloppy = default_tool_specs_for(Config { edit_mode: "sloppy", ..Config.default() })?
+    let edit = std.json.Value.encode(sloppy[4].parameters)
+    assert edit.contains("@@:find") && edit.contains("@@:rep") && edit.contains("@@:repn")
+    let hashline = default_tool_specs_for(Config { edit_mode: "hashline" })?
+    assert std.json.Value.encode(hashline[4].parameters).contains("[path#TAG]")
 }
 
 test "todo schema advertises operation and nested argument shapes" {
     let specs = default_tool_specs()?
-    assert std.json.Value.encode(specs[7].parameters) == r#"{"type":"object","properties":{"op":{"type":"string","enum":["init","start","done","rm","drop","append","view"]},"list":{"type":"array","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["phase","items"]}},"task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"}}},"required":["op"]}"#
+    assert std.json.Value.encode(specs[7].parameters) == r#"{"type":"object","properties":{"op":{"type":"string","enum":["init","start","done","rm","drop","append","view"],"description":"Todo operation: init, start, done, rm, drop, append, or view"},"list":{"type":"array","items":{"type":"object","properties":{"phase":{"type":"string"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["phase","items"]},"description":"Phases with their items (for init/append)"},"task":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"Task name, or a list of names"},"phase":{"type":"string","description":"Phase name within a task"},"items":{"type":"array","items":{"type":"string"},"description":"Item strings"}},"required":["op"]}"#
 }
 
 test "todo validation accepts inferred ops and rejects invalid shapes" {
@@ -1377,12 +1581,12 @@ test "todo validation accepts inferred ops and rejects invalid shapes" {
 
 test "sloppy edit schema advertises the input script" {
     let specs = default_tool_specs_for(Config.default())?
-    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"#
+    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"input":{"type":"string","description":"Edit script: @@:open <path> opens a file; @@:find starts anchor lines, then @@:rep (replace one match), @@:repn (replace all), @@:before or @@:after (insert around the anchor)"}},"required":["input"]}"#
 }
 
 test "hashline edit schema advertises the input script" {
     let specs = default_tool_specs_for(Config { edit_mode: "hashline" })?
-    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"#
+    assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"input":{"type":"string","description":"Edit script: one [path#TAG] header per file, then PUT/CUT line operations"}},"required":["input"]}"#
 }
 
 test "empty choices are represented without trapping" {
@@ -1633,12 +1837,60 @@ test "gated tools are known dispatch names behind their config knobs" {
     assert is_known_tool("WebSearch")
     assert is_known_tool("github")
     assert is_known_tool("GitHub")
+    assert is_known_tool("gitlab")
+    assert is_known_tool("GitLab")
+    assert is_known_tool("checkpoint")
+    assert is_known_tool("Checkpoint")
+    assert is_known_tool("rewind")
+    assert is_known_tool("Rewind")
     assert is_known_tool("ast_grep")
     assert is_known_tool("retain")
     assert is_known_tool("Retain")
     assert is_known_tool("recall")
     assert is_known_tool("Recall")
-    assert !is_known_tool("gitlab")
+}
+
+test "gitlab checkpoint and rewind specs advertise only when their knob is enabled" {
+    let base = default_tool_specs_for(Config.default())?
+    // the default advertised set is unchanged: the new gates stay off.
+    assert base.len() == 13
+    let gl = default_tool_specs_for(Config { gitlab_enabled: true, ..Config.default() })?
+    assert gl.len() == 14
+    assert gl[12].name == "gitlab"
+    assert gl[12].description == gitlab_tool_description()
+    assert std.json.Value.encode(gl[12].parameters) == std.json.Value.encode(gitlab_tool_parameters())
+    let cp = default_tool_specs_for(Config { checkpoint_enabled: true, ..Config.default() })?
+    assert cp.len() == 15
+    assert cp[12].name == "checkpoint"
+    assert cp[12].description == checkpoint_tool_description()
+    assert std.json.Value.encode(cp[12].parameters) == std.json.Value.encode(checkpoint_tool_parameters())
+    assert cp[13].name == "rewind"
+    assert cp[13].description == rewind_tool_description()
+    assert std.json.Value.encode(cp[13].parameters) == std.json.Value.encode(rewind_tool_parameters())
+    // debug appends last, after the checkpoint family.
+    assert cp[14].name == "debug"
+    // The stable base prefix keeps its positions regardless of the gates.
+    for i in 0u64..12 {
+        assert base[i].name == gl[i].name && base[i].name == cp[i].name
+    }
+    // gitlab validation delegates to the gitlab module; checkpoint/rewind
+    // delegate to their validators.
+    let bad_op = std.json.Value.parse(r#"{"op":"nope"}"#)?
+    assert validate_tool_arguments("gitlab", bad_op) is .Some
+    let ok_op = std.json.Value.parse(r#"{"op":"repo_view","repo":"group/project"}"#)?
+    assert validate_tool_arguments("GitLab", ok_op) is .None
+    let no_goal = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("checkpoint", no_goal) is .Some
+    let blank_goal = std.json.Value.parse(r#"{"goal":"   "}"#)?
+    assert validate_tool_arguments("Checkpoint", blank_goal) is .Some
+    let ok_goal = std.json.Value.parse(r#"{"goal":"explore the parser"}"#)?
+    assert validate_tool_arguments("checkpoint", ok_goal) is .None
+    let no_report = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("rewind", no_report) is .Some
+    let blank_report = std.json.Value.parse(r#"{"report":"  "}"#)?
+    assert validate_tool_arguments("Rewind", blank_report) is .Some
+    let ok_report = std.json.Value.parse(r#"{"report":"the parser is fine"}"#)?
+    assert validate_tool_arguments("rewind", ok_report) is .None
 }
 
 test "gated tool specs advertise only when their knob is enabled" {
@@ -1657,7 +1909,7 @@ test "gated tool specs advertise only when their knob is enabled" {
     assert search.len() == 14
     assert search[11].name == "ask"
     assert search[12].name == "web_search"
-    assert std.json.Value.encode(search[12].parameters) == r#"{"type":"object","properties":{"query":{"type":"string"},"recency":{"type":"string","enum":["day","week","month","year"]},"limit":{"type":"integer"},"provider":{"type":"string","enum":["searxng","hackernews"]}},"required":["query"]}"#
+    assert std.json.Value.encode(search[12].parameters) == r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"recency":{"type":"string","enum":["day","week","month","year"],"description":"Limit to recent results: day, week, month, or year"},"limit":{"type":"integer","description":"Maximum number of results"},"provider":{"type":"string","enum":["searxng","hackernews"],"description":"Force a provider: searxng or hackernews"}},"required":["query"]}"#
     let gh = default_tool_specs_for(Config { github_enabled: true, ..Config.default() })?
     assert gh.len() == 14
     assert gh[12].name == "github"
@@ -1684,11 +1936,11 @@ test "gated tool specs advertise only when their knob is enabled" {
     assert mem[15].name == "reflect"
     assert mem[16].name == "learn"
     assert mem[17].name == "debug"
-    assert std.json.Value.encode(mem[12].parameters) == r#"{"type":"object","properties":{"content":{"type":"string"},"kind":{"type":"string"},"context":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}},"required":["content"]}"#
-    assert std.json.Value.encode(mem[13].parameters) == r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#
-    assert std.json.Value.encode(mem[14].parameters) == r#"{"type":"object","properties":{"op":{"type":"string","enum":["update","forget","invalidate"]},"id":{"type":"string"},"content":{"type":"string"},"importance":{"type":"number"},"replacement_id":{"type":"string"}},"required":["op","id"]}"#
-    assert std.json.Value.encode(mem[15].parameters) == r#"{"type":"object","properties":{"query":{"type":"string"},"context":{"type":"string"}},"required":["query"]}"#
-    assert std.json.Value.encode(mem[16].parameters) == r#"{"type":"object","properties":{"memory":{"type":"string"},"context":{"type":"string"}},"required":["memory"]}"#
+    assert std.json.Value.encode(mem[12].parameters) == r#"{"type":"object","properties":{"content":{"type":"string","description":"Fact or lesson to store"},"kind":{"type":"string","description":"Memory kind, e.g. note or lesson"},"context":{"type":"string","description":"Where the memory applies"},"tags":{"type":"array","items":{"type":"string"},"description":"Keywords for retrieval"}},"required":["content"]}"#
+    assert std.json.Value.encode(mem[13].parameters) == r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query over long-term memory"},"limit":{"type":"integer","description":"Maximum memories to return"}},"required":["query"]}"#
+    assert std.json.Value.encode(mem[14].parameters) == r#"{"type":"object","properties":{"op":{"type":"string","enum":["update","forget","invalidate"],"description":"update, forget, or invalidate a memory"},"id":{"type":"string","description":"Memory id"},"content":{"type":"string","description":"New content (for update)"},"importance":{"type":"number","description":"Relevance 0-1 (for update)"},"replacement_id":{"type":"string","description":"Memory that replaces an invalidated one"}},"required":["op","id"]}"#
+    assert std.json.Value.encode(mem[15].parameters) == r#"{"type":"object","properties":{"query":{"type":"string","description":"Question to answer from long-term memory"},"context":{"type":"string","description":"Additional context for the synthesis"}},"required":["query"]}"#
+    assert std.json.Value.encode(mem[16].parameters) == r#"{"type":"object","properties":{"memory":{"type":"string","description":"Lesson or fact to capture"},"context":{"type":"string","description":"Where the lesson applies"}},"required":["memory"]}"#
     let everything = default_tool_specs_for(Config { web_search_enabled: true, github_enabled: true, ast_grep_enabled: true, lsp_enabled: true, memory_enabled: true, ..Config.default() })?
     // 11 base + ask (default on) + the four gates + the memory family last.
     assert everything.len() == 22
@@ -1702,6 +1954,61 @@ test "gated tool specs advertise only when their knob is enabled" {
     for i in 0u64..11 {
         assert both[i].name == base[i].name
     }
+}
+
+test "ast_edit manage_skill and context tool specs advertise only when their knob is enabled" {
+    let base = default_tool_specs_for(Config.default())?
+    // the default advertised set is unchanged: the new gates stay off.
+    assert base.len() == 13
+    assert is_known_tool("ast_edit")
+    assert is_known_tool("manage_skill")
+    assert is_known_tool("context_notes")
+    assert is_known_tool("new_context")
+    let ae = default_tool_specs_for(Config { ast_edit_enabled: true, ..Config.default() })?
+    assert ae.len() == 14
+    assert ae[12].name == "ast_edit"
+    assert ae[12].description == ast_edit_tool_description()
+    assert std.json.Value.encode(ae[12].parameters) == std.json.Value.encode(ast_edit_tool_parameters())
+    let ms = default_tool_specs_for(Config { manage_skill_enabled: true, ..Config.default() })?
+    assert ms.len() == 14
+    assert ms[12].name == "manage_skill"
+    assert ms[12].description == manage_skill_tool_description()
+    assert std.json.Value.encode(ms[12].parameters) == std.json.Value.encode(manage_skill_tool_parameters())
+    let cm = default_tool_specs_for(Config { context_management_enabled: true, ..Config.default() })?
+    assert cm.len() == 15
+    assert cm[12].name == "context_notes"
+    assert cm[12].description == context_notes_tool_description()
+    assert std.json.Value.encode(cm[12].parameters) == std.json.Value.encode(context_notes_tool_parameters())
+    assert cm[13].name == "new_context"
+    assert cm[13].description == new_context_tool_description()
+    assert std.json.Value.encode(cm[13].parameters) == std.json.Value.encode(new_context_tool_parameters())
+    assert cm[14].name == "debug"
+    // the stable base prefix (11 built-ins + ask) keeps its positions
+    // regardless of the gates; only debug's slot shifts after them.
+    for i in 0u64..12 {
+        assert base[i].name == default_tool_specs_for(Config { ast_edit_enabled: true, manage_skill_enabled: true, context_management_enabled: true, ..Config.default() })?[i].name
+    }
+}
+
+test "ast_edit manage_skill and context tool validation delegates to the modules" {
+    let no_ops = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("ast_edit", no_ops) is .Some
+    let ok_edit = std.json.Value.parse(r#"{"ops":[{"pat":"console.log($$$A)","out":"log($$$A)"}],"paths":["src"]}"#)?
+    assert validate_tool_arguments("ast_edit", ok_edit) is .None
+    let no_action = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("manage_skill", no_action) is .Some("missing required argument: action")
+    let bad_action = std.json.Value.parse(r#"{"action":"remove","name":"x"}"#)?
+    assert validate_tool_arguments("manage_skill", bad_action) is .Some("argument 'action' must be one of create, update, delete")
+    let ok_skill = std.json.Value.parse(r#"{"action":"delete","name":"my-skill"}"#)?
+    assert validate_tool_arguments("manage_skill", ok_skill) is .None
+    let blank_note = std.json.Value.parse(r#"{"text":"   "}"#)?
+    assert validate_tool_arguments("context_notes", blank_note) is .Some("argument 'text' must not be empty")
+    let ok_read = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("context_notes", ok_read) is .None
+    let ok_new = std.json.Value.parse("{}")?
+    assert validate_tool_arguments("new_context", ok_new) is .None
+    let not_object = std.json.Value.parse("[1]")?
+    assert validate_tool_arguments("new_context", not_object) is .Some("tool arguments must be a JSON object")
 }
 
 test "custom tool specs append after the gated specs and keep the prefix stable" {
@@ -1862,6 +2169,12 @@ test "task and wait validation rejects missing, empty, and mistyped arguments" {
     assert validate_tool_arguments("task", bad_background) is .Some("argument 'background' must be a boolean")
     let ok: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"description\":\"d\",\"model\":\"m\",\"profile\":\"p\",\"background\":true}")?
     assert validate_tool_arguments("task", ok) is .None
+    let batch: std.json.Value = std.json.Value.parse("{\"context\":\"shared\",\"tasks\":[{\"task\":\"one\"},{\"task\":\"two\",\"profile\":\"p\"}]}")?
+    assert validate_tool_arguments("task", batch) is .None
+    let bad_batch: std.json.Value = std.json.Value.parse("{\"tasks\":[]}")?
+    assert validate_tool_arguments("task", bad_batch) is .Some("argument 'tasks' must not be empty; provide at least one task item")
+    let batch_top_profile: std.json.Value = std.json.Value.parse("{\"profile\":\"p\",\"tasks\":[{\"task\":\"one\"}]}")?
+    assert validate_tool_arguments("task", batch_top_profile) is .Some("top-level `profile` is not part of the batch shape; set `profile` on each task item")
     let wait_empty: std.json.Value = std.json.Value.parse("{}")?
     assert validate_tool_arguments("wait", wait_empty) is .None
     let wait_set: std.json.Value = std.json.Value.parse("{\"timeout_ms\":1500}")?

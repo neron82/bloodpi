@@ -168,19 +168,21 @@ priv fn edit_patch_warnings_text(warnings: Vec<str>) -> str {
 /// memory with the pure edit_patch engine, then persist the final result
 /// atomically (delete, create, update, optional move). No partial write occurs
 /// when parsing or applying fails.
-priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfig, home: Option<str>) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let plan = match parse_edit_patch_args(args) {
         .Ok(value) => value,
         .Err(message) => return failure(call_id.clone(), message),
     }
-    let path = plan.path.clone()
+    // Leading `~` expands against the resolved home root (tool parity);
+    // absolute and relative paths pass through unchanged.
+    let path = expand_tilde_path(plan.path.clone(), home)
     let source_exists = std.sys.Fs.exists(path.clone())?
     let destination_path = "".clone()
     let idx = 0u64
     while idx < plan.entries.len() {
         let entry = plan.entries[idx]
         if entry.rename is .Some(name) {
-            destination_path = name.clone()
+            destination_path = expand_tilde_path(name.clone(), home)
         }
         idx += 1u64
     }
@@ -245,17 +247,17 @@ priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfi
 
 /// Applies a validated edit to `path`. Arguments arrive already parsed and
 /// schema-checked by the dispatcher or by {@link execute_edit}.
-priv fn edit_run(call_id: str, args: view std.json.Value, config: RunConfig) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn edit_run(call_id: str, args: view std.json.Value, config: RunConfig, home: Option<str>) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     if args.get_view("edits") is .Some(_) || config.edit_patch {
-        return edit_patch_run(call_id, args, config)?
+        return edit_patch_run(call_id, args, config, home)?
     }
     if args.get_view("input") is .Some(_) {
         if config.edit_hashline {
             return execute_hashline(call_id, arg_str(args, "input"), config)
         }
-        return execute_sloppy(call_id, arg_str(args, "input"), config)
+        return execute_sloppy(call_id, arg_str(args, "input"), config, home)
     }
-    let path = arg_str(args, "path")
+    let path = expand_tilde_path(arg_str(args, "path"), home)
     let old_string = arg_str(args, "old_string")
     let new_string = arg_str(args, "new_string")
     let replace_all = opt_arg_bool(args, "replace_all") ?? false
@@ -276,7 +278,16 @@ priv fn edit_run(call_id: str, args: view std.json.Value, config: RunConfig) -> 
     // Whole-file edit reads use the documented safe bound (FILE_READ_MAX_BYTES in
     // tools.blood), not the output cap: a file may be far larger than `max_output_bytes`
     // and still be editable. Output capping does not apply to edit summaries.
-    let bytes = std.sys.Fs.read_regular_bounded(path, FILE_READ_MAX_BYTES)?
+    let bytes_opt: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, FILE_READ_MAX_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        error => fail error
+    };
+    let bytes = match bytes_opt {
+        .Some(value) => value,
+        .None => return failure(call_id.clone(), "file not found: ${path}"),
+    };
     let raw = bytes.to_str()?
     let bom = raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8
     let crlf = edit_detect_crlf(raw)
@@ -339,12 +350,31 @@ priv fn execute_edit(call: ToolCall, config: RunConfig) -> ToolResult needs { st
         return failure(call.id.clone(), error)
     }
     let result = try {
-        edit_run(call.id, args, config)?
+        edit_run(call.id, args, config, .None)?
     } catch {
         std.sys.IoError { kind, .. } => io_kind_failure(call.id.clone(), kind),
         std.Malformed { .. } => failure(call.id.clone(), "file content is not valid UTF-8"),
     }
     result
+}
+
+test "edit replace expands a leading tilde and names a missing file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.write_atomic("/home/u/note.txt", "foo bar baz")?
+        let home: Option<str> = .Some("/home/u".clone())
+        let .Some(args) = parse_tool_arguments("{\"path\":\"~/note.txt\",\"old_string\":\"foo\",\"new_string\":\"FOO\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let result = edit_run("tilde-e1", args, RunConfig {}, home)?
+        assert result.ok
+        assert std.sys.Fs.read_text("/home/u/note.txt")? == "FOO bar baz"
+        let .Some(missing_args) = parse_tool_arguments("{\"path\":\"~/gone.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let missing = edit_run("tilde-e2", missing_args, RunConfig {}, home)?
+        assert !missing.ok && missing.error == "file not found: /home/u/gone.txt"
+    }
 }
 
 test "edit replaces a single occurrence" {

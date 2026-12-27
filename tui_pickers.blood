@@ -110,6 +110,54 @@ priv fn entry_matches_current(config: Config, entry: ModelPickEntry) -> bool {
     false
 }
 
+/// One provider group's header row: display label, endpoint hint, model
+/// count, and the active-group marker. Shared by the tree builder and the
+/// live-roster swap so both render the same header shape.
+pub fn model_group_header(config: Config, group_id: str, count: u64, current: bool) -> PickerItem {
+    let endpoint = picker_group_endpoint(config.clone(), group_id.clone())
+    let detail = "${count} model(s)".clone()
+    if !endpoint.is_empty() {
+        detail = "${endpoint} · ${detail}".clone()
+    }
+    PickerItem {
+        id: "group-${group_id}".clone(),
+        label: picker_group_label(config.clone(), group_id.clone()),
+        detail: detail.clone(),
+        value: group_id.clone(),
+        current: current,
+        depth: 0u64,
+        group: group_id.clone(),
+        expandable: true,
+    }
+}
+
+/// One live-probed model row inside provider group `group`: the configured
+/// roster row shape (provider-qualified value, metadata detail) with a
+/// `live` marker, and `current` when it is the row the active model names.
+pub fn live_model_picker_item(config: Config, group: str, model: ModelProfile) -> PickerItem {
+    let provider = picker_model_provider(config.clone(), model.clone())
+    let value = picker_model_value(model.clone())
+    let entry = ModelPickEntry {
+        provider: provider.clone(),
+        sort_provider: std.text.ascii_lower_str(provider),
+        sort_id: std.text.ascii_lower_str(model.id.clone()),
+        value: value.clone(),
+        model: model.clone(),
+    }
+    let current = entry_matches_current(config.clone(), entry)
+    let locality = if model.local { "local" } else { "configured" }
+    PickerItem {
+        id: model.id.clone(),
+        label: model.id.clone(),
+        detail: "ctx ${format_token_count(model.context_window)} · out ${format_token_count(model.max_output_tokens)} · ${locality} · live",
+        value: value.clone(),
+        current: current,
+        depth: 1u64,
+        group: group.clone(),
+        expandable: false,
+    }
+}
+
 pub fn model_picker_items(config: Config) -> Vec<PickerItem> {
     let out: Vec<PickerItem> = []
     let seen_current = false
@@ -136,6 +184,28 @@ pub fn model_picker_items(config: Config) -> Vec<PickerItem> {
         out.push(PickerItem { id: config.model.clone(), label: config.model.clone(), detail, value: config.model.clone(), current: true })
     }
     out
+}
+
+test "model picker filtering is tree-aware" {
+    let config = Config {
+        model: "alpha/m-a".clone(),
+        providers: [
+            ProviderProfile { id: "alpha".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1".clone(), api_key_env: .None },
+            ProviderProfile { id: "beta".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1".clone(), api_key_env: .None },
+        ],
+        models: [
+            ModelProfile { id: "m-a".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("alpha".clone()) },
+            ModelProfile { id: "m-b".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("beta".clone()) },
+        ],
+        ..Config.default()
+    }
+    let items = model_picker_items(config.clone())
+    // A header match keeps the whole group: the beta header plus its model.
+    let beta = picker_filter_items(items.clone(), "beta".clone())
+    assert beta.len() == 2u64 && beta[0u64].label == "beta" && beta[0u64].expandable && beta[1u64].group == "beta"
+    // A child match keeps the child row under its group.
+    let child = picker_filter_items(items, "m-a".clone())
+    assert child.len() == 1u64 && child[0u64].value == "alpha/m-a" && child[0u64].group == "alpha"
 }
 
 pub fn provider_picker_items(config: Config) -> Vec<PickerItem> {

@@ -182,6 +182,23 @@ priv fn run_agent_core(
     let dead_end: Option<CompactionDeadEnd> = .None
     let last_prompt_tokens: u64 = 0
     let compaction_seq: u64 = 0
+    let force_new_context: bool = false
+    let restored: CheckpointRewindRestore = if config.checkpoint_enabled && !session_path.is_empty() {
+        let loaded: Option<JournalLoadResult> = try {
+            load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match loaded {
+            .Some(journal) => checkpoint_restore_from_journal(journal.entries),
+            .None => CheckpointRewindRestore { active: .None, completed: .None, message_count: 0u64 },
+        }
+    } else {
+        CheckpointRewindRestore { active: .None, completed: .None, message_count: 0u64 }
+    }
+    let active_checkpoint: Option<CheckpointState> = restored.active
+    let completed_rewind: Option<CompletedRewindState> = restored.completed
     // `max_turns` bounds one interactive prompt/run when positive; 0 means
     // unlimited (default, matching OMP's uncapped agent loop). `conversation.turns`
     // is the lifetime turn total (persisted and shown in the UI), and must not
@@ -192,6 +209,38 @@ priv fn run_agent_core(
         if std.tasks.scope_cancelled() {
             abort_empty(mut conversation, turn_emit)
             fail AgentError.Cancelled
+        }
+        // Forced fresh-context rollover (new_context tool): run the compaction
+        // pass under the forced trigger before the next stream request.
+        if force_new_context {
+            force_new_context = false
+            if !session_path.is_empty() {
+                let _ = context_notes_append_reset_marker(session_path)
+            }
+            match compaction_facts {
+                .None => {
+                    let _ = emit(Event.Status { text: "new_context requested, but compaction is disabled; context unchanged" })
+                },
+                .Some(facts) => {
+                    let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, true)
+                    match outcome {
+                        .Declined => {
+                            let _ = emit(Event.Status { text: "new_context: context already fresh" })
+                        },
+                        .Blocked { cut_key } => {
+                            dead_end = .Some(CompactionDeadEnd { first_kept_id: .Some(cut_key) })
+                            let _ = emit(Event.Status { text: "new_context: compaction blocked; context unchanged" })
+                        },
+                        .Compacted { conversation: rewritten, entry_id, cut_key, headroom } => {
+                            conversation = rewritten
+                            let _ = on_compacted(entry_id)
+                            compaction_seq += 1
+                            dead_end = if headroom { .None } else { .Some(CompactionDeadEnd { first_kept_id: .Some(cut_key) }) }
+                            last_prompt_tokens = 0
+                        },
+                    }
+                },
+            }
         }
         // Compaction pass (when enabled): runs before the turn's stream call so
         // the provider sees the rewritten conversation. A blocked pass leaves
@@ -292,6 +341,57 @@ priv fn run_agent_core(
             }
             fail error
         }
+        // Checkpoint/rewind/new_context control tools settle in the loop:
+        // invalid control results are turned into honest errors before the
+        // batch is emitted/persisted; state changes apply after recording.
+        let pending_checkpoint_goal: Option<str> = .None
+        let pending_rewind_report: Option<str> = .None
+        let requested_new_context: bool = false
+        let call_total = turn.message.tool_calls.len()
+        let call_index = 0u64
+        while call_index < call_total {
+            let .Some(call) = turn.message.tool_calls.get_cloned(call_index) else {
+                break()
+            }
+            if call.name == "checkpoint" || call.name == "rewind" || (call.name == "new_context" && config.context_management_enabled) {
+                let result_index: Option<u64> = .None
+                let rindex = 0u64
+                while rindex < turn.results.len() {
+                    if turn.results[rindex].call_id == call.id {
+                        result_index = .Some(rindex)
+                        break()
+                    }
+                    rindex += 1u64
+                }
+                match result_index {
+                    .Some(idx) => {
+                        if turn.results[idx].ok {
+                            if call.name == "checkpoint" {
+                                if active_checkpoint is .Some(_) {
+                                    turn.results[idx].ok = false
+                                    turn.results[idx].output = ""
+                                    turn.results[idx].error = CHECKPOINT_ALREADY_ACTIVE_MESSAGE.clone()
+                                } else {
+                                    pending_checkpoint_goal = .Some(checkpoint_tool_argument_str(call.arguments.clone(), "goal") ?? "")
+                                }
+                            } else if call.name == "rewind" {
+                                if active_checkpoint is .None {
+                                    turn.results[idx].ok = false
+                                    turn.results[idx].output = ""
+                                    turn.results[idx].error = REWIND_NO_CHECKPOINT_MESSAGE.clone()
+                                } else {
+                                    pending_rewind_report = .Some(checkpoint_tool_argument_str(call.arguments.clone(), "report") ?? "")
+                                }
+                            } else if call.name == "new_context" {
+                                requested_new_context = true
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            call_index += 1u64
+        }
         // Rich settled results (post-spill) in call order; the runtime itself
         // stays limited to live lifecycle events from its workers.
         let result_count = turn.results.len()
@@ -315,6 +415,36 @@ priv fn run_agent_core(
             fail AgentError.Cancelled
         }
         conversation.record_turn_result(turn)
+        let pending_marker_goal: Option<str> = .None
+        if pending_checkpoint_goal is .Some(goal) {
+            let started = journal_timestamp()
+            let boundary = conversation.messages.len()
+            active_checkpoint = .Some(CheckpointState { goal: .Some(goal.clone()), checkpoint_message_count: boundary, checkpoint_entry_id: .None, started_at: started })
+            completed_rewind = .None
+            pending_marker_goal = .Some(goal)
+            let _ = emit(Event.Status { text: "checkpoint saved" })
+        }
+        if pending_rewind_report is .Some(report) {
+            match active_checkpoint.clone() {
+                .Some(active) => {
+                    conversation.truncate_to(active.checkpoint_message_count)
+                    conversation.append_user(rewind_report_message_content(report.clone()))
+                    let rewound_at = journal_timestamp()
+                    if !session_path.is_empty() {
+                        let keep = active.checkpoint_message_count
+                        let _ = checkpoint_journal_after_rewind(session_path, compaction_session_id.clone(), compaction_cwd.clone(), rewound_at.clone(), keep, active.checkpoint_entry_id.clone(), report.clone(), active.started_at.clone(), rewound_at.clone())
+                    }
+                    completed_rewind = .Some(CompletedRewindState { report: report.clone(), started_at: active.started_at.clone(), rewound_at: rewound_at.clone() })
+                    active_checkpoint = .None
+                    let goal_text = active.goal ?? ""
+                    let _ = emit(Event.Status { text: "rewound to checkpoint: ${goal_text}" })
+                },
+                .None => {},
+            }
+        }
+        if requested_new_context {
+            force_new_context = true
+        }
         run_turns += 1u64
         if std.tasks.scope_cancelled() {
             let _ = turn_emit(conversation)
@@ -323,6 +453,20 @@ priv fn run_agent_core(
         match turn_emit(conversation) {
             .Ok(()) => {},
             .Err(error) => fail error,
+        }
+        if pending_marker_goal is .Some(goal) {
+            let boundary = conversation.messages.len()
+            let marker_id: Option<str> = if !session_path.is_empty() {
+                checkpoint_append_marker(session_path, goal, journal_timestamp(), boundary)
+            } else {
+                .None
+            }
+            match active_checkpoint {
+                .Some(state) => {
+                    active_checkpoint = .Some(CheckpointState { goal: state.goal.clone(), checkpoint_message_count: state.checkpoint_message_count, checkpoint_entry_id: marker_id, started_at: state.started_at.clone() })
+                },
+                .None => {},
+            }
         }
         if std.tasks.scope_cancelled() {
             fail AgentError.Cancelled
@@ -961,6 +1105,48 @@ test "loop id repair dedups ids colliding with history" {
     }
     let repaired = repair_message_ids(message, conversation, 42u64)
     assert repaired.tool_calls[0].id == "c1_dup1"
+}
+
+test "checkpoint then rewind truncates conversation and appends the report" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let config = RunConfig {}
+        config.checkpoint_enabled = true
+        let conversation = Conversation.new("system", 0)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch(mut conversation, config, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+            if c.turns == 0u64 {
+                StreamBatch { events: [StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "checkpoint", arguments: "{\"goal\":\"save point\"}" }, StreamEvent.Done], error: .None }
+            } else if c.turns == 1u64 {
+                StreamBatch { events: [StreamEvent.ToolCallDelta { index: 0, id: "c2", name: "rewind", arguments: "{\"report\":\"rolled back\"}" }, StreamEvent.Done], error: .None }
+            } else {
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            }
+        }, "")?
+        assert completed
+        assert conversation.messages.len() == 5u64
+        assert conversation.messages[3].role == "user"
+        assert conversation.messages[3].content.contains("rolled back")
+        assert conversation.messages[4].content == "done"
+    }
+}
+
+test "rewind without an active checkpoint reports an honest tool error" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let config = RunConfig {}
+        config.checkpoint_enabled = true
+        let conversation = Conversation.new("system", 0)
+        conversation.append_user("go")
+        let completed = run_agent_persistent_batch(mut conversation, config, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+            if c.turns == 0u64 {
+                StreamBatch { events: [StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "rewind", arguments: "{\"report\":\"nothing\"}" }, StreamEvent.Done], error: .None }
+            } else {
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            }
+        }, "")?
+        assert completed
+        assert conversation.messages[2].role == "tool"
+        assert conversation.messages[2].content.contains(REWIND_NO_CHECKPOINT_MESSAGE)
+    }
 }
 
 test "persistent loop saves completed turns" {

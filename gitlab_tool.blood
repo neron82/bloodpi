@@ -1,0 +1,4007 @@
+namespace bloodpi
+
+// GitLab tool ported from oh-my-pi/packages/coding-agent/src/tools/gl.ts.
+// A `glab` CLI adapter: the operation is selected by `op`, arguments are
+// validated up front, and each command runs as a bounded child process.
+//
+// Implemented read-only ops (OMP gl.ts read tier):
+//   - repo_view:      `glab api projects/<url-encoded path>` metadata.
+//   - file_read:      `glab api .../repository/files|tree` with the shared
+//                     github_tool `:start-end` / `:start-` / `:-N` path
+//                     suffix parsing, base64 decoding, directory listings,
+//                     and numbered line slices.
+//   - issue_view / mr_discussions: issue + note and discussion listings.
+//   - search_mrs / search_issues / search_code / search_commits /
+//     search_projects: project-scoped `glab api .../search` and list
+//                     endpoints with relative/ISO/RFC 3339 date bounds.
+//   - pipeline_list / pipeline_view / pipeline_watch / job_log: CI
+//                     pipelines, jobs, and trace tails (ANSI + gitlab
+//                     section markers stripped, bounded by `tail`).
+//
+// Write ops: mr_create, mr_update, mr_note, mr_discussion_resolve,
+// job_retry, and ci_lint execute through glab (argv-only, no shell).
+// Deferred exec ops: mr_checkout, mr_push. They are validated (so schema
+// errors still surface) and return an explicit unsupported error: no fake
+// success.
+//
+// Availability: `glab` is resolved from the dispatch env snapshot's PATH
+// (bin_find.find_binary); when absent the tool returns the OMP install
+// message. The child env is the filtered dispatch env (provider secrets and
+// git repo-location pins stripped; GITLAB_TOKEN / GITLAB_HOST / GITLAB_URI /
+// GL_HOST / GITLAB_PASSWORD preserved) with non-interactive overrides:
+// GLAB_NO_PROMPT=1, GLAB_CHECK_UPDATE=false, NO_COLOR=1,
+// GIT_TERMINAL_PROMPT=0, GIT_ASKPASS=true, GIT_EDITOR=true, GIT_PAGER=cat,
+// PAGER=cat, LC_MESSAGES=C.
+//
+// Sandboxing: no shell is ever used; argv is built as a plain list. Output
+// is captured to stdout/stderr separately, capped at max_output_bytes,
+// bounded by a deadline (max(RunConfig.timeout_ms, tool_timeout_ms)), and
+// aborted on scope cancellation with the same own-process-group discipline
+// as the github tool.
+//
+// Deviations from the reference (intentional, local-first):
+//   - mr_checkout/mr_push are deferred (worktree machinery is out of scope).
+//   - mr_note diff-comment mode (path/line/oldLine) is deferred: it needs a
+//     nested JSON `position` body; this harness passes flat `glab api -f`
+//     fields only. General notes and discussion replies are implemented.
+//   - mr_discussions state/noteType filtering is deferred; discussions are
+//     returned unfiltered (the endpoint has no server-side filter).
+//   - pipeline_watch polls the pipeline only (no failed-job trace fetch);
+//     target resolution requires an explicit `pipeline`, `mr`, or `ref`
+//     (no git current-branch inference).
+//   - job_log resolves numeric job IDs and job URLs; job names are not
+//     resolved (pass an ID or URL).
+//   - write bodies use `glab api -f key=value` fields; nested JSON bodies
+//     (temp files + `--input`) are not used.
+//   - repo_view omits the reference's README fetch.
+//   - current project resolution uses `glab repo view -F json` (web_url /
+//     http_url_to_repo); token env vars are refused for hosts that are not
+//     gitlab.com or the configured GITLAB_HOST/GL_HOST instance (no glab
+//     config or checkout-remote trust sources).
+//   - `GhToolDetails`-style payloads are not emitted (Blood's ToolResult has
+//     no details contract consumed by the TUI).
+//
+// Wiring (owned by the parent, following the github precedent):
+//   - wire.blood: add "gitlab" to ADVERTISED_TOOL_NAMES; add a tool_fields
+//     entry (registry membership for is_known_tool/suggestions; the schema is
+//     hand-built in gitlab_tool_parameters() like todo/eval/github); extend
+//     validate_tool_arguments with `if resolved == "gitlab" { return
+//     gitlab_validate_arguments(arguments) }` (arrays/`mr` anyOf need it);
+//     extend tool_schema_for with `if name == "gitlab" { return
+//     gitlab_tool_parameters() }`; add a spec in build_default_tool_specs_for
+//     using gitlab_tool_description().
+
+// ── op registry ────────────────────────────────────────────────────────────
+
+pub const GITLAB_OP_NAMES: [str; 21] = [
+    "repo_view",
+    "file_read",
+    "issue_view",
+    "mr_discussions",
+    "search_mrs",
+    "search_issues",
+    "search_code",
+    "search_commits",
+    "search_projects",
+    "pipeline_list",
+    "pipeline_view",
+    "pipeline_watch",
+    "job_log",
+    "mr_create",
+    "mr_update",
+    "mr_checkout",
+    "mr_push",
+    "mr_note",
+    "mr_discussion_resolve",
+    "job_retry",
+    "ci_lint",
+]
+
+priv const GITLAB_READ_ONLY_OPS: [str; 13] = [
+    "repo_view",
+    "file_read",
+    "issue_view",
+    "mr_discussions",
+    "search_mrs",
+    "search_issues",
+    "search_code",
+    "search_commits",
+    "search_projects",
+    "pipeline_list",
+    "pipeline_view",
+    "pipeline_watch",
+    "job_log",
+]
+
+pub const GITLAB_INSTALL_MESSAGE: str = "GitLab CLI (glab) is not installed. Install it from https://gitlab.com/gitlab-org/cli."
+
+pub const GITLAB_REPO_CONTEXT_MESSAGE: str = "GitLab repository context is unavailable. Pass `repo` explicitly or run the tool inside a GitLab checkout."
+
+priv const GITLAB_HOST_ENV_NAMES: [str; 4] = ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"]
+priv const GITLAB_TOKEN_ENV_NAMES: [str; 3] = ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"]
+
+priv const GITLAB_SEARCH_LIMIT_DEFAULT: u64 = 10
+priv const GITLAB_SEARCH_LIMIT_MAX: u64 = 50
+priv const GITLAB_PAGE_SIZE: u64 = 100
+priv const GITLAB_JOB_LOG_TAIL_DEFAULT: u64 = 200
+priv const GITLAB_JOB_LOG_TAIL_MAX: u64 = 2000
+
+priv const GITLAB_WATCH_INTERVAL_DEFAULT_NS: u64 = 3_000_000_000
+priv const GITLAB_WATCH_INTERVAL_SLOW_NS: u64 = 15_000_000_000
+priv const GITLAB_WATCH_FAST_WINDOW_NS: u64 = 60_000_000_000
+priv const GITLAB_WATCH_MAX_POLL_FAILURES: u64 = 5
+
+/// True when `op` names one of the twenty-one reference gitlab operations.
+pub fn gitlab_is_known_op(op: view str) -> bool {
+    for name in GITLAB_OP_NAMES {
+        if op == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True for ops that only read GitLab state (the reference approval tier is
+/// "read" for these and "exec" for the rest).
+pub fn gitlab_op_readonly(op: view str) -> bool {
+    for name in GITLAB_READ_ONLY_OPS {
+        if op == name {
+            return true
+        }
+    }
+    false
+}
+
+/// True for the write ops (including the deferred checkout/push pair).
+pub fn gitlab_is_exec_op(op: view str) -> bool {
+    gitlab_is_known_op(op) && !gitlab_op_readonly(op)
+}
+
+/// Honest unsupported message for the deferred checkout/push ops.
+pub fn gitlab_exec_unsupported_message(op: view str) -> str {
+    "op '${op}' is not supported by this harness yet: gitlab tool mr_checkout and mr_push are deferred (mr_create, mr_update, mr_note, mr_discussion_resolve, job_retry, and ci_lint are available). Read-only ops (repo_view, file_read, issue_view, mr_discussions, search_mrs, search_issues, search_code, search_commits, search_projects, pipeline_list, pipeline_view, pipeline_watch, job_log) are available; for checkout/push, use the bash tool with the glab/git CLI directly."
+}
+
+// ── schema, description, declared fields ───────────────────────────────────
+
+/// The gitlab tool's wire schema (JSON Schema object, matching the OMP
+/// gitlabSchema field names and enums).
+pub fn gitlab_tool_parameters() -> std.json.Value {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["repo_view","file_read","issue_view","mr_discussions","search_mrs","search_issues","search_code","search_commits","search_projects","pipeline_list","pipeline_view","pipeline_watch","job_log","mr_create","mr_update","mr_checkout","mr_push","mr_note","mr_discussion_resolve","job_retry","ci_lint"]},"repo":{"type":"string"},"group":{"type":"string"},"ref":{"type":"string"},"path":{"type":"string"},"mr":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"issue":{"type":"string"},"force":{"type":"boolean"},"forceWithLease":{"type":"boolean"},"title":{"type":"string"},"body":{"type":"string"},"sourceBranch":{"type":"string"},"targetBranch":{"type":"string"},"draft":{"type":"boolean"},"fill":{"type":"boolean"},"removeSourceBranch":{"type":"boolean"},"squash":{"type":"boolean"},"reviewer":{"type":"array","items":{"type":"string"}},"assignee":{"type":"array","items":{"type":"string"}},"label":{"type":"array","items":{"type":"string"}},"discussionId":{"type":"string"},"resolved":{"type":"boolean"},"line":{"type":"number"},"oldLine":{"type":"number"},"resolvable":{"type":"boolean"},"internal":{"type":"boolean"},"state":{"type":"string"},"noteType":{"type":"string","enum":["diff","general","system","all"]},"author":{"type":"string"},"query":{"type":"string"},"since":{"type":"string"},"until":{"type":"string"},"dateField":{"type":"string","enum":["created","updated"]},"limit":{"type":"number"},"pipeline":{"type":"string"},"job":{"type":"string"},"tail":{"type":"number"},"dryRun":{"type":"boolean"},"includeJobs":{"type":"boolean"}},"required":["op"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    parsed
+}
+
+/// Model-facing gitlab tool description, condensed from the reference prompt.
+pub fn gitlab_tool_description() -> str {
+    "Run GitLab CLI (glab) operations: projects/files, issues, merge requests, search, and CI pipelines. Select the operation via `op`.\n- `repo`: `[host/]group/project` (nested groups allowed); qualify the host for a project outside the default instance. Omit it to use the current checkout (`glab repo view`).\n- `repo_view`: project metadata.\n- `file_read`: read `path` (optional `:start-end`/`:start-`/`:-N` line range) or list a directory; omit `path` for the root tree; `ref` selects the revision.\n- `issue_view`/`mr_discussions`: `issue`/`mr` accepts an IID, `!IID`, URL, or (for `mr`) a source branch name; `mr_discussions` returns discussions unfiltered.\n- `search_mrs`/`search_issues`/`search_code`/`search_commits`/`search_projects`: `query`, optional `since`/`until` (relative `3d`/`2w`/`1mo`, ISO date, or RFC 3339) and `dateField`; `state`/`author`/`label` filters where supported; `group` scopes project search.\n- `pipeline_list`/`pipeline_view`/`pipeline_watch`: target via `pipeline` (ID/URL), `mr`, or `ref`; `pipeline_view` accepts `includeJobs`; `pipeline_watch` polls until a terminal status.\n- `job_log`: `job` numeric ID or URL, `tail` lines (default 200, max 2000).\n- `mr_create`/`mr_update`/`mr_note`: `title`/`body`/`sourceBranch`/`targetBranch`/`draft`/`fill`/`removeSourceBranch`/`squash`/`reviewer`/`assignee`/`label`; `mr_note` replies via `discussionId` or posts a general note (diff comments deferred).\n- `mr_discussion_resolve`: `discussionId` (full or >=8-char prefix) + `resolved` (default true).\n- `job_retry`: retries a job by `job` ID/URL. `ci_lint`: lints CI config (`dryRun`, `ref`, `includeJobs`, `path`).\n- `mr_checkout`/`mr_push` are deferred: they return an explicit unsupported error."
+}
+
+/// The field names the gitlab tool declares (schema `properties` keys).
+pub fn gitlab_declared_fields() -> Vec<str> {
+    [
+        "op",
+        "repo",
+        "group",
+        "ref",
+        "path",
+        "mr",
+        "issue",
+        "force",
+        "forceWithLease",
+        "title",
+        "body",
+        "sourceBranch",
+        "targetBranch",
+        "draft",
+        "fill",
+        "removeSourceBranch",
+        "squash",
+        "reviewer",
+        "assignee",
+        "label",
+        "discussionId",
+        "resolved",
+        "line",
+        "oldLine",
+        "resolvable",
+        "internal",
+        "state",
+        "noteType",
+        "author",
+        "query",
+        "since",
+        "until",
+        "dateField",
+        "limit",
+        "pipeline",
+        "job",
+        "tail",
+        "dryRun",
+        "includeJobs",
+    ]
+}
+
+// ── validation ─────────────────────────────────────────────────────────────
+
+priv fn gl_is_digit(byte: u8) -> bool {
+    byte >= 48u8 && byte <= 57u8
+}
+
+/// Type/enum validation for the gitlab tool arguments. Returns `.Some(msg)`
+/// with a user-facing error, or `.None` when the arguments pass.
+pub fn gitlab_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("gitlab tool arguments must be a JSON object")
+    }
+    let .Some(op_value) = args.get_view("op") else {
+        return .Some("op is required")
+    }
+    if !op_value.is_str() {
+        return .Some("op must be a string")
+    }
+    let op = op_value.as_str() ?? ""
+    if !gitlab_is_known_op(op) {
+        return .Some("op '${op}' must be one of: repo_view, file_read, issue_view, mr_discussions, search_mrs, search_issues, search_code, search_commits, search_projects, pipeline_list, pipeline_view, pipeline_watch, job_log, mr_create, mr_update, mr_checkout, mr_push, mr_note, mr_discussion_resolve, job_retry, ci_lint")
+    }
+    let string_fields: [str; 18] = [
+        "repo",
+        "group",
+        "ref",
+        "path",
+        "issue",
+        "title",
+        "body",
+        "sourceBranch",
+        "targetBranch",
+        "discussionId",
+        "state",
+        "noteType",
+        "author",
+        "query",
+        "since",
+        "until",
+        "pipeline",
+        "job",
+    ]
+    for name in string_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_str() {
+                return .Some("field '${name}' must be a string")
+            }
+        }
+    }
+    if args.get_view("mr") is .Some(value) {
+        if value.is_str() {
+        } else if value.is_array() {
+            let count = value.len()
+            let i = 0u64
+            while i < count {
+                let .Some(item) = value.at_view(i) else {
+                    return .Some("field 'mr' array items must be strings")
+                }
+                if !item.is_str() {
+                    return .Some("field 'mr' array items must be strings")
+                }
+                i += 1u64
+            }
+        } else {
+            return .Some("field 'mr' must be a string or an array of strings")
+        }
+    }
+    let bool_fields: [str; 11] = [
+        "force",
+        "forceWithLease",
+        "draft",
+        "fill",
+        "removeSourceBranch",
+        "squash",
+        "resolved",
+        "resolvable",
+        "internal",
+        "dryRun",
+        "includeJobs",
+    ]
+    for name in bool_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_bool() {
+                return .Some("field '${name}' must be a boolean")
+            }
+        }
+    }
+    let number_fields: [str; 4] = ["line", "oldLine", "limit", "tail"]
+    for name in number_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_number() {
+                return .Some("field '${name}' must be a number")
+            }
+        }
+    }
+    let array_fields: [str; 3] = ["reviewer", "assignee", "label"]
+    for name in array_fields {
+        if args.get_view(name) is .Some(value) {
+            if !value.is_array() {
+                return .Some("field '${name}' must be an array of strings")
+            }
+            let count = value.len()
+            let i = 0u64
+            while i < count {
+                let .Some(item) = value.at_view(i) else {
+                    return .Some("field '${name}' array items must be strings")
+                }
+                if !item.is_str() {
+                    return .Some("field '${name}' array items must be strings")
+                }
+                i += 1u64
+            }
+        }
+    }
+    if args.get_view("dateField") is .Some(value) {
+        let text = value.as_str() ?? ""
+        if text != "created" && text != "updated" {
+            return .Some("field 'dateField' must be one of: created, updated")
+        }
+    }
+    if args.get_view("noteType") is .Some(value) {
+        let text = value.as_str() ?? ""
+        if text != "diff" && text != "general" && text != "system" && text != "all" {
+            return .Some("field 'noteType' must be one of: diff, general, system, all")
+        }
+    }
+    if op == "search_code" && (args.get_view("since").is_some() || args.get_view("until").is_some()) {
+        return .Some("search_code does not support since/until date filters; GitLab's blob search has no date bounds")
+    }
+    .None
+}
+
+// ── argument accessors ─────────────────────────────────────────────────────
+
+priv fn gl_arg_text(args: view std.json.Value, key: view str) -> str {
+    match args.get_view(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn gl_arg_bool(args: view std.json.Value, key: view str) -> bool {
+    match args.get_view(key) {
+        .Some(value) => {
+            if value.is_bool() {
+                value.as_bool() ?? false
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn gl_arg_u64(args: view std.json.Value, key: view str) -> u64 {
+    match args.get_view(key) {
+        .Some(value) => {
+            if value.is_number() {
+                value.as_u64() ?? 0u64
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn gl_arg_str_list(args: view std.json.Value, key: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    match args.get_view(key) {
+        .Some(value) => {
+            if value.is_array() {
+                let count = value.len()
+                let i = 0u64
+                while i < count {
+                    let .Some(item) = value.at_view(i) else {
+                        break
+                    }
+                    let text = std.text.trim(item.as_str() ?? "")
+                    if text.len() > 0u64 {
+                        out.push(text)
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn gl_json_str(value: view std.json.Value, key: view str) -> str {
+    match value.get_view(key) {
+        .Some(field) => field.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn gl_json_u64(value: view std.json.Value, key: view str) -> Option<u64> {
+    match value.get_view(key) {
+        .Some(field) => {
+            if field.is_number() {
+                field.as_u64()
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Identifier field (`id`/`iid`) as a display string. GitLab returns these as
+/// JSON numbers, which `gl_json_str` would render as "" (as_str is str-only).
+priv fn gl_json_id_str(value: view std.json.Value, key: view str) -> str {
+    match gl_json_u64(value, key) {
+        .Some(n) => "${n}",
+        .None => gl_json_str(value, key),
+    }
+}
+
+priv fn gl_array_len(items: Option<view std.json.Value>) -> u64 {
+    match items {
+        .Some(value) => value.len(),
+        .None => 0u64,
+    }
+}
+
+/// `limit`: absent defaults/caps like resolveSearchLimit (default 10, max
+/// 50); a present value must be positive.
+pub fn gl_resolve_search_limit(args: view std.json.Value) -> Result<u64, str> {
+    match args.get_view("limit") {
+        .Some(value) => {
+            if !value.is_number() {
+                return .Err("limit must be a positive number")
+            }
+            let limit = value.as_u64() ?? 0u64
+            if limit == 0u64 {
+                return .Err("limit must be a positive number")
+            }
+            if limit > GITLAB_SEARCH_LIMIT_MAX {
+                .Ok(GITLAB_SEARCH_LIMIT_MAX)
+            } else {
+                .Ok(limit)
+            }
+        },
+        .None => .Ok(GITLAB_SEARCH_LIMIT_DEFAULT),
+    }
+}
+
+/// `tail`: positive, default 200, clamped to 2000 (JOB_LOG_TAIL_*).
+pub fn gl_resolve_tail_limit(args: view std.json.Value) -> Result<u64, str> {
+    match args.get_view("tail") {
+        .Some(value) => {
+            if !value.is_number() {
+                return .Err("tail must be a positive number")
+            }
+            let tail = value.as_u64() ?? 0u64
+            if tail == 0u64 {
+                return .Err("tail must be a positive number")
+            }
+            if tail > GITLAB_JOB_LOG_TAIL_MAX {
+                .Ok(GITLAB_JOB_LOG_TAIL_MAX)
+            } else {
+                .Ok(tail)
+            }
+        },
+        .None => .Ok(GITLAB_JOB_LOG_TAIL_DEFAULT),
+    }
+}
+
+// ── project / host resolution ──────────────────────────────────────────────
+
+/// Resolved GitLab project reference: `full` is `host/path`.
+pub struct GitlabProjectRef {
+    pub host: str,
+    pub path: str,
+    pub full: str,
+}
+
+/// A parsed `group/project` reference with host and id (from mr/issue/
+/// pipeline/job URLs).
+pub struct GitlabResourceRef {
+    pub host: str,
+    pub path: str,
+    pub id: u64,
+}
+
+priv fn gl_host_segment(segment: view str) -> bool {
+    segment.contains(".") || segment.contains(":") || segment == "localhost"
+}
+
+priv fn gl_valid_path_segment(segment: view str) -> bool {
+    if segment.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < segment.len() {
+        let byte = segment.byte(i)
+        let ok = (byte >= 48u8 && byte <= 57u8)
+            || (byte >= 65u8 && byte <= 90u8)
+            || (byte >= 97u8 && byte <= 122u8)
+            || byte == 46u8
+            || byte == 45u8
+            || byte == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gl_strip_url_scheme(value: view str) -> str {
+    let work = value.to_owned()
+    let body = ""
+    if work.starts_with("https://") {
+        body = work[8u64..work.len()].clone()
+    } else if work.starts_with("http://") {
+        body = work[7u64..work.len()].clone()
+    } else {
+        body = work
+    }
+    let slash: Option<u64> = try {
+        .Some(body.find("/")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match slash {
+        .Some(index) => body[0u64..index].clone(),
+        .None => body,
+    }
+}
+
+/// Parses `[host/]group/project` (or `https://HOST/group/project`) like the
+/// reference parseGitlabNamespaceRef: a leading segment containing `.`/`:`
+/// (or `localhost`) is the host; nested groups are allowed; trailing slashes
+/// and a `.git` suffix are stripped.
+pub fn gitlab_parse_project_ref(raw: view str, fallback_host: view str) -> Result<GitlabProjectRef, str> {
+    let trimmed = std.text.trim(raw.to_owned())
+    if trimmed.len() == 0u64 {
+        return .Err("project reference must not be empty")
+    }
+    let work = trimmed.clone()
+    if work.starts_with("https://") {
+        work = work[8u64..work.len()].clone()
+    } else if work.starts_with("http://") {
+        work = work[7u64..work.len()].clone()
+    }
+    let slash: Option<u64> = try {
+        .Some(work.find("/")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let before = ""
+    let after = ""
+    match slash {
+        .Some(index) => {
+            before = work[0u64..index].clone()
+            after = work[index + 1u64..work.len()].clone()
+        },
+        .None => {
+            before = ""
+            after = work.clone()
+        },
+    }
+    let host = ""
+    let rest = ""
+    if before.len() > 0u64 && gl_host_segment(before) {
+        host = before
+        rest = after
+    } else {
+        host = ""
+        rest = work.clone()
+    }
+    let path_part = rest
+    while path_part.len() > 0u64 && path_part.ends_with("/") {
+        path_part = path_part[0u64..path_part.len() - 1u64].clone()
+    }
+    if path_part.ends_with(".git") {
+        path_part = path_part[0u64..path_part.len() - 4u64].clone()
+    }
+    if path_part.len() == 0u64 {
+        return .Err("invalid GitLab project reference '${trimmed}': expected [host/]group/project")
+    }
+    let segments = path_part.split("/")
+    let segment_count = segments.len()
+    if segment_count < 2u64 {
+        return .Err("invalid GitLab project reference '${trimmed}': expected [host/]group/project")
+    }
+    let path_segments: Vec<str> = []
+    let i = 0u64
+    while i < segment_count {
+        let segment = segments.get_view(i) ?? ""
+        if !gl_valid_path_segment(segment) {
+            return .Err("invalid GitLab project reference '${trimmed}': segments must match [A-Za-z0-9_.-]+")
+        }
+        path_segments.push(segment.to_owned())
+        i += 1u64
+    }
+    let final_host = ""
+    if host.len() > 0u64 {
+        final_host = host
+    } else {
+        final_host = fallback_host.to_owned()
+    }
+    if std.text.trim(final_host.clone()).len() == 0u64 {
+        return .Err("invalid GitLab project reference '${trimmed}': host is empty")
+    }
+    let lower_host = std.text.ascii_lower_str(final_host)
+    let path = std.text.join(path_segments, "/")
+    .Ok(GitlabProjectRef {
+        host: lower_host,
+        path: path.clone(),
+        full: "${lower_host}/${path}",
+    })
+}
+
+/// Parses `https://HOST/group/project/-/merge_requests/42` (and the legacy
+/// `.../merge_requests/42` form) for the `merge_requests`/`issues`/
+/// `pipelines`/`jobs` resources.
+pub fn gitlab_parse_resource_url(raw: view str, resource: view str) -> Result<GitlabResourceRef, str> {
+    let work = std.text.trim(raw.to_owned())
+    if work.starts_with("https://") {
+        work = work[8u64..work.len()].clone()
+    } else if work.starts_with("http://") {
+        work = work[7u64..work.len()].clone()
+    }
+    let slash: Option<u64> = try {
+        .Some(work.find("/")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(slash_index) = slash else {
+        return .Err("invalid GitLab ${resource} URL: '${raw}'")
+    }
+    let host = work[0u64..slash_index].clone()
+    let remainder = work[slash_index + 1u64..work.len()].clone()
+    let segments = remainder.split("/")
+    let count = segments.len()
+    let marker_index = count
+    let i = 0u64
+    while i < count {
+        let segment = segments.get_view(i) ?? ""
+        if segment == resource {
+            marker_index = i
+            break
+        }
+        i += 1u64
+    }
+    if marker_index >= count || marker_index + 1u64 >= count {
+        return .Err("invalid GitLab ${resource} URL: '${raw}' (expected .../${resource}/<id>)")
+    }
+    let id_text = segments.get_view(marker_index + 1u64) ?? ""
+    let id = match gl_parse_positive_int(id_text) {
+        .Some(value) => value,
+        .None => return .Err("invalid GitLab ${resource} URL: '${raw}' (id must be numeric)"),
+    }
+    let path_end = marker_index
+    let path_segments: Vec<str> = []
+    let j = 0u64
+    while j < path_end {
+        let segment = segments.get_view(j) ?? ""
+        if segment.len() > 0u64 && segment != "-" {
+            path_segments.push(segment.to_owned())
+        }
+        j += 1u64
+    }
+    if path_segments.len() < 2u64 {
+        return .Err("invalid GitLab ${resource} URL: '${raw}' (missing project path)")
+    }
+    let path = std.text.join(path_segments, "/")
+    .Ok(GitlabResourceRef {
+        host: std.text.ascii_lower_str(host),
+        path: path,
+        id: id,
+    })
+}
+
+/// Parses a positive decimal integer (no sign, no empty).
+pub fn gl_parse_positive_int(text: view str) -> Option<u64> {
+    let trimmed = std.text.trim(text.to_owned())
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let i = 0u64
+    while i < trimmed.len() {
+        if !gl_is_digit(trimmed.byte(i)) {
+            return .None
+        }
+        i += 1u64
+    }
+    let value = std.num.parse_u64(trimmed) ?? 0u64
+    if value == 0u64 {
+        .None
+    } else {
+        .Some(value)
+    }
+}
+
+/// The configured default host: GITLAB_HOST/GITLAB_URI/GITLAB_URL/GL_HOST
+/// (scheme and path stripped, lowercased), else gitlab.com.
+pub fn gitlab_default_host(env: view std.sys.EnvMap) -> str {
+    let host = ""
+    let found = false
+    for name in GITLAB_HOST_ENV_NAMES {
+        if !found {
+            match env.get(name) {
+                .Some(value) => {
+                    let trimmed = std.text.trim(value)
+                    if trimmed.len() > 0u64 {
+                        host = gl_strip_url_scheme(trimmed)
+                        found = true
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if found && host.len() > 0u64 {
+        return std.text.ascii_lower_str(host)
+    }
+    "gitlab.com"
+}
+
+priv fn gitlab_env_has_token(env: view std.sys.EnvMap) -> bool {
+    for name in GITLAB_TOKEN_ENV_NAMES {
+        match env.get(name) {
+            .Some(value) => {
+                if std.text.trim(value).len() > 0u64 {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// The reference refuses to send token env vars to untrusted hosts; this
+/// harness trusts gitlab.com and the configured GITLAB_HOST/GL_HOST only.
+pub fn gitlab_assert_host_trusted(host: view str, env: view std.sys.EnvMap) -> Option<str> {
+    if !gitlab_env_has_token(env) {
+        return .None
+    }
+    if host == "gitlab.com" || host == gitlab_default_host(env) {
+        return .None
+    }
+    .Some("Refusing to send GitLab token environment variables to untrusted host '${host}': the host does not match gitlab.com or the configured GITLAB_HOST/GL_HOST instance. Use a trusted host, or clear the token environment variables.")
+}
+
+/// The `projects/<url-encoded path>` API prefix for a project.
+pub fn gitlab_project_api_path(project: view GitlabProjectRef) -> str {
+    "projects/${github_uri_encode_segment(project.path)}"
+}
+
+/// The web URL for a project.
+pub fn gitlab_project_web_url(project: view GitlabProjectRef) -> str {
+    "https://${project.host}/${project.path}"
+}
+
+// ── date bounds ────────────────────────────────────────────────────────────
+
+priv fn gl_utc_date_text(ns: i64) -> str {
+    let ts = std.time.Timestamp { ns: ns }
+    let iso = std.time.format_rfc3339(ts)
+    if iso.len() >= 10u64 {
+        return iso[0u64..10u64].clone()
+    }
+    iso
+}
+
+/// Upper-bound date-only text becomes end-of-day so `until` stays inclusive.
+priv fn gl_end_bound_text(text: view str, is_end: bool) -> str {
+    if is_end && text.len() == 10u64 {
+        return "${text}T23:59:59Z"
+    }
+    text.to_owned()
+}
+
+/// Resolves a date bound to a GitLab API literal: relative durations
+/// (`3d`, `12h`, `2w`, `1mo`, `1y`) become `YYYY-MM-DD` (UTC), ISO dates
+/// pass through, RFC 3339 datetimes normalize to UTC seconds precision.
+pub fn gl_iso_bound(raw: view str, is_end: bool, now_ns: i64) -> Result<str, str> {
+    let text = raw.to_owned()
+    let trimmed = std.text.trim(text.clone())
+    if trimmed.len() == 0u64 {
+        return .Err("date bound must not be empty")
+    }
+    let invalid_message = "invalid date bound: ${text}. Expected a relative duration like \"3d\", \"12h\", \"2w\", \"1mo\", \"1y\", an ISO date \"YYYY-MM-DD\", or an ISO datetime."
+    let lower = std.text.ascii_lower_str(trimmed.clone())
+    let i = 0u64
+    while i < lower.len() && gl_is_digit(lower.byte(i)) {
+        i += 1u64
+    }
+    if i > 0u64 {
+        let j = i
+        while j < lower.len() && (lower.byte(j) == 32u8 || lower.byte(j) == 9u8) {
+            j += 1u64
+        }
+        let unit = if j < lower.len() {
+            lower[j..lower.len()]
+        } else {
+            ""
+        }
+        let is_relative = unit == "m" || unit == "h" || unit == "d" || unit == "w" || unit == "mo" || unit == "y"
+        if is_relative {
+            let count = match gl_parse_positive_int(lower[0u64..i]) {
+                .Some(value) => value,
+                .None => 0u64,
+            }
+            if count > 100_000u64 {
+                return .Err(invalid_message)
+            }
+            let today_text = gl_utc_date_text(now_ns)
+            if unit == "mo" || unit == "y" {
+                let parsed_date: Result<std.time.Date, str> = try {
+                    .Ok(std.time.parse_date(today_text)?)
+                } catch {
+                    std.Malformed { .. } => .Err("bad"),
+                }
+                match parsed_date {
+                    .Ok(today) => {
+                        let months: i64 = if unit == "mo" { count.to_i64() } else { count.to_i64() * 12i64 }
+                        return .Ok(gl_end_bound_text(std.time.format_date(std.time.add_months(today, -months)), is_end))
+                    },
+                    .Err(_) => {
+                        return .Err(invalid_message)
+                    },
+                }
+            }
+            let unit_seconds: u64 = if unit == "m" {
+                60u64
+            } else if unit == "h" {
+                3600u64
+            } else if unit == "d" {
+                86400u64
+            } else {
+                604800u64
+            }
+            if count > 3_000_000u64 / unit_seconds {
+                return .Err(invalid_message)
+            }
+            let total_seconds = count * unit_seconds
+            let delta_ns: i64 = (total_seconds * 1_000_000_000u64).to_i64()
+            return .Ok(gl_end_bound_text(gl_utc_date_text(now_ns - delta_ns), is_end))
+        }
+    }
+    let parsed_date: Result<std.time.Date, str> = try {
+        .Ok(std.time.parse_date(trimmed.clone())?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    match parsed_date {
+        .Ok(_) => {
+            return .Ok(gl_end_bound_text(trimmed, is_end))
+        },
+        .Err(_) => {},
+    }
+    let parsed_ts: Result<std.time.Timestamp, str> = try {
+        .Ok(std.time.parse_rfc3339(trimmed.clone())?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    match parsed_ts {
+        .Ok(ts) => {
+            let iso = std.time.format_rfc3339(ts)
+            let dot = iso.find(".") ?? iso.len()
+            if dot < iso.len() {
+                return .Ok("${iso[0u64..dot]}Z")
+            }
+            .Ok(iso)
+        },
+        .Err(_) => .Err(invalid_message),
+    }
+}
+
+/// Builds GitLab date query pairs from `since`/`until` + `dateField`
+/// (created → created_after/created_before; updated → updated_after/
+/// updated_before). Empty when neither bound is set.
+pub fn gl_build_date_queries(args: view std.json.Value, now_ns: i64) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    let since = gl_arg_text(args, "since")
+    let until = gl_arg_text(args, "until")
+    if since.len() == 0u64 && until.len() == 0u64 {
+        return .Ok(out)
+    }
+    let date_field = gl_arg_text(args, "dateField")
+    let prefix = if date_field == "updated" { "updated" } else { "created" }
+    if since.len() > 0u64 {
+        let value = match gl_iso_bound(since, false, now_ns) {
+            .Ok(text) => text,
+            .Err(message) => return .Err(message),
+        }
+        out.push(("${prefix}_after", value))
+    }
+    if until.len() > 0u64 {
+        let value = match gl_iso_bound(until, true, now_ns) {
+            .Ok(text) => text,
+            .Err(message) => return .Err(message),
+        }
+        out.push(("${prefix}_before", value))
+    }
+    .Ok(out)
+}
+
+// ── argv builders ──────────────────────────────────────────────────────────
+
+priv fn gl_bool_text(value: bool) -> str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Builds `glab api` argv: `["api", "--hostname", host]` + `-X METHOD` (or
+/// `-X GET` when only query pairs exist) + endpoint + `-f key=value` pairs.
+/// Mirrors the reference prepareGlabApiArgs; `-f` doubles as the write body
+/// fields (gh-api conventions). Never through a shell.
+pub fn gitlab_api_argv(host: view str, endpoint: view str, method: view str, fields: view Vec<(str, str)>) -> Vec<str> {
+    let argv: Vec<str> = ["api", "--hostname", host.to_owned()]
+    if method.len() > 0u64 {
+        argv.push("-X")
+        argv.push(method.to_owned())
+    } else if fields.len() > 0u64 {
+        argv.push("-X")
+        argv.push("GET")
+    }
+    argv.push(endpoint.to_owned())
+    for pair in fields.view_of() {
+        let (key, value) = pair
+        argv.push("-f")
+        argv.push("${key}=${value}")
+    }
+    argv
+}
+
+/// `glab mr create` argv (OMP gl-mr.ts): `--push=false --yes` plus the
+/// requested flags; the description passes as one argv element (no temp
+/// file). `fill` is mutually exclusive with title/body; a title is required
+/// unless `fill` is true.
+pub fn gitlab_mr_create_argv(args: view std.json.Value, project: view GitlabProjectRef) -> Result<Vec<str>, str> {
+    let title = std.text.trim(gl_arg_text(args, "title"))
+    let body = gl_arg_text(args, "body")
+    let fill = gl_arg_bool(args, "fill")
+    if fill && (title.len() > 0u64 || std.text.trim(body).len() > 0u64) {
+        return .Err("fill is mutually exclusive with title and body")
+    }
+    if !fill && title.len() == 0u64 {
+        return .Err("title is required unless fill is true")
+    }
+    let argv: Vec<str> = ["mr", "create", "--push=false", "--yes", "-R", gitlab_project_web_url(project)]
+    let source_branch = gl_arg_text(args, "sourceBranch")
+    if source_branch.len() > 0u64 {
+        argv.push("--source-branch")
+        argv.push(source_branch)
+    }
+    let target_branch = gl_arg_text(args, "targetBranch")
+    if target_branch.len() > 0u64 {
+        argv.push("--target-branch")
+        argv.push(target_branch)
+    }
+    if gl_arg_bool(args, "draft") {
+        argv.push("--draft")
+    }
+    if fill {
+        argv.push("--fill")
+    } else {
+        argv.push("--title")
+        argv.push(title)
+        if std.text.trim(body).len() > 0u64 {
+            argv.push("--description")
+            argv.push(body)
+        }
+    }
+    if args.get_view("removeSourceBranch").is_some() {
+        argv.push("--remove-source-branch=${gl_bool_text(gl_arg_bool(args, "removeSourceBranch"))}")
+    }
+    if args.get_view("squash").is_some() {
+        argv.push("--squash-before-merge=${gl_bool_text(gl_arg_bool(args, "squash"))}")
+    }
+    for reviewer in gl_arg_str_list(args, "reviewer") {
+        argv.push("--reviewer")
+        argv.push(reviewer.clone())
+    }
+    for assignee in gl_arg_str_list(args, "assignee") {
+        argv.push("--assignee")
+        argv.push(assignee.clone())
+    }
+    for label in gl_arg_str_list(args, "label") {
+        argv.push("--label")
+        argv.push(label.clone())
+    }
+    .Ok(argv)
+}
+
+/// `glab mr update` CLI argv (the title/draft/target-branch/reviewer/
+/// assignee/label flags); body/removeSourceBranch/squash go through the
+/// merge_requests API PUT in the executor.
+pub fn gitlab_mr_update_argv(args: view std.json.Value, project: view GitlabProjectRef, iid: u64) -> Result<Vec<str>, str> {
+    let title = std.text.trim(gl_arg_text(args, "title"))
+    let has_draft_change = args.get_view("draft").is_some()
+    let target_branch = gl_arg_text(args, "targetBranch")
+    let reviewers = gl_arg_str_list(args, "reviewer")
+    let assignees = gl_arg_str_list(args, "assignee")
+    let labels = gl_arg_str_list(args, "label")
+    if title.len() == 0u64
+        && !has_draft_change
+        && target_branch.len() == 0u64
+        && reviewers.len() == 0u64
+        && assignees.len() == 0u64
+        && labels.len() == 0u64
+    {
+        return .Err("mr_update requires at least one of title, draft, targetBranch, reviewer, assignee, or label (body/removeSourceBranch/squash are applied via the API)")
+    }
+    let argv: Vec<str> = ["mr", "update", "${iid}", "-R", gitlab_project_web_url(project), "--yes"]
+    if title.len() > 0u64 {
+        argv.push("--title")
+        argv.push(title)
+    }
+    if has_draft_change {
+        if gl_arg_bool(args, "draft") {
+            argv.push("--draft")
+        } else {
+            argv.push("--ready")
+        }
+    }
+    if target_branch.len() > 0u64 {
+        argv.push("--target-branch")
+        argv.push(target_branch)
+    }
+    for reviewer in reviewers {
+        argv.push("--reviewer")
+        argv.push(reviewer.clone())
+    }
+    for assignee in assignees {
+        argv.push("--assignee")
+        argv.push(assignee.clone())
+    }
+    for label in labels {
+        argv.push("--label")
+        argv.push(label.clone())
+    }
+    .Ok(argv)
+}
+
+/// `glab ci lint` argv (text output, not JSON).
+pub fn gitlab_ci_lint_argv(args: view std.json.Value, project: Option<view GitlabProjectRef>) -> Result<Vec<str>, str> {
+    let path = std.text.trim(gl_arg_text(args, "path"))
+    if path.starts_with("-") {
+        return .Err("path must not start with '-'")
+    }
+    let argv: Vec<str> = ["ci", "lint"]
+    match project {
+        .Some(value) => {
+            argv.push("-R")
+            argv.push(gitlab_project_web_url(value))
+        },
+        .None => {},
+    }
+    if gl_arg_bool(args, "dryRun") {
+        argv.push("--dry-run")
+    }
+    let reference = gl_arg_text(args, "ref")
+    if reference.len() > 0u64 {
+        argv.push("--ref")
+        argv.push(reference)
+    }
+    if gl_arg_bool(args, "includeJobs") {
+        argv.push("--include-jobs")
+    }
+    if path.len() > 0u64 {
+        argv.push(path)
+    }
+    .Ok(argv)
+}
+
+/// Current-project resolution argv (reference glab-mr.ts): JSON fields from
+/// `glab repo view`.
+pub fn gitlab_current_project_argv() -> Vec<str> {
+    ["repo", "view", "-F", "json"]
+}
+
+// ── failure messages ───────────────────────────────────────────────────────
+
+/// Maps a failed `glab` run to the reference message: authentication hints
+/// first, else the checkout-context hint, else the trimmed stderr/stdout,
+/// else the generic `GitLab CLI command failed: glab …` text.
+pub fn gitlab_failure_message(argv: view Vec<str>, stdout: view str, stderr: view str, host: view str) -> str {
+    let picked = if stderr.len() > 0u64 {
+        stderr.to_owned()
+    } else {
+        stdout.to_owned()
+    }
+    let message = std.text.trim(picked)
+    if message.contains("glab auth login") || message.contains("401 Unauthorized") || message.contains("has not been authenticated") || message.contains("token is expired") {
+        return "GitLab CLI is not authenticated for ${host}. Run `glab auth login --hostname ${host}`."
+    }
+    if message.contains("not a git repository") || message.contains("no git remotes found") || message.contains("unable to determine current project") {
+        return GITLAB_REPO_CONTEXT_MESSAGE
+    }
+    if message.len() > 0u64 {
+        return message
+    }
+    let joined = "glab"
+    for arg in argv.view_of() {
+        joined.push(" ")
+        joined.push(arg.clone())
+    }
+    "GitLab CLI command failed: ${joined}"
+}
+
+// ── child environment ──────────────────────────────────────────────────────
+
+/// Non-interactive overrides for `glab` children (OMP GLAB_NO_PROMPT env
+/// plus git hygiene); GITLAB_TOKEN/GITLAB_HOST/GL_HOST pass through
+/// `filter_child_shell_env` untouched.
+pub fn gitlab_env_overrides() -> Vec<(str, str)> {
+    [
+        ("GLAB_NO_PROMPT", "1"),
+        ("GLAB_CHECK_UPDATE", "false"),
+        ("NO_COLOR", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", "true"),
+        ("GIT_EDITOR", "true"),
+        ("GIT_PAGER", "cat"),
+        ("PAGER", "cat"),
+        ("LC_MESSAGES", "C"),
+    ]
+}
+
+/// Replaces or appends one `NAME=VALUE` entry in a child env list.
+pub fn gitlab_env_set(entries: Vec<str>, name: view str, value: view str) -> Vec<str> {
+    let prefix = "${name}="
+    let out: Vec<str> = []
+    for entry in entries {
+        if !entry.starts_with(prefix) {
+            out.push(entry.clone())
+        }
+    }
+    out.push("${name}=${value}")
+    out
+}
+
+/// The child environment for `glab`: the dispatch env filtered through
+/// `filter_child_shell_env` (provider secrets and git repo-location pins
+/// stripped; GITLAB_TOKEN / GITLAB_HOST / GITLAB_URI / GL_HOST /
+/// GITLAB_PASSWORD preserved) plus non-interactive overrides.
+pub fn gitlab_child_env(env: view std.sys.EnvMap) -> Vec<str> {
+    let configured_secret: str = match env.get("HARNESS_API_KEY_ENV") {
+        .Some(value) => value,
+        .None => "",
+    }
+    let out = filter_child_shell_env(env, configured_secret)
+    for pair in gitlab_env_overrides() {
+        let (pair_name, pair_value) = pair
+        out = gitlab_env_set(out, pair_name.clone(), pair_value.clone())
+    }
+    out
+}
+
+// ── process execution ──────────────────────────────────────────────────────
+
+priv struct GitlabProcOutcome {
+    pub ok: bool,
+    pub message: str,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Runs one bounded `glab` child: own process group, deadline from
+/// `cmd.timeout_ns`, output captured separately and capped, aborted on scope
+/// cancellation or the output limit. `ok == false` with a non-empty `message`
+/// is a transport failure (cancelled/timed out/limit/spawn); with an empty
+/// message it is a normal non-zero exit the caller maps with
+/// gitlab_failure_message.
+priv fn gitlab_exec(cmd: std.sys.Command, config: RunConfig) -> GitlabProcOutcome needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let budget_ns = cmd.timeout_ns
+    let started_ns = std.sys.Clock.now()
+    let cap = if config.max_output_bytes == 0u64 { std.sys.MAX_CAPTURE_BYTES } else { config.max_output_bytes }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = std.sys.IoKind.message(kind)
+            return GitlabProcOutcome { ok: false, message: "could not start the GitLab CLI: ${message}", stdout: "", stderr: "" }
+        },
+    }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    let status: Option<std.sys.Exit> = .None
+    while status is .None || !stdout_eof || !stderr_eof {
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return GitlabProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if budget_ns > 0u64 {
+            let now = std.sys.Clock.now()
+            if now >= started_ns && now - started_ns >= budget_ns {
+                child.abort()
+                return GitlabProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+            }
+        }
+        let step_error: Option<std.sys.IoError> = try {
+            if !stdout_eof {
+                let count = child.read_stdout_within(mut stdout, 0u64)?
+                if count == 0u64 {
+                    stdout_eof = true
+                }
+            }
+            if !stderr_eof {
+                let count = child.read_stderr_within(mut stderr, 0u64)?
+                if count == 0u64 {
+                    stderr_eof = true
+                }
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => .None,
+            error => .Some(error),
+        }
+        if step_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return GitlabProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        let budget_expired = false
+        let wait_error: Option<std.sys.IoError> = try {
+            if status is .None {
+                status = child.wait_within(0u64)?
+            }
+            .None
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {
+                budget_expired = true
+                .None
+            },
+            error => .Some(error),
+        }
+        if budget_expired {
+            child.abort()
+            return GitlabProcOutcome { ok: false, message: "timed out", stdout: "", stderr: "" }
+        }
+        if wait_error is .Some(error) {
+            child.abort()
+            if std.tasks.scope_cancelled() {
+                return GitlabProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+            }
+            fail error
+        }
+        if std.tasks.scope_cancelled() {
+            child.abort()
+            return GitlabProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+        }
+        if stdout.len() > cap || stderr.len() > cap {
+            child.abort()
+            return GitlabProcOutcome { ok: false, message: "output limit reached", stdout: "", stderr: "" }
+        }
+        if status is .Some(_) && stdout_eof && stderr_eof {
+            break
+        }
+        std.tasks.fiber_sleep(10_000_000u64)
+    }
+    if std.tasks.scope_cancelled() {
+        child.abort()
+        return GitlabProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }
+    }
+    let exit = child.close_exit()?
+    let exit_ok = match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    GitlabProcOutcome { ok: exit_ok, message: "", stdout: stdout.into_str_lossy(), stderr: stderr.into_str_lossy() }
+}
+
+/// Builds the `std.sys.Command` for one `glab` invocation: argv as plain
+/// arguments (never through a shell), the resolved deadline, and the
+/// pre-filtered child environment.
+pub fn gitlab_build_command(program: view str, argv: view Vec<str>, timeout_ms: u64, move env: Option<Vec<str>>) -> std.sys.Command {
+    let cmd = std.sys.command(program.to_owned())
+    for arg in argv.view_of() {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    cmd.timeout_ns = timeout_ms * 1000000u64
+    cmd.env = env
+    cmd
+}
+
+/// Per-invocation deadline: the same tool ceiling the github tool uses
+/// (`max(RunConfig.timeout_ms, RunConfig.tool_timeout_ms)`).
+pub fn gitlab_timeout_ceiling_ms(config: RunConfig) -> u64 {
+    std.num.max<u64>(config.timeout_ms, config.tool_timeout_ms)
+}
+
+/// Runs `glab` and parses stdout as JSON. Failure text follows the reference
+/// (transport errors verbatim; non-zero exits mapped through
+/// gitlab_failure_message; empty/invalid JSON reported explicitly).
+priv fn gitlab_exec_json(argv: view Vec<str>, cmd: std.sys.Command, config: RunConfig, host: view str) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let outcome = gitlab_exec(cmd, config)?
+    if !outcome.ok {
+        if outcome.message.len() > 0u64 {
+            return .Err(outcome.message)
+        }
+        return .Err(gitlab_failure_message(argv, outcome.stdout, outcome.stderr, host))
+    }
+    let text = std.text.trim(outcome.stdout)
+    if text.len() == 0u64 {
+        return .Err("GitLab CLI returned empty output.")
+    }
+    let parsed: Result<std.json.Value, str> = try {
+        .Ok(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .Err("bad"),
+    }
+    match parsed {
+        .Ok(value) => .Ok(value),
+        .Err(_) => .Err("GitLab CLI returned invalid JSON output."),
+    }
+}
+
+/// Runs `glab` and returns stdout verbatim (trace/ci-lint text output).
+priv fn gitlab_run_text(glab_path: view str, argv: view Vec<str>, config: RunConfig, env: view std.sys.EnvMap, host: view str) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = gitlab_build_command(glab_path, argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+    let outcome = gitlab_exec(cmd, config)?
+    if !outcome.ok {
+        if outcome.message.len() > 0u64 {
+            return .Err(outcome.message)
+        }
+        return .Err(gitlab_failure_message(argv, outcome.stdout, outcome.stderr, host))
+    }
+    .Ok(outcome.stdout)
+}
+
+/// One `glab api` GET/POST/PUT/DELETE call, parsed as JSON.
+priv fn gitlab_api_call(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, host: view str, endpoint: view str, method: view str, fields: view Vec<(str, str)>) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let argv = gitlab_api_argv(host, endpoint, method, fields)
+    let cmd = gitlab_build_command(glab_path, argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+    gitlab_exec_json(argv, cmd, config, host)?
+}
+
+// ── ToolResult helpers ──────────────────────────────────────────────────────
+
+priv fn gitlab_failure(call_id: view str, message: view str) -> ToolResult {
+    ToolResult {
+        call_id: call_id.to_owned(),
+        ok: false,
+        output: "",
+        error: message.to_owned(),
+    }
+}
+
+priv fn gitlab_text_result(call_id: view str, text: str, config: RunConfig) -> ToolResult {
+    let capped = cap_output_text(text.clone(), config.max_output_bytes)
+    ToolResult {
+        call_id: call_id.to_owned(),
+        ok: true,
+        output: capped,
+        error: "",
+    }
+}
+
+// ── output helpers ──────────────────────────────────────────────────────────
+
+priv fn gl_push_line(mut lines: Vec<str>, line: view str) {
+    lines.push(line.to_owned())
+}
+
+/// Normalizes note/file text: CRLF/CR → LF, tabs → four spaces, trailing
+/// whitespace trimmed (the reference normalizeBlock shape).
+priv fn gl_normalize_text(text: view str) -> str {
+    let work = text.to_owned()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let len = work.len()
+    while i < len {
+        let byte = work.byte(i)
+        if byte == 13u8 {
+            if i + 1u64 < len && work.byte(i + 1u64) == 10u8 {
+                out.push_byte(10u8)
+                i += 2u64
+            } else {
+                out.push_byte(10u8)
+                i += 1u64
+            }
+        } else if byte == 9u8 {
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 1u64
+        } else {
+            out.push_byte(byte)
+            i += 1u64
+        }
+    }
+    let normalized = out.into_str_lossy()
+    let end = normalized.len()
+    while end > 0u64 {
+        let byte = normalized.byte(end - 1u64)
+        if byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    normalized[0u64..end].clone()
+}
+
+/// GitLab's files API returns base64 with embedded newlines; the decoder
+/// receives only the alphabet bytes.
+priv fn gl_strip_base64_whitespace(text: view str) -> str {
+    let work = text.to_owned()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < work.len() {
+        let byte = work.byte(i)
+        if byte != 32u8 && byte != 9u8 && byte != 10u8 && byte != 13u8 && byte != 12u8 && byte != 11u8 {
+            out.push_byte(byte)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn gl_strip_trailing_slashes(text: view str) -> str {
+    let work = text.to_owned()
+    let end = work.len()
+    while end > 0u64 && work.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    work[0u64..end].clone()
+}
+
+pub fn gl_format_bytes(size: u64) -> str {
+    if size < 1024u64 {
+        return "${size}B"
+    }
+    let kb = size / 1024u64
+    if kb < 1024u64 {
+        if size % 1024u64 == 0u64 {
+            return "${kb}KB"
+        }
+        return "${kb}.${size % 1024u64 * 10u64 / 1024u64}KB"
+    }
+    let mb = size / (1024u64 * 1024u64)
+    if mb < 1024u64 {
+        return "${mb}MB"
+    }
+    let gb = size / (1024u64 * 1024u64 * 1024u64)
+    "${gb}GB"
+}
+
+pub fn gl_format_short_sha(sha: view str) -> str {
+    if sha.len() > 12u64 {
+        return sha[0u64..12u64].clone()
+    }
+    sha.to_owned()
+}
+
+/// Nested object string field (`author.username`, `pipeline.id`, …).
+priv fn gl_json_nested_str(value: view std.json.Value, key: view str, field: view str) -> str {
+    match value.get_view(key) {
+        .Some(nested) => gl_json_str(nested, field),
+        .None => "",
+    }
+}
+
+/// Users array: accepts plain strings or objects with `username`/`name`.
+priv fn gl_json_user_list(value: view std.json.Value, key: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    match value.get_view(key) {
+        .Some(field) => {
+            if field.is_array() {
+                let count = field.len()
+                let i = 0u64
+                while i < count {
+                    let .Some(item) = field.at_view(i) else {
+                        break
+                    }
+                    let name = ""
+                    if item.is_str() {
+                        name = item.as_str() ?? ""
+                    } else if item.is_object() {
+                        let username = gl_json_str(item, "username")
+                        if username.len() > 0u64 {
+                            name = username
+                        } else {
+                            name = gl_json_str(item, "name")
+                        }
+                    }
+                    if name.len() > 0u64 {
+                        out.push(name)
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+/// Labels array: accepts plain strings or objects with `name`.
+priv fn gl_json_label_list(value: view std.json.Value, key: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    match value.get_view(key) {
+        .Some(field) => {
+            if field.is_array() {
+                let count = field.len()
+                let i = 0u64
+                while i < count {
+                    let .Some(item) = field.at_view(i) else {
+                        break
+                    }
+                    let name = ""
+                    if item.is_str() {
+                        name = item.as_str() ?? ""
+                    } else if item.is_object() {
+                        name = gl_json_str(item, "name")
+                    }
+                    if name.len() > 0u64 {
+                        out.push(name)
+                    }
+                    i += 1u64
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+// ── formatters ──────────────────────────────────────────────────────────────
+
+priv fn gl_format_repo_view(project: view GitlabProjectRef, data: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    let display = gl_json_str(data, "path_with_namespace")
+    let display = if display.len() > 0u64 { display } else { project.full }
+    gl_push_line(mut lines, "# GitLab project ${display}")
+    match gl_json_u64(data, "id") {
+        .Some(id) => gl_push_line(mut lines, "ID: ${id}"),
+        .None => {},
+    }
+    let description = std.text.trim(gl_json_str(data, "description"))
+    if description.len() > 0u64 {
+        gl_push_line(mut lines, "Description: ${description}")
+    }
+    let web_url = gl_json_str(data, "web_url")
+    let web_url = if web_url.len() > 0u64 { web_url } else { gitlab_project_web_url(project) }
+    gl_push_line(mut lines, "Web URL: ${web_url}")
+    let default_branch = gl_json_str(data, "default_branch")
+    if default_branch.len() > 0u64 {
+        gl_push_line(mut lines, "Default branch: ${default_branch}")
+    }
+    let visibility = gl_json_str(data, "visibility")
+    if visibility.len() > 0u64 {
+        gl_push_line(mut lines, "Visibility: ${visibility}")
+    }
+    let last_activity = gl_json_str(data, "last_activity_at")
+    if last_activity.len() > 0u64 {
+        gl_push_line(mut lines, "Last activity: ${last_activity}")
+    }
+    match gl_json_u64(data, "star_count") {
+        .Some(count) => gl_push_line(mut lines, "Stars: ${count}"),
+        .None => {},
+    }
+    match gl_json_u64(data, "forks_count") {
+        .Some(count) => gl_push_line(mut lines, "Forks: ${count}"),
+        .None => {},
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// GitLab tree items use `blob`/`tree` types; the listing maps them to
+/// file/dir like the github tool's directory listing.
+priv fn gl_format_tree_listing(project: view GitlabProjectRef, dir: view str, reference: view str, entries: view std.json.Value, truncated: bool) -> str {
+    let lines: Vec<str> = []
+    let dir_text = if dir.len() > 0u64 { dir.to_owned() } else { "/" }
+    gl_push_line(mut lines, "# Directory ${dir_text} in ${project.full}")
+    if reference.len() > 0u64 {
+        gl_push_line(mut lines, "Ref: ${reference}")
+    }
+    gl_push_line(mut lines, "")
+    let count = entries.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = entries.at_view(i) else {
+            break
+        }
+        let entry_type = gl_json_str(item, "type")
+        let name = gl_json_str(item, "name")
+        if entry_type == "tree" {
+            gl_push_line(mut lines, "- [dir] ${name}/")
+        } else {
+            gl_push_line(mut lines, "- [file] ${name}")
+        }
+        i += 1u64
+    }
+    gl_push_line(mut lines, "")
+    gl_push_line(mut lines, "Entries: ${count}")
+    if truncated {
+        gl_push_line(mut lines, "Listing truncated at the page size; narrow the path to see more.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+priv fn gl_format_issue_view(issue: view std.json.Value, notes: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    let iid = gl_json_id_str(issue, "iid")
+    let title = gl_json_str(issue, "title")
+    gl_push_line(mut lines, "# Issue #${iid} ${title}")
+    let state = gl_json_str(issue, "state")
+    if state.len() > 0u64 {
+        gl_push_line(mut lines, "State: ${state}")
+    }
+    let author = gl_json_nested_str(issue, "author", "username")
+    if author.len() > 0u64 {
+        gl_push_line(mut lines, "Author: ${author}")
+    }
+    let labels = gl_json_label_list(issue, "labels")
+    if labels.len() > 0u64 {
+        gl_push_line(mut lines, "Labels: ${std.text.join(labels, ", ")}")
+    }
+    let assignees = gl_json_user_list(issue, "assignees")
+    if assignees.len() > 0u64 {
+        gl_push_line(mut lines, "Assignees: ${std.text.join(assignees, ", ")}")
+    }
+    let created = gl_json_str(issue, "created_at")
+    if created.len() > 0u64 {
+        gl_push_line(mut lines, "Created: ${created}")
+    }
+    let updated = gl_json_str(issue, "updated_at")
+    if updated.len() > 0u64 {
+        gl_push_line(mut lines, "Updated: ${updated}")
+    }
+    let web_url = gl_json_str(issue, "web_url")
+    if web_url.len() > 0u64 {
+        gl_push_line(mut lines, "URL: ${web_url}")
+    }
+    let description = gl_normalize_text(gl_json_str(issue, "description"))
+    if description.len() > 0u64 {
+        gl_push_line(mut lines, "")
+        gl_push_line(mut lines, description)
+    }
+    if notes.is_array() && notes.len() > 0u64 {
+        gl_push_line(mut lines, "")
+        gl_push_line(mut lines, "## Notes (${notes.len()})")
+        let count = notes.len()
+        let i = 0u64
+        while i < count {
+            let .Some(note) = notes.at_view(i) else {
+                break
+            }
+            let note_author = gl_json_nested_str(note, "author", "username")
+            let note_date = gl_json_str(note, "created_at")
+            gl_push_line(mut lines, "- ${note_author} ${note_date}:")
+            let body = gl_normalize_text(gl_json_str(note, "body"))
+            if body.len() > 0u64 {
+                gl_push_line(mut lines, body)
+            }
+            i += 1u64
+        }
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Merge request summary (the reference formatMrSummary shape, minus draft
+/// state which needs a typed boolean field).
+priv fn gl_format_mr_summary(heading: view str, mr: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# ${heading}")
+    let state = gl_json_str(mr, "state")
+    if state.len() > 0u64 {
+        gl_push_line(mut lines, "State: ${state}")
+    }
+    let author = gl_json_nested_str(mr, "author", "username")
+    if author.len() > 0u64 {
+        gl_push_line(mut lines, "Author: ${author}")
+    }
+    let source_branch = gl_json_str(mr, "source_branch")
+    let target_branch = gl_json_str(mr, "target_branch")
+    if source_branch.len() > 0u64 || target_branch.len() > 0u64 {
+        gl_push_line(mut lines, "Branches: ${source_branch} → ${target_branch}")
+    }
+    let labels = gl_json_label_list(mr, "labels")
+    if labels.len() > 0u64 {
+        gl_push_line(mut lines, "Labels: ${std.text.join(labels, ", ")}")
+    }
+    let reviewers = gl_json_user_list(mr, "reviewers")
+    if reviewers.len() > 0u64 {
+        gl_push_line(mut lines, "Reviewers: ${std.text.join(reviewers, ", ")}")
+    }
+    let assignees = gl_json_user_list(mr, "assignees")
+    if assignees.len() > 0u64 {
+        gl_push_line(mut lines, "Assignees: ${std.text.join(assignees, ", ")}")
+    }
+    let web_url = gl_json_str(mr, "web_url")
+    if web_url.len() > 0u64 {
+        gl_push_line(mut lines, "URL: ${web_url}")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+priv fn gl_format_discussions(mr_iid: view str, discussions: view std.json.Value, truncated: bool) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# Merge request !${mr_iid} discussions")
+    gl_push_line(mut lines, "Discussions: ${discussions.len()}")
+    gl_push_line(mut lines, "")
+    let count = discussions.len()
+    let i = 0u64
+    while i < count {
+        let .Some(discussion) = discussions.at_view(i) else {
+            break
+        }
+        let id = gl_json_str(discussion, "id")
+        let short_id = gl_format_short_sha(id)
+        let note_count = match discussion.get_view("notes") {
+            .Some(notes) => {
+                if notes.is_array() {
+                    notes.len()
+                } else {
+                    0u64
+                }
+            },
+            .None => 0u64,
+        }
+        gl_push_line(mut lines, "## Discussion ${short_id} (${note_count} notes)")
+        match discussion.get_view("notes") {
+            .Some(notes) => {
+                if notes.is_array() {
+                    let note_count_value = notes.len()
+                    let j = 0u64
+                    while j < note_count_value {
+                        let .Some(note) = notes.at_view(j) else {
+                            break
+                        }
+                        let note_author = gl_json_nested_str(note, "author", "username")
+                        let note_date = gl_json_str(note, "created_at")
+                        gl_push_line(mut lines, "- ${note_author} ${note_date}:")
+                        let body = gl_normalize_text(gl_json_str(note, "body"))
+                        if body.len() > 0u64 {
+                            gl_push_line(mut lines, body)
+                        }
+                        j += 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+        gl_push_line(mut lines, "")
+        i += 1u64
+    }
+    if truncated {
+        gl_push_line(mut lines, "Discussion listing truncated at the page size.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Merge-request/issue list search results (`!iid title (state) url`).
+priv fn gl_format_iid_list_results(kind: view str, marker: view str, items: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# GitLab ${kind} search results")
+    gl_push_line(mut lines, "Count: ${items.len()}")
+    gl_push_line(mut lines, "")
+    let count = items.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = items.at_view(i) else {
+            break
+        }
+        let iid = gl_json_id_str(item, "iid")
+        let title = gl_json_str(item, "title")
+        let state = gl_json_str(item, "state")
+        let web_url = gl_json_str(item, "web_url")
+        gl_push_line(mut lines, "- ${marker}${iid} ${title} (${state}) ${web_url}")
+        i += 1u64
+    }
+    if count == 0u64 {
+        gl_push_line(mut lines, "No ${kind} found.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Blob search results: location line plus a bounded snippet.
+priv fn gl_format_code_results(items: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# GitLab code search results")
+    gl_push_line(mut lines, "Count: ${items.len()}")
+    gl_push_line(mut lines, "")
+    let count = items.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = items.at_view(i) else {
+            break
+        }
+        let location = gl_json_str(item, "path")
+        let location = if location.len() > 0u64 { location } else { gl_json_str(item, "filename") }
+        gl_push_line(mut lines, "- ${location}")
+        let data = gl_normalize_text(gl_json_str(item, "data"))
+        if data.len() > 0u64 {
+            let snippet = if data.len() > 400u64 { data[0u64..400u64].clone() } else { data }
+            gl_push_line(mut lines, "  ${snippet}")
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        gl_push_line(mut lines, "No code matches found.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Commit search results: `- short-sha title` + author/date lines.
+priv fn gl_format_commit_results(items: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# GitLab commit search results")
+    gl_push_line(mut lines, "Count: ${items.len()}")
+    gl_push_line(mut lines, "")
+    let count = items.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = items.at_view(i) else {
+            break
+        }
+        let sha = gl_json_str(item, "id")
+        let sha = if sha.len() > 0u64 { sha } else { gl_json_str(item, "sha") }
+        let title = gl_json_str(item, "title")
+        gl_push_line(mut lines, "- ${gl_format_short_sha(sha)} ${title}")
+        let author = gl_json_str(item, "author_name")
+        let date = gl_json_str(item, "created_at")
+        let date = if date.len() > 0u64 { date } else { gl_json_str(item, "committed_date") }
+        if author.len() > 0u64 || date.len() > 0u64 {
+            gl_push_line(mut lines, "  Author: ${author} Date: ${date}")
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        gl_push_line(mut lines, "No commits found.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Project search results: `- path_with_namespace url` + description.
+priv fn gl_format_project_results(items: view std.json.Value) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# GitLab project search results")
+    gl_push_line(mut lines, "Count: ${items.len()}")
+    gl_push_line(mut lines, "")
+    let count = items.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = items.at_view(i) else {
+            break
+        }
+        let path = gl_json_str(item, "path_with_namespace")
+        let web_url = gl_json_str(item, "web_url")
+        gl_push_line(mut lines, "- ${path} ${web_url}")
+        let description = std.text.trim(gl_json_str(item, "description"))
+        if description.len() > 0u64 {
+            gl_push_line(mut lines, "  ${description}")
+        }
+        i += 1u64
+    }
+    if count == 0u64 {
+        gl_push_line(mut lines, "No projects found.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+priv fn gl_format_pipeline_list(project: view GitlabProjectRef, pipelines: view std.json.Value, truncated: bool) -> str {
+    let lines: Vec<str> = []
+    gl_push_line(mut lines, "# GitLab Pipelines in ${project.full}")
+    gl_push_line(mut lines, "Count: ${pipelines.len()}")
+    gl_push_line(mut lines, "")
+    let count = pipelines.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = pipelines.at_view(i) else {
+            break
+        }
+        let id = gl_json_id_str(item, "id")
+        let status = gl_json_str(item, "status")
+        let reference = gl_json_str(item, "ref")
+        let sha = gl_format_short_sha(gl_json_str(item, "sha"))
+        let web_url = gl_json_str(item, "web_url")
+        gl_push_line(mut lines, "- #${id} ${status} ${reference} ${sha} ${web_url}")
+        i += 1u64
+    }
+    if count == 0u64 {
+        gl_push_line(mut lines, "No pipelines found.")
+    }
+    if truncated {
+        gl_push_line(mut lines, "Pipeline listing truncated at the page size.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+priv fn gl_format_pipeline_view(project: view GitlabProjectRef, pipeline: view std.json.Value, jobs: Option<std.json.Value>) -> str {
+    let lines: Vec<str> = []
+    let id = gl_json_id_str(pipeline, "id")
+    gl_push_line(mut lines, "# GitLab Pipeline #${id}")
+    let status = gl_json_str(pipeline, "status")
+    gl_push_line(mut lines, "Status: ${status}")
+    let reference = gl_json_str(pipeline, "ref")
+    if reference.len() > 0u64 {
+        gl_push_line(mut lines, "Ref: ${reference}")
+    }
+    let sha = gl_json_str(pipeline, "sha")
+    if sha.len() > 0u64 {
+        gl_push_line(mut lines, "Commit: ${sha}")
+    }
+    let source = gl_json_str(pipeline, "source")
+    if source.len() > 0u64 {
+        gl_push_line(mut lines, "Source: ${source}")
+    }
+    let created = gl_json_str(pipeline, "created_at")
+    if created.len() > 0u64 {
+        gl_push_line(mut lines, "Created: ${created}")
+    }
+    let updated = gl_json_str(pipeline, "updated_at")
+    if updated.len() > 0u64 {
+        gl_push_line(mut lines, "Updated: ${updated}")
+    }
+    let web_url = gl_json_str(pipeline, "web_url")
+    if web_url.len() > 0u64 {
+        gl_push_line(mut lines, "URL: ${web_url}")
+    }
+    match jobs {
+        .Some(list) => {
+            if list.is_array() {
+                gl_push_line(mut lines, "")
+                gl_push_line(mut lines, "## Jobs (${list.len()})")
+                let count = list.len()
+                let i = 0u64
+                while i < count {
+                    let .Some(job) = list.at_view(i) else {
+                        break
+                    }
+                    let name = gl_json_str(job, "name")
+                    let stage = gl_json_str(job, "stage")
+                    let job_status = gl_json_str(job, "status")
+                    gl_push_line(mut lines, "- ${name} (${stage}): ${job_status}")
+                    i += 1u64
+                }
+                if list.len() == 0u64 {
+                    gl_push_line(mut lines, "No jobs reported yet.")
+                }
+            }
+        },
+        .None => {},
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Terminal pipeline statuses (OMP TERMINAL_PIPELINE_STATUSES).
+pub fn gl_is_terminal_pipeline_status(status: view str) -> bool {
+    status == "success" || status == "failed" || status == "canceled" || status == "skipped" || status == "manual" || status == "blocked"
+}
+
+priv fn gl_format_watch_snapshot(project: view GitlabProjectRef, pipeline: view std.json.Value, poll: u64, timed_out: bool) -> str {
+    let lines: Vec<str> = []
+    let id = gl_json_id_str(pipeline, "id")
+    gl_push_line(mut lines, "# GitLab Pipeline #${id} watch in ${project.full}")
+    gl_push_line(mut lines, "Poll: ${poll}")
+    let status = gl_json_str(pipeline, "status")
+    gl_push_line(mut lines, "Status: ${status}")
+    let reference = gl_json_str(pipeline, "ref")
+    if reference.len() > 0u64 {
+        gl_push_line(mut lines, "Ref: ${reference}")
+    }
+    let updated = gl_json_str(pipeline, "updated_at")
+    if updated.len() > 0u64 {
+        gl_push_line(mut lines, "Updated: ${updated}")
+    }
+    let web_url = gl_json_str(pipeline, "web_url")
+    if web_url.len() > 0u64 {
+        gl_push_line(mut lines, "URL: ${web_url}")
+    }
+    gl_push_line(mut lines, "")
+    if timed_out {
+        gl_push_line(mut lines, "Watch timed out: pipeline status is ${status}.")
+    } else if status == "success" {
+        gl_push_line(mut lines, "Pipeline succeeded.")
+    } else {
+        gl_push_line(mut lines, "Pipeline finished with status ${status}.")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+/// Strips ANSI CSI sequences and GitLab CI section marker lines from a job
+/// trace (the reference stripGitlabTraceAnsi, as a bounded byte scan).
+priv fn gl_strip_trace(text: view str) -> str {
+    let work = text.to_owned()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let len = work.len()
+    while i < len {
+        let byte = work.byte(i)
+        if byte == 27u8 {
+            if i + 1u64 < len && work.byte(i + 1u64) == 91u8 {
+                let j = i + 2u64
+                while j < len {
+                    let final_byte = work.byte(j)
+                    j += 1u64
+                    if final_byte >= 64u8 && final_byte <= 126u8 {
+                        break
+                    }
+                }
+                i = j
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(byte)
+            i += 1u64
+        }
+    }
+    let stripped = out.into_str_lossy()
+    let lines = stripped.split("\n")
+    let count = lines.len()
+    let kept: Vec<str> = []
+    let i = 0u64
+    while i < count {
+        let line = lines.get_view(i) ?? ""
+        let line_body = line.to_owned()
+        if line_body.starts_with("\r") {
+            line_body = line_body[1u64..line_body.len()].clone()
+        }
+        if !line_body.starts_with("section_start:") && !line_body.starts_with("section_end:") {
+            kept.push(line_body)
+        }
+        i += 1u64
+    }
+    std.text.join(kept, "\n")
+}
+
+/// Keeps only the last `tail` lines of `text`.
+priv fn gl_tail_lines(text: view str, tail: u64) -> str {
+    let work = text.to_owned()
+    let lines = work.split("\n")
+    let count = lines.len()
+    if tail >= count {
+        return std.text.trim(work)
+    }
+    let start = count - tail
+    let kept: Vec<str> = []
+    let i = start
+    while i < count {
+        let line = lines.get_view(i) ?? ""
+        kept.push(line.to_owned())
+        i += 1u64
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn gl_format_job_log(job: view std.json.Value, trace: view str, tail: u64, total_lines: u64) -> str {
+    let lines: Vec<str> = []
+    let id = gl_json_id_str(job, "id")
+    let name = gl_json_str(job, "name")
+    let status = gl_json_str(job, "status")
+    gl_push_line(mut lines, "# Job \"${name}\" #${id} (${status})")
+    let stage = gl_json_str(job, "stage")
+    if stage.len() > 0u64 {
+        gl_push_line(mut lines, "Stage: ${stage}")
+    }
+    let reference = gl_json_str(job, "ref")
+    if reference.len() > 0u64 {
+        gl_push_line(mut lines, "Ref: ${reference}")
+    }
+    let web_url = gl_json_str(job, "web_url")
+    if web_url.len() > 0u64 {
+        gl_push_line(mut lines, "URL: ${web_url}")
+    }
+    gl_push_line(mut lines, "")
+    gl_push_line(mut lines, "## Trace (tail ${tail} of ${total_lines} lines)")
+    let body = gl_tail_lines(trace, tail)
+    if body.len() > 0u64 {
+        gl_push_line(mut lines, body)
+    } else {
+        gl_push_line(mut lines, "(empty trace)")
+    }
+    std.text.trim(std.text.join(lines, "\n"))
+}
+
+// ── project / target resolution ────────────────────────────────────────────
+
+/// Resolved merge request target: project + IID.
+pub struct GitlabMrTarget {
+    pub project: GitlabProjectRef,
+    pub iid: u64,
+}
+
+/// Resolved pipeline target: project + pipeline ID.
+pub struct GitlabPipelineTarget {
+    pub project: GitlabProjectRef,
+    pub pipeline_id: u64,
+}
+
+/// Resolved job target: project + job ID.
+pub struct GitlabJobTarget {
+    pub project: GitlabProjectRef,
+    pub job_id: u64,
+}
+
+/// The current checkout's project via `glab repo view -F json`
+/// (web_url / http_url_to_repo), the reference resolution path.
+priv fn gitlab_current_project(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap) -> Result<GitlabProjectRef, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let argv = gitlab_current_project_argv()
+    let host = gitlab_default_host(env)
+    let cmd = gitlab_build_command(glab_path, argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+    let value = match gitlab_exec_json(argv, cmd, config, host)? {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    let web_url = gl_json_str(value, "web_url")
+    let source = if web_url.len() > 0u64 { web_url } else { gl_json_str(value, "http_url_to_repo") }
+    if std.text.trim(source).len() == 0u64 {
+        return .Err("GitLab CLI returned no project URL for the current checkout.")
+    }
+    gitlab_parse_project_ref(source, host)
+}
+
+/// Explicit `repo` arg wins (host-conflict-checked against a resource URL);
+/// otherwise the URL's project, otherwise the current checkout. Token env
+/// vars are refused for untrusted hosts at every exit.
+pub fn gitlab_resolve_project(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, repo_arg: view str, url_project: Option<GitlabProjectRef>) -> Result<GitlabProjectRef, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let explicit = std.text.trim(repo_arg.to_owned())
+    if explicit.len() > 0u64 {
+        let parsed = gitlab_parse_project_ref(explicit, gitlab_default_host(env))
+        let project = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        match url_project {
+            .Some(url) => {
+                if url.full != project.full {
+                    return .Err("repo and the resource URL refer to different GitLab projects: ${url.full} vs ${project.full}")
+                }
+            },
+            .None => {},
+        }
+        match gitlab_assert_host_trusted(project.host, env) {
+            .Some(message) => return .Err(message),
+            .None => {},
+        }
+        return .Ok(GitlabProjectRef {
+            host: project.host.clone(),
+            path: project.path.clone(),
+            full: project.full.clone(),
+        })
+    }
+    match url_project {
+        .Some(url) => {
+            match gitlab_assert_host_trusted(url.host, env) {
+                .Some(message) => return .Err(message),
+                .None => {},
+            }
+            .Ok(GitlabProjectRef {
+                host: url.host.clone(),
+                path: url.path.clone(),
+                full: url.full.clone(),
+            })
+        },
+        .None => {
+            let current = gitlab_current_project(glab_path, config, env)?
+            match current {
+                .Ok(value) => {
+                    match gitlab_assert_host_trusted(value.host, env) {
+                        .Some(message) => return .Err(message),
+                        .None => {},
+                    }
+                    .Ok(GitlabProjectRef {
+                        host: value.host.clone(),
+                        path: value.path.clone(),
+                        full: value.full.clone(),
+                    })
+                },
+                .Err(_) => .Err(GITLAB_REPO_CONTEXT_MESSAGE),
+            }
+        },
+    }
+}
+
+/// Resolves `mr` to an IID: `!N`/`N` digits, a merge request URL (id from
+/// the URL), or a source-branch lookup (open MRs first, then all states).
+/// Empty is an error: current-branch inference is not available.
+priv fn gitlab_resolve_mr_iid(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, project: GitlabProjectRef, mr_arg: view str, url_id: u64) -> Result<u64, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if url_id > 0u64 {
+        return .Ok(url_id)
+    }
+    let trimmed = std.text.trim(mr_arg.to_owned())
+    if trimmed.len() == 0u64 {
+        return .Err("mr is required for this operation: pass an IID, !IID, merge request URL, or source branch name (current-branch inference is not available in this harness).")
+    }
+    if trimmed.starts_with("!") {
+        let digits = trimmed[1u64..trimmed.len()]
+        return match gl_parse_positive_int(digits) {
+            .Some(value) => .Ok(value),
+            .None => .Err("invalid merge request identifier '${mr_arg}': expected an IID, !IID, URL, or branch name"),
+        }
+    }
+    let direct = gl_parse_positive_int(trimmed)
+    match direct {
+        .Some(value) => return .Ok(value),
+        .None => {},
+    }
+    let lookup = gitlab_lookup_mr_by_branch(glab_path, config, env, project, trimmed, .Some("opened"))?
+    match lookup {
+        .Ok(value) => return .Ok(value),
+        .Err(_) => {},
+    }
+    let lookup_all = gitlab_lookup_mr_by_branch(glab_path, config, env, project, trimmed, .None)?
+    match lookup_all {
+        .Ok(value) => .Ok(value),
+        .Err(message) => .Err(message),
+    }
+}
+
+priv fn gitlab_lookup_mr_by_branch(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, project: GitlabProjectRef, branch: view str, state: Option<str>) -> Result<u64, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let queries: Vec<(str, str)> = []
+    queries.push(("source_branch", branch.to_owned()))
+    match state {
+        .Some(value) => queries.push(("state", value.clone())),
+        .None => {},
+    }
+    queries.push(("per_page", "5"))
+    let argv = gitlab_api_argv(project.host, "${gitlab_project_api_path(project)}/merge_requests", "", queries)
+    let cmd = gitlab_build_command(glab_path, argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+    let response = gitlab_exec_json(argv, cmd, config, project.host)?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    if !value.is_array() {
+        return .Err("GitLab CLI returned an unexpected merge request listing.")
+    }
+    let count = value.len()
+    if count == 1u64 {
+        let .Some(item) = value.at_view(0u64) else {
+            return .Err("GitLab CLI returned an unexpected merge request listing.")
+        }
+        let iid = gl_json_u64(item, "iid")
+        match iid {
+            .Some(id) => return .Ok(id),
+            .None => {},
+        }
+        return .Err("GitLab CLI returned a merge request without an iid.")
+    }
+    if count > 1u64 {
+        let state_text = match state {
+            .Some(_) => "open",
+            .None => "",
+        }
+        if state_text.len() > 0u64 {
+            return .Err("branch '${branch}' has multiple open merge requests in ${project.full}; pass an IID or URL instead")
+        }
+        return .Err("branch '${branch}' has multiple merge requests in ${project.full}; pass an IID or URL instead")
+    }
+    .Err("no merge request found for branch '${branch}' in ${project.full}")
+}
+
+/// Resolves the `mr` argument into a project + IID target (the URL form may
+/// carry the project; `repo` conflicts are rejected by gitlab_resolve_project).
+priv fn gitlab_resolve_mr_target(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, args: view std.json.Value) -> Result<GitlabMrTarget, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let mr_arg = std.text.trim(gl_arg_text(args, "mr"))
+    let url_host = ""
+    let url_path = ""
+    let url_id = 0u64
+    if mr_arg.starts_with("http://") || mr_arg.starts_with("https://") {
+        let parsed = gitlab_parse_resource_url(mr_arg, "merge_requests")
+        let resource = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        let GitlabResourceRef { host, path, id } = resource
+        url_host = host
+        url_path = path
+        url_id = id
+    }
+    let url_project: Option<GitlabProjectRef> = .None
+    if url_host.len() > 0u64 {
+        url_project = .Some(GitlabProjectRef {
+            host: url_host.clone(),
+            path: url_path.clone(),
+            full: "${url_host}/${url_path}",
+        })
+    }
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), url_project)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    let iid = gitlab_resolve_mr_iid(glab_path, config, env, resolved, mr_arg, url_id)?
+    let final_iid = match iid {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    .Ok(GitlabMrTarget {
+        project: resolved,
+        iid: final_iid,
+    })
+}
+
+/// Resolves a discussion id (full 40-hex or >=8-char prefix) against the
+/// MR's discussion listing.
+priv fn gitlab_resolve_discussion_id(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, project: GitlabProjectRef, mr_iid: u64, prefix: view str) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let trimmed = std.text.trim(prefix.to_owned())
+    if trimmed.len() < 8u64 {
+        return .Err("discussionId must be the full discussion id or at least 8 characters")
+    }
+    let queries: Vec<(str, str)> = [("per_page", "100")]
+    let argv = gitlab_api_argv(project.host, "${gitlab_project_api_path(project)}/merge_requests/${mr_iid}/discussions", "", queries)
+    let cmd = gitlab_build_command(glab_path, argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+    let response = gitlab_exec_json(argv, cmd, config, project.host)?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    if !value.is_array() {
+        return .Err("GitLab CLI returned an unexpected discussion listing.")
+    }
+    let matches: Vec<str> = []
+    let count = value.len()
+    let i = 0u64
+    while i < count {
+        let .Some(item) = value.at_view(i) else {
+            break
+        }
+        let id = gl_json_str(item, "id")
+        if id.starts_with(trimmed) {
+            matches.push(id)
+        }
+        i += 1u64
+    }
+    if matches.len() == 0u64 {
+        return .Err("no discussion in !${mr_iid} matches '${trimmed}'")
+    }
+    if matches.len() > 1u64 {
+        return .Err("multiple discussions in !${mr_iid} match '${trimmed}'; pass the full discussion id")
+    }
+    .Ok((matches.get_view(0u64) ?? "").to_owned())
+}
+
+/// Resolves the pipeline target: `pipeline` (numeric ID or URL) wins, then
+/// `mr` (head pipeline, else the MR pipelines listing), then `ref` (latest
+/// pipeline for the ref). No current-branch inference.
+priv fn gitlab_resolve_pipeline_target(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, args: view std.json.Value) -> Result<GitlabPipelineTarget, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let pipeline_arg = std.text.trim(gl_arg_text(args, "pipeline"))
+    let url_host = ""
+    let url_path = ""
+    let url_id = 0u64
+    if pipeline_arg.starts_with("http://") || pipeline_arg.starts_with("https://") {
+        let parsed = gitlab_parse_resource_url(pipeline_arg, "pipelines")
+        let resource = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        let GitlabResourceRef { host, path, id } = resource
+        url_host = host
+        url_path = path
+        url_id = id
+    }
+    let url_project: Option<GitlabProjectRef> = .None
+    if url_host.len() > 0u64 {
+        url_project = .Some(GitlabProjectRef {
+            host: url_host.clone(),
+            path: url_path.clone(),
+            full: "${url_host}/${url_path}",
+        })
+    }
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), url_project)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    if url_id > 0u64 {
+        return .Ok(GitlabPipelineTarget {
+            project: resolved,
+            pipeline_id: url_id,
+        })
+    }
+    let direct = gl_parse_positive_int(pipeline_arg)
+    match direct {
+        .Some(id) => {
+            return .Ok(GitlabPipelineTarget {
+                project: resolved,
+                pipeline_id: id,
+            })
+        },
+        .None => {},
+    }
+    let mr_arg = std.text.trim(gl_arg_text(args, "mr"))
+    if mr_arg.len() > 0u64 {
+        let target = gitlab_resolve_mr_target(glab_path, config, env, args)?
+        let mr = match target {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        let mr_endpoint = "${gitlab_project_api_path(resolved)}/merge_requests/${mr.iid}"
+        let mr_argv = gitlab_api_argv(resolved.host, mr_endpoint, "", Vec<(str, str)>.new())
+        let mr_cmd = gitlab_build_command(glab_path, mr_argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+        let mr_response = gitlab_exec_json(mr_argv, mr_cmd, config, resolved.host)?
+        let mr_value = match mr_response {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        let head_id = 0u64
+        match mr_value.get_view("head_pipeline") {
+            .Some(head) => {
+                let found = gl_json_u64(head, "id")
+                match found {
+                    .Some(value) => head_id = value,
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        if head_id > 0u64 {
+            return .Ok(GitlabPipelineTarget {
+                project: resolved,
+                pipeline_id: head_id,
+            })
+        }
+        let list_queries: Vec<(str, str)> = [("per_page", "1")]
+        let list_argv = gitlab_api_argv(resolved.host, "${mr_endpoint}/pipelines", "", list_queries)
+        let list_cmd = gitlab_build_command(glab_path, list_argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+        let list_response = gitlab_exec_json(list_argv, list_cmd, config, resolved.host)?
+        let list_value = match list_response {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        if list_value.is_array() && list_value.len() >= 1u64 {
+            let .Some(item) = list_value.at_view(0u64) else {
+                return .Err("GitLab CLI returned an unexpected pipeline listing.")
+            }
+            let found = gl_json_u64(item, "id")
+            match found {
+                .Some(id) => {
+                    return .Ok(GitlabPipelineTarget {
+                        project: resolved,
+                        pipeline_id: id,
+                    })
+                },
+                .None => {},
+            }
+        }
+        return .Err("merge request !${mr.iid} has no pipeline")
+    }
+    let reference = std.text.trim(gl_arg_text(args, "ref"))
+    if reference.len() > 0u64 {
+        let queries: Vec<(str, str)> = [("ref", reference.clone()), ("per_page", "1")]
+        let argv = gitlab_api_argv(resolved.host, "${gitlab_project_api_path(resolved)}/pipelines", "", queries)
+        let cmd = gitlab_build_command(glab_path, argv, gitlab_timeout_ceiling_ms(config), .Some(gitlab_child_env(env)))
+        let response = gitlab_exec_json(argv, cmd, config, resolved.host)?
+        let value = match response {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        if value.is_array() && value.len() >= 1u64 {
+            let .Some(item) = value.at_view(0u64) else {
+                return .Err("GitLab CLI returned an unexpected pipeline listing.")
+            }
+            let found = gl_json_u64(item, "id")
+            match found {
+                .Some(id) => {
+                    return .Ok(GitlabPipelineTarget {
+                        project: resolved,
+                        pipeline_id: id,
+                    })
+                },
+                .None => {},
+            }
+        }
+        return .Err("no pipelines found for ref '${reference}' in ${resolved.full}")
+    }
+    .Err("pipeline target is required: pass `pipeline` (ID or URL), `mr`, or `ref` (current-branch inference is not available in this harness).")
+}
+
+/// Resolves the `job` argument: a numeric job ID (project from `repo`/
+/// checkout) or a jobs URL (project + id from the URL). Job names are not
+/// resolved in this harness.
+priv fn gitlab_resolve_job_target(glab_path: view str, config: RunConfig, env: view std.sys.EnvMap, args: view std.json.Value) -> Result<GitlabJobTarget, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let job_arg = std.text.trim(gl_arg_text(args, "job"))
+    let missing = "job is required: pass a numeric job ID or a jobs URL (job-name resolution is not available in this harness)."
+    if job_arg.len() == 0u64 {
+        return .Err(missing)
+    }
+    if job_arg.starts_with("http://") || job_arg.starts_with("https://") {
+        let parsed = gitlab_parse_resource_url(job_arg, "jobs")
+        let resource = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return .Err(message),
+        }
+        let GitlabResourceRef { host, path, id } = resource
+        return .Ok(GitlabJobTarget {
+            project: GitlabProjectRef {
+                host: host.clone(),
+                path: path.clone(),
+                full: "${host}/${path}",
+            },
+            job_id: id,
+        })
+    }
+    let direct = gl_parse_positive_int(job_arg)
+    match direct {
+        .Some(id) => {
+            let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+            let resolved = match project {
+                .Ok(value) => value,
+                .Err(message) => return .Err(message),
+            }
+            return .Ok(GitlabJobTarget {
+                project: resolved,
+                job_id: id,
+            })
+        },
+        .None => {},
+    }
+    .Err("job must be a numeric job ID or a jobs URL (job-name resolution is not available in this harness).")
+}
+
+// ── read executors ──────────────────────────────────────────────────────────
+
+priv fn gitlab_execute_repo_view(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let endpoint = gitlab_project_api_path(resolved)
+    let response = gitlab_api_call(glab_path, config, env, resolved.host, endpoint, "", Vec<(str, str)>.new())?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let text = gl_format_repo_view(resolved, value)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_file_read(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let raw_path = gl_arg_text(args, "path")
+    let parsed_path = github_parse_file_read_path(raw_path)
+    let path_info = match parsed_path {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let GithubFileReadPath { file_path, range } = path_info
+    if file_path.starts_with("/") {
+        return gitlab_failure(call_id, "path must be repository-relative")
+    }
+    let file_path = gl_strip_trailing_slashes(file_path)
+    let reference = gl_arg_text(args, "ref")
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let base = gitlab_project_api_path(resolved)
+    let host = resolved.host
+    if file_path.len() == 0u64 {
+        // directory listing (root when no path)
+        let ref_queries: Vec<(str, str)> = []
+        if reference.len() > 0u64 {
+            ref_queries.push(("ref", reference.clone()))
+        }
+        let queries: Vec<(str, str)> = [("per_page", "${GITLAB_PAGE_SIZE}")]
+        for pair in ref_queries.view_of() {
+            queries.push(pair.clone())
+        }
+        let response = gitlab_api_call(glab_path, config, env, host, "${base}/repository/tree", "", queries)?
+        let value = match response {
+            .Ok(value) => value,
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+        if !value.is_array() {
+            return gitlab_failure(call_id, "GitLab CLI returned an unexpected directory listing.")
+        }
+        let truncated = value.len() >= GITLAB_PAGE_SIZE
+        let text = gl_format_tree_listing(resolved, "", reference, value, truncated)
+        return gitlab_text_result(call_id, text, config)
+    }
+    // file content (files API), with a tree fallback when the path is a directory
+    let file_queries: Vec<(str, str)> = []
+    if reference.len() > 0u64 {
+        file_queries.push(("ref", reference.clone()))
+    }
+    let encoded = github_uri_encode_segment(file_path)
+    let file_response = gitlab_api_call(glab_path, config, env, host, "${base}/repository/files/${encoded}", "", file_queries)?
+    let value = std.json.Value.Null
+    let is_file = true
+    match file_response {
+        .Ok(parsed) => {
+            value = parsed
+        },
+        .Err(message) => {
+            if !message.contains("404") {
+                return gitlab_failure(call_id, "GitLab file read failed for '${resolved.full}:${file_path}': ${message}")
+            }
+            // fall back to a directory listing at this path
+            let dir_queries: Vec<(str, str)> = [("per_page", "${GITLAB_PAGE_SIZE}"), ("path", file_path.clone())]
+            if reference.len() > 0u64 {
+                dir_queries.push(("ref", reference.clone()))
+            }
+            let dir_response = gitlab_api_call(glab_path, config, env, host, "${base}/repository/tree", "", dir_queries)?
+            let dir_value = match dir_response {
+                .Ok(parsed) => parsed,
+                .Err(_) => return gitlab_failure(call_id, "GitLab file read failed for '${resolved.full}:${file_path}': ${message}"),
+            }
+            if !dir_value.is_array() {
+                return gitlab_failure(call_id, "GitLab file read failed for '${resolved.full}:${file_path}': ${message}")
+            }
+            let truncated = dir_value.len() >= GITLAB_PAGE_SIZE
+            let text = gl_format_tree_listing(resolved, file_path, reference, dir_value, truncated)
+            return gitlab_text_result(call_id, text, config)
+        },
+    }
+    let entry_type = gl_json_str(value, "type")
+    if entry_type.len() > 0u64 && entry_type != "blob" {
+        return gitlab_failure(call_id, "GitLab path '${file_path}' is not a file.")
+    }
+    let encoding = gl_json_str(value, "encoding")
+    let content = gl_json_str(value, "content")
+    if encoding != "base64" || content.len() == 0u64 {
+        let size_text = "unknown size"
+        match gl_json_u64(value, "size") {
+            .Some(size) => size_text = gl_format_bytes(size),
+            .None => {},
+        }
+        let text = "[GitLab did not return file bytes for '${file_path}' (${size_text}).]"
+        return gitlab_text_result(call_id, text, config)
+    }
+    let cleaned = gl_strip_base64_whitespace(content)
+    let encoded_bytes = std.bytes.of_str(cleaned)
+    let decode_result: Result<Vec<u8>, str> = try {
+        .Ok(std.enc.base64_decode_vec(encoded_bytes, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    let decoded = match decode_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            let text = "[Cannot read binary file '${file_path}' (not valid UTF-8 text).]"
+            return gitlab_text_result(call_id, text, config)
+        },
+    }
+    let has_nul = false
+    let decoded_view = decoded.view_of()
+    let i = 0u64
+    while i < decoded_view.len() {
+        if decoded_view[i] == 0u8 {
+            has_nul = true
+        }
+        i += 1u64
+    }
+    let binary_text = "[Cannot read binary file '${file_path}'; not valid UTF-8 text.]"
+    if has_nul {
+        return gitlab_text_result(call_id, binary_text, config)
+    }
+    let utf8_result: Result<str, str> = try {
+        .Ok(std.text.from_utf8(decoded)?)
+    } catch {
+        std.Malformed { .. } => .Err("bad"),
+    }
+    let text = match utf8_result {
+        .Ok(value) => value,
+        .Err(_) => {
+            return gitlab_text_result(call_id, binary_text, config)
+        },
+    }
+    let final_text = github_slice_file_lines(text, range)
+    gitlab_text_result(call_id, final_text, config)
+}
+
+priv fn gitlab_execute_issue_view(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let issue_arg = std.text.trim(gl_arg_text(args, "issue"))
+    let url_id = 0u64
+    let url_host = ""
+    let url_path = ""
+    if issue_arg.starts_with("http://") || issue_arg.starts_with("https://") {
+        let parsed = gitlab_parse_resource_url(issue_arg, "issues")
+        let resource = match parsed {
+            .Ok(value) => value,
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+        let GitlabResourceRef { host, path, id } = resource
+        url_host = host
+        url_path = path
+        url_id = id
+    }
+    let url_project: Option<GitlabProjectRef> = .None
+    if url_host.len() > 0u64 {
+        url_project = .Some(GitlabProjectRef {
+            host: url_host.clone(),
+            path: url_path.clone(),
+            full: "${url_host}/${url_path}",
+        })
+    }
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), url_project)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let iid_text = if url_id > 0u64 { "${url_id}" } else { issue_arg }
+    if iid_text.starts_with("!") {
+        return gitlab_failure(call_id, "issue identifiers use '#iid' or the issue URL, not '!iid'")
+    }
+    let iid = gl_parse_positive_int(iid_text)
+    let final_iid = match iid {
+        .Some(value) => value,
+        .None => {
+            if iid_text.len() == 0u64 {
+                return gitlab_failure(call_id, "issue is required: pass an IID or an issue URL")
+            }
+            return gitlab_failure(call_id, "invalid issue identifier '${issue_arg}': expected an IID or an issue URL")
+        },
+    }
+    let base = "${gitlab_project_api_path(resolved)}/issues/${final_iid}"
+    let issue_response = gitlab_api_call(glab_path, config, env, resolved.host, base, "", Vec<(str, str)>.new())?
+    let issue_value = match issue_response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let note_queries: Vec<(str, str)> = [("per_page", "20")]
+    let notes_response = gitlab_api_call(glab_path, config, env, resolved.host, "${base}/notes", "", note_queries)?
+    let notes_value = match notes_response {
+        .Ok(value) => value,
+        .Err(_) => std.json.Value.Null,
+    }
+    let notes = if notes_value.is_array() { notes_value } else { std.json.Value.Null }
+    let text = gl_format_issue_view(issue_value, notes)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_mr_discussions(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let state = std.text.trim(gl_arg_text(args, "state"))
+    let note_type = std.text.trim(gl_arg_text(args, "noteType"))
+    if (state.len() > 0u64 && state != "all") || (note_type.len() > 0u64 && note_type != "all") {
+        return gitlab_failure(call_id, "mr_discussions state/noteType filtering is not implemented in this harness; results include all discussions (pass no state/noteType or 'all').")
+    }
+    let target = gitlab_resolve_mr_target(glab_path, config, env, args)?
+    let mr = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let queries: Vec<(str, str)> = [("per_page", "${GITLAB_PAGE_SIZE}")]
+    let endpoint = "${gitlab_project_api_path(mr.project)}/merge_requests/${mr.iid}/discussions"
+    let response = gitlab_api_call(glab_path, config, env, mr.project.host, endpoint, "", queries)?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    if !value.is_array() {
+        return gitlab_failure(call_id, "GitLab CLI returned an unexpected discussion listing.")
+    }
+    let truncated = value.len() >= GITLAB_PAGE_SIZE
+    let text = gl_format_discussions("${mr.iid}", value, truncated)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_search(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap, op: view str) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let limit = gl_resolve_search_limit(args)
+    let final_limit = match limit {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let query = std.text.trim(gl_arg_text(args, "query"))
+    let now_ns = std.time.wall_ns()
+    let date_queries = gl_build_date_queries(args, now_ns)
+    let dates = match date_queries {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let state = std.text.trim(gl_arg_text(args, "state"))
+    let author = std.text.trim(gl_arg_text(args, "author"))
+    let labels = gl_arg_str_list(args, "label")
+    let source_branch = std.text.trim(gl_arg_text(args, "sourceBranch"))
+    if op == "search_mrs" && state.len() > 0u64 && state != "opened" && state != "closed" && state != "merged" && state != "all" {
+        return gitlab_failure(call_id, "state must be one of: opened, closed, merged, all")
+    }
+    if op == "search_issues" && state.len() > 0u64 && state != "opened" && state != "closed" && state != "all" {
+        return gitlab_failure(call_id, "state must be one of: opened, closed, all")
+    }
+    if op == "search_commits" && query.len() > 0u64 && (gl_arg_text(args, "since").len() > 0u64 || gl_arg_text(args, "until").len() > 0u64) {
+        return gitlab_failure(call_id, "search_commits with query uses GitLab's search API, which does not support since/until date filters; omit query to filter repository commits by date.")
+    }
+    if op == "search_projects" {
+        let group = std.text.trim(gl_arg_text(args, "group"))
+        if query.len() == 0u64 {
+            return gitlab_failure(call_id, "query is required for search_projects")
+        }
+        let endpoint = ""
+        let queries: Vec<(str, str)> = [("search", query), ("per_page", "${final_limit}")]
+        if group.len() > 0u64 {
+            let group_ref = gitlab_parse_project_ref(group, gitlab_default_host(env))
+            let parsed_group = match group_ref {
+                .Ok(value) => value,
+                .Err(message) => return gitlab_failure(call_id, message),
+            }
+            queries.push(("include_subgroups", "true"))
+            endpoint = "groups/${github_uri_encode_segment(parsed_group.path)}/projects"
+        } else {
+            endpoint = "projects"
+        }
+        let response = gitlab_api_call(glab_path, config, env, gitlab_default_host(env), endpoint, "", queries)?
+        let value = match response {
+            .Ok(value) => value,
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+        if !value.is_array() {
+            return gitlab_failure(call_id, "GitLab CLI returned an unexpected project listing.")
+        }
+        let text = gl_format_project_results(value)
+        return gitlab_text_result(call_id, text, config)
+    }
+    // project-scoped search ops need a project
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let host = resolved.host
+    let base = gitlab_project_api_path(resolved)
+    if op == "search_code" {
+        if query.len() == 0u64 {
+            return gitlab_failure(call_id, "query is required for search_code")
+        }
+        let queries: Vec<(str, str)> = [("scope", "blobs"), ("search", query), ("per_page", "${final_limit}")]
+        let response = gitlab_api_call(glab_path, config, env, host, "${base}/search", "", queries)?
+        let value = match response {
+            .Ok(value) => value,
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+        if !value.is_array() {
+            return gitlab_failure(call_id, "GitLab CLI returned an unexpected code search listing.")
+        }
+        let text = gl_format_code_results(value)
+        return gitlab_text_result(call_id, text, config)
+    }
+    if op == "search_commits" {
+        if query.len() > 0u64 {
+            let queries: Vec<(str, str)> = [("scope", "commits"), ("search", query), ("per_page", "${final_limit}")]
+            let response = gitlab_api_call(glab_path, config, env, host, "${base}/search", "", queries)?
+            let value = match response {
+                .Ok(value) => value,
+                .Err(message) => return gitlab_failure(call_id, message),
+            }
+            if !value.is_array() {
+                return gitlab_failure(call_id, "GitLab CLI returned an unexpected commit search listing.")
+            }
+            let text = gl_format_commit_results(value)
+            return gitlab_text_result(call_id, text, config)
+        }
+        // no query: repository commits filtered by date/ref
+        let queries: Vec<(str, str)> = [("per_page", "${final_limit}")]
+        let reference = std.text.trim(gl_arg_text(args, "ref"))
+        if reference.len() > 0u64 {
+            queries.push(("ref_name", reference))
+        }
+        for pair in dates.view_of() {
+            let (key, value) = pair
+            queries.push((key.clone(), value.clone()))
+        }
+        let response = gitlab_api_call(glab_path, config, env, host, "${base}/repository/commits", "", queries)?
+        let value = match response {
+            .Ok(value) => value,
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+        if !value.is_array() {
+            return gitlab_failure(call_id, "GitLab CLI returned an unexpected commit listing.")
+        }
+        let text = gl_format_commit_results(value)
+        return gitlab_text_result(call_id, text, config)
+    }
+    // search_mrs / search_issues: list endpoints with filters
+    let endpoint = if op == "search_mrs" { "${base}/merge_requests" } else { "${base}/issues" }
+    let queries: Vec<(str, str)> = [("per_page", "${final_limit}")]
+    if state.len() > 0u64 {
+        queries.push(("state", state))
+    }
+    if query.len() > 0u64 {
+        queries.push(("search", query))
+    }
+    if author.len() > 0u64 {
+        queries.push(("author_username", author))
+    }
+    for label in labels {
+        queries.push(("labels[]", label.clone()))
+    }
+    if op == "search_mrs" && source_branch.len() > 0u64 {
+        queries.push(("source_branch", source_branch))
+    }
+    for pair in dates.view_of() {
+        let (key, value) = pair
+        queries.push((key.clone(), value.clone()))
+    }
+    let response = gitlab_api_call(glab_path, config, env, host, endpoint, "", queries)?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    if !value.is_array() {
+        return gitlab_failure(call_id, "GitLab CLI returned an unexpected search listing.")
+    }
+    let kind = if op == "search_mrs" { "merge requests" } else { "issues" }
+    let marker = if op == "search_mrs" { "!" } else { "#" }
+    let text = gl_format_iid_list_results(kind, marker, value)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_pipeline_list(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let queries: Vec<(str, str)> = [("per_page", "${GITLAB_PAGE_SIZE}")]
+    let reference = std.text.trim(gl_arg_text(args, "ref"))
+    if reference.len() > 0u64 {
+        queries.push(("ref", reference))
+    }
+    let status = std.text.trim(gl_arg_text(args, "state"))
+    if status.len() > 0u64 {
+        queries.push(("status", status))
+    }
+    let response = gitlab_api_call(glab_path, config, env, resolved.host, "${gitlab_project_api_path(resolved)}/pipelines", "", queries)?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    if !value.is_array() {
+        return gitlab_failure(call_id, "GitLab CLI returned an unexpected pipeline listing.")
+    }
+    let truncated = value.len() >= GITLAB_PAGE_SIZE
+    let text = gl_format_pipeline_list(resolved, value, truncated)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_pipeline_view(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let target = gitlab_resolve_pipeline_target(glab_path, config, env, args)?
+    let resolved = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let endpoint = "${gitlab_project_api_path(resolved.project)}/pipelines/${resolved.pipeline_id}"
+    let response = gitlab_api_call(glab_path, config, env, resolved.project.host, endpoint, "", Vec<(str, str)>.new())?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let jobs: Option<std.json.Value> = .None
+    if gl_arg_bool(args, "includeJobs") {
+        let jobs_queries: Vec<(str, str)> = [("per_page", "${GITLAB_PAGE_SIZE}")]
+        let jobs_response = gitlab_api_call(glab_path, config, env, resolved.project.host, "${endpoint}/jobs", "", jobs_queries)?
+        match jobs_response {
+            .Ok(jobs_value) => {
+                if jobs_value.is_array() {
+                    jobs = .Some(jobs_value)
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    let text = gl_format_pipeline_view(resolved.project, value, jobs)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_watch_interval_ns(started_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= started_ns && now - started_ns < GITLAB_WATCH_FAST_WINDOW_NS {
+        GITLAB_WATCH_INTERVAL_DEFAULT_NS
+    } else {
+        GITLAB_WATCH_INTERVAL_SLOW_NS
+    }
+}
+
+priv fn gitlab_execute_pipeline_watch(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let target = gitlab_resolve_pipeline_target(glab_path, config, env, args)?
+    let resolved = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let endpoint = "${gitlab_project_api_path(resolved.project)}/pipelines/${resolved.pipeline_id}"
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + gitlab_timeout_ceiling_ms(config) * 1_000_000u64
+    let poll = 0u64
+    let failures = 0u64
+    let pipeline_value = std.json.Value.Null
+    let timed_out = false
+    let last_error = ""
+    let done = false
+    while !done {
+        if std.tasks.scope_cancelled() {
+            return gitlab_failure(call_id, "cancelled")
+        }
+        poll += 1u64
+        let response = gitlab_api_call(glab_path, config, env, resolved.project.host, endpoint, "", Vec<(str, str)>.new())?
+        match response {
+            .Ok(value) => {
+                failures = 0u64
+                pipeline_value = value.clone()
+                let status = gl_json_str(value, "status")
+                if gl_is_terminal_pipeline_status(status) {
+                    done = true
+                }
+            },
+            .Err(message) => {
+                failures += 1u64
+                last_error = message
+                if failures > GITLAB_WATCH_MAX_POLL_FAILURES {
+                    return gitlab_failure(call_id, last_error)
+                }
+            },
+        }
+        if done {
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            timed_out = true
+            break
+        }
+        std.tasks.fiber_sleep(gitlab_watch_interval_ns(started_ns))
+    }
+    if timed_out && !pipeline_value.is_object() {
+        return gitlab_failure(call_id, "timed out waiting for pipeline #${resolved.pipeline_id}")
+    }
+    let text = gl_format_watch_snapshot(resolved.project, pipeline_value, poll, timed_out)
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_job_log(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let tail = gl_resolve_tail_limit(args)
+    let final_tail = match tail {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let target = gitlab_resolve_job_target(glab_path, config, env, args)?
+    let resolved = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let base = "${gitlab_project_api_path(resolved.project)}/jobs/${resolved.job_id}"
+    let job_response = gitlab_api_call(glab_path, config, env, resolved.project.host, base, "", Vec<(str, str)>.new())?
+    let job_value = match job_response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let trace_response = gitlab_run_text(glab_path, gitlab_api_argv(resolved.project.host, "${base}/trace", "", Vec<(str, str)>.new()), config, env, resolved.project.host)?
+    let trace = match trace_response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let stripped = gl_strip_trace(trace)
+    let total_lines = stripped.split("\n").len()
+    let text = gl_format_job_log(job_value, stripped, final_tail, total_lines)
+    gitlab_text_result(call_id, text, config)
+}
+
+// ── write executors ─────────────────────────────────────────────────────────
+
+priv fn gitlab_execute_mr_create(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let argv_result = gitlab_mr_create_argv(args, resolved)
+    let argv = match argv_result {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let output = gitlab_run_text(glab_path, argv, config, env, resolved.host)?
+    let text = match output {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let trimmed = std.text.trim(text)
+    let final_text = if trimmed.len() > 0u64 { trimmed } else { "Merge request created in ${resolved.full}." }
+    gitlab_text_result(call_id, final_text, config)
+}
+
+priv fn gitlab_execute_mr_update(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let target = gitlab_resolve_mr_target(glab_path, config, env, args)?
+    let mr = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let body_provided = args.get_view("body").is_some()
+    let body = gl_arg_text(args, "body")
+    let has_remove_source = args.get_view("removeSourceBranch").is_some()
+    let has_squash = args.get_view("squash").is_some()
+    let has_api = body_provided || has_remove_source || has_squash
+    let cli_text = ""
+    let cli_result = gitlab_mr_update_argv(args, mr.project, mr.iid)
+    match cli_result {
+        .Ok(argv) => {
+            let output = gitlab_run_text(glab_path, argv, config, env, mr.project.host)?
+            match output {
+                .Ok(value) => {
+                    cli_text = std.text.trim(value)
+                },
+                .Err(message) => return gitlab_failure(call_id, message),
+            }
+        },
+        .Err(message) => {
+            if !has_api {
+                return gitlab_failure(call_id, message)
+            }
+        },
+    }
+    if has_api {
+        let fields: Vec<(str, str)> = []
+        if body_provided {
+            fields.push(("description", body))
+        }
+        if has_remove_source {
+            fields.push(("remove_source_branch", gl_bool_text(gl_arg_bool(args, "removeSourceBranch"))))
+        }
+        if has_squash {
+            fields.push(("squash", gl_bool_text(gl_arg_bool(args, "squash"))))
+        }
+        let endpoint = "${gitlab_project_api_path(mr.project)}/merge_requests/${mr.iid}"
+        let response = gitlab_api_call(glab_path, config, env, mr.project.host, endpoint, "PUT", fields)?
+        match response {
+            .Ok(_) => {},
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+    }
+    let lines: Vec<str> = []
+    if cli_text.len() > 0u64 {
+        gl_push_line(mut lines, cli_text)
+    }
+    if has_api {
+        gl_push_line(mut lines, "Merge request !${mr.iid} updated in ${mr.project.full} (API).")
+    }
+    if lines.len() == 0u64 {
+        gl_push_line(mut lines, "Merge request !${mr.iid} updated in ${mr.project.full}.")
+    }
+    let text = std.text.trim(std.text.join(lines, "\n"))
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_mr_note(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let body = std.text.trim(gl_arg_text(args, "body"))
+    if body.len() > 0u64 && args.get_view("body").is_some() {
+        let raw_body = gl_arg_text(args, "body")
+        if std.text.trim(raw_body).len() == 0u64 {
+            return gitlab_failure(call_id, "mr_note requires body (the note text)")
+        }
+    }
+    if std.text.trim(gl_arg_text(args, "body")).len() == 0u64 {
+        return gitlab_failure(call_id, "mr_note requires body (the note text)")
+    }
+    let discussion_id = std.text.trim(gl_arg_text(args, "discussionId"))
+    let path = gl_arg_text(args, "path")
+    let line = gl_arg_u64(args, "line")
+    let old_line = gl_arg_u64(args, "oldLine")
+    let internal = gl_arg_bool(args, "internal")
+    let has_resolvable_false = args.get_view("resolvable").is_some() && !gl_arg_bool(args, "resolvable")
+    if args.get_view("line").is_some() && line == 0u64 {
+        return gitlab_failure(call_id, "line must be a positive integer")
+    }
+    if args.get_view("oldLine").is_some() && old_line == 0u64 {
+        return gitlab_failure(call_id, "oldLine must be a positive integer")
+    }
+    if discussion_id.len() > 0u64 && (path.len() > 0u64 || line > 0u64 || old_line > 0u64 || internal || has_resolvable_false) {
+        return gitlab_failure(call_id, "discussionId cannot be combined with path, line, oldLine, internal=true, or resolvable=false.")
+    }
+    if (line > 0u64 || old_line > 0u64) && path.len() == 0u64 {
+        return gitlab_failure(call_id, "path is required when line or oldLine is specified.")
+    }
+    if path.len() > 0u64 || line > 0u64 || old_line > 0u64 {
+        return gitlab_failure(call_id, "mr_note diff comments (path/line/oldLine) are not supported by this harness yet: nested JSON position bodies are unavailable; use a general note (body) or a discussion reply (discussionId).")
+    }
+    let target = gitlab_resolve_mr_target(glab_path, config, env, args)?
+    let mr = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let note_fields: Vec<(str, str)> = []
+    note_fields.push(("body", body))
+    let endpoint = ""
+    if discussion_id.len() > 0u64 {
+        let resolved_id = gitlab_resolve_discussion_id(glab_path, config, env, mr.project, mr.iid, discussion_id)?
+        let final_id = match resolved_id {
+            .Ok(value) => value,
+            .Err(message) => return gitlab_failure(call_id, message),
+        }
+        endpoint = "${gitlab_project_api_path(mr.project)}/merge_requests/${mr.iid}/discussions/${final_id}/notes"
+    } else if internal || has_resolvable_false {
+        if internal {
+            note_fields.push(("internal", "true"))
+        }
+        if has_resolvable_false {
+            note_fields.push(("resolvable", "false"))
+        }
+        endpoint = "${gitlab_project_api_path(mr.project)}/merge_requests/${mr.iid}/notes"
+    } else {
+        endpoint = "${gitlab_project_api_path(mr.project)}/merge_requests/${mr.iid}/discussions"
+    }
+    let response = gitlab_api_call(glab_path, config, env, mr.project.host, endpoint, "POST", note_fields)?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let lines: Vec<str> = []
+    if discussion_id.len() > 0u64 {
+        gl_push_line(mut lines, "Replied to discussion in !${mr.iid}.")
+    } else if internal || has_resolvable_false {
+        gl_push_line(mut lines, "Note added to !${mr.iid}.")
+    } else {
+        gl_push_line(mut lines, "Discussion created in !${mr.iid}.")
+    }
+    let note_id = gl_json_id_str(value, "id")
+    if note_id.len() > 0u64 {
+        gl_push_line(mut lines, "Note id: ${note_id}")
+    }
+    let created = gl_json_str(value, "created_at")
+    if created.len() > 0u64 {
+        gl_push_line(mut lines, "Created: ${created}")
+    }
+    let text = std.text.trim(std.text.join(lines, "\n"))
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_mr_discussion_resolve(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let discussion_arg = std.text.trim(gl_arg_text(args, "discussionId"))
+    if discussion_arg.len() == 0u64 {
+        return gitlab_failure(call_id, "discussionId is required")
+    }
+    let target = gitlab_resolve_mr_target(glab_path, config, env, args)?
+    let mr = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let resolved_id = gitlab_resolve_discussion_id(glab_path, config, env, mr.project, mr.iid, discussion_arg)?
+    let final_id = match resolved_id {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let resolved_value = true
+    if args.get_view("resolved").is_some() {
+        resolved_value = gl_arg_bool(args, "resolved")
+    }
+    let endpoint = "${gitlab_project_api_path(mr.project)}/merge_requests/${mr.iid}/discussions/${final_id}"
+    let fields: Vec<(str, str)> = [("resolved", gl_bool_text(resolved_value))]
+    let response = gitlab_api_call(glab_path, config, env, mr.project.host, endpoint, "PUT", fields)?
+    match response {
+        .Ok(_) => {},
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let state_text = if resolved_value { "resolved" } else { "unresolved" }
+    let text = "Discussion ${final_id} ${state_text} in !${mr.iid}."
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_job_retry(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let target = gitlab_resolve_job_target(glab_path, config, env, args)?
+    let resolved = match target {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let endpoint = "${gitlab_project_api_path(resolved.project)}/jobs/${resolved.job_id}/retry"
+    let response = gitlab_api_call(glab_path, config, env, resolved.project.host, endpoint, "POST", Vec<(str, str)>.new())?
+    let value = match response {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let status = gl_json_str(value, "status")
+    let text = ""
+    if status.len() > 0u64 {
+        text = "Job #${resolved.job_id} retry requested (status: ${status})."
+    } else {
+        text = "Job #${resolved.job_id} retry requested."
+    }
+    gitlab_text_result(call_id, text, config)
+}
+
+priv fn gitlab_execute_ci_lint(call_id: view str, glab_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let project = gitlab_resolve_project(glab_path, config, env, gl_arg_text(args, "repo"), .None)?
+    let resolved = match project {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let argv_result = gitlab_ci_lint_argv(args, .Some(resolved))
+    let argv = match argv_result {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let output = gitlab_run_text(glab_path, argv, config, env, resolved.host)?
+    let text = match output {
+        .Ok(value) => value,
+        .Err(message) => return gitlab_failure(call_id, message),
+    }
+    let trimmed = std.text.trim(text)
+    let final_text = if trimmed.len() > 0u64 { trimmed } else { "CI lint passed with no output." }
+    gitlab_text_result(call_id, final_text, config)
+}
+
+// ── dispatch ────────────────────────────────────────────────────────────────
+
+pub fn gitlab_run(call: view ToolCall, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let call_id = call.id.clone()
+    if std.tasks.scope_cancelled() {
+        return gitlab_failure(call_id, "cancelled")
+    }
+    if gitlab_validate_arguments(args) is .Some(message) {
+        return gitlab_failure(call_id, message)
+    }
+    let op = match args.get_view("op") {
+        .Some(value) => (value.as_str() ?? ""),
+        .None => "",
+    }
+    if op == "mr_checkout" || op == "mr_push" {
+        return gitlab_failure(call_id, gitlab_exec_unsupported_message(op))
+    }
+    let .Some(glab_path) = find_binary("glab", env) else {
+        return gitlab_failure(call_id, GITLAB_INSTALL_MESSAGE.clone())
+    }
+    if std.tasks.scope_cancelled() {
+        return gitlab_failure(call_id, "cancelled")
+    }
+    if op == "repo_view" {
+        return gitlab_execute_repo_view(call_id, glab_path, args, config, env)?
+    }
+    if op == "file_read" {
+        return gitlab_execute_file_read(call_id, glab_path, args, config, env)?
+    }
+    if op == "issue_view" {
+        return gitlab_execute_issue_view(call_id, glab_path, args, config, env)?
+    }
+    if op == "mr_discussions" {
+        return gitlab_execute_mr_discussions(call_id, glab_path, args, config, env)?
+    }
+    if op == "search_mrs" || op == "search_issues" || op == "search_code" || op == "search_commits" || op == "search_projects" {
+        return gitlab_execute_search(call_id, glab_path, args, config, env, op)?
+    }
+    if op == "pipeline_list" {
+        return gitlab_execute_pipeline_list(call_id, glab_path, args, config, env)?
+    }
+    if op == "pipeline_view" {
+        return gitlab_execute_pipeline_view(call_id, glab_path, args, config, env)?
+    }
+    if op == "pipeline_watch" {
+        return gitlab_execute_pipeline_watch(call_id, glab_path, args, config, env)?
+    }
+    if op == "job_log" {
+        return gitlab_execute_job_log(call_id, glab_path, args, config, env)?
+    }
+    if op == "mr_create" {
+        return gitlab_execute_mr_create(call_id, glab_path, args, config, env)?
+    }
+    if op == "mr_update" {
+        return gitlab_execute_mr_update(call_id, glab_path, args, config, env)?
+    }
+    if op == "mr_note" {
+        return gitlab_execute_mr_note(call_id, glab_path, args, config, env)?
+    }
+    if op == "mr_discussion_resolve" {
+        return gitlab_execute_mr_discussion_resolve(call_id, glab_path, args, config, env)?
+    }
+    if op == "job_retry" {
+        return gitlab_execute_job_retry(call_id, glab_path, args, config, env)?
+    }
+    gitlab_execute_ci_lint(call_id, glab_path, args, config, env)?
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+test "gitlab op registry covers the twenty-one reference ops" {
+    assert gitlab_is_known_op("repo_view")
+    assert gitlab_is_known_op("pipeline_watch")
+    assert gitlab_is_known_op("job_log")
+    assert !gitlab_is_known_op("repo_delete")
+    assert !gitlab_is_known_op("")
+    assert gitlab_op_readonly("file_read")
+    assert gitlab_op_readonly("job_log")
+    assert !gitlab_op_readonly("mr_create")
+    assert gitlab_is_exec_op("mr_update")
+    assert gitlab_is_exec_op("mr_push")
+    assert !gitlab_is_exec_op("repo_view")
+    assert !gitlab_is_exec_op("bogus")
+    assert gitlab_exec_unsupported_message("mr_checkout").contains("mr_checkout and mr_push are deferred")
+    assert GITLAB_OP_NAMES.len() == 21u64
+}
+
+test "gitlab tool schema enumerates ops and required fields" {
+    let schema = gitlab_tool_parameters()
+    assert schema.is_object()
+    let .Some(props) = schema.get_view("properties") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Some(op_schema) = props.get_view("op") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Some(enum_values) = op_schema.get_view("enum") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert enum_values.is_array()
+    assert enum_values.len() == 21u64
+    assert props.len() == gitlab_declared_fields().len()
+    let .Some(required) = schema.get_view("required") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert required.len() == 1u64
+    let .Some(first_required) = required.at_view(0u64) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert first_required.as_str() == .Some("op")
+    let saw_op = false
+    for name in gitlab_declared_fields() {
+        if name == "op" {
+            saw_op = true
+        }
+    }
+    assert saw_op
+    assert gitlab_tool_description().contains("file_read")
+    assert gitlab_tool_description().contains("pipeline_watch")
+}
+
+test "gitlab project refs parse bare, qualified, URL, and nested forms" {
+    let bare = gitlab_parse_project_ref("group/project", "gitlab.example.com")
+    match bare {
+        .Ok(value) => {
+            assert value.host == "gitlab.example.com"
+            assert value.path == "group/project"
+            assert value.full == "gitlab.example.com/group/project"
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let qualified = gitlab_parse_project_ref("gitlab.com/group/project", "other.example")
+    match qualified {
+        .Ok(value) => {
+            assert value.host == "gitlab.com"
+            assert value.path == "group/project"
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let url = gitlab_parse_project_ref("https://gitlab.example.com/group/sub/project.git", "gitlab.com")
+    match url {
+        .Ok(value) => {
+            assert value.host == "gitlab.example.com"
+            assert value.path == "group/sub/project"
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let trailing = gitlab_parse_project_ref("https://gitlab.com/group/project/", "gitlab.com")
+    match trailing {
+        .Ok(value) => assert value.path == "group/project",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gitlab_parse_project_ref("", "gitlab.com") {
+        .Err(message) => assert message.contains("must not be empty"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gitlab_parse_project_ref("group", "gitlab.com") {
+        .Err(message) => assert message.contains("expected [host/]group/project"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gitlab_parse_project_ref("group/bad segment/project", "gitlab.com") {
+        .Err(message) => assert message.contains("segments must match"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "gitlab resource URLs parse merge request, job, and pipeline forms" {
+    let mr_url = gitlab_parse_resource_url("https://gitlab.com/group/project/-/merge_requests/42", "merge_requests")
+    match mr_url {
+        .Ok(value) => {
+            assert value.host == "gitlab.com"
+            assert value.path == "group/project"
+            assert value.id == 42u64
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let legacy = gitlab_parse_resource_url("https://gitlab.com/group/project/merge_requests/7", "merge_requests")
+    match legacy {
+        .Ok(value) => {
+            assert value.path == "group/project"
+            assert value.id == 7u64
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let job = gitlab_parse_resource_url("https://gitlab.com/group/project/-/jobs/99", "jobs")
+    match job {
+        .Ok(value) => {
+            assert value.id == 99u64
+            assert value.path == "group/project"
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    let pipeline = gitlab_parse_resource_url("https://gitlab.com/group/sub/project/-/pipelines/5", "pipelines")
+    match pipeline {
+        .Ok(value) => {
+            assert value.id == 5u64
+            assert value.path == "group/sub/project"
+        },
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gitlab_parse_resource_url("https://gitlab.com/group/project/-/merge_requests/abc", "merge_requests") {
+        .Err(message) => assert message.contains("id must be numeric"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gitlab_parse_resource_url("https://gitlab.com/-/merge_requests/5", "merge_requests") {
+        .Err(message) => assert message.contains("missing project path"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "gitlab default host honours GITLAB_HOST family and gitlab.com fallback" {
+    let env = std.sys.EnvMap.from([("GITLAB_HOST", "GitLab.Enterprise.example")])?
+    assert gitlab_default_host(env) == "gitlab.enterprise.example"
+    let uri_env = std.sys.EnvMap.from([("GITLAB_URI", "https://gl.example.com/")])?
+    assert gitlab_default_host(uri_env) == "gl.example.com"
+    let gl_env = std.sys.EnvMap.from([("GL_HOST", "gl.internal:8080")])?
+    assert gitlab_default_host(gl_env) == "gl.internal:8080"
+    let empty = std.sys.EnvMap.empty()
+    assert gitlab_default_host(empty) == "gitlab.com"
+}
+
+test "gitlab validation matrix" {
+    let .Some(array_args) = parse_tool_arguments("[1,2]") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(array_args).is_some()
+    let .Some(number_root) = parse_tool_arguments("5") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(number_root).is_some()
+    let .Some(missing_op) = parse_tool_arguments("{\"repo\":\"g/p\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(missing_op).is_some()
+    let .Some(unknown_op) = parse_tool_arguments("{\"op\":\"nope\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(unknown_op).is_some()
+    let .Some(op_number) = parse_tool_arguments("{\"op\":5}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(op_number).is_some()
+    let .Some(bad_string) = parse_tool_arguments("{\"op\":\"repo_view\",\"repo\":5}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_string).is_some()
+    let .Some(bad_bool) = parse_tool_arguments("{\"op\":\"mr_create\",\"draft\":\"yes\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_bool).is_some()
+    let .Some(bad_number) = parse_tool_arguments("{\"op\":\"file_read\",\"line\":\"x\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_number).is_some()
+    let .Some(bad_array) = parse_tool_arguments("{\"op\":\"mr_create\",\"reviewer\":\"alice\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_array).is_some()
+    let .Some(bad_item) = parse_tool_arguments("{\"op\":\"mr_create\",\"reviewer\":[5]}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_item).is_some()
+    let .Some(bad_mr) = parse_tool_arguments("{\"op\":\"repo_view\",\"mr\":5}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_mr).is_some()
+    let .Some(bad_date_field) = parse_tool_arguments("{\"op\":\"search_mrs\",\"dateField\":\"pushed\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_date_field).is_some()
+    let .Some(bad_note_type) = parse_tool_arguments("{\"op\":\"mr_discussions\",\"noteType\":\"weird\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(bad_note_type).is_some()
+    let .Some(code_dates) = parse_tool_arguments("{\"op\":\"search_code\",\"query\":\"x\",\"since\":\"3d\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(code_dates).is_some()
+    let .Some(valid_mr_string) = parse_tool_arguments("{\"op\":\"mr_discussions\",\"repo\":\"g/p\",\"mr\":\"12\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(valid_mr_string).is_none()
+    let .Some(valid_mr_array) = parse_tool_arguments("{\"op\":\"mr_update\",\"repo\":\"g/p\",\"mr\":[\"1\",\"2\"]}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(valid_mr_array).is_none()
+    let .Some(valid_full) = parse_tool_arguments("{\"op\":\"mr_create\",\"repo\":\"g/p\",\"title\":\"T\",\"sourceBranch\":\"f\",\"targetBranch\":\"m\",\"reviewer\":[\"a\"],\"label\":[\"b\"],\"draft\":true,\"dateField\":\"created\",\"noteType\":\"all\"}") else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_validate_arguments(valid_full).is_none()
+}
+
+test "gitlab argv builders match the reference shapes" {
+    let project = GitlabProjectRef {
+        host: "gitlab.com",
+        path: "group/project",
+        full: "gitlab.com/group/project",
+    }
+    let get_queries: Vec<(str, str)> = [("state", "opened")]
+    assert gitlab_api_argv("gitlab.com", "projects/1/issues", "", get_queries) == ["api", "--hostname", "gitlab.com", "-X", "GET", "projects/1/issues", "-f", "state=opened"]
+    let post_fields: Vec<(str, str)> = [("body", "hi")]
+    assert gitlab_api_argv("gitlab.com", "projects/1/notes", "POST", post_fields) == ["api", "--hostname", "gitlab.com", "-X", "POST", "projects/1/notes", "-f", "body=hi"]
+    assert gitlab_api_argv("gitlab.com", "projects/1", "", Vec<(str, str)>.new()) == ["api", "--hostname", "gitlab.com", "projects/1"]
+    let .Some(create_args) = parse_tool_arguments(r#"{"op":"mr_create","title":"T","body":"B","sourceBranch":"feat","targetBranch":"main","draft":true,"reviewer":["alice"],"label":["bug"]}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Ok { value: create_argv } = gitlab_mr_create_argv(create_args, project) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert create_argv == ["mr", "create", "--push=false", "--yes", "-R", "https://gitlab.com/group/project", "--source-branch", "feat", "--target-branch", "main", "--draft", "--title", "T", "--description", "B", "--reviewer", "alice", "--label", "bug"]
+    let .Some(fill_args) = parse_tool_arguments(r#"{"op":"mr_create","fill":true}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Ok { value: fill_argv } = gitlab_mr_create_argv(fill_args, project) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert fill_argv == ["mr", "create", "--push=false", "--yes", "-R", "https://gitlab.com/group/project", "--fill"]
+    let .Some(no_title) = parse_tool_arguments(r#"{"op":"mr_create","body":"B"}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_mr_create_argv(no_title, project) is .Err { .. }
+    let .Some(fill_conflict) = parse_tool_arguments(r#"{"op":"mr_create","fill":true,"title":"T"}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_mr_create_argv(fill_conflict, project) is .Err { .. }
+    let .Some(update_args) = parse_tool_arguments(r#"{"op":"mr_update","mr":"12","title":"T2","targetBranch":"dev","reviewer":["alice"],"label":["bug"]}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Ok { value: update_argv } = gitlab_mr_update_argv(update_args, project, 12u64) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert update_argv == ["mr", "update", "12", "-R", "https://gitlab.com/group/project", "--yes", "--title", "T2", "--target-branch", "dev", "--reviewer", "alice", "--label", "bug"]
+    let .Some(no_change) = parse_tool_arguments(r#"{"op":"mr_update","mr":"12"}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_mr_update_argv(no_change, project, 12u64) is .Err { .. }
+    let .Some(lint_args) = parse_tool_arguments(r#"{"op":"ci_lint","dryRun":true,"includeJobs":true,"ref":"main","path":".gitlab-ci.yml"}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    let .Ok { value: lint_argv } = gitlab_ci_lint_argv(lint_args, .Some(project)) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert lint_argv == ["ci", "lint", "-R", "https://gitlab.com/group/project", "--dry-run", "--ref", "main", "--include-jobs", ".gitlab-ci.yml"]
+    let .Some(lint_dash) = parse_tool_arguments(r#"{"op":"ci_lint","path":"-x"}"#) else {
+        fail std.Malformed { at: 0u64 }
+    }
+    assert gitlab_ci_lint_argv(lint_dash, .None) is .Err { .. }
+    assert gitlab_current_project_argv() == ["repo", "view", "-F", "json"]
+}
+
+test "gitlab child env filters secrets, preserves gitlab tokens, forces non-interactive" {
+    let replaced = gitlab_env_set(["A=1", "B=2"], "A", "3")
+    assert replaced == ["B=2", "A=3"]
+    let appended = gitlab_env_set(["A=1"], "C", "4")
+    assert appended == ["A=1", "C=4"]
+    let env = std.sys.EnvMap.from([
+        ("API_KEY", "secret-value"),
+        ("GIT_DIR", "/repo/.git"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/dev"),
+        ("GITLAB_TOKEN", "keep-me"),
+        ("GITLAB_HOST", "gitlab.example.com"),
+        ("GL_HOST", "gl.example.com"),
+        ("GITLAB_PASSWORD", "pw"),
+    ])?
+    let child = gitlab_child_env(env)
+    let has_path = false
+    let has_home = false
+    let has_token = false
+    let has_host = false
+    let has_gl_host = false
+    let has_password = false
+    let leaked = false
+    let has_git_dir = false
+    let has_overrides = false
+    for entry in child.view_of() {
+        if entry.starts_with("PATH=") {
+            has_path = true
+        } else if entry.starts_with("HOME=") {
+            has_home = true
+        } else if entry.starts_with("GITLAB_TOKEN=keep-me") {
+            has_token = true
+        } else if entry.starts_with("GITLAB_HOST=gitlab.example.com") {
+            has_host = true
+        } else if entry.starts_with("GL_HOST=gl.example.com") {
+            has_gl_host = true
+        } else if entry.starts_with("GITLAB_PASSWORD=pw") {
+            has_password = true
+        } else if entry.starts_with("API_KEY=") || entry.starts_with("GIT_DIR=") {
+            leaked = true
+        } else if entry == "GLAB_NO_PROMPT=1" || entry == "GIT_TERMINAL_PROMPT=0" || entry == "LC_MESSAGES=C" {
+            has_overrides = true
+        }
+    }
+    assert has_path && has_home
+    assert has_token && has_host && has_gl_host && has_password
+    assert !leaked && !has_git_dir
+    assert has_overrides
+}
+
+test "gitlab failure messages map auth, context, generic, and joined argv" {
+    let argv: Vec<str> = ["api", "--hostname", "gitlab.com", "-X", "GET", "projects/1/issues"]
+    assert gitlab_failure_message(argv, "", "glab: To get started, run glab auth login --hostname gitlab.com", "gitlab.com") == "GitLab CLI is not authenticated for gitlab.com. Run `glab auth login --hostname gitlab.com`."
+    assert gitlab_failure_message(argv, "", "401 Unauthorized", "gitlab.com").contains("not authenticated for gitlab.com")
+    assert gitlab_failure_message(argv, "", "fatal: not a git repository", "gitlab.com") == GITLAB_REPO_CONTEXT_MESSAGE
+    assert gitlab_failure_message(argv, "", "404 Project Not Found", "gitlab.com") == "404 Project Not Found"
+    assert gitlab_failure_message(argv, "", "", "gitlab.com") == "GitLab CLI command failed: glab api --hostname gitlab.com -X GET projects/1/issues"
+}
+
+test "gitlab date bounds resolve relative, ISO, and RFC 3339 forms" {
+    // 2026-05-09T00:00:00Z.
+    let now_ns: i64 = 1_778_284_800_000_000_000
+    match gl_iso_bound("3d", false, now_ns) {
+        .Ok(value) => assert value == "2026-05-06",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("2w", false, now_ns) {
+        .Ok(value) => assert value == "2026-04-25",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("1mo", false, now_ns) {
+        .Ok(value) => assert value == "2026-04-09",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("1y", false, now_ns) {
+        .Ok(value) => assert value == "2025-05-09",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("2026-01-02", false, now_ns) {
+        .Ok(value) => assert value == "2026-01-02",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("2026-01-02", true, now_ns) {
+        .Ok(value) => assert value == "2026-01-02T23:59:59Z",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("3d", true, now_ns) {
+        .Ok(value) => assert value == "2026-05-06T23:59:59Z",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("2026-01-02T03:04:05.678Z", false, now_ns) {
+        .Ok(value) => assert value == "2026-01-02T03:04:05Z",
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("", false, now_ns) {
+        .Err(message) => assert message.contains("date bound must not be empty"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    match gl_iso_bound("not-a-date", false, now_ns) {
+        .Err(message) => assert message.contains("invalid date bound"),
+        .Ok(_) => fail std.Malformed { at: 0u64 },
+    }
+    let date_args = parse_tool_arguments("{\"op\":\"search_mrs\",\"since\":\"3d\",\"until\":\"2026-01-02\",\"dateField\":\"updated\"}")
+    match date_args {
+        .Some(value) => {
+            let built = gl_build_date_queries(value, now_ns)
+            match built {
+                .Ok(pairs) => {
+                    assert pairs.len() == 2u64
+                    let .Some(first) = pairs.get_view(0u64) else {
+                        fail std.Malformed { at: 0u64 }
+                    }
+                    assert first.0 == "updated_after"
+                    assert first.1 == "2026-05-06"
+                    let .Some(second) = pairs.get_view(1u64) else {
+                        fail std.Malformed { at: 0u64 }
+                    }
+                    assert second.0 == "updated_before"
+                    assert second.1 == "2026-01-02T23:59:59Z"
+                },
+                .Err(_) => fail std.Malformed { at: 0u64 },
+            }
+        },
+        .None => fail std.Malformed { at: 0u64 },
+    }
+}
+
+test "gitlab output helpers normalize text, bytes, shas, and traces" {
+    assert gl_normalize_text("a\r\nb\tc\r\n") == "a\nb    c"
+    assert gl_strip_base64_whitespace("aGk=\n") == "aGk="
+    assert gl_strip_base64_whitespace("a b\tc\r\nd") == "abcd"
+    assert gl_strip_base64_whitespace("") == ""
+    assert gl_format_bytes(512u64) == "512B"
+    assert gl_format_bytes(1536u64) == "1.5KB"
+    assert gl_format_bytes(2048u64) == "2KB"
+    assert gl_format_bytes(1_048_576u64) == "1MB"
+    assert gl_format_bytes(1_073_741_824u64) == "1GB"
+    assert gl_format_short_sha("abcdef1234567890") == "abcdef123456"
+    assert gl_format_short_sha("abc") == "abc"
+    assert gl_format_short_sha("") == ""
+    assert gl_tail_lines("a\nb\nc\nd", 2u64) == "c\nd"
+    assert gl_tail_lines("a\nb", 10u64) == "a\nb"
+    let esc: str = try {
+        std.text.from_utf8([27u8, 91u8, 48u8, 75u8])?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+    let traced = gl_strip_trace("${esc}section_start:1:x\r\nkeep\r\n${esc}section_end:1:x\r\ntail")
+    assert traced.contains("keep")
+    assert traced.contains("tail")
+    assert !traced.contains("section_start")
+    assert !traced.contains("section_end")
+    assert gl_is_terminal_pipeline_status("success")
+    assert gl_is_terminal_pipeline_status("blocked")
+    assert !gl_is_terminal_pipeline_status("running")
+    assert !gl_is_terminal_pipeline_status("")
+}
+
+test "gitlab formatters render repo, tree, issue, mr, discussions, and search" {
+    let project = GitlabProjectRef {
+        host: "gitlab.example.com",
+        path: "group/sub/project",
+        full: "gitlab.example.com/group/sub/project",
+    }
+    let repo_data: std.json.Value = try {
+        std.json.Value.parse("{\"path_with_namespace\":\"group/sub/project\",\"description\":\"d\",\"web_url\":\"https://gitlab.example.com/group/sub/project\",\"default_branch\":\"main\",\"visibility\":\"private\",\"last_activity_at\":\"2026-01-01T00:00:00Z\",\"star_count\":5,\"id\":42}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let view_text = gl_format_repo_view(project, repo_data)
+    assert view_text.contains("# GitLab project group/sub/project")
+    assert view_text.contains("ID: 42")
+    assert view_text.contains("Default branch: main")
+    assert view_text.contains("Stars: 5")
+    let entries: std.json.Value = try {
+        std.json.Value.parse("[{\"type\":\"blob\",\"name\":\"a.rs\"},{\"type\":\"tree\",\"name\":\"sub\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let listing = gl_format_tree_listing(project, "src", "main", entries, false)
+    assert listing.contains("# Directory src in gitlab.example.com/group/sub/project")
+    assert listing.contains("Ref: main")
+    assert listing.contains("- [file] a.rs")
+    assert listing.contains("- [dir] sub/")
+    assert listing.contains("Entries: 2")
+    let issue_data: std.json.Value = try {
+        std.json.Value.parse("{\"iid\":7,\"title\":\"T\",\"state\":\"opened\",\"web_url\":\"u\",\"author\":{\"username\":\"alice\"},\"labels\":[\"bug\"],\"created_at\":\"2026-01-01T00:00:00Z\",\"description\":\"desc\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let notes_data: std.json.Value = try {
+        std.json.Value.parse("[{\"author\":{\"username\":\"bob\"},\"created_at\":\"2026-01-02T00:00:00Z\",\"body\":\"note text\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let issue_text = gl_format_issue_view(issue_data, notes_data)
+    assert issue_text.contains("# Issue #7 T")
+    assert issue_text.contains("Author: alice")
+    assert issue_text.contains("Labels: bug")
+    assert issue_text.contains("## Notes (1)")
+    assert issue_text.contains("bob 2026-01-02T00:00:00Z:")
+    let mr_data: std.json.Value = try {
+        std.json.Value.parse("{\"iid\":12,\"title\":\"Feat\",\"state\":\"opened\",\"author\":{\"username\":\"carol\"},\"source_branch\":\"feat\",\"target_branch\":\"main\",\"labels\":[{\"name\":\"ui\"}],\"reviewers\":[{\"username\":\"dave\"}],\"web_url\":\"https://x/12\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let mr_text = gl_format_mr_summary("!12 Feat", mr_data)
+    assert mr_text.contains("# !12 Feat")
+    assert mr_text.contains("Branches: feat → main")
+    assert mr_text.contains("Labels: ui")
+    assert mr_text.contains("Reviewers: dave")
+    let discussions: std.json.Value = try {
+        std.json.Value.parse("[{\"id\":\"0123456789abcdef0123456789abcdef01234567\",\"notes\":[{\"author\":{\"username\":\"alice\"},\"created_at\":\"2026-01-01T00:00:00Z\",\"body\":\"hello\"}]}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let disc_text = gl_format_discussions("12", discussions, false)
+    assert disc_text.contains("# Merge request !12 discussions")
+    assert disc_text.contains("## Discussion 0123456789ab (1 notes)")
+    assert disc_text.contains("hello")
+    let mrs: std.json.Value = try {
+        std.json.Value.parse("[{\"iid\":3,\"title\":\"T\",\"state\":\"merged\",\"web_url\":\"u\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let search_text = gl_format_iid_list_results("merge requests", "!", mrs)
+    assert search_text.contains("- !3 T (merged) u")
+    let empty: std.json.Value = try {
+        std.json.Value.parse("[]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let empty_text = gl_format_iid_list_results("issues", "#", empty)
+    assert empty_text.contains("No issues found.")
+    let commits: std.json.Value = try {
+        std.json.Value.parse("[{\"id\":\"abc123def456789\",\"title\":\"subject\",\"author_name\":\"A\",\"created_at\":\"D\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let commit_text = gl_format_commit_results(commits)
+    assert commit_text.contains("- abc123def456 subject")
+    assert commit_text.contains("Author: A Date: D")
+    let projects: std.json.Value = try {
+        std.json.Value.parse("[{\"path_with_namespace\":\"g/p\",\"web_url\":\"u\",\"description\":\"d\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let project_text = gl_format_project_results(projects)
+    assert project_text.contains("- g/p u")
+    let pipelines: std.json.Value = try {
+        std.json.Value.parse("[{\"id\":9,\"status\":\"success\",\"ref\":\"main\",\"sha\":\"abcdef1234567890\",\"web_url\":\"u\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let pipeline_text = gl_format_pipeline_list(project, pipelines, false)
+    assert pipeline_text.contains("# GitLab Pipelines in gitlab.example.com/group/sub/project")
+    assert pipeline_text.contains("- #9 success main abcdef123456 u")
+    let pipeline: std.json.Value = try {
+        std.json.Value.parse("{\"id\":9,\"status\":\"running\",\"ref\":\"main\",\"sha\":\"abc\",\"web_url\":\"u\"}")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let jobs: std.json.Value = try {
+        std.json.Value.parse("[{\"name\":\"build\",\"stage\":\"test\",\"status\":\"success\"}]")?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let jobs_opt: Option<std.json.Value> = .Some(jobs)
+    let pipeline_view_text = gl_format_pipeline_view(project, pipeline, jobs_opt)
+    assert pipeline_view_text.contains("# GitLab Pipeline #9")
+    assert pipeline_view_text.contains("Status: running")
+    assert pipeline_view_text.contains("- build (test): success")
+    let watch_text = gl_format_watch_snapshot(project, pipeline, 2u64, true)
+    assert watch_text.contains("Poll: 2")
+    assert watch_text.contains("Watch timed out: pipeline status is running.")
+}
+
+test "gitlab run rejects deferred exec ops and missing glab honestly" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.MemFs } {
+        let env = std.sys.EnvMap.from([("PATH", "/nonexistent-dir")])?
+        let .Some(checkout_args) = parse_tool_arguments("{\"op\":\"mr_checkout\",\"mr\":\"12\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let checkout_result = gitlab_run(ToolCall { id: "gl-checkout", name: "gitlab", arguments: "" }, checkout_args, RunConfig {}, env)?
+        assert !checkout_result.ok
+        assert checkout_result.error.contains("not supported by this harness")
+        let .Some(push_args) = parse_tool_arguments("{\"op\":\"mr_push\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let push_result = gitlab_run(ToolCall { id: "gl-push", name: "gitlab", arguments: "" }, push_args, RunConfig {}, env)?
+        assert !push_result.ok
+        assert push_result.error.contains("not supported by this harness")
+        let .Some(view_args) = parse_tool_arguments("{\"op\":\"repo_view\",\"repo\":\"group/project\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let view_result = gitlab_run(ToolCall { id: "gl-view", name: "gitlab", arguments: "" }, view_args, RunConfig {}, env)?
+        assert !view_result.ok
+        assert view_result.error == GITLAB_INSTALL_MESSAGE
+        let .Some(bad_args) = parse_tool_arguments("{\"op\":\"nope\"}") else {
+            fail std.Malformed { at: 0u64 }
+        }
+        let bad_result = gitlab_run(ToolCall { id: "gl-bad", name: "gitlab", arguments: "" }, bad_args, RunConfig {}, env)?
+        assert !bad_result.ok
+        assert bad_result.error.contains("must be one of")
+    }
+}
+
+test "gitlab runs the installed glab CLI when available" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+        let .Some(glab_path) = find_binary("glab", env) else {
+            return
+        }
+        let argv: Vec<str> = ["--version"]
+        let cmd = gitlab_build_command(glab_path, argv, 10_000u64, .None)
+        let outcome = gitlab_exec(cmd, RunConfig {})?
+        assert outcome.ok
+        assert outcome.message == ""
+        assert outcome.stdout.len() > 0u64
+    }
+}

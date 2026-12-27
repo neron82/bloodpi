@@ -1,0 +1,643 @@
+namespace bloodpi
+
+/// Persistent, session-scoped notes for the OMP `context_notes` tool, plus the
+/// `new_context` tool surface and the reset-boundary marker used by `/clear`
+/// and the loop-side forced reset.
+///
+/// Storage lives inside the session journal (`/.bloodpi/sessions/<ts>/session.jsonl`):
+/// - a note is a `custom` entry whose payload is
+///   `{"customType": "experimental_context_notes", "data": {"version": 1, "text": "..."}}`
+///   (the same custom-entry shape conversation_journal.blood uses for titles);
+/// - a reset marker is a journal entry of type `reset_boundary` (the convention
+///   checkpoint_state.blood and the OMP reference use for `/clear`), with an
+///   empty payload object. A lenient alternative (`custom` entry with
+///   customType `reset-boundary`) is also recognized when scanning.
+///
+/// Readers scan newest -> oldest and stop at the first reset boundary, so notes
+/// written before a `/clear`/`new_context` reset are never re-injected. Entries
+/// with a malformed shape or a foreign schema version are skipped.
+///
+/// Plumbing note: `RunConfig` (types.blood) carries no session path, so the
+/// dispatch arm for these tools must supply `Config.session_path` (config.blood,
+/// sourced from `HARNESS_SESSION_PATH`) as the `session_path` argument.
+pub const CONTEXT_NOTES_ENTRY_TYPE: str = "custom"
+/// customType marker for context-notes entries stored in the session journal.
+pub const CONTEXT_NOTES_CUSTOM_TYPE: str = "experimental_context_notes"
+/// Canonical reset marker: a journal entry of this type (existing repo convention).
+pub const CONTEXT_NOTES_RESET_BOUNDARY_TYPE: str = "reset_boundary"
+/// Lenient alternative reset marker: a custom entry with this customType.
+pub const CONTEXT_NOTES_RESET_CUSTOM_TYPE: str = "reset-boundary"
+/// Schema version of the note payload's `data` object.
+pub const CONTEXT_NOTES_VERSION: u64 = 1
+/// Maximum accepted, stored, and injected note size, in bytes.
+pub const CONTEXT_NOTES_MAX_BYTES: u64 = 16384
+/// First line of the system-prompt section rendered by context_notes_injection.
+pub const CONTEXT_NOTES_INJECTION_HEADER: str = "# Context notes"
+
+/// Tool-facing description for `context_notes`.
+pub fn context_notes_tool_description() -> str {
+    "Read or write persistent notes for this session.\nOmit `text` to read the current notes. Pass `text` (at most 16384 bytes) to replace the stored notes.\nNotes live in the session journal, survive compaction, and are re-injected into the system prompt.\nThey stop being injected after a context reset (`new_context` or `/clear`)."
+}
+
+/// JSON schema for `context_notes` arguments: one optional `text` string, no required fields.
+pub fn context_notes_tool_parameters() -> std.json.Value {
+    let schema: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"text":{"type":"string","description":"Replacement notes text, at most 16384 bytes. Omit to read the current notes."}}}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    schema
+}
+
+/// Validate `context_notes` arguments. `text` is optional; when present it must
+/// be a non-blank string of at most CONTEXT_NOTES_MAX_BYTES bytes. Unknown keys
+/// are ignored (repo-wide validation convention). `{}` is a valid read.
+pub fn context_notes_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    match args.get_view("text") {
+        .Some(value) => {
+            if !value.is_str() {
+                return .Some("argument 'text' must be a string")
+            }
+            let text = value.as_str() ?? ""
+            if text.trim().len() == 0u64 {
+                return .Some("argument 'text' must not be empty")
+            }
+            if text.len() > CONTEXT_NOTES_MAX_BYTES {
+                return .Some("argument 'text' must be at most 16384 bytes")
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
+/// Execute `context_notes`: with `text` present the notes are replaced (a new
+/// note entry is appended; readers take the newest), otherwise the stored notes
+/// are read. `session_path` is the session journal path (see module docs).
+pub fn context_notes_run(move call_id: str, args: view std.json.Value, session_path: str) -> ToolResult needs { std.sys.Fs, std.sys.Clock } {
+    let validation: Option<str> = context_notes_validate_arguments(args)
+    match validation {
+        .Some(message) => return ToolResult { call_id: call_id, ok: false, output: "", error: message },
+        .None => (),
+    }
+    if session_path.is_empty() {
+        return ToolResult { call_id: call_id, ok: false, output: "", error: "context_notes requires a session journal path" }
+    }
+    match args.get_view("text") {
+        .Some(field) => {
+            let text = field.as_str() ?? ""
+            if context_notes_append_note(session_path, text) {
+                let size: u64 = text.len()
+                ToolResult { call_id: call_id, ok: true, output: "Stored context notes (${size} bytes).", error: "" }
+            } else {
+                ToolResult { call_id: call_id, ok: false, output: "", error: "could not write context notes: the session journal is missing or unwritable" }
+            }
+        },
+        .None => {
+            let notes: Option<str> = try {
+                context_notes_read(session_path)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            match notes {
+                .Some(text) => ToolResult { call_id: call_id, ok: true, output: text, error: "" },
+                .None => ToolResult { call_id: call_id, ok: true, output: "No context notes stored for this session.", error: "" },
+            }
+        },
+    }
+}
+
+/// Tool-facing description for `new_context`.
+pub fn new_context_tool_description() -> str {
+    "Request a fresh context window.\nAfter this turn the conversation is reset and a reset boundary is recorded in the session journal, so context notes written before the boundary are not re-injected. Takes no arguments."
+}
+
+/// JSON schema for `new_context` arguments: an empty object schema.
+pub fn new_context_tool_parameters() -> std.json.Value {
+    let schema: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{}}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    schema
+}
+
+/// Validate `new_context` arguments: any JSON object is accepted (the tool takes no arguments).
+pub fn new_context_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    .None
+}
+
+/// Acknowledge a `new_context` request. The turn-local forced reset itself is
+/// loop-side (detect `new_context` in the assistant's tool calls/results and
+/// call context_notes_append_reset_marker); this function only reports success.
+pub fn new_context_run(move call_id: str) -> ToolResult {
+    ToolResult { call_id: call_id, ok: true, output: "Context will be reset after this turn; notes written before the reset will not be re-injected.", error: "" }
+}
+
+/// Load the session journal and return the newest valid notes text, or .None.
+/// Stops at the first reset boundary (newest -> oldest scan); missing journal,
+/// empty path, malformed entries, and foreign schema versions yield .None.
+pub fn context_notes_read(session_path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if session_path.is_empty() {
+        return .None
+    }
+    let loaded: Option<JournalLoadResult> = load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    let .Some(journal) = loaded else {
+        return .None
+    }
+    context_notes_latest_text(journal.entries)
+}
+
+/// Pure scan over journal entries: newest -> oldest, stop at a reset boundary,
+/// skip malformed/foreign-version entries, return the first valid note found.
+pub fn context_notes_latest_text(entries: Vec<JournalEntry>) -> Option<str> {
+    let count: u64 = entries.len()
+    let index: u64 = count
+    while index > 0u64 {
+        index -= 1
+        let entry = entries[index]
+        if context_notes_is_reset_boundary(entry) {
+            return .None
+        }
+        if entry.r#type != CONTEXT_NOTES_ENTRY_TYPE {
+            continue()
+        }
+        match context_notes_text_from_payload(entry.payload) {
+            .Some(text) => return .Some(text),
+            .None => continue(),
+        }
+    }
+    .None
+}
+
+/// Render the system-prompt section for stored notes, or "" when there is
+/// nothing to inject (empty/missing path, no notes, blank notes, IO/parse errors).
+pub fn context_notes_injection(session_path: str) -> str needs { std.sys.Fs } {
+    if session_path.is_empty() {
+        return ""
+    }
+    let notes: Option<str> = try {
+        context_notes_read(session_path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = notes else {
+        return ""
+    }
+    if text.trim().len() == 0u64 {
+        return ""
+    }
+    let bounded: str = context_notes_bounded_text(text, CONTEXT_NOTES_MAX_BYTES)
+    "${CONTEXT_NOTES_INJECTION_HEADER}\n${bounded}"
+}
+
+/// Append a `reset_boundary` marker entry to the session journal (used by
+/// `/clear` and the loop-side `new_context` handling). Returns false (gracefully)
+/// for an empty path, a missing/unreadable journal, or any append error.
+pub fn context_notes_append_reset_marker(session_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.is_empty() {
+        return false
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else {
+        return false
+    }
+    let marker_count: u64 = context_notes_marker_count(journal.entries)
+    let entry_id: str = "reset-boundary"
+    if marker_count > 0u64 {
+        entry_id = "reset-boundary-${marker_count}"
+    }
+    let parent: Option<str> = context_notes_last_entry_id(journal.entries)
+    let timestamp: str = context_notes_timestamp()
+    let entry: JournalEntry = context_notes_reset_marker_entry(entry_id, parent, timestamp)
+    let appended: bool = try {
+        append_journal_entry_file(session_path, entry)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    appended
+}
+
+/// Build a context-notes journal entry (custom entry, experimental_context_notes payload).
+pub fn context_notes_entry(move id: str, move parent: Option<str>, timestamp: str, text: str) -> JournalEntry {
+    JournalEntry {
+        r#type: CONTEXT_NOTES_ENTRY_TYPE,
+        id: id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: context_notes_payload(text),
+    }
+}
+
+/// Build a reset-boundary journal entry (empty payload object).
+pub fn context_notes_reset_marker_entry(move id: str, move parent: Option<str>, timestamp: str) -> JournalEntry {
+    JournalEntry {
+        r#type: CONTEXT_NOTES_RESET_BOUNDARY_TYPE,
+        id: id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: std.json.ObjectBuilder.finish(std.json.object()),
+    }
+}
+
+/// Append a note entry to the session journal. Requires the journal file to
+/// exist; returns false when it is missing, unreadable, or the append fails.
+priv fn context_notes_append_note(session_path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else {
+        return false
+    }
+    let note_count: u64 = context_notes_note_count(journal.entries)
+    let entry_id: str = "context-notes"
+    if note_count > 0u64 {
+        entry_id = "context-notes-${note_count}"
+    }
+    let parent: Option<str> = context_notes_last_entry_id(journal.entries)
+    let timestamp: str = context_notes_timestamp()
+    let entry: JournalEntry = context_notes_entry(entry_id, parent, timestamp, text)
+    let appended: bool = try {
+        append_journal_entry_file(session_path, entry)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    appended
+}
+
+/// RFC3339 timestamp for journal entries, matching memory_store.blood's now helper.
+priv fn context_notes_timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Count existing note entries (any shape claiming the customType), so note
+/// entry ids stay unique the same way title entry ids do in conversation_journal.
+priv fn context_notes_note_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if entry.r#type != CONTEXT_NOTES_ENTRY_TYPE {
+            continue()
+        }
+        match context_notes_str_at(entry.payload, "customType") {
+            .Some(custom_type) => {
+                if custom_type == CONTEXT_NOTES_CUSTOM_TYPE {
+                    count += 1
+                }
+            },
+            .None => (),
+        }
+    }
+    count
+}
+
+/// Count existing reset markers (both the entry-type and customType shapes).
+priv fn context_notes_marker_count(entries: Vec<JournalEntry>) -> u64 {
+    let count: u64 = 0
+    for entry in entries {
+        if context_notes_is_reset_boundary(entry) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Id of the last entry on disk, used as the parent for the next appended entry
+/// (mirrors session_ops.blood's rename_session_title parent chaining).
+priv fn context_notes_last_entry_id(entries: Vec<JournalEntry>) -> Option<str> {
+    let last: Option<str> = .None
+    for entry in entries {
+        last = .Some(entry.id.clone())
+    }
+    last
+}
+
+/// True when the entry is a reset boundary: either the canonical `reset_boundary`
+/// entry type or the lenient custom-entry `reset-boundary` customType.
+priv fn context_notes_is_reset_boundary(entry: JournalEntry) -> bool {
+    if entry.r#type == CONTEXT_NOTES_RESET_BOUNDARY_TYPE {
+        return true
+    }
+    if entry.r#type != CONTEXT_NOTES_ENTRY_TYPE {
+        return false
+    }
+    match context_notes_str_at(entry.payload, "customType") {
+        .Some(custom_type) => custom_type == CONTEXT_NOTES_RESET_CUSTOM_TYPE,
+        .None => false,
+    }
+}
+
+/// Decode a note payload: requires customType experimental_context_notes,
+/// data.version == CONTEXT_NOTES_VERSION, and a string data.text.
+priv fn context_notes_text_from_payload(payload: std.json.Value) -> Option<str> {
+    let custom_type: Option<str> = context_notes_str_at(payload, "customType")
+    let .Some(custom_type) = custom_type else {
+        return .None
+    }
+    if custom_type != CONTEXT_NOTES_CUSTOM_TYPE {
+        return .None
+    }
+    let data: Option<std.json.Value> = context_notes_field(payload, "data")
+    let .Some(data) = data else {
+        return .None
+    }
+    let version: Option<u64> = context_notes_u64_at(data, "version")
+    let .Some(version) = version else {
+        return .None
+    }
+    if version != CONTEXT_NOTES_VERSION {
+        return .None
+    }
+    context_notes_str_at(data, "text")
+}
+
+/// Truncate `text` to at most max_bytes bytes, cutting on a char boundary and
+/// appending "..." (same idiom as conversation_journal.blood's display title).
+priv fn context_notes_bounded_text(move text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text
+    }
+    let budget: u64 = max_bytes - 3
+    let cut: u64 = std.text.floor_char_boundary(text, budget)
+    if cut > 0u64 {
+        return "${text[0..cut]}...".clone()
+    }
+    "..."
+}
+
+/// Build the note payload object: {"customType": ..., "data": {"version": ..., "text": ...}}.
+priv fn context_notes_payload(text: str) -> std.json.Value {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("version", .Number { value: std.json.Number { text: "${CONTEXT_NOTES_VERSION}" } })
+    data.push("text", .Str { value: text.clone() })
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: CONTEXT_NOTES_CUSTOM_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    std.json.ObjectBuilder.finish(payload)
+}
+
+/// Fetch a child value by key, tolerating a missing key (conversation_journal idiom).
+priv fn context_notes_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+/// Fetch a string child value by key (conversation_journal idiom).
+priv fn context_notes_str_at(value: std.json.Value, key: str) -> Option<str> {
+    let field: Option<std.json.Value> = context_notes_field(value, key)
+    match field {
+        .Some(inner) => match inner {
+            .Str { value: text } => .Some(text.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Fetch a u64 child value by key from a Number's text form (conversation_journal idiom).
+priv fn context_notes_u64_at(value: std.json.Value, key: str) -> Option<u64> {
+    let field: Option<std.json.Value> = context_notes_field(value, key)
+    match field {
+        .Some(inner) => match inner {
+            .Number { value: number } => {
+                let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                parsed
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Journal header used by the tests below (built locally because
+/// session_journal_io.blood's test header helper is file-private).
+priv fn context_notes_test_header() -> JournalSessionHeader {
+    JournalSessionHeader {
+        r#type: "session",
+        version: .Some(3),
+        id: "cn-session",
+        timestamp: "2026-12-27T00:00:00Z",
+        cwd: "/work",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+}
+
+test "context notes round-trip through the session journal" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_journal_file_atomic("/cn-roundtrip.jsonl", context_notes_test_header(), [])?
+        assert context_notes_append_note("/cn-roundtrip.jsonl", "remember the pivot")
+        let notes: Option<str> = context_notes_read("/cn-roundtrip.jsonl")?
+        match notes {
+            .Some(text) => { assert text == "remember the pivot" },
+            .None => { assert false },
+        }
+        assert context_notes_append_note("/cn-roundtrip.jsonl", "newer notes")
+        let latest: Option<str> = context_notes_read("/cn-roundtrip.jsonl")?
+        match latest {
+            .Some(text) => { assert text == "newer notes" },
+            .None => { assert false },
+        }
+    }
+}
+
+test "context notes read answers none for empty, missing, and note-free journals" {
+    provide { std.sys.MemFs } {
+        match context_notes_read("")? {
+            .Some(_) => { assert false },
+            .None => (),
+        }
+        match context_notes_read("/cn-absent.jsonl")? {
+            .Some(_) => { assert false },
+            .None => (),
+        }
+        write_journal_file_atomic("/cn-empty.jsonl", context_notes_test_header(), [])?
+        match context_notes_read("/cn-empty.jsonl")? {
+            .Some(_) => { assert false },
+            .None => (),
+        }
+    }
+}
+
+test "a reset boundary hides earlier context notes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_journal_file_atomic("/cn-reset.jsonl", context_notes_test_header(), [])?
+        assert context_notes_append_note("/cn-reset.jsonl", "before the reset")
+        assert context_notes_append_reset_marker("/cn-reset.jsonl")
+        match context_notes_read("/cn-reset.jsonl")? {
+            .Some(_) => { assert false },
+            .None => (),
+        }
+        assert context_notes_injection("/cn-reset.jsonl") == ""
+        assert context_notes_append_note("/cn-reset.jsonl", "after the reset")
+        let latest: Option<str> = context_notes_read("/cn-reset.jsonl")?
+        match latest {
+            .Some(text) => { assert text == "after the reset" },
+            .None => { assert false },
+        }
+        assert !context_notes_append_reset_marker("")
+        assert !context_notes_append_reset_marker("/cn-absent.jsonl")
+    }
+}
+
+test "context notes validation enforces the byte cap and shapes" {
+    let ok_args: std.json.Value = std.json.Value.parse(r#"{"text":"short note"}"#)?
+    assert context_notes_validate_arguments(ok_args) is .None
+    let empty_args: std.json.Value = std.json.Value.parse("{}")?
+    assert context_notes_validate_arguments(empty_args) is .None
+    let non_string: std.json.Value = std.json.Value.parse(r#"{"text":42}"#)?
+    assert context_notes_validate_arguments(non_string) is .Some(message) && message == "argument 'text' must be a string"
+    let blank: std.json.Value = std.json.Value.parse(r#"{"text":"   "}"#)?
+    assert context_notes_validate_arguments(blank) is .Some(message) && message == "argument 'text' must not be empty"
+    let not_object: std.json.Value = std.json.Value.parse("[1]")?
+    assert context_notes_validate_arguments(not_object) is .Some(message) && message == "tool arguments must be a JSON object"
+    let long: str = ""
+    let i: u64 = 0
+    while i <= CONTEXT_NOTES_MAX_BYTES {
+        long.push("a")
+        i += 1
+    }
+    let over_builder: std.json.ObjectBuilder = std.json.object()
+    over_builder.push("text", .Str { value: long.clone() })
+    let over_args: std.json.Value = std.json.ObjectBuilder.finish(over_builder)
+    assert context_notes_validate_arguments(over_args) is .Some(message) && message == "argument 'text' must be at most 16384 bytes"
+    let cap_text: str = long[0..CONTEXT_NOTES_MAX_BYTES].clone()
+    let cap_builder: std.json.ObjectBuilder = std.json.object()
+    cap_builder.push("text", .Str { value: cap_text })
+    let cap_args: std.json.Value = std.json.ObjectBuilder.finish(cap_builder)
+    assert context_notes_validate_arguments(cap_args) is .None
+}
+
+test "context notes ignore malformed entries and foreign versions" {
+    provide { std.sys.MemFs } {
+        let header_line: str = r#"{"type":"session","id":"cn-session","timestamp":"2026-12-27T00:00:00Z","cwd":"/work"}"#
+        let keep: str = r#"{"type":"custom","id":"cn-keep","parentId":null,"timestamp":"t0","customType":"experimental_context_notes","data":{"version":1,"text":"kept notes"}}"#
+        let garbage: str = "{not json"
+        let wrong_version: str = r#"{"type":"custom","id":"cn-v2","parentId":null,"timestamp":"t0","customType":"experimental_context_notes","data":{"version":2,"text":"future notes"}}"#
+        let bad_text: str = r#"{"type":"custom","id":"cn-bad","parentId":null,"timestamp":"t0","customType":"experimental_context_notes","data":{"version":1,"text":42}}"#
+        let seeded: str = "${header_line}\n${keep}\n${garbage}\n${wrong_version}\n${bad_text}"
+        std.sys.Fs.write_atomic("/cn-malformed.jsonl", seeded)?
+        let notes: Option<str> = context_notes_read("/cn-malformed.jsonl")?
+        match notes {
+            .Some(text) => { assert text == "kept notes" },
+            .None => { assert false },
+        }
+    }
+}
+
+test "context notes injection renders the prompt section" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        assert context_notes_injection("") == ""
+        assert context_notes_injection("/cn-absent.jsonl") == ""
+        write_journal_file_atomic("/cn-inject.jsonl", context_notes_test_header(), [])?
+        assert context_notes_injection("/cn-inject.jsonl") == ""
+        assert context_notes_append_note("/cn-inject.jsonl", "stay sharp")
+        assert context_notes_injection("/cn-inject.jsonl") == "# Context notes\nstay sharp"
+        write_journal_file_atomic("/cn-blank.jsonl", context_notes_test_header(), [])?
+        assert context_notes_append_note("/cn-blank.jsonl", "   ")
+        assert context_notes_injection("/cn-blank.jsonl") == ""
+        write_journal_file_atomic("/cn-big.jsonl", context_notes_test_header(), [])?
+        let big: str = ""
+        let i: u64 = 0
+        while i < 20000u64 {
+            big.push("x")
+            i += 1
+        }
+        assert context_notes_append_note("/cn-big.jsonl", big)
+        let injected: str = context_notes_injection("/cn-big.jsonl")
+        assert injected.starts_with("# Context notes\n")
+        assert injected.len() <= CONTEXT_NOTES_INJECTION_HEADER.len() + 1u64 + CONTEXT_NOTES_MAX_BYTES
+    }
+}
+
+test "context notes run reads and writes through the tool surface" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_journal_file_atomic("/cn-run.jsonl", context_notes_test_header(), [])?
+        let read_args: std.json.Value = std.json.Value.parse("{}")?
+        let first: ToolResult = context_notes_run("c-read", read_args, "/cn-run.jsonl")
+        assert first.ok && first.output == "No context notes stored for this session."
+        let write_args: std.json.Value = std.json.Value.parse(r#"{"text":"from the tool"}"#)?
+        let written: ToolResult = context_notes_run("c-write", write_args, "/cn-run.jsonl")
+        assert written.ok
+        let after: ToolResult = context_notes_run("c-read2", read_args, "/cn-run.jsonl")
+        assert after.ok && after.output == "from the tool"
+        let no_session: ToolResult = context_notes_run("c-nopath", read_args, "")
+        assert !no_session.ok && no_session.output == ""
+        let bad_args: std.json.Value = std.json.Value.parse(r#"{"text":42}"#)?
+        let invalid: ToolResult = context_notes_run("c-bad", bad_args, "/cn-run.jsonl")
+        assert !invalid.ok && invalid.error == "argument 'text' must be a string"
+    }
+}
+
+test "context notes entries follow journal append conventions" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        write_journal_file_atomic("/cn-append.jsonl", context_notes_test_header(), [])?
+        assert context_notes_append_note("/cn-append.jsonl", "one")
+        assert context_notes_append_note("/cn-append.jsonl", "two")
+        let loaded: Option<JournalLoadResult> = load_journal_file("/cn-append.jsonl", SESSION_STORE_JOURNAL_MAX_BYTES)?
+        match loaded {
+            .Some(journal) => {
+                assert journal.entries.len() == 2u64
+                let first = journal.entries[0]
+                assert first.id == "context-notes"
+                let second = journal.entries[1]
+                assert second.id == "context-notes-1"
+                match second.parent_id {
+                    .Some(value) => { assert value == "context-notes" },
+                    .None => { assert false },
+                }
+            },
+            .None => { assert false },
+        }
+        assert context_notes_append_reset_marker("/cn-append.jsonl")
+        let loaded2: Option<JournalLoadResult> = load_journal_file("/cn-append.jsonl", SESSION_STORE_JOURNAL_MAX_BYTES)?
+        match loaded2 {
+            .Some(journal2) => {
+                assert journal2.entries.len() == 3u64
+                let third = journal2.entries[2]
+                assert third.r#type == CONTEXT_NOTES_RESET_BOUNDARY_TYPE
+            },
+            .None => { assert false },
+        }
+    }
+}
+
+test "tool surface descriptions and schemas" {
+    let params: std.json.Value = context_notes_tool_parameters()
+    assert params.is_object()
+    assert context_notes_tool_description().len() > 0u64
+    let new_params: std.json.Value = new_context_tool_parameters()
+    assert new_params.is_object()
+    assert new_context_tool_description().len() > 0u64
+}
+
+test "new context validates arguments and acknowledges" {
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    assert new_context_validate_arguments(empty) is .None
+    let array: std.json.Value = std.json.Value.parse("[1]")?
+    assert new_context_validate_arguments(array) is .Some(message) && message == "tool arguments must be a JSON object"
+    let result: ToolResult = new_context_run("nc-1")
+    assert result.ok && result.call_id == "nc-1" && result.output.len() > 0u64
+}
