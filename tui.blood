@@ -6,6 +6,9 @@ pub enum TuiMsg {
     TranscriptReset { text: str },
     SessionChanged { path: str, title: str },
     ConfigUpdated { config: Config },
+    // Ephemeral models from automatic local-provider polling; merged into the
+    // effective picker config without rewriting the config file.
+    AutoModels { models: Vec<ModelProfile> },
     // Provider token accounting for one completed call; `model` names the
     // model that made the call so the session ledger can attribute it (the
     // composer can switch models while a turn is in flight).
@@ -36,6 +39,8 @@ pub enum TuiInput {
     ResumeSession { path: str },
     CancelTask { id: str },
     DiscoverProviders,
+    DiscoverLocalProviders,
+    RefreshProviders,
     RetryLast,
     PlanMode { enabled: bool },
 }
@@ -62,6 +67,7 @@ pub enum PickerTarget {
     ProfileModel,
     Profiles,
     History,
+    Effort,
 }
 
 pub struct OverlayState {
@@ -337,6 +343,7 @@ priv fn update(mut state: RenderFrame, move msg: TuiMsg) -> tui.Action {
         },
         .SessionChanged { .. } => .None,
         .ConfigUpdated { .. } => .None,
+        .AutoModels { .. } => .None,
         .ToolCall { name, arguments, .. } => {
             let summary = tool_call_summary(name.clone(), arguments)
             let label = sanitize_text(name)
@@ -569,6 +576,40 @@ priv struct ComposerState {
     /// arrived yet. Result rendering combines this metadata into one box
     /// instead of printing separate call and result fragments.
     pub pending_tools: Vec<PendingToolView>,
+    /// Toggleable left session list (Ctrl+B, /sidebar). When open it shows the
+    /// same saved-session listing as `/sessions` and Enter/click resumes one.
+    pub sidebar: SidebarState,
+}
+
+/// One row of the left session sidebar: a saved-session journal turned into a
+/// short, printable line (title, timestamp, current-session marker).
+pub struct SidebarRow {
+    pub path: str,
+    pub title: str,
+    pub stamp: str,
+    pub current: bool,
+}
+
+/// Session-sidebar state plus the geometry recorded by the last draw so mouse
+/// clicks can be mapped back to the row under the pointer.
+pub struct SidebarState {
+    pub open: bool,
+    pub rows: Vec<SidebarRow>,
+    pub selected: u64,
+    /// First row index of the visible window (kept in sync with `selected`).
+    pub scroll: u64,
+    /// Geometry of the last drawn sidebar body: screen column, width, first row
+    /// of the item list, and how many item rows were visible. `valid` is false
+    /// until a frame draws the sidebar.
+    pub col: u64,
+    pub width: u64,
+    pub row_start: u64,
+    pub visible: u64,
+    pub valid: bool,
+}
+
+pub fn SidebarState.new() -> SidebarState {
+    SidebarState { open: false, rows: [], selected: 0u64, scroll: 0u64, col: 0u64, width: 0u64, row_start: 0u64, visible: 0u64, valid: false }
 }
 
 priv struct PendingToolView {
@@ -613,6 +654,7 @@ priv fn ComposerState.new() -> ComposerState {
         last_emitted_title: "",
         plan_mode: false,
         pending_tools: [],
+        sidebar: SidebarState.new(),
     }
 }
 
@@ -822,7 +864,7 @@ priv fn producer_turn(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
     let compaction_facts = config.compaction_loop_facts()
     let compaction_config = config.compaction_request_config()
-    let compaction_api_key = compaction_config.resolve_api_key()
+    let compaction_api_key = runtime_api_key(compaction_config.clone())
     let advisor_resolution = config.resolve_advisor(std.sys.Env.var(ADVISOR_ENV_OVERRIDE_NAME))
     let advisor_model: str = advisor_resolution.model ?? ""
     let advisor_facts: Option<AdvisorRuntimeConfig> = if advisor_resolution.active && !advisor_model.is_empty() {
@@ -832,7 +874,7 @@ priv fn producer_turn(
     }
     let advisor_config = config.clone()
     advisor_config.model = advisor_model.clone()
-    let advisor_api_key = advisor_config.resolve_api_key()
+    let advisor_api_key = runtime_api_key(advisor_config.clone())
     let turn_failed = false
     let completed: bool = try {
         run_agent_persistent_batch_compaction_advisor_observed(mut conversation, run, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
@@ -925,44 +967,76 @@ priv fn provider_label(config: Config) -> str {
 }
 
 priv fn row_style(raw: str, th: tui.Theme) -> tui.Style {
+    let pal = output_palette(th.mode)
+    row_style_with(raw, th, pal)
+}
+
+/// Row style for a layout row carrying a flow-box tone: OMP gives tool cards
+/// their own surface (`toolSuccessBg`/`toolErrorBg`), so the card ground and
+/// border ink come from the palette instead of re-parsing the glyphs.
+priv fn row_style_toned(raw: str, tone: u8, th: tui.Theme, pal: OutputPalette) -> tui.Style {
+    if tone == 1u8 || tone == 2u8 || tone == 3u8 || tone == 4u8 {
+        let ok = tone == 1u8 || tone == 3u8
+        let edit = tone == 3u8 || tone == 4u8
+        let surface = if edit { th.raised } else { tool_surface(pal, ok) }
+        let border = if ok { role_color(pal, OutputRole.ToolSuccess) } else { role_color(pal, OutputRole.ToolError) }
+        if raw.starts_with("╭") || raw.starts_with("╔") || raw.starts_with("├") || raw.starts_with("╟") || raw.starts_with("╰") || raw.starts_with("╚") {
+            return tui.Style { foreground: border, background: surface, attributes: th.text.attributes, bold: true }
+        }
+        if raw.starts_with("│ ") || raw.starts_with("║ ") {
+            return tui.Style { foreground: th.text.foreground, background: surface, attributes: th.text.attributes }
+        }
+    }
+    row_style_with(raw, th, pal)
+}
+
+/// Row chrome style under an OMP-style output palette. Tool cards, edits,
+/// user turns, reasoning and errors take the palette's role colors and
+/// surfaces (OMP `toolPendingBg`/`toolSuccessBg`/`toolErrorBg` and the
+/// `thinking*` ink ladder) while body text keeps the theme's own `text` ink.
+priv fn row_style_with(raw: str, th: tui.Theme, pal: OutputPalette) -> tui.Style {
     // Flow boxes: regular tool calls use a single-line box on the sunken
     // surface; edit/write boxes use a double-line box on the raised surface
     // so edits are visually distinct from tools and agent summaries.
     if raw.starts_with("╔") || raw.starts_with("╟") || raw.starts_with("╚") {
-        return tui.Style { foreground: th.title.foreground, background: th.raised, attributes: th.title.attributes, bold: true }
+        return tui.Style { foreground: role_color(pal, OutputRole.Strong), background: th.raised, attributes: th.title.attributes, bold: true }
     }
     if raw.starts_with("║ ") {
         return tui.Style { foreground: th.text.foreground, background: th.raised, attributes: th.text.attributes }
     }
     if raw.starts_with("╭") || raw.starts_with("├") || raw.starts_with("╰") {
-        return tui.Style { foreground: th.quiet.foreground, background: th.sunken, attributes: th.quiet.attributes }
+        return tui.Style { foreground: role_color(pal, OutputRole.CodeBorder), background: th.sunken, attributes: th.quiet.attributes }
     }
     if raw.starts_with("│ ") {
         return tui.Style { foreground: th.text.foreground, background: th.sunken, attributes: th.text.attributes }
     }
+    // User turns sit on the palette's warm user-message ground (OMP
+    // `userMessageBg`) with the matching ink.
     if raw.starts_with("> ") {
-        return tui.Style { foreground: th.text.foreground, background: th.raised, attributes: th.text.attributes, bold: true }
+        return tui.Style { foreground: role_color(pal, OutputRole.UserMessage), background: pal.user_background, attributes: th.text.attributes, bold: true }
     }
     if raw.starts_with("  ⚙ ") || raw.starts_with("tool started:") || raw.starts_with("tool: ") {
-        return tui.Style { foreground: th.warn.foreground, background: th.base, attributes: th.warn.attributes }
+        return tui.Style { foreground: role_color(pal, OutputRole.ToolPending), background: th.base, attributes: th.warn.attributes }
     }
     if raw.starts_with("  ✓ ") {
-        return tui.Style { foreground: th.ok.foreground, background: th.base, attributes: th.ok.attributes }
+        return tui.Style { foreground: role_color(pal, OutputRole.ToolSuccess), background: th.base, attributes: th.ok.attributes }
     }
+    // Reasoning rows carry the thinking ladder's `off` ink (dim grey), like
+    // OMP's thinking blocks at default effort.
     if raw.starts_with("  ∴ ") {
-        return tui.Style { foreground: th.faint.foreground, background: th.base, attributes: th.faint.attributes, dim: true }
+        return tui.Style { foreground: role_color(pal, OutputRole.ThinkingOff), background: th.base, attributes: th.faint.attributes, dim: true }
     }
     if raw.starts_with("  │ ") {
-        return tui.Style { foreground: th.faint.foreground, background: th.base, attributes: th.faint.attributes }
+        return tui.Style { foreground: role_color(pal, OutputRole.DiffContext), background: th.base, attributes: th.faint.attributes }
     }
     if raw.starts_with("  ✘ ") || raw.starts_with("tool failed:") || raw.starts_with("✘") || raw.starts_with("error:") {
-        return tui.Style { foreground: th.danger.foreground, background: th.base, attributes: th.danger.attributes }
+        return tui.Style { foreground: role_color(pal, OutputRole.ToolError), background: th.base, attributes: th.danger.attributes }
     }
     if raw.starts_with("[…") && raw.ends_with("]") {
-        return tui.Style { foreground: th.faint.foreground, background: th.base, attributes: th.faint.attributes, dim: true }
+        return tui.Style { foreground: role_color(pal, OutputRole.Quote), background: th.base, attributes: th.faint.attributes, dim: true }
     }
     if raw.starts_with("advisor") {
-        return tui.Style { foreground: th.link.foreground, background: th.base, attributes: th.link.attributes }
+        return tui.Style { foreground: role_color(pal, OutputRole.Link), background: th.base, attributes: th.link.attributes }
     }
     tui.Style { foreground: th.text.foreground, background: th.base, attributes: th.text.attributes }
 }
@@ -971,28 +1045,44 @@ priv fn selection_style(th: tui.Theme) -> tui.Style {
     tui.Style { foreground: th.text.foreground, background: th.selected, attributes: th.text.attributes, bold: true }
 }
 
-priv fn markdown_span_style(base: tui.Style, kind: MdStyleKind, th: tui.Theme) -> tui.Style {
-    match kind {
-        .Heading => tui.Style { foreground: th.title.foreground, background: base.background, attributes: base.attributes | th.title.attributes, bold: true },
+/// OMP-style Markdown span styling: each role takes its palette hue instead
+/// of one shared ink. Headings are colored by depth (H1 crimson, H2 amber,
+/// H3+ blue), strong/emphasis take the crimson-rose slot, inline code is
+/// green, code bodies blue with per-token syntax hues, links blue, bullets
+/// crimson, diffs green/red, and code rows sit on the sunken surface.
+priv fn markdown_span_style(base: tui.Style, span: MdSpan, th: tui.Theme, pal: OutputPalette) -> tui.Style {
+    match span.kind {
+        .Heading => {
+            let hue = if span.depth <= 1u8 {
+                role_color(pal, OutputRole.Heading1)
+            } else if span.depth == 2u8 {
+                role_color(pal, OutputRole.Heading2)
+            } else {
+                role_color(pal, OutputRole.Heading3)
+            }
+            tui.Style { foreground: hue, background: base.background, attributes: base.attributes | th.title.attributes, bold: true }
+        },
         // CodeBlock is the fallback style for unhighlighted code rows; the
         // token styles below carry the actual syntax coloring.
-        .CodeBlock => tui.Style { foreground: th.text.foreground, background: th.sunken, attributes: base.attributes },
-        .Fence => tui.Style { foreground: th.quiet.foreground, background: th.sunken, attributes: base.attributes },
-        .InlineCode => tui.Style { foreground: th.ok.foreground, background: base.background, attributes: base.attributes },
-        .Bold => tui.Style { foreground: base.foreground, background: base.background, attributes: base.attributes, bold: true },
-        .Italic => tui.Style { foreground: base.foreground, background: base.background, attributes: base.attributes, italic: true },
-        .Quote => tui.Style { foreground: th.quiet.foreground, background: base.background, attributes: base.attributes, italic: true },
-        .Bullet => tui.Style { foreground: th.accent.foreground, background: base.background, attributes: th.accent.attributes, bold: true },
-        .Link => tui.Style { foreground: th.link.foreground, background: base.background, attributes: th.link.attributes, underline: true },
-        .Muted => tui.Style { foreground: th.faint.foreground, background: base.background, attributes: th.faint.attributes },
-        .CodeKeyword => tui.Style { foreground: th.accent.foreground, background: base.background, attributes: base.attributes | th.accent.attributes, bold: true },
-        .CodeString => tui.Style { foreground: th.ok.foreground, background: base.background, attributes: base.attributes },
-        .CodeComment => tui.Style { foreground: th.faint.foreground, background: base.background, attributes: th.faint.attributes, dim: true },
-        .CodeNumber => tui.Style { foreground: th.warn.foreground, background: base.background, attributes: base.attributes },
-        .DiffHeader => tui.Style { foreground: th.title.foreground, background: base.background, attributes: base.attributes | th.title.attributes, bold: true },
-        .DiffHunk => tui.Style { foreground: th.link.foreground, background: base.background, attributes: th.link.attributes, bold: true },
-        .DiffAdded => tui.Style { foreground: th.ok.foreground, background: base.background, attributes: base.attributes },
-        .DiffDeleted => tui.Style { foreground: th.danger.foreground, background: base.background, attributes: base.attributes },
+        .CodeBlock => tui.Style { foreground: role_color(pal, OutputRole.CodeBody), background: th.sunken, attributes: base.attributes },
+        .Fence => tui.Style { foreground: role_color(pal, OutputRole.CodeBorder), background: th.sunken, attributes: base.attributes },
+        .InlineCode => tui.Style { foreground: role_color(pal, OutputRole.InlineCode), background: base.background, attributes: base.attributes },
+        .Bold => tui.Style { foreground: role_color(pal, OutputRole.Strong), background: base.background, attributes: base.attributes, bold: true },
+        .Italic => tui.Style { foreground: role_color(pal, OutputRole.Emphasis), background: base.background, attributes: base.attributes, italic: true },
+        .Quote => tui.Style { foreground: role_color(pal, OutputRole.Quote), background: base.background, attributes: base.attributes, italic: true },
+        .Bullet => tui.Style { foreground: role_color(pal, OutputRole.Bullet), background: base.background, attributes: base.attributes, bold: true },
+        .Link => tui.Style { foreground: role_color(pal, OutputRole.Link), background: base.background, attributes: base.attributes, underline: true },
+        .Muted => tui.Style { foreground: role_color(pal, OutputRole.Rule), background: base.background, attributes: base.attributes },
+        .CodeKeyword => tui.Style { foreground: role_color(pal, OutputRole.SyntaxKeyword), background: base.background, attributes: base.attributes, bold: true },
+        .CodeString => tui.Style { foreground: role_color(pal, OutputRole.SyntaxString), background: base.background, attributes: base.attributes },
+        .CodeComment => tui.Style { foreground: role_color(pal, OutputRole.SyntaxComment), background: base.background, attributes: base.attributes, italic: true },
+        .CodeNumber => tui.Style { foreground: role_color(pal, OutputRole.SyntaxNumber), background: base.background, attributes: base.attributes },
+        .CodeFunction => tui.Style { foreground: role_color(pal, OutputRole.SyntaxFunction), background: base.background, attributes: base.attributes },
+        .CodeType => tui.Style { foreground: role_color(pal, OutputRole.SyntaxType), background: base.background, attributes: base.attributes },
+        .DiffHeader => tui.Style { foreground: role_color(pal, OutputRole.DiffHeader), background: base.background, attributes: base.attributes, bold: true },
+        .DiffHunk => tui.Style { foreground: role_color(pal, OutputRole.DiffHunk), background: base.background, attributes: base.attributes, bold: true },
+        .DiffAdded => tui.Style { foreground: role_color(pal, OutputRole.DiffAdded), background: base.background, attributes: base.attributes },
+        .DiffDeleted => tui.Style { foreground: role_color(pal, OutputRole.DiffRemoved), background: base.background, attributes: base.attributes },
     }
 }
 
@@ -1011,10 +1101,17 @@ priv fn emit_display_line(
     display: DisplayRow,
     raw_text: str,
     md_spans: Vec<MdSpan>,
+    tone: u8,
+    effort: str,
     selection: TextSelection,
     th: tui.Theme
 ) {
-    let base = row_style(raw_text.clone(), th)
+    let pal = output_palette(th.mode)
+    let base = if raw_text.starts_with("  ∴ ") {
+        tui.Style { foreground: thinking_ink_for_effort(pal, effort), background: th.base, attributes: th.faint.attributes, dim: true }
+    } else {
+        row_style_toned(raw_text.clone(), tone, th, pal)
+    }
     if display.text.len() == 0u64 {
         v.text(" ", foreground: base.foreground, background: base.background, width: .Fill, height: .fixed(1), attributes: base.resolved_attributes(), cut: .Right)
         return
@@ -1084,7 +1181,7 @@ priv fn emit_display_line(
                     }
                     let from = if a > cursor { a } else { cursor }
                     if b > from {
-                        let st = markdown_span_style(base, span.kind, th)
+                        let st = markdown_span_style(base, span, th, pal)
                         v.span(raw_text[from..b].clone(), st)
                         cursor = b
                     }
@@ -1108,6 +1205,10 @@ priv fn draw_header(state: ComposerState, mut v: tui.View<TuiMsg>) {
         v.badge("BLOOD", tui.Style { foreground: th.base, background: th.accent.foreground, attributes: th.accent.attributes, bold: true })
         v.text(format_model_segment(state.metrics), foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
         v.text("· ${provider}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        let effort = state.config.resolved_reasoning_effort()
+        if !effort.is_empty() {
+            v.text("· effort ${effort}", foreground: th.warn.foreground, attributes: th.warn.attributes, bold: true)
+        }
         if !state.config.active_profile.is_empty() {
             v.text("· profile ${state.config.active_profile}", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
         }
@@ -1186,11 +1287,15 @@ priv fn draw_transcript(mut state: ComposerState, mut v: tui.View<TuiMsg>, conte
         draw_welcome(state, mut v)
         return
     }
+    // Reasoning rows take the thinking ladder's ink for the configured effort
+    // (OMP `thinkingOff`..`thinkingXhigh`), so deeper efforts read brighter.
+    let effort = state.config.resolved_reasoning_effort()
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
         for display in visible {
             let raw_text = if display.raw_pos < raw_rows.len() { raw_rows[display.raw_pos].text.clone() } else { display.text.clone() }
             let md_spans = if display.raw_pos < md_rows.len() { md_rows[display.raw_pos].spans.clone() } else { [] }
-            emit_display_line(mut v, display, raw_text, md_spans, state.selection, th)
+            let tone = if display.raw_pos < raw_rows.len() { raw_rows[display.raw_pos].tone } else { 0u8 }
+            emit_display_line(mut v, display, raw_text, md_spans, tone, effort, state.selection, th)
         }
     }
 }
@@ -1521,6 +1626,42 @@ pub fn overlay_refresh_filter(mut state: ComposerState) {
     }
 }
 
+/// Rebuild an open picker's source rows after config or auto-discovered model
+/// changes, preserving the selected value when it still exists.
+priv fn refresh_overlay_for_config(mut state: ComposerState) {
+    if !(state.overlay.kind is .Picker) {
+        return
+    }
+    let target = state.overlay.target
+    let refreshed: Option<Vec<PickerItem>> = if target is .Model {
+        .Some(model_picker_items(state.config.clone()))
+    } else if target is .ProfileModel {
+        .Some(profile_model_picker_items(state.config.clone()))
+    } else if target is .Provider {
+        .Some(provider_picker_items(state.config.clone()))
+    } else if target is .Effort {
+        .Some(effort_picker_items(state.config.clone()))
+    } else {
+        .None
+    }
+    if refreshed is .Some(items) {
+        let selected_value = match state.overlay.items.get_cloned(state.overlay.selected) {
+            .Some(item) => item.value,
+            .None => "".clone(),
+        }
+        state.overlay.source_items = items
+        overlay_refresh_filter(mut state)
+        let i = 0u64
+        while i < state.overlay.items.len() {
+            if !selected_value.is_empty() && state.overlay.items[i].value == selected_value {
+                state.overlay.selected = i
+                break()
+            }
+            i += 1u64
+        }
+    }
+}
+
 priv fn overlay_open_items(
     mut state: ComposerState,
     target: PickerTarget,
@@ -1558,6 +1699,10 @@ priv fn custom_commands_help_section() -> str needs { std.sys.Fs } {
         out.push("  /${command.name}${hint}  ·  ${command.description}\n")
     }
     out
+}
+
+priv fn overlay_open_effort_picker(mut state: ComposerState) {
+    overlay_open_items(mut state, PickerTarget.Effort, "Reasoning effort".clone(), effort_picker_items(state.config.clone()))
 }
 
 priv fn overlay_open_model_picker(mut state: ComposerState) {
@@ -1742,6 +1887,178 @@ priv fn overlay_open_sessions(mut state: ComposerState) needs { std.sys.Fs, std.
     overlay_open_items(mut state, PickerTarget.Session, "Saved sessions".clone(), items)
 }
 
+/// Sidebar width in cells for a terminal `total_cols` wide. Narrow terminals
+/// hide the sidebar so the transcript keeps a usable width.
+priv fn sidebar_width_for(total_cols: u64) -> u64 {
+    if total_cols < 72u64 {
+        return 0u64
+    }
+    if total_cols < 110u64 {
+        return 24u64
+    }
+    30u64
+}
+
+/// Rebuild the session sidebar rows from the same listing `/sessions` uses.
+/// The current session is marked `current` so the list can highlight it; the
+/// selection keeps pointing at the current session when it is listed.
+priv fn sidebar_reload(mut state: ComposerState) needs { std.sys.Fs, std.sys.Env } {
+    let dir = session_directory(state)
+    let rows: Vec<SessionListingRow> = try {
+        list_sessions(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let out: Vec<SidebarRow> = []
+    for row in rows {
+        let stamp = sidebar_stamp(row.timestamp.clone())
+        out.push(SidebarRow {
+            path: row.path.clone(),
+            title: row.display_title.clone(),
+            stamp,
+            current: row.path == state.session_path,
+        })
+    }
+    state.sidebar.rows = out
+    state.sidebar.selected = 0u64
+    let i = 0u64
+    while i < state.sidebar.rows.len() {
+        if state.sidebar.rows[i].current {
+            state.sidebar.selected = i
+            break()
+        }
+        i += 1u64
+    }
+    state.sidebar.scroll = 0u64
+}
+
+/// Re-point the sidebar's `current` marker and selection at the active session
+/// without touching the filesystem (used when a session is switched/renamed).
+pub fn sidebar_mark_current(mut state: ComposerState) {
+    let i = 0u64
+    while i < state.sidebar.rows.len() {
+        let was_current = state.sidebar.rows[i].current
+        let now_current = state.sidebar.rows[i].path == state.session_path
+        state.sidebar.rows[i].current = now_current
+        if now_current && !was_current {
+            state.sidebar.selected = i
+        }
+        i += 1u64
+    }
+}
+
+/// Short printable stamp for a session timestamp: `2026-12-26T18-02-26.504Z`
+/// renders as `12-26 18:02` so it fits a narrow sidebar column.
+pub fn sidebar_stamp(timestamp: str) -> str {
+    let t = timestamp.trim()
+    if t.len() >= 16u64 && t.byte(10u64) == 84u8 {
+        let month_day = t[5u64..10u64].clone()
+        let hour_min = std.text.replace(t[11u64..16u64].clone(), "-", ":")
+        return "${month_day} ${hour_min}".clone()
+    }
+    if t.len() > 14u64 {
+        return t[0u64..14u64].clone()
+    }
+    t.clone()
+}
+
+/// Toggle the session sidebar. Opening reloads the listing so a session saved
+/// since launch shows up; closing just hides it.
+pub fn sidebar_toggle(mut state: ComposerState) needs { std.sys.Fs, std.sys.Env } {
+    state.sidebar.open = !state.sidebar.open
+    if state.sidebar.open {
+        sidebar_reload(mut state)
+    } else {
+        state.sidebar.valid = false
+    }
+}
+
+/// Move the sidebar selection by `delta` rows, clamped to the listing.
+pub fn sidebar_move(mut state: ComposerState, delta: i64) {
+    if state.sidebar.rows.len() == 0u64 {
+        return
+    }
+    let n = state.sidebar.rows.len()
+    let current = state.sidebar.selected
+    let next = if delta < 0i64 {
+        if current >= 1u64 { current - 1u64 } else { 0u64 }
+    } else {
+        if current + 1u64 < n { current + 1u64 } else { n - 1u64 }
+    }
+    state.sidebar.selected = next
+}
+
+/// Map a terminal cell to a session-sidebar row index using the geometry of
+/// the last drawn frame. Returns `.None` when the cell is outside the list.
+pub fn sidebar_row_at(state: ComposerState, col: u64, row: u64) -> Option<u64> {
+    let sb = state.sidebar
+    if !sb.open || !sb.valid || sb.visible == 0u64 {
+        return .None
+    }
+    if col < sb.col || col >= sb.col + sb.width {
+        return .None
+    }
+    if row < sb.row_start || row >= sb.row_start + sb.visible {
+        return .None
+    }
+    let index = sb.scroll + (row - sb.row_start)
+    if index >= sb.rows.len() {
+        return .None
+    }
+    .Some(index)
+}
+
+pub fn draw_sidebar(mut state: ComposerState, mut v: tui.View<TuiMsg>, width: u64, height: u64, origin_col: u64, origin_row: u64) {
+    let th = v.theme()
+    let marker = "▸ "
+    let indent = "  "
+    let header = ui.tokens.fit("SESSIONS", width, ui.tokens.Cut.Right)
+    v.text(header, foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true, width: .Fill, height: .fixed(1), cut: .Right)
+    let list_rows = if height > 1u64 { height - 1u64 } else { 0u64 }
+    let row_count = state.sidebar.rows.len()
+    let visible = if row_count < list_rows { row_count } else { list_rows }
+    // Record geometry so mouse clicks map back to a row (draw runs per frame).
+    state.sidebar.col = origin_col
+    state.sidebar.width = width
+    state.sidebar.row_start = origin_row + 1u64
+    state.sidebar.visible = visible
+    state.sidebar.valid = true
+    if row_count == 0u64 {
+        v.text(ui.tokens.fit("no saved sessions", width, ui.tokens.Cut.Right), foreground: th.faint.foreground, attributes: th.faint.attributes, width: .Fill, height: .fixed(1), cut: .Right)
+        return
+    }
+    let shown = visible
+    let selected = state.sidebar.selected
+    let start = if selected >= shown && shown > 0u64 { selected - shown + 1u64 } else { 0u64 }
+    let end = if start + shown < row_count { start + shown } else { row_count }
+    state.sidebar.scroll = start
+    let i = start
+    while i < end {
+        let row = state.sidebar.rows[i].clone()
+        let is_selected = i == selected
+        let is_current = row.current
+        let prefix = if is_current {
+            "● "
+        } else if is_selected {
+            marker.clone()
+        } else {
+            indent.clone()
+        }
+        let line = "${prefix}${row.title}  ${row.stamp}"
+        let fg = if is_current {
+            th.ok.foreground
+        } else if is_selected {
+            th.accent.foreground
+        } else {
+            th.text.foreground
+        }
+        let attrs = if is_current { th.ok.attributes } else if is_selected { th.accent.attributes } else { th.text.attributes }
+        let bg = if is_selected { th.selected } else { th.sunken }
+        v.text(ui.tokens.fit(line, width, ui.tokens.Cut.Right), foreground: fg, background: bg, attributes: attrs, bold: is_current || is_selected, width: .Fill, height: .fixed(1), cut: .Right)
+        i = i + 1u64
+    }
+}
+
 priv fn overlay_open_tasks(mut state: ComposerState) needs { std.sys.Fs } {
     let tracker = if state.session_path.is_empty() {
         subagent_tracker_path("")
@@ -1886,7 +2203,7 @@ priv fn overlay_activate_item(
     let item = state.overlay.items[state.overlay.selected].clone()
     let target = state.overlay.target
     if target is PickerTarget.Model {
-        let updated = apply_model_picker_choice(state.file_config.clone(), item.value.clone())
+        let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), item.value.clone())
         let saved = apply_composer_config(mut state, updated, "model: ${item.value}".clone(), prompt_sink)
         if saved {
             let masked = model_profile_override_note(state, item.value.clone())
@@ -1910,6 +2227,20 @@ priv fn overlay_activate_item(
     } else if target is PickerTarget.Roles {
         state.status_note = "read-only — use /profile NAME MODEL to change routing".clone()
         overlay_close(mut state)
+    } else if target is PickerTarget.Effort {
+        let level = item.value.clone()
+        let updated = apply_effort_choice(state.file_config.clone(), level.clone())
+        let label = if level.is_empty() { "default" } else { level.clone() }
+        let saved = apply_composer_config(mut state, updated, "effort: ${label}".clone(), prompt_sink)
+        if saved {
+            let effective = state.config.resolved_reasoning_effort()
+            state.status_note = if effective.is_empty() {
+                "reasoning effort: model default".clone()
+            } else {
+                "reasoning effort: ${effective}".clone()
+            }
+        }
+        overlay_close(mut state)
     } else if target is PickerTarget.ProfileModel {
         let profile_name = state.overlay.pending_profile.clone()
         if profile_name.is_empty() {
@@ -1917,8 +2248,12 @@ priv fn overlay_activate_item(
             return
         }
         let chosen: Option<str> = if item.value.is_empty() { .None } else { .Some(item.value.clone()) }
-        let updated_profiles = assign_profile_model(state.file_config.task_profiles.clone(), profile_name.clone(), chosen)
-        let updated = state.file_config.clone()
+        let base_file = match state.config.model_profile(item.value.clone()) {
+            .Some(model) => merge_discovered_models(state.file_config.clone(), [model]),
+            .None => state.file_config.clone(),
+        }
+        let updated_profiles = assign_profile_model(base_file.task_profiles.clone(), profile_name.clone(), chosen)
+        let updated = base_file.clone()
         updated.task_profiles = updated_profiles
         let label = if item.value.is_empty() { "(inherit)".clone() } else { item.value.clone() }
         let _ = apply_composer_config(mut state, updated, "profile ${profile_name}: model ${label}".clone(), prompt_sink)
@@ -2114,6 +2449,7 @@ priv fn overlay_on_event(
                 overlay_activate_item(mut state, prompt_sink)
                 return .Redraw
             }
+            let filter_caret_before = state.overlay.filter.caret()
             let action = state.overlay.filter.handle_key(key)
             match action {
                 .Changed => {
@@ -2121,6 +2457,11 @@ priv fn overlay_on_event(
                     return .Redraw
                 },
                 .None => {
+                    // Caret-only movement inside the filter field still needs a
+                    // repaint so the hardware cursor follows the caret.
+                    if state.overlay.filter.caret() != filter_caret_before {
+                        return .Redraw
+                    }
                     return .None
                 },
                 .Submit => {
@@ -2187,12 +2528,19 @@ priv fn process_slash_command(
         .Model => {
             let query = std.text.ascii_lower_str(args.trim())
             if query.is_empty() {
+                let _ = prompt_sink.try_send(TuiInput.DiscoverLocalProviders)
                 overlay_open_model_picker(mut state)
+                .Some(.Redraw)
+            } else if query == "refresh" {
+                match prompt_sink.try_send(TuiInput.RefreshProviders) {
+                    .Ok(()) => push_ui_status(mut state, "refreshing models from all providers…".clone()),
+                    .Err(_) => push_ui_status(mut state, "producer queue is full; try again".clone()),
+                }
                 .Some(.Redraw)
             } else if query == "next" || query == "prev" {
                 match cycle_model_choice(state.config.clone(), query == "next") {
                     .Some(model_id) => {
-                        let updated = apply_model_picker_choice(state.file_config.clone(), model_id.clone())
+                        let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), model_id.clone())
                         let saved = apply_composer_config(mut state, updated, "model: ${model_id}".clone(), prompt_sink)
                         if saved {
                             let masked = model_profile_override_note(state, model_id.clone())
@@ -2206,18 +2554,12 @@ priv fn process_slash_command(
                 }
             } else {
                 let wanted = args.trim()
-                let known = wanted == state.config.model || {
-                    let found = false
-                    for m in state.config.models {
-                        if m.id == wanted { found = true; break() }
-                    }
-                    found
-                }
+                let known = wanted == state.config.model || state.config.model_profile(wanted.clone()) is .Some(_)
                 if !known {
                     push_ui_status(mut state, "unknown model '${wanted}'; use /model to pick".clone())
                     return .Some(.Redraw)
                 }
-                let updated = apply_model_picker_choice(state.file_config.clone(), wanted.clone())
+                let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), wanted.clone())
                 let saved = apply_composer_config(mut state, updated, "model: ${wanted}".clone(), prompt_sink)
                 if saved {
                     let masked = model_profile_override_note(state, wanted.clone())
@@ -2232,6 +2574,12 @@ priv fn process_slash_command(
             let query = args.trim()
             if query.is_empty() {
                 overlay_open_provider_picker(mut state)
+                .Some(.Redraw)
+            } else if query == "refresh" {
+                match prompt_sink.try_send(TuiInput.RefreshProviders) {
+                    .Ok(()) => push_ui_status(mut state, "refreshing models from all providers…".clone()),
+                    .Err(_) => push_ui_status(mut state, "producer queue is full; try again".clone()),
+                }
                 .Some(.Redraw)
             } else if query == "discover" {
                 match prompt_sink.try_send(TuiInput.DiscoverProviders) {
@@ -2387,7 +2735,11 @@ priv fn process_slash_command(
         .Status => {
             let url = state.config.resolved_provider_url()
             let session = if state.session_path.is_empty() { "(ephemeral)" } else { state.session_path.clone() }
-            let line = "model=${state.config.model} · provider=${provider_label(state.config.clone())} (${url}) · profile=${if state.config.active_profile.is_empty() { "(none)" } else { state.config.active_profile.clone() }} · agent=${if state.config.default_agent.is_empty() { "(none)" } else { state.config.default_agent.clone() }} · ctx=${state.config.resolved_context_window()} · session=${session} · mode=${if state.plan_mode { "plan (read-only)" } else { "act" }} · reasoning=${if state.show_reasoning { "on" } else { "off" }}"
+            let effort = state.config.resolved_reasoning_effort()
+            // Effort appears only when a non-default level is active, so the
+            // default status line keeps its original length (and wrapping).
+            let effort_part = if effort.is_empty() { "" } else { " · effort=${effort}" }
+            let line = "model=${state.config.model} · provider=${provider_label(state.config.clone())} (${url}) · profile=${if state.config.active_profile.is_empty() { "(none)" } else { state.config.active_profile.clone() }} · agent=${if state.config.default_agent.is_empty() { "(none)" } else { state.config.default_agent.clone() }}${effort_part} · ctx=${state.config.resolved_context_window()} · session=${session} · mode=${if state.plan_mode { "plan (read-only)" } else { "act" }} · reasoning=${if state.show_reasoning { "on" } else { "off" }}"
             push_ui_status(mut state, line)
             .Some(.Redraw)
         },
@@ -2582,6 +2934,46 @@ priv fn process_slash_command(
             push_ui_status(mut state, if state.show_reasoning { "reasoning display on".clone() } else { "reasoning display off".clone() })
             .Some(.Redraw)
         },
+        .Effort => {
+            let value = std.text.ascii_lower_str(args.trim())
+            if value.is_empty() {
+                overlay_open_effort_picker(mut state)
+                .Some(.Redraw)
+            } else if value == "status" {
+                let effective = state.config.resolved_reasoning_effort()
+                let label = if effective.is_empty() { "model default".clone() } else { effective.clone() }
+                push_ui_status(mut state, "reasoning effort: ${label}".clone())
+                .Some(.Redraw)
+            } else if value == "next" || value == "prev" {
+                let current = state.config.resolved_reasoning_effort()
+                let next = cycle_effort_level(current, value == "next")
+                let updated = apply_effort_choice(state.file_config.clone(), next.clone())
+                let label = if next.is_empty() { "default".clone() } else { next.clone() }
+                let _ = apply_composer_config(mut state, updated, "effort: ${label}".clone(), prompt_sink)
+                state.status_note = if state.config.resolved_reasoning_effort().is_empty() {
+                    "reasoning effort: model default".clone()
+                } else {
+                    "reasoning effort: ${state.config.resolved_reasoning_effort()}".clone()
+                }
+                .Some(.Redraw)
+            } else if effort_level_valid(value.clone()) {
+                let updated = apply_effort_choice(state.file_config.clone(), value.clone())
+                let label = if value.is_empty() { "default".clone() } else { value.clone() }
+                let saved = apply_composer_config(mut state, updated, "effort: ${label}".clone(), prompt_sink)
+                if saved {
+                    let effective = state.config.resolved_reasoning_effort()
+                    state.status_note = if effective.is_empty() {
+                        "reasoning effort: model default".clone()
+                    } else {
+                        "reasoning effort: ${effective}".clone()
+                    }
+                }
+                .Some(.Redraw)
+            } else {
+                push_ui_status(mut state, "usage: /effort [off|minimal|low|medium|high|xhigh|max|default|next|prev|status]".clone())
+                .Some(.Redraw)
+            }
+        },
         .Tasks => {
             let trimmed = args.trim()
             if trimmed.starts_with("cancel ") {
@@ -2687,6 +3079,26 @@ priv fn process_slash_command(
                 push_ui_status(mut state, "mode: act".clone())
             } else {
                 push_ui_status(mut state, "usage: /mode [plan|act|status]".clone())
+            }
+            .Some(.Redraw)
+        },
+        .Sidebar => {
+            let value = std.text.ascii_lower_str(args.trim())
+            if value.is_empty() || value == "toggle" {
+                sidebar_toggle(mut state)
+                push_ui_status(mut state, if state.sidebar.open { "session sidebar: on (↑/↓ select · Enter resume · Ctrl+B close)".clone() } else { "session sidebar: off".clone() })
+            } else if value == "on" {
+                state.sidebar.open = true
+                sidebar_reload(mut state)
+                push_ui_status(mut state, "session sidebar: on".clone())
+            } else if value == "off" {
+                state.sidebar.open = false
+                state.sidebar.valid = false
+                push_ui_status(mut state, "session sidebar: off".clone())
+            } else if value == "status" {
+                push_ui_status(mut state, "session sidebar: ${if state.sidebar.open { "on" } else { "off" }} · ${state.sidebar.rows.len()} session(s)".clone())
+            } else {
+                push_ui_status(mut state, "usage: /sidebar [on|off|toggle|status]".clone())
             }
             .Some(.Redraw)
         },
@@ -2885,6 +3297,7 @@ priv fn draw_key_hints(mut v: tui.View<TuiMsg>) {
         tui.kit.KeyHint { key: "Shift+Enter", label: "newline" },
         tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" },
         tui.kit.KeyHint { key: "/", label: "commands" },
+        tui.kit.KeyHint { key: "Ctrl+B", label: "sessions" },
         tui.kit.KeyHint { key: "Ctrl+R", label: "history" },
         tui.kit.KeyHint { key: "Ctrl+C", label: "quit" },
     ]
@@ -2932,14 +3345,35 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
     }
     let chrome = 5u64 + box_rows + popup_rows
     let transcript_h = if total_rows > chrome + 1u64 { total_rows - chrome } else { 1u64 }
-    let content_width = if total_cols > 2u64 { total_cols - 2u64 } else { 1u64 }
+    // Left session sidebar: a fixed column beside the transcript. Narrow
+    // terminals drop it even when toggled on so the transcript stays legible.
+    let sidebar_w = if state.sidebar.open { sidebar_width_for(total_cols) } else { 0u64 }
+    let chat_cols = if sidebar_w > 0u64 { total_cols - sidebar_w - 1u64 } else { total_cols }
+    let content_width = if chat_cols > 2u64 { chat_cols - 2u64 } else { 1u64 }
     let transcript_u16 = if transcript_h > 65535u64 { 65535u16 } else { transcript_h.to_u16() }
+    let sidebar_u16 = if sidebar_w > 65535u64 { 65535u16 } else { sidebar_w.to_u16() }
+    let sidebar_inner = if sidebar_w > 2u64 { sidebar_w - 2u64 } else { 1u64 }
+    if sidebar_w == 0u64 {
+        state.sidebar.valid = false
+    }
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
         draw_header(state, mut v)
         draw_gauge(state, mut v)
         v.divider(foreground: th.border, background: th.base, border: .Single)
-        v.col(tui.Box { width: .Fill, height: .fixed(transcript_u16), padding: .x(1), background: th.base }) { mut v =>
-            draw_transcript(mut state, mut v, content_width, transcript_h)
+        if sidebar_w > 0u64 {
+            v.row(tui.Box { width: .Fill, height: .fixed(transcript_u16), background: th.base }) { mut v =>
+                v.col(tui.Box { width: .fixed(sidebar_u16), height: .Fill, padding: .xy(1, 0), background: th.sunken }) { mut v =>
+                    draw_sidebar(mut state, mut v, sidebar_inner, transcript_h, 1u64, 3u64)
+                }
+                v.divider(foreground: th.border, background: th.base, border: .Single, axis: .Vertical)
+                v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), background: th.base }) { mut v =>
+                    draw_transcript(mut state, mut v, content_width, transcript_h)
+                }
+            }
+        } else {
+            v.col(tui.Box { width: .Fill, height: .fixed(transcript_u16), padding: .x(1), background: th.base }) { mut v =>
+                draw_transcript(mut state, mut v, content_width, transcript_h)
+            }
         }
         draw_status_bar(state, mut v)
         if popup_rows > 0u64 {
@@ -3111,12 +3545,21 @@ priv fn composer_update(
         // A new or resumed session starts with a clean ledger: the journal
         // does not persist usage, so there is nothing to restore.
         state.usage_ledger = UsageLedger.new()
+        // The sidebar's listing is reloaded when it opens (and on Ctrl+B), so
+        // here only the current-row marker/selection are re-pointed without I/O.
+        sidebar_mark_current(mut state)
         return .Redraw
     }
     if msg is .ConfigUpdated { config } {
         state.file_config = config.clone()
         state.config = config.clone().with_env()
         sync_composer_config_view(mut state)
+        refresh_overlay_for_config(mut state)
+        return .Redraw
+    }
+    if msg is .AutoModels { models } {
+        state.config = merge_discovered_models(state.config.clone(), models)
+        refresh_overlay_for_config(mut state)
         return .Redraw
     }
     if msg is .Reasoning { delta } {
@@ -3320,6 +3763,121 @@ priv fn mention_candidates(query: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// Directory listing for a shell-style path completion: expands a leading `~`
+/// to `$HOME`, keeps an absolute prefix as typed, and resolves a relative path
+/// against the current working directory. Returns `.None` when the directory
+/// cannot be listed (missing, not a directory, no permission).
+priv fn path_entries(directory: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs, std.sys.Env } {
+    let dir = directory.trim()
+    let target = if dir.is_empty() {
+        ".".clone()
+    } else if dir.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() {
+            return .None
+        }
+        std.path.join(home, dir[2u64..dir.len()].clone())
+    } else if dir == "~" {
+        std.sys.Env.var("HOME") ?? ""
+    } else {
+        dir.clone()
+    }
+    if target.is_empty() {
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(target)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(entries)
+}
+
+/// Shell-style completion candidates for one path query (`src/ma`, `/etc/ho`,
+/// `~/Doc`, `src/`). Directories get a trailing `/` so Tab descends; hidden
+/// entries are only offered when the typed file part itself starts with `.`
+/// (matching shell dotfile behaviour). Sorted, capped at 256.
+pub fn path_completion_candidates(query: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let (dir_part, file_part) = path_query_split(query.clone())
+    let list_dir = if dir_part.is_empty() { ".".clone() } else { dir_part }
+    let .Some(entries) = path_entries(list_dir) else {
+        return []
+    }
+    let want_hidden = file_part.starts_with(".")
+    let out: Vec<str> = []
+    let base_prefix = if path_query_is_dir(query.clone()) { query.clone() } else { dir_part.clone() }
+    for entry in entries {
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." {
+            continue()
+        }
+        // Shell dotfile rule: hidden entries only when the typed name starts
+        // with a dot.
+        if entry.name.starts_with(".") && !want_hidden {
+            continue()
+        }
+        if !file_part.is_empty() && !entry.name.starts_with(file_part) {
+            continue()
+        }
+        let suffix = if entry.kind is std.sys.FileKind.Dir { "/" } else { "" }
+        out.push("${base_prefix}${entry.name}${suffix}")
+    }
+    out.sort()
+    if out.len() > 256u64 {
+        let capped: Vec<str> = []
+        let j = 0u64
+        while j < 256u64 {
+            capped.push(out[j].clone())
+            j += 1u64
+        }
+        return capped
+    }
+    out
+}
+
+/// Shell-style Tab completion of the path token at the caret. Returns the
+/// action to take:
+/// * `.Some(.Redraw)` when the draft changed (completed to the unique match or
+///   the longest common prefix),
+/// * `.Some(.Redraw)` with a status note when several matches remain (listed),
+/// * `.None` when the caret is not on a completable path token.
+/// When a directory is completed (trailing `/`), the status line lists its
+/// contents so a second Tab descends without extra keystrokes.
+pub fn composer_complete_path(mut state: ComposerState) -> Option<tui.Action> needs { std.sys.Fs, std.sys.Env } {
+    let draft = state.composer.text()
+    let caret = state.composer.caret()
+    let tok = path_token_at(draft, caret)? 
+    let candidates = path_completion_candidates(tok.query.clone())
+    if candidates.len() == 0u64 {
+        return .None
+    }
+    if candidates.len() == 1u64 {
+        let chosen = candidates[0u64].clone()
+        let _ = state.composer.replace_range(tok.start, tok.end, chosen.clone())
+        state.history = tui_history_note_edit(state.history)
+        if chosen.ends_with("/") {
+            let next = path_completion_candidates(chosen.clone())
+            state.status_note = if next.is_empty() {
+                "completing ${chosen}".clone()
+            } else {
+                "${chosen} → ${path_candidate_summary(next, 6u64)}".clone()
+            }
+        } else {
+            state.status_note = "completed ${chosen}".clone()
+        }
+        return .Some(.Redraw)
+    }
+    let prefix = path_common_prefix(tok.query.clone(), candidates.clone())
+    if prefix is .Some(shared) {
+        let _ = state.composer.replace_range(tok.start, tok.end, shared.clone())
+        state.history = tui_history_note_edit(state.history)
+        let remaining = path_candidate_summary(candidates.clone(), 6u64)
+        state.status_note = "${shared} → ${remaining}".clone()
+        return .Some(.Redraw)
+    }
+    state.status_note = "${tok.query} → ${path_candidate_summary(candidates, 6u64)}".clone()
+    .Some(.Redraw)
+}
+
 /// True when a parsed slash command is destructive and must be refused while
 /// a turn is running: /clear, /new, /sessions new, /sessions delete confirm.
 /// The slash layer cannot cancel a live turn, and OMP detaches the draft in
@@ -3414,6 +3972,45 @@ priv fn composer_on_key(
         .Key { code, mods, kind } => tui.KeyEvent { code, mods, kind },
         _ => return tui.Action.None,
     }
+    // Ctrl+B toggles the left session list from anywhere in the composer.
+    if key.kind == terminal.KEY_PRESS && (key.mods & terminal.MOD_CTRL) != 0u8 && (key.mods & (terminal.MOD_SHIFT | terminal.MOD_ALT)) == 0u8 && key.code == 'b' {
+        sidebar_toggle(mut state)
+        state.status_note = if state.sidebar.open {
+            "session list on · ↑/↓ select · Enter resume · Ctrl+B close".clone()
+        } else {
+            "session list off".clone()
+        }
+        return .Redraw
+    }
+    // While the sidebar is open, plain ↑/↓ move its selection and Enter resumes
+    // the highlighted session (the draft is untouched; Esc closes the list).
+    if state.sidebar.open && key.kind == terminal.KEY_PRESS && key.mods == 0u8 && state.composer.is_empty() {
+        if key.code == terminal.KEY_UP {
+            sidebar_move(mut state, -1i64)
+            return .Redraw
+        }
+        if key.code == terminal.KEY_DOWN {
+            sidebar_move(mut state, 1i64)
+            return .Redraw
+        }
+        if key.code == terminal.KEY_ENTER {
+            let selected = state.sidebar.selected
+            if selected < state.sidebar.rows.len() {
+                let path = state.sidebar.rows[selected].path.clone()
+                if path != state.session_path {
+                    resume_session_path(mut state, path, prompt_sink)
+                    return .Redraw
+                }
+            }
+            return .Redraw
+        }
+        if key.code == terminal.KEY_ESCAPE {
+            state.sidebar.open = false
+            state.sidebar.valid = false
+            state.status_note = "session list off".clone()
+            return .Redraw
+        }
+    }
     // Any other input disarms the pending quit.
     state.quit_armed = false
     // A pending interactive prompt owns the composer: Enter writes the answer
@@ -3441,14 +4038,19 @@ priv fn composer_on_key(
             state.history = tui_history_note_edit(state.history)
             return tui.Action.Redraw
         }
-        // No slash popup: Tab completes a live @path mention at the caret
-        // (OMP mention subset — the whitespace-delimited token starting with
-        // `@` that ends at the caret).
+        // No slash popup: Tab completes the path token at the caret. An `@`
+        // token is an OMP mention (completed against the same directory
+        // listing); any other token is a plain UNIX-style path completion.
         let draft = state.composer.text()
         let caret = state.composer.caret()
         let mention_opt = mention_token_at(draft, caret)
         let .Some(mention) = mention_opt else {
-            return tui.Action.None
+            // Plain path completion (shell-style): `/etc/ho`, `src/ma`,
+            // `~/Doc`. Falls through untouched when nothing matches.
+            match composer_complete_path(mut state) {
+                .Some(action) => return action,
+                .None => return tui.Action.None,
+            }
         }
         let candidates = mention_candidates(mention.query.clone())
         let resolved = mention_resolve(mention.query.clone(), candidates)
@@ -3552,6 +4154,7 @@ priv fn composer_on_key(
         state.popup_dismissed = true
         return tui.Action.Redraw
     }
+    let caret_before = state.composer.caret()
     let action = state.composer.handle_key(key)
     match action {
         .Submit => {
@@ -3634,7 +4237,17 @@ priv fn composer_on_key(
             }
             return tui.Action.Redraw
         },
-        .None => return tui.Action.None,
+        .None => {
+            // Caret-only movement (arrows, Home/End, word/vertical moves) does
+            // not touch the document, so `handle_key` reports `None`. The
+            // composer still has to repaint: the hardware cursor sits at the
+            // caret column computed during layout, and without a redraw the
+            // cursor would only move after some other key caused a repaint.
+            if state.composer.caret() != caret_before {
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        },
     }
 }
 
@@ -3913,6 +4526,20 @@ priv fn composer_on_event(
                 return .Redraw
             }
             if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                // A click inside the open session list selects that row; a
+                // second click on the already-selected row resumes it.
+                if sidebar_row_at(state, c, r) is .Some(index) {
+                    if state.sidebar.selected == index && index < state.sidebar.rows.len() {
+                        let path = state.sidebar.rows[index].path.clone()
+                        if path != state.session_path {
+                            resume_session_path(mut state, path, prompt_sink)
+                            return .Redraw
+                        }
+                    }
+                    state.sidebar.selected = index
+                    state.status_note = "session list · Enter or click again to resume".clone()
+                    return .Redraw
+                }
                 match selection_point_at(state, c, r) {
                     .Some(point) => {
                         state.selection.start(point)
@@ -3970,15 +4597,21 @@ priv fn composer_on_event(
                 state.status_note = ""
                 return .Redraw
             }
-            if mods == 0u8 && code == terminal.KEY_END {
-                state.scroll_from_bottom = 0u64
-                state.status_note = ""
-                return .Redraw
-            }
-            if mods == 0u8 && code == terminal.KEY_HOME {
-                state.scroll_from_bottom = 1000000000u64
-                state.status_note = ""
-                return .Redraw
+            // OMP parity: plain Home/End belong to the editor (line start/end,
+            // `tui.editor.cursorLineStart`/`cursorLineEnd`), while transcript
+            // top/bottom are Ctrl+Home / Ctrl+End. Intercepting plain Home/End
+            // here would swallow the caret move entirely.
+            if (mods & terminal.MOD_CTRL) != 0u8 && (mods & terminal.MOD_ALT) == 0u8 && kind == terminal.KEY_PRESS {
+                if code == terminal.KEY_END {
+                    state.scroll_from_bottom = 0u64
+                    state.status_note = ""
+                    return .Redraw
+                }
+                if code == terminal.KEY_HOME {
+                    state.scroll_from_bottom = 1000000000u64
+                    state.status_note = ""
+                    return .Redraw
+                }
             }
             composer_on_key(mut state, terminal.Event.Key { code, mods, kind, key: k, us_key }, prompt_sink)
         },
@@ -4328,7 +4961,7 @@ pub fn run_agent_tui(
                 }
                 let specs = tui_agent_specs(config.clone(), std.sys.Env.snapshot())?
                 let plan_mode = false
-                let key = config.resolve_api_key()
+                let key = runtime_api_key(config.clone())
                 // Persistent prefix guard for this producer session: created
                 // once, observed per provider request, re-anchored on
                 // sanctioned changes (compaction, model/provider switch,
@@ -4381,6 +5014,13 @@ pub fn run_agent_tui(
                     producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag)
                     let _ = publish_event(producer_sink, waker, Event.Done)
                 }
+                // Automatic local-provider poll: expose the models the local
+                // backends currently serve in the picker without rewriting the
+                // config file. Manual refresh/discover persists results.
+                let startup_local = probe_local_discovery_models(config.clone())
+                if startup_local.len() > 0u64 {
+                    let _ = publish_ui(producer_sink, waker, TuiMsg.AutoModels { models: startup_local })
+                }
                 let running = true
                 while running {
                     let next: Option<TuiInput> = try {
@@ -4406,7 +5046,7 @@ pub fn run_agent_tui(
                             run.plan_mode = plan_mode
                             conversation.max_turns = run.max_turns
                             specs = tui_agent_specs(config.clone(), hook_env)?
-                            key = config.resolve_api_key()
+                            key = runtime_api_key(config.clone())
                             let updated_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             if conversation.system_prompt != updated_prompt {
                                 conversation.system_prompt = updated_prompt
@@ -4439,7 +5079,7 @@ pub fn run_agent_tui(
                             run.plan_mode = plan_mode
                             conversation.max_turns = run.max_turns
                             specs = tui_agent_specs(config.clone(), hook_env)?
-                            key = config.resolve_api_key()
+                            key = runtime_api_key(config.clone())
                             let updated_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             if conversation.system_prompt != updated_prompt {
                                 conversation.system_prompt = updated_prompt
@@ -4458,7 +5098,7 @@ pub fn run_agent_tui(
                         .Compact { focus: _focus } => {
                             let facts = config.compaction_loop_facts()
                             let compaction_config = config.compaction_request_config()
-                            let compaction_key = compaction_config.resolve_api_key()
+                            let compaction_key = runtime_api_key(compaction_config.clone())
                             let outcome = compact_conversation_now(conversation.clone(), facts, { (c: view Conversation) -> StreamBatch =>
                                 stream_completion_batch(c, compaction_config.clone(), specs.view_of(), compaction_key.clone())
                             }, active_session_path.clone())
@@ -4574,12 +5214,60 @@ pub fn run_agent_tui(
                             run = config.run_config()
                             run.plan_mode = plan_mode
                             specs = tui_agent_specs(config.clone(), hook_env)?
-                            key = config.resolve_api_key()
+                            key = runtime_api_key(config.clone())
                             let _ = publish_ui(producer_sink, waker, TuiMsg.ConfigUpdated { config: saved_config.clone() })
                             let detail = if saved {
                                 "provider discovery finished: ${added} new local model(s); use /model to choose"
                             } else {
                                 "provider discovery finished: ${added} new local model(s) (config not saved)"
+                            }
+                            let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: detail.clone() })
+                            let _ = publish_event(producer_sink, waker, Event.Done)
+                        },
+                        .DiscoverLocalProviders => {
+                            let local_models = probe_local_discovery_models(config.clone())
+                            let _ = publish_ui(producer_sink, waker, TuiMsg.AutoModels { models: local_models })
+                        },
+                        .RefreshProviders => {
+                            let before = config.models.len()
+                            let refreshed = discover_all_provider_models(config.clone())
+                            let added = if refreshed.models.len() > before { refreshed.models.len() - before } else { 0u64 }
+                            let saved_config = refreshed.clone()
+                            let saved = try {
+                                if !config_path.is_empty() {
+                                    // Preserve raw-file discipline: refresh writes
+                                    // models only, never bakes env-applied values.
+                                    let raw_loaded: Option<Config> = try {
+                                        .Some(load_config_file(config_path.clone())?)
+                                    } catch {
+                                        std.sys.IoError { .. } => .None,
+                                        std.Malformed { .. } => .None,
+                                        std.json.Bad { .. } => .None,
+                                    }
+                                    let raw = match raw_loaded {
+                                        .Some(value) => value,
+                                        .None => refreshed.clone(),
+                                    }
+                                    saved_config = raw.clone()
+                                    saved_config.models = refreshed.models.clone()
+                                    save_config(config_path.clone(), saved_config.clone())?
+                                }
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            config = reload_producer_config(config_path.clone(), saved_config.clone())
+                            apply_launch_overrides(mut config, launch_overrides)
+                            let _ = reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config)
+                            run = config.run_config()
+                            run.plan_mode = plan_mode
+                            specs = tui_agent_specs(config.clone(), hook_env)?
+                            key = runtime_api_key(config.clone())
+                            let _ = publish_ui(producer_sink, waker, TuiMsg.ConfigUpdated { config: saved_config.clone() })
+                            let detail = if saved {
+                                "provider refresh finished: ${added} new model(s); use /model to choose"
+                            } else {
+                                "provider refresh finished: ${added} new model(s) (config not saved)"
                             }
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: detail.clone() })
                             let _ = publish_event(producer_sink, waker, Event.Done)
@@ -5477,9 +6165,27 @@ test "slash commands dispatch overlays, advisor status, compact, retry and provi
         assert got_retry
 
         state.composer.set_text("/provider discover".clone())
-        let _ = composer_on_key(mut state, enter, sink)
+        let _ = composer_on_key(mut state, enter.clone(), sink)
         let got_discover = match prompt_ch.try_recv() { .Ok(TuiInput.DiscoverProviders) => true, .Ok(_) => false, .Err(_) => false }
         assert got_discover
+
+        state.composer.set_text("/provider refresh".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        let got_provider_refresh = match prompt_ch.try_recv() { .Ok(TuiInput.RefreshProviders) => true, .Ok(_) => false, .Err(_) => false }
+        assert got_provider_refresh
+
+        state.composer.set_text("/model refresh".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        let got_model_refresh = match prompt_ch.try_recv() { .Ok(TuiInput.RefreshProviders) => true, .Ok(_) => false, .Err(_) => false }
+        assert got_model_refresh
+
+        // Opening the model picker requests an automatic local-provider poll.
+        state.composer.set_text("/model".clone())
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.overlay.kind is .Picker && state.overlay.target is .Model
+        let got_auto_poll = match prompt_ch.try_recv() { .Ok(TuiInput.DiscoverLocalProviders) => true, .Ok(_) => false, .Err(_) => false }
+        assert got_auto_poll
+        overlay_close(mut state)
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -6921,3 +7627,446 @@ test "TUI warns when the active profile masks a file-level model pick" {
 }
 
 
+
+test "slash /effort opens the picker and persists the chosen level" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(Config.default(), "".clone())
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        state.composer.set_text("/effort".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink);
+        assert state.overlay.kind is .Picker && state.overlay.target is PickerTarget.Effort
+        assert state.overlay.title == "Reasoning effort"
+        // Select "high" (index 5 in EFFORT_LEVELS) and activate it.
+        state.overlay.selected = 5u64
+        let chosen = state.overlay.items[state.overlay.selected].clone()
+        assert chosen.value == "high"
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.config.resolved_reasoning_effort() == "high"
+        assert state.file_config.reasoning_effort == "high"
+        assert state.overlay.kind is .None
+        // /effort low sets it directly without opening a picker.
+        state.composer.set_text("/effort low".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.config.resolved_reasoning_effort() == "low"
+        // /effort next walks the ladder; from low the next level is medium.
+        state.composer.set_text("/effort next".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.config.resolved_reasoning_effort() == "medium"
+        // /effort off disables reasoning and reaches the wire as none.
+        state.composer.set_text("/effort off".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.config.resolved_reasoning_effort() == "off"
+        assert reasoning_effort_wire_value(state.config.resolved_reasoning_effort()) == "none"
+        // Unknown values are refused with usage.
+        state.composer.set_text("/effort turbo".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.config.resolved_reasoning_effort() == "off"
+        assert state.status_note.contains("usage: /effort") || state.frame.text.contains("usage: /effort")
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "TUI header shows the active reasoning effort" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let state = ComposerState.with_config(Config {
+            model: "m1".clone(),
+            reasoning_effort: "xhigh".clone(),
+            ..Config.default()
+        }, "".clone())
+        let app = tui.TestApp.new<TuiMsg>(90, 20)
+        app.draw { mut v => composer_draw(mut state, mut v) }
+        assert app.contains("effort xhigh")
+    }
+}
+
+test "overlay caret-only movement returns redraw so the cursor follows" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.new()
+        state.overlay.kind = .Picker
+        state.overlay.target = PickerTarget.Model
+        state.overlay.filter.set_text("abc".clone())
+        let left = terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        assert composer_on_event(mut state, left, [], sink) is .Redraw
+        assert state.overlay.filter.caret() == 2u64
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "composer arrow keys return redraw without changing the draft" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.new()
+        state.composer.set_text("hello".clone())
+        let left = terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        let home = terminal.Event.Key { code: terminal.KEY_HOME, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        let action = composer_on_key(mut state, left.clone(), sink)
+        assert action is .Redraw
+        assert state.composer.caret() == 4u64
+        assert state.composer.text() == "hello"
+        let home_action = composer_on_key(mut state, home, sink)
+        assert home_action is .Redraw
+        assert state.composer.caret() == 0u64
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "plain Home and End move the composer caret while Ctrl+Home/End scroll" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.new()
+        state.composer.set_text("hello".clone())
+        let home = terminal.Event.Key { code: terminal.KEY_HOME, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        let end = terminal.Event.Key { code: terminal.KEY_END, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        assert composer_on_event(mut state, home.clone(), b"", sink) is .Redraw
+        assert state.composer.caret() == 0u64
+        assert state.scroll_from_bottom == 0u64
+        assert composer_on_event(mut state, end.clone(), b"", sink) is .Redraw
+        assert state.composer.caret() == 5u64
+        let ctrl_home = terminal.Event.Key { code: terminal.KEY_HOME, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        let ctrl_end = terminal.Event.Key { code: terminal.KEY_END, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        assert composer_on_event(mut state, ctrl_home, b"", sink) is .Redraw
+        assert state.scroll_from_bottom == 1000000000u64
+        assert state.composer.caret() == 5u64
+        assert composer_on_event(mut state, ctrl_end, b"", sink) is .Redraw
+        assert state.scroll_from_bottom == 0u64
+        assert state.composer.caret() == 5u64
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "session sidebar toggles, lists sessions, highlights the current one and resumes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/sb")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        std.sys.Env.Test.set("PWD", "/work-sb")
+        std.sys.Fs.make_dir_all("/home/sb/.bloodpi/sessions")?
+        // Two timestamped session folders; the newer one is listed first.
+        let older = create_session("/home/sb/.bloodpi/sessions".clone(), "older".clone(), "2026-12-26T10-00-00.000Z".clone(), "id-old".clone(), "/work-sb".clone(), .Some("Older".clone())) ?? ""
+        let newer = create_session("/home/sb/.bloodpi/sessions".clone(), "newer".clone(), "2026-12-26T11-00-00.000Z".clone(), "id-new".clone(), "/work-sb".clone(), .Some("Newer".clone())) ?? ""
+        assert !older.is_empty() && !newer.is_empty()
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(Config.default(), "".clone())
+        state.session_path = older.clone()
+        // Ctrl+B opens the sidebar and loads the listing.
+        let ctrl_b = terminal.Event.Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b', us_key: Option<u32>.None }
+        let action = composer_on_key(mut state, ctrl_b.clone(), sink)
+        assert action is .Redraw
+        assert state.sidebar.open
+        assert state.sidebar.rows.len() == 2u64
+        // The current session row is marked and selected.
+        let current_rows = 0u64
+        let i = 0u64
+        while i < state.sidebar.rows.len() {
+            if state.sidebar.rows[i].current {
+                assert state.sidebar.rows[i].path == older
+                current_rows = current_rows + 1u64
+            }
+            i = i + 1u64
+        }
+        assert current_rows == 1u64
+        // Down moves the selection; Enter resumes the highlighted session.
+        let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, down, sink)
+        let selected_path = state.sidebar.rows[state.sidebar.selected].path.clone()
+        assert selected_path != older
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, enter, sink)
+        // resume_session_path persists the new session path and asks the producer
+        // (a ReloadConfig is queued first by apply_composer_config).
+        assert state.session_path == selected_path
+        let sent = ""
+        let drained = 0u64
+        while drained < 4u64 {
+            match prompt_ch.try_recv() {
+                .Ok(TuiInput.ResumeSession { path }) => {
+                    sent = path
+                    break()
+                },
+                .Ok(_) => (),
+                .Err(_) => break(),
+            }
+            drained = drained + 1u64
+        }
+        assert sent == selected_path
+        // Esc closes the list.
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, esc, sink)
+        assert !state.sidebar.open
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "session sidebar renders the list, highlights the current session and records click geometry" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let state = ComposerState.new()
+        state.sidebar.open = true
+        state.sidebar.rows = [
+            SidebarRow { path: "/s/newer/session.jsonl".clone(), title: "Newer work".clone(), stamp: "12-26 11:00".clone(), current: false },
+            SidebarRow { path: "/s/current/session.jsonl".clone(), title: "Current work".clone(), stamp: "12-26 10:00".clone(), current: true },
+            SidebarRow { path: "/s/older/session.jsonl".clone(), title: "Older work".clone(), stamp: "12-25 09:30".clone(), current: false },
+        ]
+        state.sidebar.selected = 1u64
+        state.session_path = "/s/current/session.jsonl".clone()
+        let app = tui.TestApp.new<TuiMsg>(100, 24)
+        app.draw { mut v => composer_draw(mut state, mut v) }
+        assert app.contains("SESSIONS")
+        assert app.contains("Newer work")
+        assert app.contains("Current work")
+        assert app.contains("Older work")
+        // The current session carries the ● marker and is selected.
+        assert app.contains("● Current work")
+        // Geometry recorded by the draw maps a click on the second list row.
+        assert state.sidebar.valid
+        assert state.sidebar.width > 0u64
+        let first_list_row = state.sidebar.row_start
+        let hit = sidebar_row_at(state, state.sidebar.col + 1u64, first_list_row + 1u64)
+        assert hit is .Some(1u64)
+        // Below the last row is not a hit.
+        assert sidebar_row_at(state, state.sidebar.col + 1u64, first_list_row + 10u64) is .None
+        // Outside the column is not a hit.
+        assert sidebar_row_at(state, state.sidebar.col + state.sidebar.width + 2u64, first_list_row) is .None
+    }
+}
+
+test "sidebar is hidden on narrow terminals and lists nothing when closed" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let state = ComposerState.new()
+        state.sidebar.open = true
+        state.sidebar.rows = [SidebarRow { path: "/s/a".clone(), title: "a".clone(), stamp: "t".clone(), current: true }]
+        let narrow = tui.TestApp.new<TuiMsg>(60, 20)
+        narrow.draw { mut v => composer_draw(mut state, mut v) }
+        assert !narrow.contains("SESSIONS")
+        assert !state.sidebar.valid
+        let wide = tui.TestApp.new<TuiMsg>(100, 20)
+        wide.draw { mut v => composer_draw(mut state, mut v) }
+        assert wide.contains("SESSIONS")
+        state.sidebar.open = false
+        let closed = tui.TestApp.new<TuiMsg>(100, 20)
+        closed.draw { mut v => composer_draw(mut state, mut v) }
+        assert !closed.contains("SESSIONS")
+    }
+}
+
+test "sidebar stamp shortens timestamp folder names" {
+    assert sidebar_stamp("2026-12-26T18-02-26.504993554Z".clone()) == "12-26 18:02"
+    assert sidebar_stamp("2026-12-26T10-00-00.000Z".clone()) == "12-26 10:00"
+    assert sidebar_stamp("short".clone()) == "short"
+}
+
+test "tab completes file and folder paths UNIX-style in the composer" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/pc")
+        // MemFs resolves only absolute paths; the OS filesystem resolves a
+        // relative path against the process cwd exactly as written here.
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.write_atomic("/proj/src/main.blood", "x")?
+        std.sys.Fs.write_atomic("/proj/src/machines.blood", "x")?
+        std.sys.Fs.write_atomic("/proj/README.md", "x")?
+        std.sys.Fs.make_dir_all("/proj/docs")?
+        std.sys.Fs.write_atomic("/proj/.hidden", "x")?
+        std.sys.Fs.make_dir_all("/home/pc")?
+        std.sys.Fs.write_atomic("/home/pc/notes.md", "x")?
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS, key: '\t', us_key: Option<u32>.None }
+        let state = ComposerState.new()
+
+        // Unique file completes in place, keeping the surrounding text.
+        state.composer.set_text("look at /proj/src/main".clone())
+        let action = composer_on_key(mut state, tab.clone(), sink)
+        assert action is .Redraw
+        assert state.composer.text() == "look at /proj/src/main.blood"
+
+        // Unique directory completes with a trailing slash and lists contents.
+        state.composer.set_text("see /proj/docs".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "see /proj/docs/"
+
+        // Ambiguous prefix completes to the longest common prefix, then lists.
+        state.composer.set_text("/proj/src/ma".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "/proj/src/ma"
+        assert state.status_note.contains("main.blood") || state.status_note.contains("machines.blood")
+        state.composer.set_text("/proj/RE".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "/proj/README.md"
+
+        // Hidden files are offered only when the typed name starts with a dot.
+        state.composer.set_text("/proj/.h".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "/proj/.hidden"
+
+        // A `~` prefix expands against HOME and completes the typed path text.
+        state.composer.set_text("open ~/no".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "open ~/notes.md"
+
+        // Ambiguous directory listing after a trailing slash lists entries.
+        state.composer.set_text("/proj/".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "/proj/"
+        assert state.status_note.contains("src/")
+
+        // No path match leaves the draft alone.
+        state.composer.set_text("hello world".clone())
+        let _ = composer_on_key(mut state, tab.clone(), sink)
+        assert state.composer.text() == "hello world"
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "slash command tokens are not completed as paths" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        std.sys.Fs.write_atomic("/model".clone(), "x")?
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.new()
+        state.composer.set_text("/model".clone())
+        let tab = terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS, key: '\t', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, tab, sink)
+        // The slash popup handles it instead of the path completer.
+        assert state.composer.text().starts_with("/model")
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "OMP-style palette colors model output roles distinctly" {
+    provide { std.sys.Env.Test } {
+        let th = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Truecolor)
+        let pal = output_palette(th.mode)
+        // Each markdown role resolves to its own hue, not one shared ink.
+        let heading1 = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 1u8 }, th, pal)
+        let heading2 = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 2u8 }, th, pal)
+        let heading3 = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Heading, depth: 3u8 }, th, pal)
+        assert heading1.foreground != heading2.foreground
+        assert heading2.foreground != heading3.foreground
+        assert heading1.foreground == role_color(pal, OutputRole.Heading1)
+        assert heading2.foreground == role_color(pal, OutputRole.Heading2)
+        assert heading3.foreground == role_color(pal, OutputRole.Heading3)
+        let strong = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Bold }, th, pal)
+        let inline = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .InlineCode }, th, pal)
+        let keyword = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeKeyword }, th, pal)
+        let string = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeString }, th, pal)
+        let number = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeNumber }, th, pal)
+        let function = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeFunction }, th, pal)
+        let ty = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeType }, th, pal)
+        let comment = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeComment }, th, pal)
+        let added = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .DiffAdded }, th, pal)
+        let removed = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .DiffDeleted }, th, pal)
+        let bullet = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Bullet }, th, pal)
+        let link = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Link }, th, pal)
+        let quote = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Quote }, th, pal)
+        let emphasis = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .Italic }, th, pal)
+        // Within a family every role is distinct (OMP reuses slots across
+        // families, so e.g. a heading may share a hue with a link).
+        let syntax = [keyword.foreground, string.foreground, number.foreground, function.foreground, ty.foreground, comment.foreground]
+        let i = 0u64
+        while i < syntax.len() {
+            let j = i + 1u64
+            while j < syntax.len() {
+                assert syntax[i] != syntax[j]
+                j += 1u64
+            }
+            i += 1u64
+        }
+        assert strong.foreground != emphasis.foreground
+        assert strong.foreground != inline.foreground
+        assert inline.foreground != quote.foreground
+        assert added.foreground != removed.foreground
+        assert added.foreground != quote.foreground
+        assert bullet.foreground != link.foreground
+        assert collection_distinct([added.foreground, removed.foreground, quote.foreground, bullet.foreground, inline.foreground, strong.foreground, emphasis.foreground])
+        // Code rows sit on the sunken surface, diffs on the body ground.
+        let code_row = markdown_span_style(tui.Style.plain(), MdSpan { start: 0u64, end: 1u64, kind: .CodeBlock }, th, pal)
+        assert code_row.background == th.sunken
+        assert added.background != th.sunken
+    }
+}
+
+test "OMP-style palette tints tool cards and user turns" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let th = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Truecolor)
+        let pal = output_palette(th.mode)
+        // Tool cards: success vs error surfaces and border inks differ.
+        let ok_border = row_style_toned("╭─── Run shell command ───╮", 1u8, th, pal)
+        let fail_border = row_style_toned("╭─── Run shell command ───╮", 2u8, th, pal)
+        assert ok_border.background != fail_border.background
+        assert ok_border.background == pal.tool_success_bg
+        assert fail_border.background == pal.tool_error_bg
+        assert ok_border.foreground == role_color(pal, OutputRole.ToolSuccess)
+        assert fail_border.foreground == role_color(pal, OutputRole.ToolError)
+        // Edit cards keep the raised surface so they read apart from tools.
+        let edit = row_style_toned("╔═══ Edit /tmp/a.blood ═══╗", 3u8, th, pal)
+        assert edit.background == th.raised
+        // User turns take the warm user-message ground and ink.
+        let user_row = row_style_toned("> hello", 0u8, th, pal)
+        assert user_row.background == pal.user_background
+        assert user_row.foreground == role_color(pal, OutputRole.UserMessage)
+        // Reasoning rows follow the effort ladder: higher effort, brighter ink.
+        let state = ComposerState.new()
+        let _ = update(mut state.frame, TuiMsg.Reasoning { delta: "step".clone() })
+        let low_config = Config { model: "m".clone(), reasoning_effort: "low".clone(), ..Config.default() }
+        let high_config = Config { model: "m".clone(), reasoning_effort: "xhigh".clone(), ..Config.default() }
+        assert thinking_ink_for_effort(pal, low_config.resolved_reasoning_effort()).raw == pal.thinking_low.raw
+        assert thinking_ink_for_effort(pal, high_config.resolved_reasoning_effort()).raw == pal.thinking_xhigh.raw
+        assert pal.thinking_low.raw != pal.thinking_xhigh.raw
+    }
+}
+
+test "flow boxes carry a tool-card tone through expansion" {
+    let input: Vec<RawRow> = [
+        RawRow { row_id: 1u64, text: "\u{1e}BPFLOW|open|tool|Run shell command".clone() },
+        RawRow { row_id: 1u64, text: "\u{1e}BPFLOW|body|$ echo hi".clone() },
+        RawRow { row_id: 1u64, text: "\u{1e}BPFLOW|out|hi".clone() },
+        RawRow { row_id: 1u64, text: "\u{1e}BPFLOW|foot|1|42".clone() },
+    ]
+    let ok_rows = expand_flow_boxes(input, 40u64)
+    assert ok_rows.len() > 2u64
+    let first = ok_rows[0u64]
+    assert first.tone == 1u8
+    let failed: Vec<RawRow> = [
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|open|tool|Run shell command".clone() },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|body|$ false".clone() },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|out|boom".clone() },
+        RawRow { row_id: 2u64, text: "\u{1e}BPFLOW|foot|0|12".clone() },
+    ]
+    let failed_rows = expand_flow_boxes(failed, 40u64)
+    assert failed_rows[0u64].tone == 2u8
+}
+
+/// True when every color in `colors` is distinct (used by palette tests where
+/// OMP reuses hues across families but never inside one).
+priv fn collection_distinct(colors: [tui.Color]) -> bool {
+    let i = 0u64
+    while i < colors.len() {
+        let j = i + 1u64
+        while j < colors.len() {
+            if colors[i] == colors[j] {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    true
+}

@@ -36,7 +36,7 @@ Explicit `--config PATH` / `HARNESS_CONFIG_PATH` targets remain supported for au
 | Area | Keys |
 |---|---|
 | Version and routing | `config_version` (1), `provider`, `provider_url`, `model`, `active_provider`, `active_profile`, `default_profile`, `default_agent`, `task_profiles`, `profiles`, `agents` |
-| Providers | `providers[]` (`id`, `kind`, `base_url`, `display_name`, `api_key_env`, `api_key_file`, `headers[]`, `request_params`, `timeout_ms`, `retry_attempts`, `disabled`) |
+| Providers | `providers[]` (`id`, `kind`, `base_url`, `display_name`, `api_key_env`, `api_key_file`, `headers[]`, `request_params`, `timeout_ms`, `retry_attempts`, `disabled`); kinds include local engines, `openai_compatible`, `openai`, `openrouter`, and `openai_codex` |
 | Models | `models[]` (`id`, `display_name`, `aliases[]`, `provider`, `context_window`, `max_output_tokens`, `local`, `temperature`, `top_p`, `seed`, `reasoning_effort`, `supports_tools`, `supports_vision`, `vision_model`, `request_params`, `disabled`) |
 | Generation | `temperature`, `top_p`, `seed`, `stop[]`, `reasoning_effort`, `request_params` |
 | Prompts/context | `system_prompt_override`, `system_prompt_file`, `system_prompt_append`, `system_prompt_append_file`, `prompt_context_enabled`, `context_files[]`, `context_disabled[]` |
@@ -129,7 +129,7 @@ Agent profiles are usable as the primary agent via `default_agent` and as subage
 - Provider resolution: explicit `active_provider`, else the active model's `provider`, else global `provider_url`/`provider`. Disabled providers are skipped.
 - API key resolution: provider profile `api_key_file` → global `api_key_file` → provider profile `api_key_env` → global `api_key_env` (source reported as `key_file` / `env` / `missing`). Literal credentials are not stored by migration.
 - Provider `headers[]` are attached to outbound HTTP requests; sensitive header values (names containing `authorization`/`token`/`secret`/`cookie`/`api-key`/`apikey`, plus standalone `key` or `-key`-suffixed names) are redacted in display output.
-- `temperature`/`top_p`/`seed` resolve as **ModelProfile → Config defaults → absent**; `stop` resolves from **Config only** (`ModelProfile` has no `stop` field); reasoning effort is **model-name `:level` qualifier → ModelProfile → Config `reasoning_effort` → absent**.
+- `temperature`/`top_p`/`seed` resolve as **ModelProfile → Config defaults → absent**; `stop` resolves from **Config only** (`ModelProfile` has no `stop` field); reasoning effort is **model-name `:level` qualifier → ModelProfile → Config `reasoning_effort` → absent**, with `off` normalized to the wire value `none`. The TUI `/effort` switch writes the config default and clears a model-profile value that would otherwise mask the choice.
 - `request_params` JSON object merges **Config → provider profile → model profile** into the outbound chat-completions body; protocol keys already present on the base request (`model`, `messages`, `tools`, `stream`, `max_tokens`, sampling fields) win and cannot be overwritten.
 - Model aliases resolve to the canonical model id before wire requests and role/profile lookup. `provider-qualified` references are supported as before.
 - Provider `timeout_ms` acts as the per-request ceiling override: for buffered requests it replaces the total budget, and for streaming requests it applies to the total phase only when `timeout_stream_total_ms` is unset (otherwise the staged stream-total policy wins); connect/headers/first-event/idle stages always come from config. Provider `retry_attempts` is wired through config resolution (`resolved_retry_attempts`: provider profile override else global) and bounds transport retries. Unsupported wire protocols (Anthropic/Gemini) remain refused before requests (intentional scope boundary).
@@ -158,10 +158,10 @@ A complete replacement (`system_prompt_override`/file) replaces the built-in pro
 ## Persistence and error handling
 
 - `save_config` ensures the parent directory and uses atomic replacement (`write_atomic`) of the JSON target only. It never writes env/profile-resolved values back into lower layers; settings/TUI edits seed from the raw target file.
-- Unknown keys fail JSON decode; semantic validation rejects invalid env names, config version, provider/model URL/policy errors, duplicate ids/aliases, invalid sampling ranges, malformed raw JSON objects, invalid tools/skills fields, broken profiles and missing prompt files.
+- Unknown keys fail JSON decode; semantic validation rejects invalid env names, config version, provider/model URL/policy errors, duplicate scoped model identities or aliases, invalid sampling ranges, malformed raw JSON objects, invalid tools/skills fields, broken profiles and missing prompt files. Duplicate model `id`s are allowed only across distinct providers.
 - A malformed or unreadable layer fails closed with a `ConfigLayerError` naming the path; no defaults are silently substituted for a broken file. A missing default global file is inert.
-- Launch overrides are in-memory only and re-applied after every TUI reload. `/provider discover` merges discovered models into the raw target config instead of baking env values.
-- Credentials: key files/env references are preferred; display/provenance redacts sensitive header values and never prints secret contents. OAuth/SQLite account stores are intentionally not recreated.
+- Launch overrides are in-memory only and re-applied after every TUI reload. `/provider discover` and `/provider refresh` merge discovered models into the raw target config instead of baking env values. Automatic local-provider polling keeps models ephemeral in the picker until selected; model rows and config layers are keyed by `(provider, id)` so duplicate wire ids across providers stay distinct.
+- Credentials: key files/env references are preferred; display/provenance redacts sensitive header values and never prints secret contents. Encrypted SQLite/account-pool stores are intentionally not recreated; OpenAI Codex OAuth JSON credentials in a key file are supported and refreshed in place.
 
 ## Migration from OMP
 

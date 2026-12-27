@@ -7,7 +7,12 @@ namespace bloodpi
 @derive(std.Eq, std.Show)
 pub struct RawRow {
     pub row_id: u64,
-    pub text: str
+    pub text: str,
+    /// OMP-style row tone carried through layout so the renderer can pick a
+    /// role surface without re-parsing the text: 0 = plain body, 1 = tool
+    /// success card, 2 = tool error card, 3 = edit success card, 4 = edit
+    /// error card.
+    pub tone: u8 = 0u8
 }
 
 @derive(std.Eq, std.Show)
@@ -862,4 +867,156 @@ test "mention resolve completes unique, common-prefix, and no-match queries" {
     let none = mention_resolve("zzz", candidates)
     assert none.matched == 0u64 && none.completion is .None
     assert mention_resolve("x", []).matched == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// UNIX-style path completion tokens. Tab in the composer completes the
+// whitespace-delimited path token at the caret against directory listings
+// (`src/ma` -> `src/main.blood`, `~/Doc` -> `~/Documents/`, `/etc/ho` ->
+// `/etc/hostname`). Unlike the `@` mention source there is no sigil: the token
+// is completed whenever at least one entry matches, exactly like a shell.
+// ---------------------------------------------------------------------------
+
+/// One live path token ending at the caret. `start`..`end` index the raw draft;
+/// `query` is the path text itself (`src/ma`, `/etc/ho`, `~/Doc`).
+@derive(std.Eq, std.Show)
+pub struct PathToken {
+    pub start: u64,
+    pub end: u64,
+    pub query: str,
+}
+
+/// The whitespace-delimited token ending at `caret`, when it can be completed
+/// as a path. Empty tokens and tokens starting with `@` or `/`-commands are
+/// left to their own handlers; a bare relative word matches shell behaviour
+/// (the caller only completes when the filesystem actually has a match).
+pub fn path_token_at(text: str, caret: u64) -> Option<PathToken> {
+    let len = text.len()
+    let c = if caret > len { len } else { caret }
+    if c == 0u64 { return .None }
+    let start = c
+    while start > 0u64 && !mention_is_delimiter(text.byte(start - 1u64)) { start -= 1u64 }
+    if start >= c { return .None }
+    let query = text[start..c].clone()
+    if query.is_empty() { return .None }
+    // `@path` mentions have their own completion. A leading `/` at the very
+    // start of the draft is a slash command only when it has no inner slash
+    // (`/model`), so absolute paths (`/etc/ho`, `/proj/src/ma`) still complete.
+    if query.byte(0u64) == 64u8 { return .None }
+    if start == 0u64 && query.byte(0u64) == 47u8 {
+        let has_inner_slash = false
+        let i = 1u64
+        while i < query.len() {
+            if query.byte(i) == 47u8 { has_inner_slash = true; break() }
+            i += 1u64
+        }
+        if !has_inner_slash { return .None }
+    }
+    .Some(PathToken { start: start, end: c, query: query })
+}
+
+/// Splits `query` at its last `/`: `dir_part` keeps the trailing slash (empty
+/// when the query has none), `file_part` is the partial name to match.
+pub fn path_query_split(query: str) -> (str, str) {
+    let slash = 0u64
+    let has = false
+    let i = 0u64
+    while i < query.len() {
+        if query.byte(i) == 47u8 {
+            slash = i + 1u64
+            has = true
+        }
+        i += 1u64
+    }
+    if !has {
+        return ("", query.clone())
+    }
+    (query[0u64..slash].clone(), query[slash..query.len()].clone())
+}
+
+/// Longest common prefix of `candidates` that extends `query` (`.None` when
+/// nothing longer can be inserted). Shell-style: an ambiguous Tab inserts the
+/// shared prefix and lists the rest.
+pub fn path_common_prefix(query: str, candidates: Vec<str>) -> Option<str> {
+    if candidates.len() == 0u64 {
+        return .None
+    }
+    let prefix = candidates[0].clone()
+    let i = 1u64
+    while i < candidates.len() {
+        let other = candidates[i].clone()
+        let j = 0u64
+        while j < prefix.len() && j < other.len() && prefix.byte(j) == other.byte(j) {
+            j += 1u64
+        }
+        if j < prefix.len() {
+            prefix = prefix[0u64..j].clone()
+        }
+        if prefix.len() <= query.len() {
+            break()
+        }
+        i += 1u64
+    }
+    if prefix.len() <= query.len() {
+        return .None
+    }
+    .Some(prefix)
+}
+
+/// True when `query` names a directory (ends with `/`), so completing it should
+/// list the directory instead of matching entry names.
+pub fn path_query_is_dir(query: str) -> bool {
+    !query.is_empty() && query.ends_with("/")
+}
+
+/// Renders at most `limit` candidates into one status line for the composer.
+pub fn path_candidate_summary(candidates: Vec<str>, limit: u64) -> str {
+    let out = std.text.with_capacity(160u64)
+    let shown = 0u64
+    for cand in candidates {
+        if shown >= limit { break() }
+        if shown > 0u64 { out.push(", ") }
+        out.push(cand.clone())
+        shown = shown + 1u64
+    }
+    if candidates.len() > shown {
+        out.push(" … +${candidates.len() - shown}")
+    }
+    out
+}
+
+test "path tokens split at whitespace and skip mentions and slash commands" {
+    let tok = path_token_at("read src/main", 13u64) ?? PathToken { start: 0u64, end: 0u64, query: "".clone() }
+    assert tok.start == 5u64 && tok.end == 13u64 && tok.query == "src/main"
+    assert path_token_at("@src/main", 9u64) is .None
+    assert path_token_at("/model", 6u64) is .None
+    assert path_token_at("text ", 5u64) is .None
+    assert path_token_at("", 0u64) is .None
+    // An absolute path at column zero is still a completable path token.
+    let abs = path_token_at("/etc/ho", 7u64) ?? PathToken { start: 0u64, end: 0u64, query: "".clone() }
+    assert abs.query == "/etc/ho" && abs.start == 0u64
+    // ...and so is one after a command word.
+    let arg = path_token_at("cat /etc/ho", 11u64) ?? PathToken { start: 0u64, end: 0u64, query: "".clone() }
+    assert arg.query == "/etc/ho" && arg.start == 4u64
+}
+
+test "path query split separates directory and file halves" {
+    let (dir, file) = path_query_split("src/ma".clone())
+    assert dir == "src/" && file == "ma"
+    let (dir2, file2) = path_query_split("main".clone())
+    assert dir2 == "" && file2 == "main"
+    let (dir3, file3) = path_query_split("/etc/".clone())
+    assert dir3 == "/etc/" && file3 == ""
+    let (dir4, file4) = path_query_split("~/Doc".clone())
+    assert dir4 == "~/" && file4 == "Doc"
+}
+
+test "path common prefix extends only when longer than the query" {
+    assert path_common_prefix("sr".clone(), ["src/a".clone(), "src/b".clone()]) is .Some("src/")
+    assert path_common_prefix("src/".clone(), ["src/a".clone(), "src/b".clone()]) is .None
+    assert path_common_prefix("x".clone(), []).is_none()
+    assert path_common_prefix("ma".clone(), ["main.blood".clone()]) is .Some("main.blood")
+    assert path_query_is_dir("src/".clone()) && !path_query_is_dir("src".clone())
+    let summary = path_candidate_summary(["a".clone(), "b".clone(), "c".clone()], 2u64)
+    assert summary == "a, b … +1"
 }

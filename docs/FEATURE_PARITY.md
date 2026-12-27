@@ -4,7 +4,7 @@ Reference: Oh My Pi (OMP) v19.8.12. Bloodpi is an independent rewrite in Blood, 
 
 This page summarizes the two authoritative parity inventories shipped in `docs/`:
 
-- `docs/BEHAVIORAL_PARITY_MATRIX.md` / `.json` — 185 independently observable user-facing capabilities across CLI, TUI, slash commands, sessions, models/providers, configuration, agent runtime, tools, subagents, extensibility, and operational quality-of-life.
+- `docs/BEHAVIORAL_PARITY_MATRIX.md` / `.json` — 189 independently observable user-facing capabilities across CLI, TUI, slash commands, sessions, models/providers, configuration, agent runtime, tools, subagents, extensibility, and operational quality-of-life.
 - `docs/CONFIGURATION_PARITY_MATRIX.md` / `.json` — 46 independently configurable capabilities across schema, scopes/precedence, profiles, providers/models, prompts/context, tools/skills, runtime, persistence, validation, CLI/TUI inspection, and OMP migration.
 
 Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabilityParity`, and `VerifiedImprovement` count as completed in-scope capabilities.
@@ -13,19 +13,19 @@ Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabi
 
 | Status | Count | Counted complete? |
 |---|---:|---|
-| VerifiedBehavioralParity | 127 | yes |
+| VerifiedBehavioralParity | 131 | yes |
 | VerifiedIntentionalDeviation | 43 | yes |
 | ExplicitlyOutOfScope | 15 | no (documented boundary) |
 | Missing / InternalOnly / PartiallyImplemented / ImplementedNotIntegrated / IntegratedNotDiscoverable / AccessibleBehaviorMismatch / AccessibleUnverified | 0 | — |
 
-**In-scope complete: 170 / 170.** 15 rows are explicitly out of scope with documented reasons (image pipeline, RPC/ACP server modes, Anthropic/Gemini wire refusal, model-driven `find`, Claude command compatibility, marketplace/collab, subagent batch/steps/speculative/IRC, vim mode, themes/keybinding customization, and a few QoL polish items).
+**In-scope complete: 174 / 174.** 15 rows are explicitly out of scope with documented reasons (image pipeline, RPC/ACP server modes, Anthropic/Gemini wire refusal, model-driven `find`, Claude command compatibility, marketplace/collab, subagent batch/steps/speculative/IRC, vim mode, themes/keybinding customization, and a few QoL polish items).
 
 ### Domain coverage (behavioral matrix)
 
 | Domain | Rows | Domain | Rows |
 |---|---:|---|---:|
 | A. CLI & entry points | 13 | G. Agent runtime | 13 |
-| B. Interactive TUI | 32 | H. Tool ecosystem | 25 |
+| B. Interactive TUI | 36 | H. Tool ecosystem | 25 |
 | C. Slash commands | 24 | I. Subagents & orchestration | 11 |
 | D. Session management | 15 | J. Extensibility & integrations | 12 |
 | E. Models & providers | 16 | K. Operational QoL | 9 |
@@ -44,7 +44,7 @@ Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabi
 
 ## Intentional deviations preserved
 
-- **Local-first, OpenAI-compatible first-class**: local/custom providers are regular configuration targets; Anthropic and Google wire protocols are explicitly refused rather than faked; no image pipeline, OAuth credential store, or cloud-grounded web search.
+- **Local-first, OpenAI-compatible first-class**: local/custom providers are regular configuration targets; OpenAI Codex subscription requests use the Responses API with OAuth credential-file refresh; Anthropic and Google wire protocols are explicitly refused rather than faked; no image pipeline, encrypted OAuth account store, or cloud-grounded web search.
 - **Advisor off by default**: a global persistent switch; explicit re-enable required.
 - **No YAML proliferation**: one canonical JSON config (`~/.bloodpi/config.json`) plus profiles/agent profiles and separate prompt/context files; OMP migration is dry-run-first and read-only on OMP files.
 - **Compaction safety**: validates the concrete compaction request against effective context limits; same local model works when budget allows.

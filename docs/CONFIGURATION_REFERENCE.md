@@ -15,7 +15,7 @@ Primary effective behavior is defined by `Config` (`bloodpi/config.blood`) and i
 | `bloodpi prompt [CONFIG_PATH] [--sections] [--json]` | Print assembled system prompt or section byte diagnostics |
 | `bloodpi migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]` | Read-only OMP translation; dry-run by default |
 | `bloodpi replace-model CONFIG_PATH FROM TO [--yes]` | Batch model replacement across config/profile references |
-| `bloodpi providers CONFIG_PATH discover [--save]` | Probe local provider model catalogs |
+| `bloodpi providers CONFIG_PATH <discover\|refresh> [--save]` | `discover` probes local providers and implicit local engines; `refresh` probes every configured provider (local + cloud) and implicit local engines |
 | `bloodpi settings-tui CONFIG_PATH` | Standalone interactive settings editor |
 
 ### Config discovery
@@ -24,7 +24,7 @@ From `bloodpi --help`: built-in defaults < global file (`~/.bloodpi/config.json`
 
 ### TUI inspection
 
-`/settings` grouped overlay (`/` begins search, Enter commits the filter, Esc cancels), `/model` picker (warns when the active profile overrides a file-level model pick), `/provider` pickers/local presets/discover, `/profiles` picker/use, `/agents`, `/roles`, `/prompt` diagnostics; the header and `/status` show the active profile.
+`/settings` grouped overlay (`/` begins search, Enter commits the filter, Esc cancels), `/model` picker (sorted by provider; auto-polls local providers; warns when the active profile overrides a file-level model pick), `/effort` reasoning-effort picker and direct/next/prev/status forms, `/model refresh` and `/provider refresh` (manual refresh for all configured providers), `/provider` pickers/local presets/discover, `/profiles` picker/use, `/agents`, `/roles`, `/prompt` diagnostics, `/sidebar` (or `Ctrl+B`) session list with current-session highlight, and UNIX-style `Tab` file/folder path completion in the composer; the header and `/status` show the active profile and reasoning effort.
 
 ### Examples
 
@@ -34,7 +34,7 @@ Reference examples ship under `bloodpi/config-examples/`: `minimal-local.json`, 
 
 The complete machine-readable list is `settings_schema.blood:all_settings()` and `config.blood:config_env_overrides()`. Core groups:
 
-**Models & Providers:** `provider`, `provider_url`/`providers.local_endpoint`, `model`, `context_window`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `reasoning_effort`, `request_params`, `provider`/`active_provider`, `providers`, `models`, `advisor_enabled`, `advisor_model`.
+**Models & Providers:** `provider`, `provider_url`/`providers.local_endpoint`, `model`, `context_window`, `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `reasoning_effort` (`off|minimal|low|medium|high|xhigh|max`; `off` is sent on the wire as `none`; the TUI `/effort` switch persists it and clears a masking model-profile override), `request_params`, `provider`/`active_provider`, `providers`, `models`, `advisor_enabled`, `advisor_model`. Provider kinds include local engines (`ollama`, `llama_cpp`, `lm_studio`, `vllm`), `openai_compatible`, `openai`, `openrouter`, and `openai_codex` (ChatGPT/Codex Responses API with OAuth bearer). Models are scoped by `(provider, id)`, so the same wire id can exist under multiple providers; picker values use `provider/id`.
 
 **Agents & Subagents:** `active_profile`, `profiles`, `agents`, `default_agent`, `task_profiles`, `task_profiles.default_profile`, `subagent_model`, `system_prompt_override`, `system_prompt_append`, `system_prompt_file`, `system_prompt_append_file`, `prompt_context_enabled`, `context_files`, `context_disabled`.
 
@@ -63,6 +63,8 @@ The complete machine-readable list is `settings_schema.blood:all_settings()` and
 ### Secrets and redaction
 
 - Prefer `api_key_file` or `api_key_env`; never put literal keys in profile settings or provider `headers`.
+- An `openai_codex` provider's `api_key_file` may be either a plain bearer token or an OAuth credential JSON object (`access`, `refresh`, `expires` in ms, `accountId`, …). Expired access tokens are refreshed against `auth.openai.com/oauth/token` and written back to the same file; keep the file mode `0600`.
+- Local providers and loopback `openai_compatible` endpoints are polled automatically against `/v1/models`; configured providers use their `headers` plus resolved bearer credential for discovery too.
 - `bloodpi config --provenance` and TUI settings redact sensitive header values (names containing `authorization`/`token`/`secret`/`cookie`/`api-key`/`apikey`, plus standalone `key` or `-key`-suffixed names); key contents are never printed.
 - Migration never writes literal OMP keys; `!cat PATH` translates to `api_key_file`, uppercase env name to `api_key_env`, other forms are reported.
 

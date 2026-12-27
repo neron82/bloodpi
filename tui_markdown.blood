@@ -47,6 +47,10 @@ pub enum MdStyleKind {
     CodeComment,
     /// Numeric literal inside fenced code (decimal/hex/binary, `_`, fraction, exponent).
     CodeNumber,
+    /// Function name inside fenced code: an identifier called as `name(`.
+    CodeFunction,
+    /// Type-like name inside fenced code: an UpperCamelCase identifier.
+    CodeType,
     /// Unified-diff file header (`diff --git`, `index`, `---`/`+++`, rename/mode lines).
     DiffHeader,
     /// Unified-diff hunk header (`@@ ... @@`).
@@ -65,6 +69,10 @@ pub struct MdSpan {
     pub start: u64,
     pub end: u64,
     pub kind: MdStyleKind,
+    /// Heading depth (1..6) for `.Heading` spans; 0 for every other kind. The
+    /// renderer colors headings by depth like OMP's colorful Markdown mode
+    /// (H1 / H2 / H3+ take different hues).
+    pub depth: u8 = 0u8,
 }
 
 /// Styling result for one raw transcript row. Every input row yields
@@ -579,6 +587,44 @@ priv fn code_is_hex_digit_byte(b: u8) -> bool {
     code_is_digit_byte(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
 }
 
+/// True when `word` looks like a type name: starts uppercase, has at least
+/// one lowercase byte after it, and is not all-caps (constants stay plain).
+priv fn code_word_is_type(word: str) -> bool {
+    if word.len() < 2u64 {
+        return false
+    }
+    let first = word.byte(0u64)
+    if !(first >= 65u8 && first <= 90u8) {
+        return false
+    }
+    let lower = false
+    let i = 1u64
+    while i < word.len() {
+        let b = word.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            lower = true
+            break()
+        }
+        i += 1u64
+    }
+    lower
+}
+
+/// True when the word ending at `end` is called: the next non-blank byte is
+/// `(` (so `main(` and `read_file(` color as functions).
+priv fn code_word_is_call(text: str, end: u64) -> bool {
+    let i = end
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 32u8 || b == 9u8 {
+            i += 1u64
+            continue()
+        }
+        return b == 40u8
+    }
+    false
+}
+
 priv fn code_is_keyword(word: str) -> bool {
     let i = 0u64
     while i < CODE_KEYWORDS.len() {
@@ -711,11 +757,19 @@ pub fn code_highlight_spans(text: str) -> Vec<MdSpan> {
             }
         }
         // Words: alphanumerics, `_`, and UTF-8 bytes; keyword-match as a whole.
+        // Non-keyword words classify as OMP does: a call (`name(`) is a
+        // function, an UpperCamelCase name is a type, anything else stays
+        // the plain code body.
         if code_is_word_byte(b) {
             let j = i
             while j < len && code_is_word_byte(text.byte(j)) { j += 1u64 }
-            if code_is_keyword(text[i..j].clone()) {
+            let word = text[i..j].clone()
+            if code_is_keyword(word.clone()) {
                 tokens.push(md_span(i, j, .CodeKeyword))
+            } else if code_word_is_type(word.clone()) {
+                tokens.push(md_span(i, j, .CodeType))
+            } else if code_word_is_call(text.clone(), j) {
+                tokens.push(md_span(i, j, .CodeFunction))
             }
             i = j
             continue()
@@ -919,8 +973,10 @@ pub fn markdown_analyze_rows(rows: Vec<RawRow>) -> Vec<MdRow> {
         } else {
             let trimmed = text.trim()
             if !trimmed.is_empty() {
-                if md_heading_level(text) is .Some(_) {
-                    row_spans.push(md_span(0u64, len, .Heading))
+                if md_heading_level(text) is .Some(level) {
+                    let heading = md_span(0u64, len, .Heading)
+                    heading.depth = level.to_u8()
+                    row_spans.push(heading)
                 } else if md_quote_bounds(text) is .Some((qs, qe)) {
                     row_spans.push(md_span(qs, qe, .Quote))
                 } else if md_rule_bounds(text) is .Some((rs, re)) {
@@ -1063,10 +1119,12 @@ test "code fences highlight keywords strings comments and numbers" {
     let out = markdown_analyze_rows(rows)
     assert out[1].spans.len() == 1u64 && out[1].spans[0].kind is .CodeComment
     assert out[1].spans[0].start == 0u64 && out[1].spans[0].end == 15u64
-    // `fn` keyword; `main` is an ordinary word.
-    assert out[2].spans.len() == 2u64
+    // `fn` keyword, then `main` as a call (OMP function role), then gaps.
+    assert out[2].spans.len() == 4u64
     assert out[2].spans[0].kind is .CodeKeyword && out[2].spans[0].start == 0u64 && out[2].spans[0].end == 2u64
     assert out[2].spans[1].kind is .CodeBlock
+    assert out[2].spans[2].kind is .CodeFunction && out[2].spans[2].start == 3u64 && out[2].spans[2].end == 7u64
+    assert out[2].spans[3].kind is .CodeBlock
     // String token on the msg row.
     assert out[3].spans.len() == 5u64
     assert out[3].spans[1].kind is .CodeKeyword && out[3].spans[1].start == 4u64 && out[3].spans[1].end == 7u64
@@ -1415,4 +1473,40 @@ test "analysis is deterministic, ordered, and bounded per row" {
     assert capped[0].spans.len() == MD_MAX_SPANS_PER_ROW
     assert capped[0].spans[0].kind is .Muted
     assert capped[0].spans[capped[0].spans.len() - 1u64].kind is .Muted
+}
+test "fenced code classifies calls as functions and UpperCamelCase as types" {
+    let rows = md_test_rows(["```", "let s: String = make()", "let n = MyType::new()", "const MAX_LEN = 4", "```"])
+    let out = markdown_analyze_rows(rows)
+    let saw_function = false
+    let saw_type = false
+    let i = 0u64
+    while i < out[1].spans.len() {
+        if out[1].spans[i].kind is .CodeFunction { saw_function = true }
+        i += 1u64
+    }
+    assert saw_function
+    i = 0u64
+    while i < out[2].spans.len() {
+        if out[2].spans[i].kind is .CodeType { saw_type = true }
+        i += 1u64
+    }
+    assert saw_type
+    // All-caps constants stay the plain body ink, not a type.
+    let mut_plain = true
+    i = 0u64
+    while i < out[3].spans.len() {
+        if out[3].spans[i].kind is .CodeType { mut_plain = false }
+        i += 1u64
+    }
+    assert mut_plain
+}
+
+test "headings carry their depth so the renderer can color by level" {
+    let out = markdown_analyze_rows(md_test_rows(["# One", "## Two", "### Three"]))
+    assert out[0].spans[0].kind is .Heading && out[0].spans[0].depth == 1u8
+    assert out[1].spans[0].kind is .Heading && out[1].spans[0].depth == 2u8
+    assert out[2].spans[0].kind is .Heading && out[2].spans[0].depth == 3u8
+    // Non-heading spans keep depth 0.
+    let fence = markdown_analyze_rows(md_test_rows(["```"]))
+    assert fence[0].spans[0].depth == 0u8
 }

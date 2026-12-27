@@ -1,0 +1,373 @@
+namespace bloodpi
+
+// OMP-style model-output palette, kept crimson.
+//
+// The reference (oh-my-pi `packages/tui/src/theme/data/dark.json` + its
+// `text/markdown/styles.ts` colorful mode) colors model output by *role*, not
+// by one ink: headings by depth, strong/emphasis, inline code, code-block body
+// and syntax tokens, links, quotes, list bullets, diff rows, thinking blocks
+// and the tool-card surfaces each take a distinct hue, while the accent stays
+// the theme's own.
+//
+// This module keeps that structure and the crimson blood-red identity: the
+// accent/bullet/strong/emphasis family and the error/diff-removed family are
+// crimson, and the remaining role hues are chosen to sit next to it (warm
+// amber for numbers/functions, soft green for strings/inline code, cool blue
+// for code bodies/variables, teal for types, green-grey for comments). Every
+// value is a `tui.Color` packed as RGB so the terminal encoder quantizes it
+// per depth (truecolor, 256-colour, 16-colour, mono) like the theme's own
+// tones.
+
+/// One semantic role in model output. Mirrors the OMP color token set that
+/// reaches the transcript (`md*`, `syntax*`, `toolDiff*`, `thinking*`,
+/// tool-card surfaces).
+@derive(Copy, std.Eq, std.Show)
+pub enum OutputRole {
+    // Transcript chrome
+    UserMessage,
+    Reasoning,
+    ToolTitle,
+    ToolSuccess,
+    ToolError,
+    ToolPending,
+    Stream,
+    // Markdown roles
+    Heading1,
+    Heading2,
+    Heading3,
+    Strong,
+    Emphasis,
+    InlineCode,
+    CodeBody,
+    CodeBorder,
+    Quote,
+    Rule,
+    Bullet,
+    Link,
+    LinkUrl,
+    TableHeader,
+    // Syntax tokens inside fenced code
+    SyntaxComment,
+    SyntaxKeyword,
+    SyntaxFunction,
+    SyntaxVariable,
+    SyntaxString,
+    SyntaxNumber,
+    SyntaxType,
+    SyntaxOperator,
+    // Unified diff rows
+    DiffHeader,
+    DiffHunk,
+    DiffAdded,
+    DiffRemoved,
+    DiffContext,
+    // Thinking-block ink ladder (OMP `thinkingOff`..`thinkingXhigh`)
+    ThinkingOff,
+    ThinkingMinimal,
+    ThinkingLow,
+    ThinkingMedium,
+    ThinkingHigh,
+    ThinkingXhigh,
+}
+
+/// Resolved role colors for one theme mode. All fields are `Copy` 4-byte
+/// `tui.Color` lanes, so cloning is free and nothing is interned.
+@derive(std.Show)
+pub struct OutputPalette {
+    /// `true` for the light palette (a bool keeps the struct `Copy` + `Show`
+    /// without needing a `Show` impl on `ui.tokens.Theme`).
+    pub light: bool,
+    pub user_message: tui.Color,
+    pub user_background: tui.Color,
+    pub tool_pending_bg: tui.Color,
+    pub tool_success_bg: tui.Color,
+    pub tool_error_bg: tui.Color,
+    pub heading1: tui.Color,
+    pub heading2: tui.Color,
+    pub heading3: tui.Color,
+    pub strong: tui.Color,
+    pub emphasis: tui.Color,
+    pub inline_code: tui.Color,
+    pub code_body: tui.Color,
+    pub code_border: tui.Color,
+    pub quote: tui.Color,
+    pub rule: tui.Color,
+    pub bullet: tui.Color,
+    pub link: tui.Color,
+    pub link_url: tui.Color,
+    pub table_header: tui.Color,
+    pub syntax_comment: tui.Color,
+    pub syntax_keyword: tui.Color,
+    pub syntax_function: tui.Color,
+    pub syntax_variable: tui.Color,
+    pub syntax_string: tui.Color,
+    pub syntax_number: tui.Color,
+    pub syntax_type: tui.Color,
+    pub syntax_operator: tui.Color,
+    pub diff_header: tui.Color,
+    pub diff_hunk: tui.Color,
+    pub diff_added: tui.Color,
+    pub diff_removed: tui.Color,
+    pub diff_context: tui.Color,
+    pub thinking_off: tui.Color,
+    pub thinking_minimal: tui.Color,
+    pub thinking_low: tui.Color,
+    pub thinking_medium: tui.Color,
+    pub thinking_high: tui.Color,
+    pub thinking_xhigh: tui.Color,
+}
+
+/// Dark palette: the OMP role structure over the crimson theme's dark ground
+/// (`#080b0f`..`#232930` surfaces, Blood red `#e8605b` accent).
+pub fn output_palette(mode: ui.tokens.Theme) -> OutputPalette {
+    match mode {
+        ui.tokens.Theme.Light => output_palette_light(),
+        ui.tokens.Theme.Dark => output_palette_dark(),
+    }
+}
+
+priv fn output_palette_dark() -> OutputPalette {
+    OutputPalette {
+        light: false,
+        // Warm user-message ground, like OMP `userMsgBg` (#221d1a) pulled
+        // toward crimson.
+        user_message: tui.Color.hex(0xffb3ad),
+        user_background: tui.Color.hex(0x2a1b1c),
+        // OMP tool-card surfaces (`toolPendingBg`/`toolSuccessBg`/
+        // `toolErrorBg`), tinted crimson/green on the blood dark ground.
+        tool_pending_bg: tui.Color.hex(0x1d2129),
+        tool_success_bg: tui.Color.hex(0x18211c),
+        tool_error_bg: tui.Color.hex(0x2a1a1a),
+        // Headings by depth (OMP colorful mode: magenta, yellow, blue). H1 is
+        // the crimson voice, H2 amber, H3+ cool blue.
+        heading1: tui.Color.hex(0xff9d97),
+        heading2: tui.Color.hex(0xe0ae57),
+        heading3: tui.Color.hex(0x8fb6e8),
+        // strong/emphasis take the OMP magenta slot, shifted to crimson-rose.
+        strong: tui.Color.hex(0xff8c86),
+        emphasis: tui.Color.hex(0xe8706b),
+        // OMP colorful inline code is green; code-block body is light cyan.
+        inline_code: tui.Color.hex(0x8fd6a0),
+        code_body: tui.Color.hex(0x9ecbe8),
+        code_border: tui.Color.hex(0x73787f),
+        quote: tui.Color.hex(0x9a9fa6),
+        rule: tui.Color.hex(0x5b6067),
+        bullet: tui.Color.hex(0xe8605b),
+        link: tui.Color.hex(0x8fb6e8),
+        link_url: tui.Color.hex(0x73787f),
+        table_header: tui.Color.hex(0xe0ae57),
+        // Syntax tokens: OMP's category split (comment/keyword/function/
+        // variable/string/number/type/operator) with the hues re-seated around
+        // crimson (keyword crimson bold, function amber, number amber, string
+        // and inline code green, variable and code body blue, type teal).
+        syntax_comment: tui.Color.hex(0x7f9479),
+        syntax_keyword: tui.Color.hex(0xf07f7a),
+        syntax_function: tui.Color.hex(0xe6d48a),
+        syntax_variable: tui.Color.hex(0x9ecbe8),
+        syntax_string: tui.Color.hex(0x8fd6a0),
+        syntax_number: tui.Color.hex(0xe0ae57),
+        syntax_type: tui.Color.hex(0x6fc7b8),
+        syntax_operator: tui.Color.hex(0x9a9fa6),
+        diff_header: tui.Color.hex(0xdee2e7),
+        diff_hunk: tui.Color.hex(0x8fb6e8),
+        diff_added: tui.Color.hex(0x7ccd8e),
+        diff_removed: tui.Color.hex(0xfb9890),
+        diff_context: tui.Color.hex(0x73787f),
+        // Thinking ladder, mirroring OMP `thinkingOff`..`thinkingXhigh`:
+        // grey off/minimal, cool blue low, teal medium, violet high/xhigh.
+        thinking_off: tui.Color.hex(0x73787f),
+        thinking_minimal: tui.Color.hex(0x98a0ae),
+        thinking_low: tui.Color.hex(0x7fa8d8),
+        thinking_medium: tui.Color.hex(0x62c7c7),
+        thinking_high: tui.Color.hex(0xb281d6),
+        thinking_xhigh: tui.Color.hex(0xe0b7ff),
+    }
+}
+
+priv fn output_palette_light() -> OutputPalette {
+    OutputPalette {
+        light: true,
+        user_message: tui.Color.hex(0x7a2622),
+        user_background: tui.Color.hex(0xf6e9e8),
+        tool_pending_bg: tui.Color.hex(0xeef0f4),
+        tool_success_bg: tui.Color.hex(0xeaf2ea),
+        tool_error_bg: tui.Color.hex(0xf7e6e5),
+        heading1: tui.Color.hex(0xb02a2a),
+        heading2: tui.Color.hex(0x8a5a05),
+        heading3: tui.Color.hex(0x1f4f9c),
+        strong: tui.Color.hex(0xb4322f),
+        emphasis: tui.Color.hex(0xa63a37),
+        inline_code: tui.Color.hex(0x206b38),
+        code_body: tui.Color.hex(0x1c4f7a),
+        code_border: tui.Color.hex(0x73787f),
+        quote: tui.Color.hex(0x4e5359),
+        rule: tui.Color.hex(0x9aa0a8),
+        bullet: tui.Color.hex(0xc52b30),
+        link: tui.Color.hex(0x215da5),
+        link_url: tui.Color.hex(0x73787f),
+        table_header: tui.Color.hex(0x7e4f04),
+        syntax_comment: tui.Color.hex(0x4f7a52),
+        syntax_keyword: tui.Color.hex(0xb02a2a),
+        syntax_function: tui.Color.hex(0x7a5a05),
+        syntax_variable: tui.Color.hex(0x215da5),
+        syntax_string: tui.Color.hex(0x206b38),
+        syntax_number: tui.Color.hex(0x8a5a05),
+        syntax_type: tui.Color.hex(0x1c6f66),
+        syntax_operator: tui.Color.hex(0x4e5359),
+        diff_header: tui.Color.hex(0x1e2227),
+        diff_hunk: tui.Color.hex(0x215da5),
+        diff_added: tui.Color.hex(0x206b38),
+        diff_removed: tui.Color.hex(0xc52b30),
+        diff_context: tui.Color.hex(0x4e5359),
+        thinking_off: tui.Color.hex(0x73787f),
+        thinking_minimal: tui.Color.hex(0x5b6675),
+        thinking_low: tui.Color.hex(0x1f4f9c),
+        thinking_medium: tui.Color.hex(0x1c6f73),
+        thinking_high: tui.Color.hex(0x6a3ea0),
+        thinking_xhigh: tui.Color.hex(0x8a4fc0),
+    }
+}
+
+/// Color for one output role under `p`.
+pub fn role_color(p: OutputPalette, role: OutputRole) -> tui.Color {
+    match role {
+        .UserMessage => p.user_message,
+        .Reasoning => p.thinking_off,
+        .ToolTitle => p.strong,
+        .ToolSuccess => p.diff_added,
+        .ToolError => p.diff_removed,
+        .ToolPending => p.syntax_number,
+        .Stream => p.code_border,
+        .Heading1 => p.heading1,
+        .Heading2 => p.heading2,
+        .Heading3 => p.heading3,
+        .Strong => p.strong,
+        .Emphasis => p.emphasis,
+        .InlineCode => p.inline_code,
+        .CodeBody => p.code_body,
+        .CodeBorder => p.code_border,
+        .Quote => p.quote,
+        .Rule => p.rule,
+        .Bullet => p.bullet,
+        .Link => p.link,
+        .LinkUrl => p.link_url,
+        .TableHeader => p.table_header,
+        .SyntaxComment => p.syntax_comment,
+        .SyntaxKeyword => p.syntax_keyword,
+        .SyntaxFunction => p.syntax_function,
+        .SyntaxVariable => p.syntax_variable,
+        .SyntaxString => p.syntax_string,
+        .SyntaxNumber => p.syntax_number,
+        .SyntaxType => p.syntax_type,
+        .SyntaxOperator => p.syntax_operator,
+        .DiffHeader => p.diff_header,
+        .DiffHunk => p.diff_hunk,
+        .DiffAdded => p.diff_added,
+        .DiffRemoved => p.diff_removed,
+        .DiffContext => p.diff_context,
+        .ThinkingOff => p.thinking_off,
+        .ThinkingMinimal => p.thinking_minimal,
+        .ThinkingLow => p.thinking_low,
+        .ThinkingMedium => p.thinking_medium,
+        .ThinkingHigh => p.thinking_high,
+        .ThinkingXhigh => p.thinking_xhigh,
+    }
+}
+
+/// Thinking-block ink for one configured reasoning effort: the OMP ladder
+/// (`off`/empty → dim, minimal → grey, low → blue, medium → teal, high →
+/// violet, xhigh/max → bright violet).
+pub fn thinking_ink_for_effort(p: OutputPalette, effort: str) -> tui.Color {
+    let level = std.text.ascii_lower_str(effort.trim())
+    if level.is_empty() || level == "off" || level == "none" {
+        return p.thinking_off
+    }
+    if level == "minimal" {
+        return p.thinking_minimal
+    }
+    if level == "low" {
+        return p.thinking_low
+    }
+    if level == "medium" {
+        return p.thinking_medium
+    }
+    if level == "high" {
+        return p.thinking_high
+    }
+    p.thinking_xhigh
+}
+
+/// Surface tint for a tool-card status: done cards take the OMP success
+/// surface, failed cards the error surface, anything else the pending one.
+pub fn tool_surface(p: OutputPalette, ok: bool) -> tui.Color {
+    if ok {
+        return p.tool_success_bg
+    }
+    p.tool_error_bg
+}
+
+test "dark palette keeps the crimson identity in the accent family" {
+    let p = output_palette(ui.tokens.Theme.Dark)
+    assert p.bullet.raw == tui.Color.hex(0xe8605b).raw
+    // Strong/emphasis and headings sit in the warm crimson/amber family while
+    // links and code bodies stay cool so roles remain distinct.
+    assert p.strong.raw != p.link.raw
+    assert p.strong.raw != p.heading2.raw
+    assert p.inline_code.raw != p.code_body.raw
+    assert p.syntax_keyword.raw != p.syntax_string.raw
+    assert p.syntax_keyword.raw != p.syntax_number.raw
+    assert p.syntax_type.raw != p.syntax_variable.raw
+    // Every role resolves to a real RGB lane (never the default/inherit 0).
+    for role in [
+        OutputRole.Heading1, OutputRole.Heading2, OutputRole.Heading3,
+        OutputRole.Strong, OutputRole.Emphasis, OutputRole.InlineCode,
+        OutputRole.CodeBody, OutputRole.Quote, OutputRole.Rule, OutputRole.Bullet,
+        OutputRole.Link, OutputRole.LinkUrl, OutputRole.TableHeader,
+        OutputRole.SyntaxComment, OutputRole.SyntaxKeyword, OutputRole.SyntaxFunction,
+        OutputRole.SyntaxVariable, OutputRole.SyntaxString, OutputRole.SyntaxNumber,
+        OutputRole.SyntaxType, OutputRole.SyntaxOperator,
+        OutputRole.DiffHeader, OutputRole.DiffHunk, OutputRole.DiffAdded,
+        OutputRole.DiffRemoved, OutputRole.DiffContext,
+        OutputRole.ThinkingOff, OutputRole.ThinkingMinimal, OutputRole.ThinkingLow,
+        OutputRole.ThinkingMedium, OutputRole.ThinkingHigh, OutputRole.ThinkingXhigh,
+    ] {
+        let c = role_color(p, role)
+        assert c.raw != 0u32
+        assert (c.raw >> 24) == ui.tokens.COLOR_TAG_RGB
+    }
+}
+
+test "headings, thinking ladder and tool surfaces are distinct roles" {
+    let p = output_palette(ui.tokens.Theme.Dark)
+    assert p.heading1.raw != p.heading2.raw && p.heading2.raw != p.heading3.raw
+    assert p.thinking_off.raw != p.thinking_low.raw
+    assert p.thinking_low.raw != p.thinking_medium.raw
+    assert p.thinking_medium.raw != p.thinking_high.raw
+    assert p.thinking_high.raw != p.thinking_xhigh.raw
+    assert p.tool_success_bg.raw != p.tool_error_bg.raw
+    assert p.tool_pending_bg.raw != p.tool_success_bg.raw
+    assert thinking_ink_for_effort(p, "").raw == p.thinking_off.raw
+    assert thinking_ink_for_effort(p, "off").raw == p.thinking_off.raw
+    assert thinking_ink_for_effort(p, "LOW").raw == p.thinking_low.raw
+    assert thinking_ink_for_effort(p, "xhigh").raw == p.thinking_xhigh.raw
+    assert thinking_ink_for_effort(p, "max").raw == p.thinking_xhigh.raw
+    assert tool_surface(p, true).raw == p.tool_success_bg.raw
+    assert tool_surface(p, false).raw == p.tool_error_bg.raw
+}
+
+test "light palette mirrors the dark roles with readable light-ground hues" {
+    let dark = output_palette(ui.tokens.Theme.Dark)
+    let light = output_palette(ui.tokens.Theme.Light)
+    assert light.light && !dark.light
+    for pair in [
+        (dark.heading1.raw, light.heading1.raw),
+        (dark.strong.raw, light.strong.raw),
+        (dark.inline_code.raw, light.inline_code.raw),
+        (dark.code_body.raw, light.code_body.raw),
+        (dark.diff_added.raw, light.diff_added.raw),
+        (dark.diff_removed.raw, light.diff_removed.raw),
+    ] {
+        assert pair.0 != pair.1
+    }
+    assert light.bullet.raw != 0u32
+}

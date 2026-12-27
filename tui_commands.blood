@@ -25,11 +25,13 @@ pub enum SlashAction {
     Prompt,
     Advisor,
     Thinking,
+    Effort,
     Tasks,
     Retry,
     Commit,
     Plan,
     Mode,
+    Sidebar,
     Mcp,
     Export,
     Quit,
@@ -53,8 +55,8 @@ pub struct ParsedSlash {
 pub fn slash_commands() -> Vec<SlashCommand> {
     let out: Vec<SlashCommand> = []
     out.push(SlashCommand { name: "help".clone(), aliases: ["?"], args: "[command]".clone(), description: "List commands and usage".clone(), category: "general".clone(), action: SlashAction.Help })
-    out.push(SlashCommand { name: "model".clone(), aliases: ["models", "switch"], args: "[model|next|prev]".clone(), description: "Pick or switch the active model".clone(), category: "model".clone(), action: SlashAction.Model })
-    out.push(SlashCommand { name: "provider".clone(), aliases: ["providers"], args: "[id|ollama|llamacpp|lmstudio|vllm|discover]".clone(), description: "Pick a provider or configure a local preset".clone(), category: "model".clone(), action: SlashAction.Provider })
+    out.push(SlashCommand { name: "model".clone(), aliases: ["models", "switch"], args: "[model|next|prev|refresh]".clone(), description: "Pick, switch, or refresh models".clone(), category: "model".clone(), action: SlashAction.Model })
+    out.push(SlashCommand { name: "provider".clone(), aliases: ["providers"], args: "[id|ollama|llamacpp|lmstudio|vllm|discover|refresh]".clone(), description: "Pick or refresh providers".clone(), category: "model".clone(), action: SlashAction.Provider })
     out.push(SlashCommand { name: "settings".clone(), aliases: ["config"], args: "".clone(), description: "Open the settings menu (type or / to search)".clone(), category: "config".clone(), action: SlashAction.Settings })
     out.push(SlashCommand { name: "sessions".clone(), aliases: ["resume", "session"], args: "[new|list|info|rename TITLE|fork [DEST]|delete confirm]".clone(), description: "Browse, resume, rename, fork or delete sessions".clone(), category: "session".clone(), action: SlashAction.Sessions })
     out.push(SlashCommand { name: "new".clone(), aliases: [], args: "".clone(), description: "Start a fresh session".clone(), category: "session".clone(), action: SlashAction.NewSession })
@@ -71,6 +73,8 @@ pub fn slash_commands() -> Vec<SlashCommand> {
     out.push(SlashCommand { name: "prompt".clone(), aliases: [], args: "[sections]".clone(), description: "Show assembled system-prompt section sizes or full prompt".clone(), category: "config".clone(), action: SlashAction.Prompt })
     out.push(SlashCommand { name: "advisor".clone(), aliases: [], args: "[on|off|status]".clone(), description: "Control the advisor review hook".clone(), category: "config".clone(), action: SlashAction.Advisor })
     out.push(SlashCommand { name: "thinking".clone(), aliases: ["thoughts"], args: "[on|off]".clone(), description: "Show or hide reasoning blocks".clone(), category: "display".clone(), action: SlashAction.Thinking })
+    out.push(SlashCommand { name: "sidebar".clone(), aliases: ["sessions-sidebar"], args: "[on|off|toggle|status]".clone(), description: "Toggle the left session list and switch sessions from it (Ctrl+B)".clone(), category: "session".clone(), action: SlashAction.Sidebar })
+    out.push(SlashCommand { name: "effort".clone(), aliases: ["reasoning", "reason"], args: "[level|status]".clone(), description: "Pick or set model reasoning effort (off/minimal/low/medium/high/xhigh/max)".clone(), category: "model".clone(), action: SlashAction.Effort })
     out.push(SlashCommand { name: "tasks".clone(), aliases: ["subagents", "bg"], args: "[cancel ID]".clone(), description: "Inspect background subagents; Enter or cancel ID stops one".clone(), category: "agents".clone(), action: SlashAction.Tasks })
     out.push(SlashCommand { name: "retry".clone(), aliases: [], args: "".clone(), description: "Retry the last failed turn".clone(), category: "session".clone(), action: SlashAction.Retry })
     out.push(SlashCommand { name: "commit".clone(), aliases: ["ci"], args: "[message]".clone(), description: "Inspect changes and ask the model to commit them".clone(), category: "session".clone(), action: SlashAction.Commit })
@@ -224,7 +228,7 @@ pub fn slash_help_text() -> str {
         out.push("  ${command.description}\n")
         i = i + 1u64
     }
-    out.push("\nKeys: Enter send · Shift+Enter newline · Ctrl+W/U/K kill ring · Ctrl+Y yank · Alt+Y yank-pop · Alt+Backspace kill word · Ctrl+P/N history · Ctrl+R search history · Tab completes @path · PgUp/PgDn scroll · Drag copy · Esc clear/cancel · Ctrl+C cancel/quit\n")
+    out.push("\nKeys: Enter send · Shift+Enter newline · Ctrl+W/U/K kill ring · Ctrl+Y yank · Alt+Y yank-pop · Alt+Backspace kill word · Ctrl+P/N history · Ctrl+R search history · Ctrl+B session list · Tab completes file/folder paths and @mentions · PgUp/PgDn scroll · Drag copy · Esc clear/cancel · Ctrl+C cancel/quit\n")
     out
 }
 
@@ -285,4 +289,12 @@ test "slash lookup aliases and completions are deterministic" {
     assert help.contains("/roles")
     assert help.contains("/profile")
     assert help.contains("Shift+Enter newline")
+    assert help.contains("/effort")
+    let effort_cmd = match find_slash_command("/reasoning") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert effort_cmd is SlashAction.Effort
+    let effort_name = match find_slash_command("effort") { .Some(value) => value.name, .None => "".clone() }
+    assert effort_name == "effort"
+    let sidebar_action = match find_slash_command("/sessions-sidebar") { .Some(value) => value.action, .None => SlashAction.Help }
+    assert sidebar_action is SlashAction.Sidebar
+    assert help.contains("/sidebar")
 }

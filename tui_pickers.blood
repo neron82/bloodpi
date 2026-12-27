@@ -29,18 +29,99 @@ pub fn picker_filter_items(items: Vec<PickerItem>, query: str) -> Vec<PickerItem
     out
 }
 
+/// One model row with precomputed provider/id sort keys. The value is the
+/// provider-qualified `provider/id` when the model is provider-bound, so two
+/// providers exposing the same wire id remain distinguishable.
+priv struct ModelPickEntry {
+    pub provider: str
+    pub sort_provider: str
+    pub sort_id: str
+    pub value: str
+    pub model: ModelProfile
+}
+
+priv fn picker_model_provider(config: Config, model: ModelProfile) -> str {
+    match model.provider {
+        .Some(provider) if !provider.is_empty() => provider.clone(),
+        _ => {
+            if !config.active_provider.is_empty() {
+                config.active_provider.clone()
+            } else {
+                "default".clone()
+            }
+        },
+    }
+}
+
+priv fn picker_model_value(model: ModelProfile) -> str {
+    match model.provider {
+        .Some(provider) if !provider.is_empty() => "${provider}/${model.id}",
+        _ => model.id.clone(),
+    }
+}
+
+priv fn model_pick_entry_cmp(a: ModelPickEntry, b: ModelPickEntry) -> std.Ordering {
+    let provider_order = a.sort_provider.cmp(b.sort_provider.clone())
+    if provider_order is std.Ordering.Equal {
+        let id_order = a.sort_id.cmp(b.sort_id.clone())
+        if id_order is std.Ordering.Equal {
+            return a.value.cmp(b.value.clone())
+        }
+        return id_order
+    }
+    provider_order
+}
+
+priv fn sorted_model_pick_entries(config: Config) -> Vec<ModelPickEntry> {
+    let entries: Vec<ModelPickEntry> = []
+    for model in config.models {
+        if model.disabled {
+            continue()
+        }
+        let provider = picker_model_provider(config.clone(), model.clone())
+        entries.push(ModelPickEntry {
+            provider: provider.clone(),
+            sort_provider: std.text.ascii_lower_str(provider),
+            sort_id: std.text.ascii_lower_str(model.id.clone()),
+            value: picker_model_value(model.clone()),
+            model: model.clone(),
+        })
+    }
+    entries.sort_by(|a: ModelPickEntry, b: ModelPickEntry| -> std.Ordering { model_pick_entry_cmp(a, b) })
+    entries
+}
+
+priv fn entry_matches_current(config: Config, entry: ModelPickEntry) -> bool {
+    if config.model == entry.value {
+        return true
+    }
+    if entry.model.id == config.model {
+        if entry.model.provider is .None {
+            return true
+        }
+        if !config.active_provider.is_empty() && entry.model.provider == .Some(config.active_provider.clone()) {
+            return true
+        }
+    }
+    let parsed = parse_model_ref(config.model.clone())
+    if parsed.provider is .Some(provider) && entry.model.provider == .Some(provider) && !parsed.model.is_empty() {
+        return model_matches_id(entry.model.clone(), parsed.model.clone())
+    }
+    false
+}
+
 pub fn model_picker_items(config: Config) -> Vec<PickerItem> {
     let out: Vec<PickerItem> = []
     let seen_current = false
-    for model in config.models {
-        let current = model.id == config.model
+    for entry in sorted_model_pick_entries(config.clone()) {
+        let current = entry_matches_current(config.clone(), entry.clone())
         if current { seen_current = true }
-        let locality = if model.local { "local" } else { "configured" }
+        let locality = if entry.model.local { "local" } else { "configured" }
         out.push(PickerItem {
-            id: model.id.clone(),
-            label: model.id.clone(),
-            detail: "ctx ${format_token_count(model.context_window)} · out ${format_token_count(model.max_output_tokens)} · ${locality}",
-            value: model.id.clone(),
+            id: entry.model.id.clone(),
+            label: entry.model.id.clone(),
+            detail: "provider ${entry.provider} · ctx ${format_token_count(entry.model.context_window)} · out ${format_token_count(entry.model.max_output_tokens)} · ${locality}",
+            value: entry.value.clone(),
             current,
         })
     }
@@ -59,7 +140,9 @@ pub fn model_picker_items(config: Config) -> Vec<PickerItem> {
 
 pub fn provider_picker_items(config: Config) -> Vec<PickerItem> {
     let out: Vec<PickerItem> = []
-    for profile in config.providers {
+    let profiles = config.providers.clone()
+    profiles.sort_by(|a: ProviderProfile, b: ProviderProfile| -> std.Ordering { a.id.cmp(b.id.clone()) })
+    for profile in profiles {
         let key = match profile.api_key_env {
             .Some(name) => name,
             .None => if config.api_key_env.is_empty() { "no key".clone() } else { config.api_key_env.clone() },
@@ -88,16 +171,33 @@ pub fn provider_picker_items(config: Config) -> Vec<PickerItem> {
 
 pub fn apply_model_picker_choice(move config: Config, model_id: str) -> Config {
     config.model = model_id.clone()
-    let i = 0u64
-    while i < config.models.len() {
-        if config.models[i].id == model_id {
-            config.context_window = config.models[i].context_window
-            config.max_tokens = config.models[i].max_output_tokens
-            break()
-        }
-        i = i + 1u64
+    let provider: Option<str> = match config.model_profile(model_id.clone()) {
+        .Some(model) => {
+            config.context_window = model.context_window
+            config.max_tokens = model.max_output_tokens
+            model.provider.clone()
+        },
+        .None => parse_model_ref(model_id.clone()).provider.clone(),
+    }
+    if provider is .Some(provider_id) && !provider_id.is_empty() {
+        let bound = apply_provider_picker_choice(config.clone(), provider_id)
+        config = bound
+    } else if provider is .Some(_) {
+        // Empty provider string is not a binding.
     }
     config
+}
+
+/// Apply a picker choice onto the file config while preserving a model that
+/// exists only in the effective/auto-discovered roster. The chosen model is
+/// merged into the file config first so its provider binding and metadata
+/// persist with the selection.
+pub fn apply_effective_model_choice(move file_config: Config, effective: Config, model_id: str) -> Config {
+    let merged = match effective.model_profile(model_id.clone()) {
+        .Some(model) => merge_discovered_models(file_config.clone(), [model]),
+        .None => file_config.clone(),
+    }
+    apply_model_picker_choice(merged, model_id)
 }
 
 pub fn apply_provider_picker_choice(move config: Config, provider_id: str) -> Config {
@@ -123,26 +223,23 @@ pub fn apply_provider_picker_choice(move config: Config, provider_id: str) -> Co
 }
 
 pub fn cycle_model_choice(config: Config, forward: bool) -> Option<str> {
-    let ids: Vec<str> = []
-    for model in config.models {
-        ids.push(model.id.clone())
-    }
-    if ids.len() == 0u64 {
+    let entries = sorted_model_pick_entries(config.clone())
+    if entries.len() == 0u64 {
         return .None
     }
     let index = 0u64
-    while index < ids.len() {
-        if ids[index] == config.model {
+    while index < entries.len() {
+        if entry_matches_current(config.clone(), entries[index].clone()) {
             let next = if forward {
-                if index + 1u64 >= ids.len() { 0u64 } else { index + 1u64 }
+                if index + 1u64 >= entries.len() { 0u64 } else { index + 1u64 }
             } else {
-                if index == 0u64 { ids.len() - 1u64 } else { index - 1u64 }
+                if index == 0u64 { entries.len() - 1u64 } else { index - 1u64 }
             }
-            return .Some(ids[next].clone())
+            return .Some(entries[next].value.clone())
         }
         index = index + 1u64
     }
-    .Some(ids[0u64].clone())
+    .Some(entries[0u64].value.clone())
 }
 
 pub fn agent_picker_items(config: Config) -> Vec<PickerItem> {
@@ -237,4 +334,215 @@ test "picker filtering and agent rows are deterministic" {
     })
     assert agents.len() == 1u64 && agents[0u64].current
     }
+}
+
+test "model picker sorts by provider then model id and qualifies values" {
+    let config = Config {
+        model: "beta/shared".clone(),
+        providers: [
+            ProviderProfile { id: "zeta".clone(), kind: ProviderKind.OpenAi, base_url: "https://z.example/v1".clone(), api_key_env: .None },
+            ProviderProfile { id: "alpha".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1".clone(), api_key_env: .None },
+            ProviderProfile { id: "beta".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1".clone(), api_key_env: .None },
+        ],
+        models: [
+            ModelProfile { id: "m-z".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("zeta".clone()) },
+            ModelProfile { id: "shared".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("zeta".clone()) },
+            ModelProfile { id: "m-a".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true, provider: .Some("alpha".clone()) },
+            ModelProfile { id: "shared".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("beta".clone()) },
+        ],
+        ..Config.default()
+    }
+    let items = model_picker_items(config.clone())
+    assert items.len() == 4u64
+    assert items[0u64].value == "alpha/m-a"
+    assert items[0u64].detail.contains("provider alpha")
+    assert items[1u64].value == "beta/shared"
+    assert items[1u64].current
+    assert items[2u64].value == "zeta/m-z"
+    assert items[3u64].value == "zeta/shared"
+    // Provider picker rows are sorted by provider id as well.
+    let providers = provider_picker_items(config)
+    assert providers[0u64].id == "alpha" && providers[2u64].id == "zeta"
+}
+
+test "model selection switches active provider and persists auto-discovered profiles" {
+    let alpha = ProviderProfile { id: "alpha".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1".clone(), api_key_env: .None }
+    let beta = ProviderProfile { id: "beta".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1".clone(), api_key_env: .None }
+    let base = Config {
+        model: "alpha/m1".clone(),
+        active_provider: "alpha".clone(),
+        providers: [alpha.clone(), beta.clone()],
+        models: [
+            ModelProfile { id: "m1".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("alpha".clone()) },
+        ],
+        ..Config.default()
+    }
+    let switched = apply_model_picker_choice(base.clone(), "beta/m2".clone())
+    let chosen = apply_effective_model_choice(base.clone(), Config {
+        providers: [alpha.clone(), beta.clone()],
+        models: [
+            ModelProfile { id: "m1".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("alpha".clone()) },
+            ModelProfile { id: "m2".clone(), context_window: 65536u64, max_output_tokens: 4096u64, local: false, provider: .Some("beta".clone()) },
+        ],
+        ..Config.default()
+    }, "beta/m2".clone())
+    assert chosen.model == "beta/m2"
+    assert chosen.active_provider == "beta"
+    assert chosen.provider_url == "https://b.example/v1"
+    assert chosen.context_window == 65536u64
+    assert chosen.max_tokens == 4096u64
+    assert chosen.models.len() == 2u64
+    assert chosen.models[1].provider == .Some("beta".clone())
+    // Direct apply on a config without the auto profile leaves metadata
+    // untouched but still switches the provider when the profile exists.
+    let bound = apply_model_picker_choice(Config { providers: [alpha, beta], active_provider: "alpha".clone(), ..Config.default() }, "beta/m2".clone())
+    assert bound.active_provider == "beta"
+    assert switched.model == "beta/m2"
+}
+
+/// Canonical reasoning-effort levels, least to most intensive. The leading
+/// empty entry means "inherit the model/config default" and is only used by
+/// the picker (never sent on the wire).
+pub const EFFORT_LEVELS: [str; 8] = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/// Human glyph for one effort level in the picker and header.
+pub fn effort_level_label(level: str) -> str {
+    if level.is_empty() { return "(default)" }
+    level.clone()
+}
+
+/// True when `level` is a value the effort switch accepts (empty = inherit).
+pub fn effort_level_valid(level: str) -> bool {
+    let i = 0u64
+    while i < EFFORT_LEVELS.len() {
+        if EFFORT_LEVELS[i] == level { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Picker rows for the /effort switch. The current effective effort (model
+/// profile override, then config default) is marked `current`.
+pub fn effort_picker_items(config: Config) -> Vec<PickerItem> {
+    let out: Vec<PickerItem> = []
+    let effective = config.resolved_reasoning_effort()
+    let model_provider = match config.model_profile(config.model.clone()) {
+        .Some(profile) => match profile.provider {
+            .Some(provider) => "model ${profile.id} on ${provider}",
+            .None => "model ${profile.id}",
+        },
+        .None => "model ${config.model}",
+    }
+    let i = 0u64
+    while i < EFFORT_LEVELS.len() {
+        let level = EFFORT_LEVELS[i].clone()
+        let detail = if level.is_empty() {
+            "inherit the model/config default (no reasoning_effort sent)"
+        } else if level == "off" {
+            "disable reasoning (sends reasoning_effort=none)"
+        } else {
+            "send reasoning_effort=${level}"
+        }
+        out.push(PickerItem {
+            id: if level.is_empty() { "default" } else { level.clone() },
+            label: effort_level_label(level.clone()),
+            detail: "${detail} · ${model_provider}",
+            value: level.clone(),
+            current: effective == level,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Apply an effort level to the raw config: empty clears the config default,
+/// otherwise it persists reasoning_effort. A model-profile override is cleared
+/// only when it is the one masking the chosen level (so the wire value really
+/// changes).
+pub fn apply_effort_choice(move config: Config, effort: str) -> Config {
+    if !effort_level_valid(effort.clone()) {
+        return config
+    }
+    let active = config.model_profile(config.model.clone())
+    if active is .Some(profile) {
+        let i = 0u64
+        while i < config.models.len() {
+            if config.models[i].id == profile.id && config.models[i].provider == profile.provider {
+                config.models[i].reasoning_effort = if effort.is_empty() { .None } else { .Some(effort.clone()) }
+                break()
+            }
+            i += 1u64
+        }
+    }
+    config.reasoning_effort = effort.clone()
+    config
+}
+
+/// Next effort level for /effort cycling (wraps at both ends).
+pub fn cycle_effort_level(current: str, forward: bool) -> str {
+    let index = 0u64
+    let i = 0u64
+    while i < EFFORT_LEVELS.len() {
+        if EFFORT_LEVELS[i] == current {
+            index = i
+            break()
+        }
+        i += 1u64
+    }
+    let next = if forward {
+        if index + 1u64 >= EFFORT_LEVELS.len() { 0u64 } else { index + 1u64 }
+    } else {
+        if index == 0u64 { EFFORT_LEVELS.len() - 1u64 } else { index - 1u64 }
+    }
+    EFFORT_LEVELS[next].clone()
+}
+
+test "effort picker lists canonical levels and marks the effective value" {
+    let config = Config {
+        model: "m1".clone(),
+        reasoning_effort: "high".clone(),
+        models: [ModelProfile { id: "m1".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true, reasoning_effort: .Some("low".clone()) }],
+        ..Config.default()
+    }
+    let items = effort_picker_items(config.clone())
+    assert items.len() == EFFORT_LEVELS.len()
+    assert items[0u64].value == ""
+    assert items[0u64].label == "(default)"
+    // The model profile value wins over the config default.
+    let low_index = 3u64
+    assert items[low_index].value == "low" && items[low_index].current
+    let high_index = 5u64
+    assert items[high_index].value == "high" && !items[high_index].current
+    assert items[high_index].detail.contains("reasoning_effort=high")
+    assert items[1u64].value == "off"
+    assert items[1u64].detail.contains("none")
+}
+
+test "apply_effort_choice persists the level and clears a masking model override" {
+    let base = Config {
+        model: "m1".clone(),
+        reasoning_effort: "".clone(),
+        models: [ModelProfile { id: "m1".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true, reasoning_effort: .Some("low".clone()) }],
+        ..Config.default()
+    }
+    let chosen = apply_effort_choice(base.clone(), "xhigh".clone())
+    assert chosen.reasoning_effort == "xhigh"
+    assert chosen.models[0u64].reasoning_effort is .Some("xhigh")
+    assert chosen.resolved_reasoning_effort() == "xhigh"
+    let cleared = apply_effort_choice(chosen.clone(), "".clone())
+    assert cleared.reasoning_effort == ""
+    assert cleared.models[0u64].reasoning_effort is .None
+    assert cleared.resolved_reasoning_effort() == ""
+    // Invalid values are rejected without mutating the config.
+    let rejected = apply_effort_choice(base, "turbo".clone())
+    assert rejected.resolved_reasoning_effort() == "low"
+}
+
+test "cycle_effort_level walks the canonical ladder and wraps" {
+    assert cycle_effort_level("", true) == "off"
+    assert cycle_effort_level("off", true) == "minimal"
+    assert cycle_effort_level("max", true) == ""
+    assert cycle_effort_level("", false) == "max"
+    assert cycle_effort_level("high", false) == "medium"
+    assert effort_level_valid("xhigh") && !effort_level_valid("extreme")
 }

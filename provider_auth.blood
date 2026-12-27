@@ -1,0 +1,395 @@
+namespace bloodpi
+
+// Provider credential resolution and OpenAI Codex OAuth refresh.
+//
+// Local-first key resolution stays file-first then env, with the active
+// provider profile overriding the global config. A Codex provider's key file
+// may hold either a plain bearer token or an OAuth credential JSON object
+// (`access`/`refresh`/`expires` in milliseconds, matching OMP's stored shape);
+// expired access tokens are refreshed via auth.openai.com and persisted back
+// to the same file so rotated refresh tokens are not lost.
+
+priv const CODEX_OAUTH_TOKEN_URL: str = "https://auth.openai.com/oauth/token"
+priv const CODEX_OAUTH_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+priv const CODEX_OAUTH_REFRESH_SKEW_MS: u64 = 60000u64
+
+priv struct CodexCredential {
+    pub access: str
+    pub refresh: str
+    pub expires: u64
+    pub account_id: str
+    pub email: str
+    pub org_id: str
+    pub org_name: str
+    pub authorized_at: str
+}
+
+priv struct RefreshedCodexToken {
+    pub access: str
+    pub refresh: str
+    pub expires: u64
+}
+
+/// Read a bounded, trimmed key file. `.None` when unreadable or empty.
+priv fn auth_read_key_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let loaded: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path.clone(), 65536u64)?
+        let text = bytes.to_str()?
+        .Some(text.trim().clone())
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match loaded {
+        .Some(value) if !value.is_empty() => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Raw credential text plus the source file path (empty for env fallback).
+/// Precedence: provider key file, global key file, provider env, global env.
+priv fn auth_raw_provider_key(config: Config, profile: ProviderProfile) -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let file_path = match profile.api_key_file {
+        .Some(path) if !path.trim().is_empty() => path.clone(),
+        _ => config.api_key_file.clone(),
+    }
+    if !file_path.trim().is_empty() {
+        match auth_read_key_file(file_path.clone()) {
+            .Some(value) => return (value, file_path),
+            .None => {},
+        }
+    }
+    let env_name = match profile.api_key_env {
+        .Some(name) if !name.trim().is_empty() => name.clone(),
+        _ => config.api_key_env.clone(),
+    }
+    if !env_name.is_empty() {
+        match std.sys.Env.var(env_name) {
+            .Some(value) if !value.is_empty() => return (value, "".clone()),
+            _ => {},
+        }
+    }
+    ("".clone(), "".clone())
+}
+
+priv fn auth_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Read a string field without failing when an unrelated metadata field has
+/// another JSON type (for example `authorizedAt` is numeric in OMP's store).
+priv fn auth_opt_str_lenient(cursor: std.json.Cursor, field: str) -> Option<str> fails { std.json.Bad } {
+    let value = cursor.opt_field(field)?
+    if value is .Some(found) && found.kind()? is .Str {
+        return .Some(found.as_str()?)
+    }
+    .None
+}
+
+priv fn auth_parse_codex_credential(raw: str) -> Option<CodexCredential> {
+    let parsed: Option<CodexCredential> = try {
+        let root = std.json.Cursor.new(raw)
+        if !(root.kind()? is .Object) {
+            .None
+        } else {
+            let access = (auth_opt_str_lenient(root, "access")?) ?? ""
+            let refresh = (auth_opt_str_lenient(root, "refresh")?) ?? ""
+            let expires = (root.opt_u64("expires")?) ?? 0u64
+            let account_id = (auth_opt_str_lenient(root, "accountId")?) ?? ""
+            let email = (auth_opt_str_lenient(root, "email")?) ?? ""
+            let org_id = (auth_opt_str_lenient(root, "orgId")?) ?? ""
+            let org_name = (auth_opt_str_lenient(root, "orgName")?) ?? ""
+            let authorized_at = (auth_opt_str_lenient(root, "authorizedAt")?) ?? ""
+            .Some(CodexCredential {
+                access,
+                refresh,
+                expires,
+                account_id,
+                email,
+                org_id,
+                org_name,
+                authorized_at,
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+/// Percent-encode one application/x-www-form-urlencoded field value.
+priv fn auth_form_encode(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    let hex = "0123456789ABCDEF"
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if alpha || digit || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte(((b >> 4u8) & 15u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+        i += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => "".clone(),
+    }
+}
+
+priv fn auth_post_form(url: str, form: str) -> Option<http.ClientResponse> needs { http.Client } {
+    let req = http.ClientRequest.post(url)
+        .with_text_body(form)
+        .with_max_response_bytes(64 * 1024u64)
+        .with_timeout(http.ClientTimeout { connect_ms: 15000u64, headers_ms: 30000u64, total_ms: 30000u64, idle_ms: 30000u64 })
+    let with_ct: Option<http.ClientRequest> = try {
+        .Some(req.with_header("Content-Type", "application/x-www-form-urlencoded")?)
+    } catch {
+        http.InvalidHeader.EmptyName => .None,
+        http.InvalidHeader.BadNameByte { .. } => .None,
+        http.InvalidHeader.BadValueByte { .. } => .None,
+        http.InvalidHeader.EmptyBearerToken => .None,
+    }
+    let .Some(request) = with_ct else {
+        return .None
+    }
+    try {
+        .Some(http.Client.execute(request)?)
+    } catch {
+        http.ClientError.Request { .. } => .None,
+        http.ClientError.Response { .. } => .None,
+    }
+}
+
+priv fn auth_refresh_codex_token(refresh: str) -> Option<RefreshedCodexToken> needs { http.Client, std.sys.Clock } {
+    let form = "grant_type=refresh_token&refresh_token=${auth_form_encode(refresh.clone())}&client_id=${CODEX_OAUTH_CLIENT_ID}&refresh_reason=proactive_expiry"
+    let .Some(response) = auth_post_form(CODEX_OAUTH_TOKEN_URL.clone(), form) else {
+        return .None
+    }
+    if response.status < 200 || response.status >= 300 {
+        return .None
+    }
+    let body_text = try {
+        std.text.from_utf8_slice(response.body.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let parsed: Option<RefreshedCodexToken> = try {
+        let root = std.json.Cursor.new(body_text)
+        if !(root.kind()? is .Object) {
+            .None
+        } else {
+            let access = (root.opt_str("access_token")?) ?? ""
+            if access.is_empty() {
+                .None
+            } else {
+                let rotated = (root.opt_str("refresh_token")?) ?? ""
+                let expires_in = (root.opt_u64("expires_in")?) ?? 0u64
+                let expires = if expires_in > 0u64 {
+                    auth_now_ms() + expires_in * 1000u64
+                } else {
+                    0u64
+                }
+                .Some(RefreshedCodexToken { access, refresh: rotated, expires })
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn auth_persist_codex_credential(path: str, old: CodexCredential, token: RefreshedCodexToken) needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return
+    }
+    let refresh = if token.refresh.is_empty() { old.refresh.clone() } else { token.refresh.clone() }
+    let expires = if token.expires > 0u64 { token.expires } else { old.expires }
+    let obj = std.json.object()
+    obj.push("access", .Str { value: token.access.clone() })
+    obj.push("refresh", .Str { value: refresh })
+    obj.push("expires", .Number { value: std.json.Number { text: "${expires}" } })
+    if !old.account_id.is_empty() {
+        obj.push("accountId", .Str { value: old.account_id.clone() })
+    }
+    if !old.email.is_empty() {
+        obj.push("email", .Str { value: old.email.clone() })
+    }
+    if !old.org_id.is_empty() {
+        obj.push("orgId", .Str { value: old.org_id.clone() })
+    }
+    if !old.org_name.is_empty() {
+        obj.push("orgName", .Str { value: old.org_name.clone() })
+    }
+    if !old.authorized_at.is_empty() {
+        obj.push("authorizedAt", .Str { value: old.authorized_at.clone() })
+    }
+    let encoded = std.json.encode(obj.finish())
+    // Rewrite the existing credential file in place to preserve its 0600
+    // permissions (atomic replace creates a fresh default-mode file). Fall
+    // back to the atomic path when the file cannot be opened for truncation.
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let written = match fd_opt {
+        .Some(fd) => {
+            let ok = try {
+                std.sys.Fs.write_all(fd, encoded)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = try {
+                std.sys.Fs.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            ok
+        },
+        .None => false,
+    }
+    if !written {
+        let _ = try {
+            std.sys.Fs.write_atomic(path, encoded)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Resolve a credential file that is either a plain token or an OAuth JSON
+/// object, refreshing an expired Codex access token when a refresh token is
+/// present.
+priv fn auth_codex_access(file_path: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let trimmed = std.text.trim(raw).clone()
+    if !trimmed.starts_with("{") {
+        return trimmed
+    }
+    let .Some(cred) = auth_parse_codex_credential(trimmed.clone()) else {
+        return trimmed
+    }
+    if cred.access.is_empty() {
+        return "".clone()
+    }
+    let now_ms = auth_now_ms()
+    if cred.expires == 0u64 || cred.expires > now_ms + CODEX_OAUTH_REFRESH_SKEW_MS {
+        return cred.access
+    }
+    if cred.refresh.is_empty() {
+        return cred.access
+    }
+    match auth_refresh_codex_token(cred.refresh.clone()) {
+        .Some(token) => {
+            auth_persist_codex_credential(file_path.clone(), cred.clone(), token.clone())
+            token.access
+        },
+        .None => cred.access,
+    }
+}
+
+/// Resolve the effective API key for one explicit provider profile. Codex
+/// OAuth credential files are refreshed before returning the bearer token.
+pub fn provider_profile_api_key(config: Config, profile: ProviderProfile) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let (raw, file_path) = auth_raw_provider_key(config, profile.clone())
+    if profile.kind is .OpenAiCodex {
+        return auth_codex_access(file_path, raw)
+    }
+    raw
+}
+
+/// Resolve the API key for the active provider profile (or the global
+/// file/env cascade when no profile is active), with OAuth refresh.
+pub fn runtime_api_key(config: Config) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    match config.resolved_provider_profile() {
+        .Some(profile) => provider_profile_api_key(config, profile),
+        .None => {
+            let resolved = config.resolve_api_key_with_source()
+            let codex = match ProviderKind.from_str(config.provider.clone()) {
+                .Some(kind) => kind is .OpenAiCodex,
+                .None => false,
+            }
+            if codex {
+                auth_codex_access(config.api_key_file.clone(), resolved.key)
+            } else {
+                resolved.key
+            }
+        },
+    }
+}
+
+test "provider key precedence: provider file over global file and env" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/provider.key", "  provider-key\n")?
+        std.sys.Fs.write_atomic("/global.key", "  global-key\n")?
+        std.sys.Env.Test.set("PROVIDER_KEY_ENV", "provider-env")
+        std.sys.Env.Test.set("GLOBAL_KEY_ENV", "global-env")
+        let base = Config { api_key_file: "/global.key".clone(), api_key_env: "GLOBAL_KEY_ENV".clone(), ..Config.default() }
+        let provider = ProviderProfile {
+            id: "p".clone(),
+            kind: ProviderKind.OpenAiCompatible,
+            base_url: "https://api.example.com/v1".clone(),
+            api_key_file: .Some("/provider.key".clone()),
+            api_key_env: .Some("PROVIDER_KEY_ENV".clone()),
+            ..ProviderProfile { id: "".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "".clone() }
+        }
+        assert provider_profile_api_key(base.clone(), provider.clone()) == "provider-key"
+        assert provider_profile_api_key(base.clone(), ProviderProfile { api_key_file: .None, ..provider.clone() }) == "global-key"
+        std.sys.Fs.write_atomic("/missing.key", "   ")?
+        let env_only = ProviderProfile { api_key_file: .None, ..provider.clone() }
+        let config_env = Config { api_key_file: "/missing.key".clone(), api_key_env: "GLOBAL_KEY_ENV".clone(), ..Config.default() }
+        assert provider_profile_api_key(config_env, env_only) == "provider-env"
+    }
+}
+
+test "codex oauth credential refreshes an expired access token and persists rotation" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/codex.json", r#"{"access":"old-access","refresh":"old-refresh","expires":1,"accountId":"acct-1","email":"a@b.test","authorizedAt":1700000000}"#)?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: .Exact { path: "/oauth/token" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#) }
+        })
+        let config = Config { ..Config.default() }
+        let provider = ProviderProfile {
+            id: "openai-codex".clone(),
+            kind: ProviderKind.OpenAiCodex,
+            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            api_key_file: .Some("/codex.json".clone()),
+            ..ProviderProfile { id: "".clone(), kind: ProviderKind.OpenAiCodex, base_url: "".clone() }
+        }
+        // The stub matches by path, so the absolute OAuth endpoint also
+        // exercises that the refresh request targets the token endpoint.
+        let key = provider_profile_api_key(config, provider)
+        assert key == "new-access"
+        let saved = std.sys.Fs.read_text("/codex.json")?
+        assert saved.contains("new-access")
+        assert saved.contains("new-refresh")
+        assert saved.contains("acct-1")
+        assert saved.contains("a@b.test")
+    }
+}
+
+test "codex oauth credential uses an unexpired access token without network" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/fresh.json", r#"{"access":"fresh-access","refresh":"r","expires":99999999999999}"#)?
+        let provider = ProviderProfile {
+            id: "openai-codex".clone(),
+            kind: ProviderKind.OpenAiCodex,
+            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            api_key_file: .Some("/fresh.json".clone()),
+            ..ProviderProfile { id: "".clone(), kind: ProviderKind.OpenAiCodex, base_url: "".clone() }
+        }
+        let key = provider_profile_api_key(Config { ..Config.default() }, provider)
+        assert key == "fresh-access"
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}

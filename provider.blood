@@ -12,10 +12,17 @@ pub struct SseParser {
     priv frame_start: u64
     priv line_start: u64
     priv scan: u64
+    // Decode frames as OpenAI Responses events (Codex) instead of Chat
+    // Completions chunks.
+    priv responses: bool
 }
 
 pub fn SseParser.new(max_event_bytes: u64) -> SseParser {
-    SseParser { buffer: std.bytes.Bytes.with_capacity(4096), max_event_bytes, frame_start: 0, line_start: 0, scan: 0 }
+    SseParser { buffer: std.bytes.Bytes.with_capacity(4096), max_event_bytes, frame_start: 0, line_start: 0, scan: 0, responses: false }
+}
+
+pub fn SseParser.new_responses(max_event_bytes: u64) -> SseParser {
+    SseParser { buffer: std.bytes.Bytes.with_capacity(4096), max_event_bytes, frame_start: 0, line_start: 0, scan: 0, responses: true }
 }
 
 pub fn SseParser.push(mut p: SseParser, chunk: [u8]) {
@@ -97,7 +104,7 @@ pub fn SseParser.next_event(mut p: SseParser, eof: bool) -> Option<Vec<StreamEve
         // EOF with an unterminated trailing frame: the remaining bytes are
         // one final frame, decoded without a terminator.
         let block = std.text.from_utf8_slice(p.buffer.view_range(p.frame_start, p.buffer.len()))?
-        let decoded = decode_sse_block(block)?
+        let decoded = decode_sse_block(block, p.responses)?
         p.buffer.clear()
         p.frame_start = 0
         p.line_start = 0
@@ -108,7 +115,7 @@ pub fn SseParser.next_event(mut p: SseParser, eof: bool) -> Option<Vec<StreamEve
         fail std.Malformed { at: p.max_event_bytes }
     }
     let block = std.text.from_utf8_slice(p.buffer.view_range(p.frame_start, end))?
-    let decoded = decode_sse_block(block)?
+    let decoded = decode_sse_block(block, p.responses)?
     p.frame_start = end
     p.line_start = end
     p.scan = end
@@ -145,7 +152,7 @@ priv fn append_sse_line(mut data: std.bytes.Bytes, line: str) {
     }
 }
 
-priv fn decode_sse_block(block: str) -> Vec<StreamEvent> fails { std.Malformed, std.json.Bad } {
+priv fn decode_sse_block(block: str, responses: bool) -> Vec<StreamEvent> fails { std.Malformed, std.json.Bad } {
     let data = std.bytes.Bytes.new()
     let raw: [u8] = block
     let line_start = 0
@@ -177,7 +184,13 @@ priv fn decode_sse_block(block: str) -> Vec<StreamEvent> fails { std.Malformed, 
     // is not JSON may still be a proxy throttle page (`data: 429 Too Many
     // Requests`); recognize those instead of failing the whole stream, while
     // arbitrary non-error text keeps failing loudly as malformed JSON.
-    let decoded: Option<Vec<StreamEvent>> = try { .Some(decode_chunk(payload)?) } catch {
+    let decoded: Option<Vec<StreamEvent>> = try {
+        if responses {
+            .Some(decode_responses_chunk(payload)?)
+        } else {
+            .Some(decode_chunk(payload)?)
+        }
+    } catch {
         std.json.Bad { .. } => .None,
     }
     if decoded is .Some(events) {
@@ -189,7 +202,11 @@ priv fn decode_sse_block(block: str) -> Vec<StreamEvent> fails { std.Malformed, 
     }
     // Arbitrary non-error text: replay the failed decode so the original
     // std.json.Bad still fails the stream — malformed JSON stays loud.
-    decode_chunk(payload)?
+    if responses {
+        decode_responses_chunk(payload)?
+    } else {
+        decode_chunk(payload)?
+    }
 }
 
 /// Flatten a non-JSON SSE frame the way the reference `readInBandDetail` does:
@@ -429,6 +446,145 @@ priv fn decode_chunk(payload: str) -> Vec<StreamEvent> fails { std.json.Bad } {
     if usage is .Some(u) && u.kind()? is .Object {
         let decoded_usage = decode_usage(u)?
         events.push(StreamEvent.Usage { usage: decoded_usage })
+    }
+    events
+}
+
+priv fn decode_responses_usage(usage: std.json.Cursor) -> StreamUsage fails { std.json.Bad } {
+    let prompt_tokens = usage_count(usage, "input_tokens")?
+    let completion_tokens = usage_count(usage, "output_tokens")?
+    let total_tokens = usage_optional_count(usage, "total_tokens")?
+    let cached_tokens = 0u64
+    let details = usage.opt_field("input_tokens_details")?
+    if details is .Some(d) && d.kind()? is .Object {
+        cached_tokens = usage_count(d, "cached_tokens")?
+    }
+    StreamUsage { prompt_tokens, completion_tokens, total_tokens, cached_tokens }
+}
+
+/// True when a Responses `output` array contains a function call, which maps
+/// the terminal stop reason to toolUse.
+priv fn responses_output_has_tool_call(response: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let output = response.opt_field("output")?
+    if output is .Some(out) && out.kind()? is .Array {
+        let list = out
+        loop {
+            let .Some(item) = list.next_elem()? else { break }
+            if item.kind()? is .Object {
+                let item_type = (item.opt_str("type")?) ?? ""
+                if item_type == "function_call" || item_type == "custom_tool_call" {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Decode one OpenAI Responses API SSE frame (Codex backend) into harness
+/// stream events. Text, reasoning summaries, function calls, terminal usage
+/// and failure events are mapped; unhandled lifecycle frames yield no events.
+priv fn decode_responses_chunk(payload: str) -> Vec<StreamEvent> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(payload)
+    let event_type = (root.opt_str("type")?) ?? ""
+    let events: Vec<StreamEvent> = []
+    if event_type == "response.output_text.delta" || event_type == "response.refusal.delta" {
+        let delta = (root.opt_str("delta")?) ?? ""
+        if !delta.is_empty() {
+            events.push(StreamEvent.Text { delta })
+        }
+    } else if event_type == "response.reasoning_summary_text.delta" || event_type == "response.reasoning_text.delta" {
+        let delta = (root.opt_str("delta")?) ?? ""
+        if !delta.is_empty() {
+            events.push(StreamEvent.Reasoning { delta })
+        }
+    } else if event_type == "response.output_item.added" {
+        let output_index = (root.opt_u64("output_index")?) ?? 0u64
+        let item = root.opt_field("item")?
+        if item is .Some(entry) && entry.kind()? is .Object {
+            let item_type = (entry.opt_str("type")?) ?? ""
+            if item_type == "function_call" {
+                let call_id = (entry.opt_str("call_id")?) ?? (entry.opt_str("id")?) ?? ""
+                let name = (entry.opt_str("name")?) ?? ""
+                if !name.is_empty() {
+                    events.push(StreamEvent.ToolCallDelta { index: output_index, id: call_id, name, arguments: "" })
+                }
+            }
+        }
+    } else if event_type == "response.function_call_arguments.delta" {
+        let output_index = (root.opt_u64("output_index")?) ?? 0u64
+        let delta = (root.opt_str("delta")?) ?? ""
+        if !delta.is_empty() {
+            events.push(StreamEvent.ToolCallDelta { index: output_index, id: "", name: "", arguments: delta })
+        }
+    } else if event_type == "response.output_item.done" {
+        let output_index = (root.opt_u64("output_index")?) ?? 0u64
+        let item = root.opt_field("item")?
+        if item is .Some(entry) && entry.kind()? is .Object {
+            let item_type = (entry.opt_str("type")?) ?? ""
+            if item_type == "function_call" {
+                let call_id = (entry.opt_str("call_id")?) ?? (entry.opt_str("id")?) ?? ""
+                let name = (entry.opt_str("name")?) ?? ""
+                let arguments = (entry.opt_str("arguments")?) ?? ""
+                if !name.is_empty() {
+                    events.push(StreamEvent.ToolCallEnd {
+                        index: output_index,
+                        call: ToolCall { id: call_id, name, arguments },
+                    })
+                }
+            }
+        }
+    } else if event_type == "response.completed" || event_type == "response.incomplete" {
+        let response = root.opt_field("response")?
+        let stop_reason = if event_type == "response.incomplete" { "length".clone() } else { "stop".clone() }
+        let usage_opt: Option<StreamUsage> = .None
+        if response is .Some(r) && r.kind()? is .Object {
+            if responses_output_has_tool_call(r)? {
+                stop_reason = "toolUse".clone()
+            } else if event_type == "response.incomplete" {
+                let details = r.opt_field("incomplete_details")?
+                if details is .Some(d) && d.kind()? is .Object {
+                    let reason = (d.opt_str("reason")?) ?? ""
+                    if reason != "max_output_tokens" && !reason.is_empty() {
+                        stop_reason = "stop".clone()
+                    }
+                }
+            }
+            let usage = r.opt_field("usage")?
+            if usage is .Some(u) && u.kind()? is .Object {
+                usage_opt = .Some(decode_responses_usage(u)?)
+            }
+        }
+        if usage_opt is .Some(usage) {
+            events.push(StreamEvent.Usage { usage })
+        }
+        events.push(StreamEvent.Finish { stop_reason, error_message: .None })
+        events.push(StreamEvent.Done)
+    } else if event_type == "response.failed" {
+        let response = root.opt_field("response")?
+        let message = "provider error".clone()
+        if response is .Some(r) && r.kind()? is .Object {
+            let error = r.opt_field("error")?
+            if error is .Some(e) && e.kind()? is .Object {
+                let decoded = provider_error_message(e)?
+                if !decoded.is_empty() {
+                    message = decoded
+                }
+            }
+        }
+        events.push(StreamEvent.Error { message })
+    } else if event_type == "error" {
+        let error = root.opt_field("error")?
+        let message = "provider error".clone()
+        if error is .Some(e) && e.kind()? is .Object {
+            message = provider_error_message(e)?
+        } else {
+            let text = (root.opt_str("message")?) ?? ""
+            if !text.is_empty() {
+                message = text
+            }
+        }
+        events.push(StreamEvent.Error { message })
     }
     events
 }
@@ -1182,4 +1338,87 @@ test "sse stream carries reasoning and content interleaved" {
         .Text { delta } => delta == "a",
         _ => false,
     }
+}
+
+test "responses sse decodes text, reasoning, function calls, usage, and finish" {
+    let input = r#"event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"hi"}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","delta":"think"}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"path\":\"README.md\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"{\"path\":\"README.md\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"read","arguments":"{\"path\":\"README.md\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"input_tokens_details":{"cached_tokens":2}}}}
+
+"#
+    let parser = SseParser.new_responses(4096)
+    let events = parser.feed(input)?
+    assert events.len() == 8
+    assert match events[0] {
+        .Text { delta } => delta == "hi",
+        _ => false,
+    }
+    assert match events[1] {
+        .Reasoning { delta } => delta == "think",
+        _ => false,
+    }
+    assert match events[2] {
+        .ToolCallDelta { index, id, name, arguments } => index == 0u64 && id == "call_1" && name == "read" && arguments.is_empty(),
+        _ => false,
+    }
+    assert match events[3] {
+        .ToolCallDelta { index, arguments, .. } => index == 0u64 && arguments == "{\"path\":\"README.md\"}",
+        _ => false,
+    }
+    assert match events[4] {
+        .ToolCallEnd { index, call } => index == 0u64 && call.id == "call_1" && call.name == "read" && call.arguments == "{\"path\":\"README.md\"}",
+        _ => false,
+    }
+    assert match events[5] {
+        .Usage { usage } => usage.prompt_tokens == 10u64 && usage.completion_tokens == 5u64 && usage.total_tokens == .Some(15u64) && usage.cached_tokens == 2u64,
+        _ => false,
+    }
+    assert match events[6] {
+        .Finish { stop_reason, error_message } => stop_reason == "toolUse" && error_message is .None,
+        _ => false,
+    }
+    assert events[7] is .Done
+}
+
+test "responses failed and error frames become stream errors" {
+    let events = decode_responses_chunk(r#"{"type":"response.failed","response":{"error":{"message":"rate limited","status":429}}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "rate limited" && is_transient_error_text(message),
+        _ => false,
+    }
+    let events = decode_responses_chunk(r#"{"type":"error","error":{"type":"server_error","message":"upstream down"}}"#)?
+    assert events.len() == 1
+    assert match events[0] {
+        .Error { message } => message == "upstream down",
+        _ => false,
+    }
+}
+
+test "responses completed maps plain text turn to stop" {
+    let events = decode_responses_chunk(r#"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"pong"}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}"#)?
+    assert events.len() == 3
+    assert match events[0] {
+        .Usage { usage } => usage.prompt_tokens == 3u64 && usage.completion_tokens == 1u64,
+        _ => false,
+    }
+    assert match events[1] {
+        .Finish { stop_reason, .. } => stop_reason == "stop",
+        _ => false,
+    }
+    assert events[2] is .Done
 }

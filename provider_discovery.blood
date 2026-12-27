@@ -111,14 +111,58 @@ priv fn classify_request_error(url: str, kind: http.RequestError) -> DiscoveryEr
 }
 
 /// GET `url` as a fully buffered body, bounded by DISCOVERY_MAX_RESPONSE_BYTES
-/// and timed by the Config timeout policy. Non-2xx responses fail with
-/// `HttpStatus`; an over-cap body fails with `BodyTooLarge`.
-priv fn discovery_get_bytes(config: Config, url: str) -> Vec<u8> needs { http.Client } fails { DiscoveryError } {
+/// and timed by the Config timeout policy. Provider headers and an optional
+/// bearer token are applied before the request is sent. Non-2xx responses
+/// fail with `HttpStatus`; an over-cap body fails with `BodyTooLarge`.
+priv fn discovery_get_bytes_with_auth(
+    config: Config,
+    url: str,
+    headers: Vec<HeaderEntry>,
+    bearer: str
+) -> Vec<u8> needs { http.Client } fails { DiscoveryError } {
     let req = http.ClientRequest.get(url)
         .with_max_response_bytes(DISCOVERY_MAX_RESPONSE_BYTES)
         .with_timeout(discovery_request_timeout(config))
+    let mut_req: Option<http.ClientRequest> = .Some(req)
+    for header in headers {
+        let .Some(current) = mut_req else {
+            fail DiscoveryError.Transport { url: url.clone(), detail: "invalid provider header".clone() }
+        }
+        let set: Option<http.ClientRequest> = try {
+            .Some(current.with_header(header.name.clone(), header.value.clone())?)
+        } catch {
+            http.InvalidHeader.EmptyName => .None,
+            http.InvalidHeader.BadNameByte { .. } => .None,
+            http.InvalidHeader.BadValueByte { .. } => .None,
+            http.InvalidHeader.EmptyBearerToken => .None,
+        }
+        let .Some(value) = set else {
+            fail DiscoveryError.Transport { url: url.clone(), detail: "invalid provider header".clone() }
+        }
+        mut_req = .Some(value)
+    }
+    if !bearer.is_empty() {
+        let .Some(current) = mut_req else {
+            fail DiscoveryError.Transport { url: url.clone(), detail: "invalid provider credentials".clone() }
+        }
+        let authorized: Option<http.ClientRequest> = try {
+            .Some(current.with_bearer(bearer.clone())?)
+        } catch {
+            http.InvalidHeader.EmptyName => .None,
+            http.InvalidHeader.BadNameByte { .. } => .None,
+            http.InvalidHeader.BadValueByte { .. } => .None,
+            http.InvalidHeader.EmptyBearerToken => .None,
+        }
+        let .Some(value) = authorized else {
+            fail DiscoveryError.Transport { url: url.clone(), detail: "invalid provider credentials".clone() }
+        }
+        mut_req = .Some(value)
+    }
+    let .Some(request) = mut_req else {
+        fail DiscoveryError.Transport { url: url.clone(), detail: "invalid provider request".clone() }
+    }
     let response = try {
-        http.Client.execute(req)?
+        http.Client.execute(request)?
     } catch {
         http.ClientError.Request { kind, .. } => {
             let classified = classify_request_error(url, kind)
@@ -137,6 +181,31 @@ priv fn discovery_get_bytes(config: Config, url: str) -> Vec<u8> needs { http.Cl
     response.body
 }
 
+/// Unauthenticated GET helper kept for the implicit local-engine probes and
+/// existing single-endpoint probes.
+priv fn discovery_get_bytes(config: Config, url: str) -> Vec<u8> needs { http.Client } fails { DiscoveryError } {
+    let body = try {
+        discovery_get_bytes_with_auth(config, url, [], "")?
+    } catch {
+        err => fail err,
+    }
+    body
+}
+
+priv fn stamp_model_provider(move models: Vec<ModelProfile>, provider_id: Option<str>) -> Vec<ModelProfile> {
+    match provider_id {
+        .Some(provider) if !provider.is_empty() => {
+            let i = 0u64
+            while i < models.len() {
+                models[i].provider = .Some(provider.clone())
+                i += 1u64
+            }
+        },
+        _ => {},
+    }
+    models
+}
+
 /// Decode a discovery body as UTF-8 text.
 priv fn discovery_body_text(url: str, body: Vec<u8>) -> std.Result<str, DiscoveryError> {
     try {
@@ -150,10 +219,17 @@ priv fn discovery_body_text(url: str, body: Vec<u8>) -> std.Result<str, Discover
 /// not carry the `/v1` path; `openai_models_url` normalizes it. `local`
 /// stamps the discovered rows. Rows that fail JSON parsing classify as
 /// `MalformedBody`.
-pub fn probe_openai_models(config: Config, base_url: str, local: bool) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { http.Client } {
+pub fn probe_openai_models_with(
+    config: Config,
+    base_url: str,
+    local: bool,
+    provider_id: Option<str>,
+    headers: Vec<HeaderEntry>,
+    bearer: str
+) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { http.Client } {
     let url = openai_models_url(base_url)
     let body = try {
-        discovery_get_bytes(config, url)?
+        discovery_get_bytes_with_auth(config, url.clone(), headers, bearer)?
     } catch {
         err => return .Err(err),
     }
@@ -166,7 +242,83 @@ pub fn probe_openai_models(config: Config, base_url: str, local: bool) -> std.Re
     } catch {
         std.json.Bad { .. } => return .Err(DiscoveryError.MalformedBody { url: url.clone() })
     }
-    .Ok(roster)
+    .Ok(stamp_model_provider(roster, provider_id))
+}
+
+pub fn probe_openai_models(config: Config, base_url: str, local: bool) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { http.Client } {
+    probe_openai_models_with(config, base_url, local, .None, [], "")
+}
+
+/// Codex model listing URL. A base ending at `/backend-api` is normalized to
+/// the `/codex` backend root before `/models?client_version=...` is appended.
+pub fn codex_models_url(base_url: str) -> str {
+    let base = trim_base(base_url)
+    if base.ends_with("/backend-api") {
+        return "${base}/codex/models?client_version=0.172.0"
+    }
+    "${base}/models?client_version=0.172.0"
+}
+
+/// Probe one configured provider profile's OpenAI-compatible model catalog,
+/// sending its configured headers and resolved bearer credential.
+pub fn probe_provider_models_openai(config: Config, profile: ProviderProfile) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let local = provider_profile_is_local(profile.clone())
+    let bearer = provider_profile_api_key(config.clone(), profile.clone())
+    probe_openai_models_with(config, profile.base_url.clone(), local, .Some(profile.id.clone()), profile.headers.clone(), bearer)
+}
+
+/// Probe one configured OpenAI Codex provider's `/models` catalog.
+pub fn probe_provider_models_codex(config: Config, profile: ProviderProfile) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let url = codex_models_url(profile.base_url.clone())
+    let bearer = provider_profile_api_key(config.clone(), profile.clone())
+    let body = try {
+        discovery_get_bytes_with_auth(config, url.clone(), profile.headers.clone(), bearer)?
+    } catch {
+        err => return .Err(err),
+    }
+    let text = match discovery_body_text(url.clone(), body) {
+        .Ok(value) => value,
+        .Err(err) => return .Err(err),
+    }
+    let roster = try {
+        parse_codex_models(text)?
+    } catch {
+        std.json.Bad { .. } => return .Err(DiscoveryError.MalformedBody { url: url.clone() })
+    }
+    .Ok(stamp_model_provider(roster, .Some(profile.id.clone())))
+}
+
+/// Probe a configured provider's catalog according to its provider kind.
+pub fn probe_provider_models(config: Config, profile: ProviderProfile) -> std.Result<Vec<ModelProfile>, DiscoveryError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    if profile.kind is .OpenAiCodex {
+        probe_provider_models_codex(config, profile)
+    } else {
+        probe_provider_models_openai(config, profile)
+    }
+}
+
+/// Best-effort sweep of configured provider profiles. `local_only` limits
+/// the sweep to local providers (explicit local kinds or loopback endpoints);
+/// false probes every enabled provider. Failures are skipped per provider.
+pub fn probe_configured_provider_models(config: Config, local_only: bool) -> Vec<ModelProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let roster: Vec<ModelProfile> = []
+    for profile in config.providers {
+        if profile.disabled {
+            continue()
+        }
+        if local_only && !provider_profile_is_local(profile.clone()) {
+            continue()
+        }
+        match probe_provider_models(config.clone(), profile) {
+            .Ok(models) => {
+                for model in models {
+                    roster.push(model.clone())
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    roster
 }
 
 /// Probe one Ollama `/api/tags` endpoint.
@@ -253,32 +405,89 @@ pub fn probe_local_models(config: Config) -> Vec<ModelProfile> needs { http.Clie
 
 /// Idempotently fold a discovered roster into `config.models`.
 ///
-/// - Rows whose id is already present are left untouched: a configured entry
-///   always wins over a discovered one.
-/// - New ids are appended in discovery order; rows failing
+/// - Rows whose scoped identity (`provider/id`, or bare id when unbound) is
+///   already present are left untouched: a configured entry always wins over
+///   a discovered one.
+/// - A configured unbound row with the same bare id gains the discovered
+///   provider binding instead of duplicating.
+/// - New identities are appended in discovery order; rows failing
 ///   `validate_model_profile` (empty id, zero or inverted budgets) are
 ///   skipped.
 /// - Merging the same roster twice yields the same Config: the second merge
-///   finds every id already present and appends nothing.
+///   finds every identity already present and appends nothing.
 pub fn merge_discovered_models(move config: Config, discovered: Vec<ModelProfile>) -> Config {
     let i = 0u64
     while i < discovered.len() {
         let model = discovered[i].clone()
-        if validate_model_profile(model) is .Ok(()) {
-            if find_model(config.models, model.id) is .None {
-                config.models.push(model)
+        if validate_model_profile(model.clone()) is .Ok(()) {
+            let identity = model_identity_key(model.clone())
+            let exact = false
+            let alias_hit = false
+            let unbound_at: Option<u64> = .None
+            let j = 0u64
+            while j < config.models.len() {
+                let existing = config.models[j].clone()
+                if model_identity_key(existing.clone()) == identity.clone() {
+                    exact = true
+                    break()
+                }
+                if model.provider is .None && existing.id == model.id {
+                    // An unbound implicit-roster row never duplicates a scoped or
+                    // unbound entry with the same bare id.
+                    exact = true
+                    break()
+                }
+                if existing.id != model.id && model_matches_id(existing.clone(), model.id.clone()) {
+                    alias_hit = true
+                }
+                if existing.id == model.id && existing.provider is .None && model.provider is .Some(_) && unbound_at is .None {
+                    unbound_at = .Some(j)
+                }
+                j += 1u64
+            }
+            if exact || alias_hit {
+                // Configured/earlier row wins.
+            } else if unbound_at is .Some(at) {
+                config.models[at].provider = model.provider.clone()
+            } else {
+                config.models.push(model.clone())
             }
         }
-        i += 1
+        i += 1u64
     }
     config
 }
 
-/// One-shot local discovery: sweep the candidate roster and merge the result
-/// into `config.models`. Takes and returns ownership of the Config, matching
-/// the `Config.with_env` convention.
-pub fn discover_local_models(move config: Config) -> Config needs { http.Client, std.sys.Env } {
-    let roster = probe_local_models(config)
+/// Configured local providers first, then the implicit local-engine roster.
+pub fn probe_local_discovery_models(config: Config) -> Vec<ModelProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let roster = probe_configured_provider_models(config.clone(), true)
+    for model in probe_local_models(config) {
+        roster.push(model.clone())
+    }
+    roster
+}
+
+/// Every configured provider (local and cloud) plus the implicit local-engine
+/// roster. Used by the explicit all-provider refresh action.
+pub fn probe_all_provider_models(config: Config) -> Vec<ModelProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client } {
+    let roster = probe_configured_provider_models(config.clone(), false)
+    for model in probe_local_models(config) {
+        roster.push(model.clone())
+    }
+    roster
+}
+
+/// One-shot local discovery: configured local providers plus the implicit
+/// local-engine sweep, merged into `config.models`.
+pub fn discover_local_models(move config: Config) -> Config needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let roster = probe_local_discovery_models(config.clone())
+    merge_discovered_models(move config, roster)
+}
+
+/// One-shot all-provider discovery (manual refresh for every configured
+/// provider plus implicit local engines).
+pub fn discover_all_provider_models(move config: Config) -> Config needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let roster = probe_all_provider_models(config.clone())
     merge_discovered_models(move config, roster)
 }
 
@@ -569,4 +778,79 @@ test "merge keeps configured rows, appends new ids, and is idempotent" {
     // An empty roster is a no-op.
     let untouched = merge_discovered_models(move again, [])
     assert untouched.models.len() == 2
+}
+
+test "configured local provider probe sends key file bearer and headers" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/local.key", "secret-token\n")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/v1/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"data":[{"id":"running-model","context_length":65536}]}"#) }
+        })
+        let profile = ProviderProfile {
+            id: "local-80".clone(),
+            kind: ProviderKind.Vllm,
+            base_url: "http://127.0.0.1:8080/v1".clone(),
+            api_key_file: .Some("/local.key".clone()),
+            headers: [HeaderEntry { name: "x-opencode-session".clone(), value: "session-1".clone() }],
+        }
+        let config = Config { providers: [profile], ..Config.default() }
+        let roster = probe_configured_provider_models(config, true)
+        assert roster.len() == 1u64
+        assert roster[0].id == "running-model"
+        assert roster[0].provider == .Some("local-80".clone())
+        assert roster[0].local
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "http://127.0.0.1:8080/v1/models"
+        assert sent[0].headers.get("authorization") == .Some("Bearer secret-token".clone())
+        assert sent[0].headers.get("x-opencode-session") == .Some("session-1".clone())
+    }
+}
+
+test "codex provider probe requests the codex models listing with bearer auth" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        std.sys.Fs.write_atomic("/codex.json", r#"{"access":"fresh-access","refresh":"r","expires":99999999999999}"#)?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: .Exact { path: "/backend-api/codex/models" }
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(r#"{"models":[{"slug":"gpt-6-luna","context_window":272000}]}"#) }
+        })
+        let profile = ProviderProfile {
+            id: "openai-codex".clone(),
+            kind: ProviderKind.OpenAiCodex,
+            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            api_key_file: .Some("/codex.json".clone()),
+        }
+        let roster = probe_provider_models_codex(Config { ..Config.default() }, profile)
+        let models = match roster {
+            .Ok(value) => value,
+            .Err(_) => assert false,
+        }
+        assert models.len() == 1u64
+        assert models[0].id == "gpt-6-luna"
+        assert models[0].provider == .Some("openai-codex".clone())
+        assert !models[0].local
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url == "https://chatgpt.com/backend-api/codex/models?client_version=0.172.0"
+        assert sent[0].headers.get("authorization") == .Some("Bearer fresh-access".clone())
+    }
+}
+
+test "merge binds unbound rows and keeps same wire id under distinct providers" {
+    let base = Config {
+        models: [ModelProfile { id: "shared-model".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true }],
+        ..Config.default()
+    }
+    let local: Vec<ModelProfile> = [ModelProfile { id: "shared-model".clone(), context_window: 65536u64, max_output_tokens: 4096u64, local: true, provider: .Some("local-80".clone()) }]
+    let bound = merge_discovered_models(base, local.clone())
+    assert bound.models.len() == 1u64
+    assert bound.models[0].provider == .Some("local-80".clone())
+    // A second provider exposing the same wire id appends a distinct row.
+    let cloud: Vec<ModelProfile> = [ModelProfile { id: "shared-model".clone(), context_window: 1000000u64, max_output_tokens: 131072u64, local: false, provider: .Some("opencode-go".clone()) }]
+    let both = merge_discovered_models(bound, cloud)
+    assert both.models.len() == 2u64
+    assert both.models[0].provider == .Some("local-80".clone())
+    assert both.models[1].provider == .Some("opencode-go".clone())
 }

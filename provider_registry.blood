@@ -37,6 +37,8 @@ pub enum ProviderKind {
     OpenAiCompatible,
     // Cloud providers: remote endpoints, normally credentialed.
     OpenAi,
+    // ChatGPT/Codex subscription backend (Responses API with OAuth bearer).
+    OpenAiCodex,
     Anthropic,
     Google,
     OpenRouter,
@@ -50,6 +52,7 @@ pub fn ProviderKind.as_str(kind: ProviderKind) -> str {
         .Vllm => "vllm",
         .OpenAiCompatible => "openai_compatible",
         .OpenAi => "openai",
+        .OpenAiCodex => "openai_codex",
         .Anthropic => "anthropic",
         .Google => "google",
         .OpenRouter => "openrouter",
@@ -82,6 +85,9 @@ pub fn ProviderKind.from_str(name: str) -> Option<ProviderKind> {
     }
     if normalized == "openai" || normalized == "open_ai" {
         return .Some(ProviderKind.OpenAi)
+    }
+    if normalized == "openai_codex" || normalized == "codex" {
+        return .Some(ProviderKind.OpenAiCodex)
     }
     if normalized == "anthropic" {
         return .Some(ProviderKind.Anthropic)
@@ -143,6 +149,7 @@ pub fn provider_kind_is_local(kind: ProviderKind) -> bool {
         // locality is enforced by the concrete endpoint/bearer rules below.
         .OpenAiCompatible => false,
         .OpenAi => false,
+        .OpenAiCodex => false,
         .Anthropic => false,
         .Google => false,
         .OpenRouter => false,
@@ -164,6 +171,7 @@ pub fn provider_wire_kind_supported(kind: ProviderKind) -> bool {
         .Vllm => true,
         .OpenAiCompatible => true,
         .OpenAi => true,
+        .OpenAiCodex => true,
         .OpenRouter => true,
         .Anthropic => false,
         .Google => false,
@@ -175,7 +183,19 @@ pub fn provider_wire_kind_supported(kind: ProviderKind) -> bool {
 /// is actionable instead of a generic provider failure.
 pub fn provider_unsupported_wire_message(kind: ProviderKind) -> str {
     let name = ProviderKind.as_str(kind)
-    "unsupported provider kind '${name}': this build only implements the OpenAI-compatible /chat/completions wire shape"
+    "unsupported provider kind '${name}': this build only implements the OpenAI-compatible /chat/completions and Codex /responses wire shapes"
+}
+
+/// Whether one provider profile points at a local endpoint: explicit local
+/// kinds, plus generic OpenAI-compatible endpoints on a loopback host.
+pub fn provider_profile_is_local(profile: ProviderProfile) -> bool {
+    if provider_kind_is_local(profile.kind) {
+        return true
+    }
+    if profile.kind is .OpenAiCompatible {
+        return provider_url_is_loopback(profile.base_url)
+    }
+    false
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -370,6 +390,65 @@ pub fn find_model(models: Vec<ModelProfile>, id: str) -> Option<ModelProfile> {
     .None
 }
 
+/// Stable identity for one configured model: `provider/id` when the model is
+/// bound to a provider, otherwise the bare id. Two providers may expose the
+/// same wire id; the provider scope keeps them distinct in config layers,
+/// validation, and discovery merges.
+pub fn model_identity_key(model: ModelProfile) -> str {
+    match model.provider {
+        .Some(provider) if !provider.is_empty() => "${provider}/${model.id}",
+        _ => model.id.clone(),
+    }
+}
+
+/// True when `model` carries `id` as its canonical id or one of its aliases.
+pub fn model_matches_id(model: ModelProfile, id: str) -> bool {
+    if model.id == id {
+        return true
+    }
+    for alias in model.aliases {
+        if alias == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Alias-aware lookup scoped to one provider. `provider = .None` matches any
+/// provider (the legacy global lookup).
+pub fn find_model_scoped(models: Vec<ModelProfile>, provider: Option<str>, id: str) -> Option<ModelProfile> {
+    for model in models {
+        if model.disabled {
+            continue()
+        }
+        if provider is .Some(_) && model.provider.clone() != provider.clone() {
+            continue()
+        }
+        if model_matches_id(model, id.clone()) {
+            return .Some(model.clone())
+        }
+    }
+    .None
+}
+
+/// Resolve a model id, alias, or qualified `provider/model` reference without
+/// inheriting the config's active provider. Used by picker selection and
+/// discovery merges where the reference itself carries the provider scope.
+pub fn find_model_reference(models: Vec<ModelProfile>, reference: str) -> Option<ModelProfile> {
+    let trimmed = reference.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed = parse_model_ref(trimmed.clone())
+    if parsed.provider is .Some(provider) && !parsed.model.is_empty() {
+        let scoped = find_model_scoped(models.clone(), .Some(provider), parsed.model.clone())
+        if scoped is .Some(_) {
+            return scoped
+        }
+    }
+    find_model(models, trimmed)
+}
+
 /// Selection over a preferred-id list: the first preferred id that exists in
 /// the roster wins (preference order beats roster order). No fallback to
 /// unlisted models — callers decide what an empty result means.
@@ -404,23 +483,39 @@ priv fn first_positive_u64(cursor: std.json.Cursor, keys: Vec<str>) -> Option<u6
 }
 
 /// Parse one OpenAI-compatible `/v1/models` row into a ModelProfile. Rows
-/// without a non-empty string `id` are skipped (`.None`). Context precedence:
-/// `context_length`, `max_model_len` (vLLM/LM Studio), `max_context_length`,
-/// `context_window`. Output-cap precedence: `max_completion_tokens`,
-/// `max_output_length`, `max_tokens`, then `top_provider.max_completion_tokens`
-/// (OpenRouter shape). Absent/non-positive values fall back to the discovery
+/// without a non-empty string `id` are skipped (`.None`). Rows that declare a
+/// non-chat `type` (for example OpenCode Go's `embedding`/`decision` entries)
+/// are skipped. Context precedence: `context_length`, `max_model_len`
+/// (vLLM/LM Studio), `max_context_length`, `context_window`, then
+/// `limit.context` (OpenCode Go catalog shape). Output-cap precedence:
+/// `max_completion_tokens`, `max_output_length`, `max_tokens`,
+/// `top_provider.max_completion_tokens` (OpenRouter shape), then
+/// `limit.output`. Absent/non-positive values fall back to the discovery
 /// defaults.
 pub fn parse_openai_model_row(entry: std.json.Cursor, local: bool) -> Option<ModelProfile> fails { std.json.Bad } {
     let id = entry.opt_str("id")? ?? ""
     if id.is_empty() {
         return .None
     }
+    let row_type = (entry.opt_str("type")?) ?? ""
+    if !row_type.is_empty() && row_type != "chat" && row_type != "model" {
+        return .None
+    }
     let context_window_opt = first_positive_u64(entry, ["context_length", "max_model_len", "max_context_length", "context_window"])?
+    let max_output_tokens: Option<u64> = first_positive_u64(entry, ["max_completion_tokens", "max_output_length", "max_tokens", "max_output_tokens"])?
+    let limit = entry.opt_field("limit")?
+    if limit is .Some(lim) && lim.kind()? is .Object {
+        if context_window_opt is .None {
+            context_window_opt = first_positive_u64(lim, ["context", "context_length", "context_window", "max_model_len"])?
+        }
+        if max_output_tokens is .None {
+            max_output_tokens = first_positive_u64(lim, ["output", "max_output", "max_tokens"])?
+        }
+    }
     let context_window: u64 = match context_window_opt {
         .Some(value) => value,
         .None => DISCOVERY_DEFAULT_CONTEXT_WINDOW,
     }
-    let max_output_tokens: Option<u64> = first_positive_u64(entry, ["max_completion_tokens", "max_output_length", "max_tokens"])?
     if max_output_tokens is .None {
         let top = entry.opt_field("top_provider")?
         if top is .Some(provider) && provider.kind()? is .Object {
@@ -470,6 +565,54 @@ pub fn parse_openai_models(text: str, local: bool) -> Vec<ModelProfile> fails { 
                 models.push(model)
             }
         }
+    }
+    models
+}
+
+/// Parse a ChatGPT/Codex `/models` payload. The envelope carries
+/// `{ "models": [ { "slug": str, "context_window": number, ... } ] }`;
+/// rows without a non-empty slug are skipped. Context falls back to
+/// `max_context_window`, then the discovery default; the output cap uses the
+/// discovery default clamped under the context window.
+pub fn parse_codex_models(text: str) -> Vec<ModelProfile> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let kind = root.kind()?
+    if !(kind is .Object) {
+        return []
+    }
+    let .Some(list) = root.opt_field("models")? else {
+        return []
+    }
+    if !(list.kind()? is .Array) {
+        return []
+    }
+    let models: Vec<ModelProfile> = []
+    loop {
+        let .Some(entry) = list.next_elem()? else {
+            break
+        }
+        if !(entry.kind()? is .Object) {
+            continue
+        }
+        let slug = (entry.opt_str("slug")?) ?? ""
+        if slug.is_empty() {
+            continue
+        }
+        let primary_ctx = first_positive_u64(entry, ["context_window"])?
+        let max_ctx = first_positive_u64(entry, ["max_context_window"])?
+        let context_window: u64 = match primary_ctx {
+            .Some(value) => value,
+            .None => match max_ctx {
+                .Some(value) => value,
+                .None => DISCOVERY_DEFAULT_CONTEXT_WINDOW,
+            },
+        }
+        let max_output_tokens: u64 = if DISCOVERY_DEFAULT_MAX_TOKENS > context_window {
+            context_window
+        } else {
+            DISCOVERY_DEFAULT_MAX_TOKENS
+        }
+        models.push(ModelProfile { id: slug, context_window, max_output_tokens, local: false })
     }
     models
 }
@@ -813,4 +956,65 @@ test "local probe candidates match reference defaults" {
         let profile = ProviderProfile { id: candidate.name.clone(), kind: candidate.kind, base_url: candidate.base_url.clone(), api_key_env: .None }
         assert provider_err(profile) == .None
     }
+}
+
+test "openai codex provider kind parses, encodes, and is wire supported" {
+    assert ProviderKind.from_str("openai_codex") == .Some(ProviderKind.OpenAiCodex)
+    assert ProviderKind.from_str("openai-codex") == .Some(ProviderKind.OpenAiCodex)
+    assert ProviderKind.from_str("codex") == .Some(ProviderKind.OpenAiCodex)
+    assert ProviderKind.as_str(ProviderKind.OpenAiCodex) == "openai_codex"
+    assert std.json.encode(ProviderKind.OpenAiCodex) == r#""openai_codex""#
+    assert !provider_kind_is_local(ProviderKind.OpenAiCodex)
+    assert provider_wire_kind_supported(ProviderKind.OpenAiCodex)
+    let profile = ProviderProfile { id: "codex".clone(), kind: ProviderKind.OpenAiCodex, base_url: "https://chatgpt.com/backend-api/codex".clone(), api_key_file: .Some("/tmp/codex.json".clone()) }
+    assert provider_err(profile) == .None
+}
+
+test "openai catalog parser accepts OpenCode limit fields and skips non-chat rows" {
+    let text = r#"{"data":[
+        {"id":"chat-model","type":"chat","limit":{"context":1000000,"output":384000},"api":{"chat-completions":{}}},
+        {"id":"embed-model","type":"embedding","limit":{"context":8192,"output":8192}},
+        {"id":"decision-model","type":"decision"},
+        {"id":"plain-model","context_length":32768,"max_tokens":4096}
+    ]}"#
+    let models = parse_openai_models(text, false)?
+    assert models.len() == 2u64
+    assert models[0].id == "chat-model"
+    assert models[0].context_window == 1000000u64
+    assert models[0].max_output_tokens == 384000u64
+    assert models[1].id == "plain-model"
+    assert models[1].context_window == 32768u64
+    assert models[1].max_output_tokens == 4096u64
+}
+
+test "codex models parser reads slugs and clamps output under context" {
+    let text = r#"{"models":[
+        {"slug":"gpt-6-luna","context_window":272000,"max_context_window":872000},
+        {"slug":"tiny-model","context_window":8192},
+        {"context_window":1000}
+    ]}"#
+    let models = parse_codex_models(text)?
+    assert models.len() == 2u64
+    assert models[0].id == "gpt-6-luna"
+    assert models[0].context_window == 272000u64
+    assert models[0].max_output_tokens == DISCOVERY_DEFAULT_MAX_TOKENS
+    assert !models[0].local
+    assert models[1].id == "tiny-model"
+    assert models[1].max_output_tokens == 8192u64
+}
+
+test "scoped lookup distinguishes duplicate ids across providers" {
+    let roster: Vec<ModelProfile> = [
+        ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false, provider: .Some("opencode-go".clone()) },
+        ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false, provider: .Some("openai-codex".clone()) },
+        ModelProfile { id: "glm-5.3".clone(), context_window: 1000000u64, max_output_tokens: 131072u64, local: false, provider: .Some("opencode-go".clone()) },
+    ]
+    assert model_identity_key(roster[0].clone()) == "opencode-go/gpt-6-luna"
+    assert model_identity_key(roster[1].clone()) == "openai-codex/gpt-6-luna"
+    let picked = find_model_reference(roster.clone(), "openai-codex/gpt-6-luna")
+    assert picked is .Some(value) && value.provider == .Some("openai-codex".clone())
+    let other = find_model_reference(roster.clone(), "opencode-go/gpt-6-luna")
+    assert other is .Some(value) && value.provider == .Some("opencode-go".clone())
+    let scoped = find_model_scoped(roster, .Some("openai-codex".clone()), "gpt-6-luna".clone())
+    assert scoped is .Some(value) && value.provider == .Some("openai-codex".clone())
 }

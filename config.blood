@@ -348,11 +348,18 @@ fn config_raw_object_valid(raw: str) -> bool {
 }
 
 /// Find the configured model record for a model id, alias, or qualified
-/// reference (qualifiers stripped only for lookup after exact match).
+/// reference (qualifiers stripped only for lookup after exact match). Bare
+/// ids that appear under multiple providers prefer the active provider.
 pub fn Config.model_profile(config: Config, model_id: str) -> Option<ModelProfile> {
     let trimmed = model_id.trim()
     if trimmed.is_empty() {
         return .None
+    }
+    if !config.active_provider.is_empty() {
+        let scoped = find_model_scoped(config.models.clone(), .Some(config.active_provider.clone()), trimmed.clone())
+        if scoped is .Some(_) {
+            return scoped
+        }
     }
     let direct = find_model(config.models.clone(), trimmed.clone())
     if direct is .Some(_) {
@@ -360,10 +367,9 @@ pub fn Config.model_profile(config: Config, model_id: str) -> Option<ModelProfil
     }
     let parsed = parse_model_ref(trimmed.clone())
     if parsed.provider is .Some(provider) && !parsed.model.is_empty() {
-        let with_provider = "${provider}/${parsed.model}"
-        let hit = find_model(config.models.clone(), with_provider)
-        if hit is .Some(_) {
-            return hit
+        let scoped = find_model_scoped(config.models.clone(), .Some(provider.clone()), parsed.model.clone())
+        if scoped is .Some(_) {
+            return scoped
         }
     }
     if !parsed.model.is_empty() {
@@ -383,7 +389,19 @@ pub fn Config.resolve_model_id(config: Config, reference: str) -> str {
         return "".clone()
     }
     match Config.model_profile(config.clone(), trimmed.clone()) {
-        .Some(profile) => profile.id.clone(),
+        .Some(profile) => {
+            let id = profile.id.clone()
+            match profile.provider {
+                .Some(provider) => {
+                    if id.starts_with("${provider}/") {
+                        id[provider.len() + 1u64..].clone()
+                    } else {
+                        id
+                    }
+                },
+                .None => id,
+            }
+        },
         .None => {
             let known: Vec<str> = []
             for model in config.models {
@@ -904,14 +922,19 @@ pub fn config_validation_errors(config: Config) -> bool {
             return true
         }
     }
+    let model_keys: Set<str> = Set.new()
     let model_ids: Set<str> = Set.new()
     let model_aliases: Set<str> = Set.new()
     for model in config.models {
         if validate_model_profile(model.clone()) is .Err(_) {
             return true
         }
-        if !model.id.is_empty() && model_ids.contains(model.id.clone()) {
+        let identity = model_identity_key(model.clone())
+        if !identity.is_empty() && model_keys.contains(identity.clone()) {
             return true
+        }
+        if !identity.is_empty() {
+            model_keys.insert(identity)
         }
         if !model.id.is_empty() {
             model_ids.insert(model.id.clone())
@@ -2264,4 +2287,42 @@ test "resolution uses model aliases and model/provider parameter precedence" {
     assert (config.resolved_temperature() ?? 0.0) == 0.3
     assert (config.resolved_top_p() ?? 0.0) == 0.9
     assert config.resolved_request_params().contains("top_k")
+}
+
+test "duplicate model ids are allowed across providers but not within one" {
+    let go = ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false, provider: .Some("opencode-go".clone()) }
+    let codex = ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false, provider: .Some("openai-codex".clone()) }
+    let distinct = Config { models: [go.clone(), codex.clone()], ..Config.default() }
+    assert !config_validation_errors(distinct.clone())
+    let duplicate = Config { models: [go.clone(), go.clone()], ..Config.default() }
+    assert config_validation_errors(duplicate)
+    let unbound = ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false }
+    let duplicate_unbound = Config { models: [unbound.clone(), unbound], ..Config.default() }
+    assert config_validation_errors(duplicate_unbound)
+}
+
+test "model lookup and wire resolution honor provider-scoped references" {
+    let go = ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false, provider: .Some("opencode-go".clone()) }
+    let codex = ModelProfile { id: "gpt-6-luna".clone(), context_window: 272000u64, max_output_tokens: 32768u64, local: false, provider: .Some("openai-codex".clone()) }
+    let config = Config { models: [go.clone(), codex.clone()], active_provider: "opencode-go".clone(), model: "openai-codex/gpt-6-luna".clone(), ..Config.default() }
+    let picked = config.model_profile("gpt-6-luna".clone())
+    assert picked is .Some(value) && value.provider == .Some("opencode-go".clone())
+    let explicit = config.model_profile("openai-codex/gpt-6-luna".clone())
+    assert explicit is .Some(value) && value.provider == .Some("openai-codex".clone())
+    assert config.resolve_model_id("openai-codex/gpt-6-luna".clone()) == "gpt-6-luna"
+}
+
+test "layered config merges same model id separately per provider" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"models":[{"id":"gpt-6-luna","context_window":272000,"max_output_tokens":32768,"local":false,"provider":"opencode-go"}]}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"models":[{"id":"gpt-6-luna","context_window":272000,"max_output_tokens":32768,"local":false,"provider":"openai-codex"}]}"#)?
+        std.sys.Fs.write_atomic("/target.json", "{}")?
+        let layered = load_layered_config("/target.json".clone())?
+        assert layered.effective.models.len() == 2u64
+        assert layered.effective.models[0].provider == .Some("opencode-go".clone())
+        assert layered.effective.models[1].provider == .Some("openai-codex".clone())
+    }
 }

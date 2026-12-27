@@ -17,7 +17,7 @@ priv fn print_command_help(command: CliCommand) needs { std.sys.Stdio } fails { 
         .SettingsTui => "usage: bloodpi settings-tui CONFIG_PATH\n\nOpens the interactive settings editor.",
         .Advisor => "usage: bloodpi advisor CONFIG_PATH <on|off|status>\n\nShows or persists the advisor switch and its resolved model.",
         .ReplaceModel => "usage: bloodpi replace-model CONFIG_PATH FROM TO [--yes]\n\nPreviews, or with --yes applies, a global model rename in the config file.",
-        .Providers => "usage: bloodpi providers CONFIG_PATH discover [--save]\n\nDiscovers local models; --save persists them into the config file.",
+        .Providers => "usage: bloodpi providers CONFIG_PATH <discover|refresh> [--save]\n\nDiscovers local models or refreshes every configured provider; --save persists them into the config file.",
         .Agent => "usage: bloodpi agent CONFIG_PATH [PROMPT]\n\nRuns one headless agent turn. PROMPT comes from stdin when omitted.\nGlobal launch flags (--model, --provider, --output) apply before the command.",
         .Tui => "usage: bloodpi tui [CONFIG_PATH] [PROMPT]\n\nOpens the interactive TUI. --config PATH also selects the config file.",
         .Profile => "usage: bloodpi profile [CONFIG_PATH] <list|show NAME|use NAME|create NAME [--extends BASE] [--settings JSON]|set NAME SETTING VALUE|delete NAME|duplicate SRC DEST|validate>\n\nManage first-class user configuration profiles stored in the canonical config.",
@@ -890,19 +890,32 @@ priv fn run_replace_model_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.s
     0
 }
 
-priv fn run_providers_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, http.Client } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if args.len() < 3 || args.len() > 4 || args[2] != "discover" {
-        std.sys.Stdio.eprintln("usage: bloodpi providers CONFIG_PATH discover [--save]")
+priv fn run_providers_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let refresh = args.len() >= 3u64 && args[2] == "refresh"
+    if args.len() < 3 || args.len() > 4 || (args[2] != "discover" && args[2] != "refresh") {
+        std.sys.Stdio.eprintln("usage: bloodpi providers CONFIG_PATH <discover|refresh> [--save]")
         return 2
     }
     let path = args[1].clone()
     let save = args.len() == 4u64 && args[3] == "--save"
     let raw_config = load_config_file(path.clone())?
     let config = load_config(path.clone())?
-    let discovered = probe_local_models(config.clone())
-    std.sys.Stdio.write_out("discovered ${discovered.len()} local model(s)\n")?
+    let discovered = if refresh {
+        probe_all_provider_models(config.clone())
+    } else {
+        probe_local_discovery_models(config.clone())
+    }
+    if refresh {
+        std.sys.Stdio.write_out("refreshed ${discovered.len()} provider model(s)\n")?
+    } else {
+        std.sys.Stdio.write_out("discovered ${discovered.len()} local model(s)\n")?
+    }
     for model in discovered.view_of() {
-        std.sys.Stdio.write_out("  ${model.id} ctx=${model.context_window} out=${model.max_output_tokens} local=${model.local}\n")?
+        let provider = match model.provider {
+            .Some(value) => value.clone(),
+            .None => "(unbound)".clone(),
+        }
+        std.sys.Stdio.write_out("  ${provider}/${model.id} ctx=${model.context_window} out=${model.max_output_tokens} local=${model.local}\n")?
     }
     if save && discovered.len() > 0u64 {
         let merged = merge_discovered_models(raw_config, discovered)
@@ -959,7 +972,7 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     }
     apply_launch_overrides(mut config, overrides)
     let stream_events: bool = format is .Ndjson
-    let api_key = config.resolve_api_key()
+    let api_key = runtime_api_key(config.clone())
     // Lifecycle hooks: SessionStart runs once per headless run and fails the
     // run closed before any provider request; UserPromptSubmit gates the
     // prompt itself. A missing hooks file keeps both inert.
@@ -1003,7 +1016,7 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     let compaction_pending = std.sync.Atomic.new<u64>(0)
     let compaction_facts = config.compaction_loop_facts()
     let compaction_config = config.compaction_request_config()
-    let compaction_api_key = compaction_config.resolve_api_key()
+    let compaction_api_key = runtime_api_key(compaction_config.clone())
     // Advisor review wiring: the master switch and resolved model decide
     // whether the loop receives advisor facts. Without an active
     // resolution the facts are `.None` and the loop issues zero advisor
@@ -1022,7 +1035,7 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     }
     let advisor_config = config.clone()
     advisor_config.model = advisor_model.clone()
-    let advisor_api_key = advisor_config.resolve_api_key()
+    let advisor_api_key = runtime_api_key(advisor_config.clone())
     // Session usage accounting: the main model's stream callback folds every
     // provider usage report into this ledger for the end-of-run summary.
     // Compaction and advisor calls are separate provider streams and stay out
@@ -2289,7 +2302,7 @@ priv fn run_tui_with_overrides(config_path: str, prompt: str, overrides: LaunchO
         },
     }
     apply_launch_overrides(mut config, overrides.clone())
-    let api_key = config.resolve_api_key()
+    let api_key = runtime_api_key(config.clone())
     run_agent_tui(mut config, prompt, api_key, config_path, overrides)
 }
 
@@ -2828,7 +2841,7 @@ data: [DONE]
 }
 
 test "providers discover previews and saves local models" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, http.Client.Stub(.empty()) } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Live, http.Client.Stub(.empty()) } {
         save_config("/config.json", Config.default())?
         http.ClientStubCtrl.on_get("/api/tags", 200, r#"{"models":[{"name":"llama3.2:latest"}]}"#)
         http.ClientStubCtrl.on_get("/v1/models", 200, r#"{"data":[{"id":"local-model","context_length":32768}]}"#)

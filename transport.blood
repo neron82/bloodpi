@@ -61,40 +61,21 @@ priv fn wire_kind_gate(config: Config) -> Option<AgentError> {
 /// Protocol fields already present on the base request always win; provider
 /// params may add any provider-specific key (for example chat_template_kwargs).
 priv fn provider_request_body(config: Config, request: ProviderRequest) -> str {
-    let base_text = std.json.encode(request)
-    let extra_text = config.resolved_request_params()
-    if extra_text.trim().is_empty() {
-        return base_text
+    merge_provider_params(std.json.encode(request), config.resolved_request_params())
+}
+
+/// Responses endpoint for a Codex provider base URL. A base ending at
+/// `/backend-api` is normalized to the `/codex` backend root.
+priv fn codex_responses_url(base_url: str) -> str {
+    let end = base_url.len()
+    while end > 0u64 && base_url.byte(end - 1u64) == 47u8 {
+        end -= 1u64
     }
-    let base_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(base_text.clone())?) } catch { std.json.Bad { .. } => .None }
-    let extra_val: Option<std.json.Value> = try { .Some(std.json.Value.parse(extra_text.clone())?) } catch { std.json.Bad { .. } => .None }
-    let .Some(.Object { keys: bk, values: bv }) = base_val else { return base_text }
-    let .Some(.Object { keys: ek, values: ev }) = extra_val else { return base_text }
-    let builder = std.json.object()
-    let i = 0u64
-    while i < bk.len() && i < bv.len() {
-        builder.push(bk.get(i).clone(), bv.get(i).clone())
-        i += 1u64
+    let base = base_url[0..end].clone()
+    if base.ends_with("/backend-api") {
+        return "${base}/codex/responses"
     }
-    let j = 0u64
-    while j < ek.len() && j < ev.len() {
-        let key = ek.get(j).clone()
-        let present = false
-        let n = builder.keys.len()
-        let bi = 0u64
-        while bi < n {
-            if builder.keys.get(bi) == key {
-                present = true
-                break()
-            }
-            bi += 1u64
-        }
-        if !present {
-            builder.push(key, ev.get(j).clone())
-        }
-        j += 1u64
-    }
-    std.json.encode(builder.finish())
+    "${base}/responses"
 }
 
 /// Build the provider HTTP request for one completion attempt.
@@ -106,13 +87,25 @@ priv fn provider_request_body(config: Config, request: ProviderRequest) -> str {
 /// surface as `.None`, which callers map to a provider error.
 priv fn http_request(config: Config, request: ProviderRequest, api_key: str, stream: bool) -> Option<http.ClientRequest> {
     let provider_url = config.resolved_provider_url()
-    if !provider_url_safe_for_bearer(provider_url, !api_key.is_empty()) {
+    if !provider_url_safe_for_bearer(provider_url.clone(), !api_key.is_empty()) {
         return .None
     }
-    let req = http.ClientRequest.post("${provider_url}/chat/completions")
-        .with_json_body(provider_request_body(config.clone(), request))
+    let kind = effective_provider_kind(config.clone())
+    let codex = kind is .OpenAiCodex
+    let endpoint = if codex {
+        codex_responses_url(provider_url)
+    } else {
+        "${provider_url}/chat/completions"
+    }
+    let body_text = if codex {
+        codex_provider_request_body(config.clone(), request)
+    } else {
+        provider_request_body(config.clone(), request)
+    }
+    let req = http.ClientRequest.post(endpoint)
+        .with_json_body(body_text)
         .with_max_response_bytes(16 * 1024 * 1024u64)
-        .with_timeout(request_timeout(config.clone(), stream))
+        .with_timeout(request_timeout(config.clone(), stream || codex))
     let mut_req: Option<http.ClientRequest> = .Some(req)
     for header in config.resolved_request_headers() {
         let .Some(current) = mut_req else { return .None }
@@ -349,10 +342,48 @@ priv fn execute_with_retry(req: http.ClientRequest, run: RunConfig) -> std.Resul
     .Err(.Request)
 }
 
+/// Decode a buffered Codex SSE response body into one assistant message.
+priv fn codex_sse_response_message(body: Vec<u8>) -> std.Result<Message, AgentError> {
+    let parser = SseParser.new_responses(16 * 1024 * 1024u64)
+    parser.push(body.view_of())
+    let events: Vec<StreamEvent> = []
+    let parse_failed = false
+    let _ = try {
+        while true {
+            let .Some(decoded) = parser.next_event(false)? else { break }
+            decoded.drain_with { move event => events.push(move event) }
+        }
+        while true {
+            let .Some(decoded) = parser.next_event(true)? else { break }
+            decoded.drain_with { move event => events.push(move event) }
+        }
+        true
+    } catch {
+        std.Malformed { .. } => {
+            parse_failed = true
+            false
+        },
+        std.json.Bad { .. } => {
+            parse_failed = true
+            false
+        },
+    }
+    if parse_failed {
+        return .Err(AgentError.Provider { message: "invalid provider response".clone() })
+    }
+    try {
+        .Ok(assemble_stream(move events).into_message()?)
+    } catch {
+        AgentError.Provider { message } => .Err(AgentError.Provider { message }),
+        AgentError.Cancelled => .Err(AgentError.Cancelled),
+    }
+}
+
 pub fn complete(conversation: view Conversation, config: Config, specs: [ToolSpec], api_key: str) -> std.Result<Message, AgentError> needs { http.Client, std.tasks.Tasks } {
     if wire_kind_gate(config) is .Some(error) {
         return .Err(error)
     }
+    let codex = effective_provider_kind(config.clone()) is .OpenAiCodex
     let result = try {
         let request = build_request(conversation, config, specs, false)?
         let .Some(req) = http_request(config, request, api_key, false) else {
@@ -364,6 +395,9 @@ pub fn complete(conversation: view Conversation, config: Config, specs: [ToolSpe
             .Err(.RequestDetail { .. }) => return .Err(AgentError.Provider { message: "provider request failed" }),
             .Err(.Status { status, .. }) => return .Err(AgentError.Provider { message: "HTTP $status" }),
             .Err(.Cancelled) => return .Err(AgentError.Cancelled),
+        }
+        if codex {
+            return codex_sse_response_message(response.body)
         }
         let decoded = try {
             response.json<ProviderResponse>()?
@@ -950,6 +984,7 @@ priv fn stream_attempt(
     req: http.ClientRequest,
     run: RunConfig,
     policy: TimeoutPolicy,
+    responses: bool,
     emit: (view StreamEvent) -> std.Result<(), AgentError> from {},
 ) -> StreamAttemptOutcome needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
     let buffered: Vec<StreamEvent> = []
@@ -983,7 +1018,11 @@ priv fn stream_attempt(
     }
     let (_status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
     defer { body.close_quiet() }
-    let parser = SseParser.new(16 * 1024 * 1024u64)
+    let parser = if responses {
+        SseParser.new_responses(16 * 1024 * 1024u64)
+    } else {
+        SseParser.new(16 * 1024 * 1024u64)
+    }
     let total = 0u64
     // The live deadline machine for this attempt. The HTTP client owns the
     // connect and headers phases, so the machine starts when response headers
@@ -1257,13 +1296,14 @@ priv fn stream_completion_into_observed(
     }
     let run = config.run_config()
     let policy = config.timeout_policy()
+    let responses = effective_provider_kind(config.clone()) is .OpenAiCodex
     // Replay budgets are fixed and independent of the open-phase retry
     // budget: at most two empty-completion replays and one transient
     // in-stream error replay, mirroring the reference's bounded replay.
     let empty_retries = 0u64
     let provider_error_retries = 0u64
     loop {
-        let outcome = stream_attempt(req, run, policy, emit)
+        let outcome = stream_attempt(req, run, policy, responses, emit)
         let cancelled = match outcome.error {
             .Some(AgentError.Cancelled) => true,
             _ => false,
@@ -2250,5 +2290,77 @@ test "provider profile custom headers are attached to outbound requests" {
         assert result is .Ok
         let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert sent[0u64].headers.get("x-local-engine") == .Some("vllm".clone())
+    }
+}
+
+test "codex buffered completion posts responses body and decodes sse" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n"
+        http.ClientStubCtrl.on_post("/backend-api/codex/responses", 200, sse)
+        let conversation = Conversation.new("system".clone(), 4u64)
+        conversation.append_user("hello")
+        let provider = ProviderProfile {
+            id: "openai-codex".clone(),
+            kind: ProviderKind.OpenAiCodex,
+            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            api_key_env: .None,
+            headers: [HeaderEntry { name: "chatgpt-account-id".clone(), value: "acct-1".clone() }],
+        }
+        let config = Config {
+            model: "gpt-6-luna".clone(),
+            active_provider: "openai-codex".clone(),
+            providers: [provider],
+            ..Config.default()
+        }
+        let result = complete(conversation, config, [], "oauth-token")
+        let message = match result {
+            .Ok(value) => value,
+            .Err(_) => assert false,
+        }
+        assert message.content == "pong"
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].url == "https://chatgpt.com/backend-api/codex/responses"
+        assert sent[0u64].headers.get("authorization") == .Some("Bearer oauth-token".clone())
+        assert sent[0u64].headers.get("chatgpt-account-id") == .Some("acct-1".clone())
+    }
+}
+
+test "codex streaming completion decodes responses frames" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n"
+        http.ClientStubCtrl.on_post("/backend-api/codex/responses", 200, sse)
+        let conversation = Conversation.new("system".clone(), 4u64)
+        conversation.append_user("hello")
+        let provider = ProviderProfile {
+            id: "openai-codex".clone(),
+            kind: ProviderKind.OpenAiCodex,
+            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            api_key_env: .None,
+        }
+        let config = Config {
+            model: "gpt-6-luna".clone(),
+            active_provider: "openai-codex".clone(),
+            providers: [provider],
+            ..Config.default()
+        }
+        let result = stream_completion(conversation, config, [], "oauth-token")
+        let events = match result {
+            .Ok(value) => value,
+            .Err(_) => assert false,
+        }
+        assert events.len() == 4u64
+        assert match events[0] {
+            .Text { delta } => delta == "pong",
+            _ => false,
+        }
+        assert match events[1] {
+            .Usage { usage } => usage.prompt_tokens == 4u64 && usage.completion_tokens == 2u64,
+            _ => false,
+        }
+        assert match events[2] {
+            .Finish { stop_reason, .. } => stop_reason == "stop",
+            _ => false,
+        }
+        assert events[3] is .Done
     }
 }

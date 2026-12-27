@@ -201,8 +201,13 @@ priv fn json_str_field(value: view std.json.Value, key: str) -> Option<str> {
 }
 
 priv fn named_collection_key(key: str) -> str {
-    if key == "providers" || key == "models" {
+    if key == "providers" {
         return "id".clone()
+    }
+    if key == "models" {
+        // Models are scoped by provider: two backends may expose the same
+        // wire id without collapsing into one layered entry.
+        return "__model__".clone()
     }
     if key == "model_prices" {
         // ModelPricing identifies entries by `model`, not `id`.
@@ -212,6 +217,24 @@ priv fn named_collection_key(key: str) -> str {
         return "name".clone()
     }
     "".clone()
+}
+
+/// The identity value of one named-collection item. Models compose the
+/// provider scope with the id so the same wire id under two providers stays
+/// distinct across configuration layers.
+priv fn collection_item_identity(item: view std.json.Value, identity: str) -> str {
+    if identity == "__model__" {
+        let id = json_str_field(item, "id".clone()) ?? ""
+        if id.is_empty() {
+            return "".clone()
+        }
+        let provider = json_str_field(item, "provider".clone()) ?? ""
+        if provider.is_empty() {
+            return id
+        }
+        return "${provider}/${id}"
+    }
+    json_str_field(item, identity) ?? ""
 }
 
 /// Merge one named collection by identity. Baseline order is preserved; a patch
@@ -226,13 +249,13 @@ priv fn merge_named_collection(base: std.json.Value, patch: std.json.Value, iden
     let i = 0u64
     while i < base_items.len() {
         let base_item = base_items.get(i).clone()
-        let base_id = json_str_field(base_item, identity.clone()) ?? ""
+        let base_id = collection_item_identity(base_item, identity.clone())
         let merged_item = base_item.clone()
         if !base_id.is_empty() {
             let j = 0u64
             while j < patch_items.len() {
                 let patch_item = patch_items.get(j).clone()
-                if json_str_field(patch_item, identity.clone()) == .Some(base_id.clone()) {
+                if collection_item_identity(patch_item, identity.clone()) == base_id.clone() {
                     merged_item = merge_json_values_inner(base_item.clone(), patch_item, true, 0u64)
                     matched.insert(base_id.clone())
                     break()
@@ -246,7 +269,7 @@ priv fn merge_named_collection(base: std.json.Value, patch: std.json.Value, iden
     let j = 0u64
     while j < patch_items.len() {
         let patch_item = patch_items.get(j).clone()
-        let id = json_str_field(patch_item, identity.clone()) ?? ""
+        let id = collection_item_identity(patch_item, identity.clone())
         if id.is_empty() || !matched.contains(id.clone()) {
             out.push(patch_item)
         }

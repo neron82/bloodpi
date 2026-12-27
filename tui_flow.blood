@@ -187,9 +187,15 @@ priv fn flow_push_row(mut out: Vec<RawRow>, base_id: u64, line_index: u64, text:
     out.push(RawRow { row_id: flow_generated_row_id(base_id, line_index), text: text.clone() })
 }
 
+/// Tone-carrying variant: OMP tool cards take a success/error surface, so
+/// each generated line remembers which card it belongs to.
+priv fn flow_push_toned_row(mut out: Vec<RawRow>, base_id: u64, line_index: u64, text: str, tone: u8) {
+    out.push(RawRow { row_id: flow_generated_row_id(base_id, line_index), text: text.clone(), tone: tone })
+}
+
 priv fn flow_extend_rows(mut out: Vec<RawRow>, block: Vec<RawRow>) {
     for row in block {
-        out.push(RawRow { row_id: row.row_id, text: row.text.clone() })
+        out.push(RawRow { row_id: row.row_id, text: row.text.clone(), tone: row.tone })
     }
 }
 
@@ -206,17 +212,24 @@ priv fn flow_render_block(
     let out: Vec<RawRow> = []
     let line_no = 0u64
     let edit = flow_kind_is_edit(kind.clone())
+    // Card tone: edit boxes keep their own (raised) language via the glyphs,
+    // while the surface tone records success/error for the palette.
+    let tone: u8 = if edit {
+        if ok { 3u8 } else { 4u8 }
+    } else {
+        if ok { 1u8 } else { 2u8 }
+    }
     let box_w = if width < 12u64 { 12u64 } else { width }
     if width < 8u64 {
         // Tiny terminal fallback: one compact titled line per block.
-        flow_push_row(mut out, row_id, line_no, "⚙ ${title}")
+        flow_push_toned_row(mut out, row_id, line_no, "⚙ ${title}", tone)
         line_no += 1u64
         for line in body {
-            flow_push_row(mut out, row_id, line_no, "  │ ${line}")
+            flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
             line_no += 1u64
         }
         for line in output {
-            flow_push_row(mut out, row_id, line_no, "  │ ${line}")
+            flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
             line_no += 1u64
         }
         return out
@@ -231,23 +244,23 @@ priv fn flow_render_block(
     let hsep_r = if edit { "╢" } else { "┤" }
     let hsep = if edit { "─" } else { "─" }
     let inner = box_w - 4u64
-    flow_push_row(mut out, row_id, line_no, flow_border_line(tl.clone(), tr.clone(), htop.clone(), title, box_w))
+    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(tl.clone(), tr.clone(), htop.clone(), title, box_w), tone)
     line_no += 1u64
     for line in body {
         for piece in flow_wrap_content(line, inner) {
-            flow_push_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}")
+            flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
             line_no += 1u64
         }
     }
-    flow_push_row(mut out, row_id, line_no, flow_border_line(hsep_l.clone(), hsep_r.clone(), hsep.clone(), "Output".clone(), box_w))
+    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(hsep_l.clone(), hsep_r.clone(), hsep.clone(), "Output".clone(), box_w), tone)
     line_no += 1u64
     for line in output {
         for piece in flow_wrap_content(line, inner) {
-            flow_push_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}")
+            flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
             line_no += 1u64
         }
     }
-    flow_push_row(mut out, row_id, line_no, flow_border_line(bl.clone(), br.clone(), htop.clone(), flow_footer_label(kind, ok, duration_ms), box_w))
+    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(bl.clone(), br.clone(), htop.clone(), flow_footer_label(kind, ok, duration_ms), box_w), tone)
     out
 }
 
@@ -329,7 +342,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
             body = []
             outputs = []
         }
-        out.push(RawRow { row_id: row.row_id, text })
+        out.push(RawRow { row_id: row.row_id, text, tone: row.tone })
     }
     if in_block {
         flow_extend_rows(mut out, flow_render_block(row_id, kind, title, body, outputs, ok, duration_ms, width))

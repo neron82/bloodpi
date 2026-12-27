@@ -1062,6 +1062,124 @@ def main() -> int:
         ok = s.wait_for("tui answer ok", 8.0)
         checks.append(("cancel-recover", ok, "after Esc + settle a new turn completes"))
         s.quit()
+
+        # 6. Feature pass: /effort switch, session sidebar, path Tab completion,
+        # OMP-style output colors.
+        feat_cwd = tmp / "features"
+        feat_cwd.mkdir()
+        (feat_cwd / "README.md").write_text("feature fixture\n", encoding="utf-8")
+        feat_cfg = json.loads(config.read_text(encoding="utf-8"))
+        feat_cfg["session_path"] = str(tmp / "sessions" / "features-session.jsonl")
+        feat_cfg["reasoning_effort"] = ""
+        feat_path = tmp / "features-config.json"
+        feat_path.write_text(json.dumps(feat_cfg, indent=2), encoding="utf-8")
+        s = launch(feat_path, feat_cwd)
+        s.wait_for("BLOOD", 8.0)
+        # 6a. /effort picker + direct set + header/status + wire value.
+        s.send_text("/effort")
+        s.send_raw(b"\r", 0.1)
+        ok_effort_picker = s.wait_for("Reasoning effort", 4.0) and s.wait_for("xhigh", 2.0)
+        s.send_raw(b"\x1b", 0.2)
+        s.send_text("/effort high")
+        s.send_raw(b"\r", 0.2)
+        ok_effort_note = s.wait_for("effort: high", 4.0)
+        ok_effort_header = s.wait_for("effort high", 2.0)
+        s.send_text("/status")
+        s.send_raw(b"\r", 0.1)
+        ok_effort_status = s.wait_for("effort=high", 4.0)
+        before_effort = state.count()
+        s.send_text("effort probe")
+        s.send_raw(b"\r", 0.1)
+        deadline = time.time() + 6.0
+        while time.time() < deadline and state.count() <= before_effort:
+            s.pump(0.1)
+        with state.lock:
+            effort_req = state.requests[-1] if state.requests else {}
+        wire_effort = effort_req.get("reasoning_effort")
+        persisted = json.loads(feat_path.read_text(encoding="utf-8")).get("reasoning_effort")
+        checks.append(
+            (
+                "effort-pty",
+                bool(ok_effort_picker and ok_effort_note and ok_effort_header and ok_effort_status and wire_effort == "high" and persisted == "high"),
+                f"/effort picker/status/header wire and persistence (picker={ok_effort_picker} note={ok_effort_note} header={ok_effort_header} status={ok_effort_status} wire={wire_effort!r} config={persisted!r})",
+            )
+        )
+        ok_answer = s.wait_for("tui answer ok", 8.0)
+        # 6b. Session sidebar toggles with Ctrl+B and marks the current session.
+        s.send_raw(b"\x02", 0.3)
+        ok_sidebar_open = s.wait_for("SESSIONS", 4.0)
+        ok_sidebar_current = "●" in s.normalized()
+        s.raw.clear()
+        s.send_raw(b"\x02", 0.3)
+        s.pump(0.5)
+        ok_sidebar_closed = "SESSIONS" not in s.normalized() and s.wait_for("session list off", 2.0)
+        checks.append(
+            (
+                "session-sidebar-pty",
+                bool(ok_answer and ok_sidebar_open and ok_sidebar_current and ok_sidebar_closed),
+                f"Ctrl+B toggles the session sidebar and marks the current session (open={ok_sidebar_open} current={ok_sidebar_current} closed={ok_sidebar_closed})",
+            )
+        )
+        # 6c. UNIX-style path Tab completion in the composer.
+        s.send_text("RE")
+        s.send_raw(b"\t", 0.4)
+        ok_tab = s.wait_for("completed README.md", 4.0)
+        checks.append(("path-tab-completion-pty", ok_tab, "Tab completes a file path token in the composer"))
+        # 6c2. Caret follows Home/End immediately (real keystrokes, no extra key):
+        # Home repaints and the next char lands at the line start; End repaints
+        # and the next char appends, proven by what the provider receives.
+        s.send_raw(b"\x15", 0.2)  # Ctrl+U clears the composer
+        s.send_text("abc")
+        s.pump(0.3)
+        s.raw.clear()
+        s.send_raw(b"\x1b[H", 0.4)  # Home
+        home_chunk = bytes(s.raw).decode("utf-8", "ignore")
+        s.raw.clear()
+        s.send_text("X")
+        s.pump(0.4)
+        insert_chunk = bytes(s.raw).decode("utf-8", "ignore")
+        s.raw.clear()
+        s.send_raw(b"\x1b[F", 0.4)  # End
+        end_chunk = bytes(s.raw).decode("utf-8", "ignore")
+        s.send_text("Y")
+        s.pump(0.3)
+        before_caret = state.count()
+        s.send_raw(b"\r", 0.1)
+        deadline = time.time() + 6.0
+        while time.time() < deadline and state.count() <= before_caret:
+            s.pump(0.1)
+        with state.lock:
+            caret_req = state.requests[-1] if state.requests else {}
+        caret_user = ""
+        for item in caret_req.get("messages", []):
+            if isinstance(item, dict) and item.get("role") == "user":
+                caret_user = str(item.get("content", ""))
+        ok_caret = bool(home_chunk and end_chunk and "Xabc" in insert_chunk and caret_user == "XabcY")
+        checks.append(
+            (
+                "caret-follows-keys-pty",
+                ok_caret,
+                f"Home/End repaint and move the composer caret with no extra key (home_chunk={home_chunk!r} end_chunk={end_chunk!r} sent={caret_user!r})",
+            )
+        )
+        s.wait_for("tui answer ok", 8.0)
+        # 6d. Output coloring: multiple SGR styles incl. the crimson accent hue.
+        s.raw.clear()
+        s.send_text("colors please")
+        s.send_raw(b"\r", 0.1)
+        ok_colors_answer = s.wait_for("tui answer ok", 8.0)
+        raw_text = bytes(s.raw).decode("utf-8", "ignore")
+        sgr = re.findall(r"\x1b\[([0-9;]*)m", raw_text)
+        distinct = {code for code in sgr if code}
+        ok_colors = ok_colors_answer and len(distinct) >= 4 and any("38;5;167" in code for code in distinct)
+        checks.append(
+            (
+                "output-colors-pty",
+                bool(ok_colors),
+                f"rendered output carries distinct SGR roles including the crimson accent (answer={ok_colors_answer} styles={len(distinct)})",
+            )
+        )
+        s.quit()
     finally:
         server.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
