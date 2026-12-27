@@ -7,10 +7,11 @@ namespace bloodpi
 //
 // Parsing rules:
 //   * Flag tokens (leading dash, more than one character) are recognized
-//     until `--` or until the first positional token that names a command.
+//     until `--` or until a command is selected in the first positional slot.
+//     Long value flags accept `--flag=value` as well as `--flag value`.
 //     Flags may also follow prompt tokens (`harness hello --print`); a lone
 //     `-` is a positional token, never a flag.
-//   * The first positional token that names a command switches to command
+//   * Only the first positional token can switch to command
 //     mode: every remaining token is collected raw into `command_args`
 //     (commands own their subcommand flags), except `--help`/`-h` among them,
 //     which also sets `help` for per-command help.
@@ -123,7 +124,7 @@ pub struct CliLaunch {
 }
 
 /// True for flag tokens: leading dash, more than one character. A lone `-`
-/// is the conventional stdin marker and stays positional.
+/// stays positional and is passed as literal prompt text.
 priv fn is_flag_token(token: str) -> bool {
     token.starts_with("-") && token.len() > 1u64
 }
@@ -132,6 +133,21 @@ priv fn is_flag_token(token: str) -> bool {
 /// itself a flag token.
 priv fn is_value_token(token: str) -> bool {
     !is_flag_token(token)
+}
+
+/// The inline form consumes exactly one argv entry and preserves any leading
+/// dash or additional equals signs in the value.
+priv fn launch_value(args: Vec<str>, mut index: u64, token: str, eq: u64) -> Option<str> {
+    if eq < token.len() {
+        index = index + 1u64
+        return .Some(token[eq + 1u64..token.len()].clone())
+    }
+    let next = index + 1u64
+    if next < args.len() && is_value_token(args[next]) {
+        index = next + 1u64
+        return .Some(args[next].clone())
+    }
+    .None
 }
 
 /// Parses argv into launch options. Returns `.Err` for unknown leading-dash
@@ -169,24 +185,24 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliLaunch, CliFlagError> {
             index = index + 1u64
             continue()
         }
-        if !options_done && is_flag_token(token.clone()) {
-            if token == "--config" || token == "--model" || token == "--provider" || token == "--fork" || token == "--export" || token == "--max-turns" || token == "--system-prompt" || token == "--append-system-prompt" || token == "--profile" {
-                let next: u64 = index + 1u64
-                if next >= args.len() || !is_value_token(args[next].clone()) {
-                    return .Err(CliFlagError.MissingValue { flag: token })
+        if !options_done && is_flag_token(token) {
+            let eq = if token.starts_with("--") { token.find("=") ?? token.len() } else { token.len() }
+            let flag = token[0u64..eq]
+            if flag == "--config" || flag == "--model" || flag == "--provider" || flag == "--fork" || flag == "--export" || flag == "--max-turns" || flag == "--system-prompt" || flag == "--append-system-prompt" || flag == "--profile" {
+                let .Some(value) = launch_value(args, mut index, token, eq) else {
+                    return .Err(CliFlagError.MissingValue { flag: flag.clone() })
                 }
-                let value = args[next].clone()
-                if token == "--config" {
+                if flag == "--config" {
                     launch.config_path = .Some(value)
-                } else if token == "--model" {
+                } else if flag == "--model" {
                     launch.model = .Some(value)
-                } else if token == "--provider" {
+                } else if flag == "--provider" {
                     launch.provider = .Some(value)
-                } else if token == "--fork" {
+                } else if flag == "--fork" {
                     launch.fork_session = .Some(value)
-                } else if token == "--export" {
+                } else if flag == "--export" {
                     launch.export_session = .Some(value)
-                } else if token == "--max-turns" {
+                } else if flag == "--max-turns" {
                     let parsed: Option<u64> = try {
                         .Some(std.text.parse_u64(value.clone())?)
                     } catch {
@@ -194,44 +210,38 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliLaunch, CliFlagError> {
                         std.Overflow { .. } => .None,
                     }
                     let .Some(turns) = parsed else {
-                        return .Err(CliFlagError.InvalidValue { flag: token, value: value })
+                        return .Err(CliFlagError.InvalidValue { flag: flag.clone(), value })
                     }
                     if turns == 0u64 {
-                        return .Err(CliFlagError.InvalidValue { flag: token, value: value })
+                        return .Err(CliFlagError.InvalidValue { flag: flag.clone(), value })
                     }
                     launch.max_turns = .Some(turns)
-                } else if token == "--system-prompt" {
+                } else if flag == "--system-prompt" {
                     launch.system_prompt = .Some(value)
-                } else if token == "--append-system-prompt" {
+                } else if flag == "--append-system-prompt" {
                     launch.append_system_prompt = .Some(value)
                 } else {
                     launch.profile = .Some(value)
                 }
-                index = next + 1u64
                 continue()
             }
-            if token == "--output" || token == "-o" {
-                let next: u64 = index + 1u64
-                if next >= args.len() || !is_value_token(args[next].clone()) {
-                    return .Err(CliFlagError.MissingValue { flag: token })
+            if flag == "--output" || flag == "-o" {
+                let .Some(value) = launch_value(args, mut index, token, eq) else {
+                    return .Err(CliFlagError.MissingValue { flag: flag.clone() })
                 }
-                let value = args[next].clone()
                 if parse_cli_output_format(value.clone()).is_none() {
                     return .Err(CliFlagError.InvalidOutputFormat { value })
                 }
                 launch.output_format = .Some(value)
-                index = next + 1u64
                 continue()
             }
-            if token == "--resume" || token == "-r" {
+            if flag == "--resume" || flag == "-r" || flag == "--session" {
                 launch.resume_requested = true
-                let next: u64 = index + 1u64
-                if next < args.len() && is_value_token(args[next].clone()) {
-                    launch.resume_session = .Some(args[next].clone())
-                    index = next + 1u64
-                } else {
+                let value = launch_value(args, mut index, token, eq)
+                if value.is_none() {
                     index = index + 1u64
                 }
+                launch.resume_session = value
                 continue()
             }
             if token == "--help" || token == "-h" {
@@ -261,10 +271,10 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliLaunch, CliFlagError> {
             }
             return .Err(CliFlagError.UnknownFlag { flag: token })
         }
-        // Positional token: the first one that names a command switches to
-        // command mode; everything else (and everything after `--`) is prompt.
-        if !options_done && launch.command is .None {
-            let command = cli_command_from_token(token.clone())
+        // Only the first positional can name a command; all later words belong
+        // to the prompt, even if they happen to match a command name.
+        if !options_done && launch.prompt_tokens.is_empty() {
+            let command = cli_command_from_token(token)
             if command is .Some(found) {
                 launch.command = found
                 let cursor = index + 1u64
@@ -470,6 +480,20 @@ test "prompt tokens collect in order" {
     // A lone dash is positional prompt text, not a flag.
     let dash = parse_cli_args(["-"])?
     assert dash.prompt_tokens == ["-"]
+    let command_word = parse_cli_args(["inspect", "--print", "settings", "please"])?
+    assert command_word.command is .None
+    assert command_word.prompt_tokens == ["inspect", "settings", "please"]
+}
+
+test "long value flags preserve literal inline values before the separator" {
+    let launch = parse_cli_args(["--config=/tmp/with=equals", "--system-prompt=--", "--output=ndjson", "--session=sess-1", "--", "--model=literal"])?
+    assert (launch.config_path ?? "") == "/tmp/with=equals"
+    assert (launch.system_prompt ?? "") == "--"
+    assert (launch.output_format ?? "") == "ndjson"
+    assert launch.resume_requested && (launch.resume_session ?? "") == "sess-1"
+    assert launch.prompt_tokens == ["--model=literal"]
+    assert parse_cli_args(["--output="]) is .Err(CliFlagError.InvalidOutputFormat { .. })
+    assert parse_cli_args(["--yolo=false"]) is .Err(CliFlagError.UnknownFlag { .. })
 }
 
 test "double dash ends option parsing" {

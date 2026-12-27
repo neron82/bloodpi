@@ -12,6 +12,10 @@ pub const HARNESS_CONFIG_PATH_ENV: str = "HARNESS_CONFIG_PATH"
 /// Environment variable carrying the subagent nesting depth of the current process.
 pub const HARNESS_SUBAGENT_DEPTH_ENV: str = "HARNESS_SUBAGENT_DEPTH"
 
+/// Private launch environment: per-task output file used to derive a
+/// PID-specific completion record. Only background agent launches set it.
+pub const HARNESS_SUBAGENT_RESULT_BASE_ENV: str = "HARNESS_SUBAGENT_RESULT_BASE"
+
 /// Environment variable overriding the model every subagent uses.
 pub const HARNESS_SUBAGENT_MODEL_ENV: str = "HARNESS_SUBAGENT_MODEL"
 
@@ -453,7 +457,7 @@ pub fn build_subagent_child_env(env: view std.sys.EnvMap, child_depth: u64, mode
         if is_subagent_git_location_name(name, mode) {
             continue()
         }
-        if subagent_env_name_matches(name, HARNESS_SUBAGENT_DEPTH_ENV, mode) {
+        if subagent_env_name_matches(name, HARNESS_SUBAGENT_DEPTH_ENV, mode) || subagent_env_name_matches(name, HARNESS_SUBAGENT_RESULT_BASE_ENV, mode) {
             continue()
         }
         if subagent_env_name_matches(name, HARNESS_MODEL_ENV, mode) {
@@ -731,14 +735,48 @@ pub fn subagent_peek_live(pid: u64) -> SubagentPeek needs { std.sys.Process } {
     SubagentPeek.Running
 }
 
-/// One settle pass: every Running record is probed and transitioned; other
-/// records pass through unchanged. Pure — the probe is injected.
-pub fn settle_subagent_pass(records: Vec<SubagentRecord>, probe: (u64) -> SubagentPeek from {}) -> Vec<SubagentRecord> {
+priv fn subagent_completion_path(output_path: str, pid: u64) -> str {
+    "${output_path}.${pid}.exit"
+}
+
+/// Persists the actual status of a detached agent before it exits. The pid
+/// namespaces the marker so inherited or stale child environments cannot
+/// publish a completion on behalf of another process.
+pub fn record_subagent_completion(output_path: str, pid: u64, code: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(subagent_completion_path(output_path, pid), std.json.encode(code))?
+}
+
+priv fn subagent_completion(record: view SubagentRecord) -> Option<SubagentPeek> needs { std.sys.Fs } {
+    if record.output_path.is_empty() {
+        return .None
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(subagent_completion_path(record.output_path, record.pid), 3u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    try {
+        let code = std.json.decode<u8>(bytes.to_str()?)?
+        .Some(SubagentPeek.Exited { code })
+    } catch {
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// A detached agent's recorded exit wins over a liveness probe. If it
+/// exited between the read and the probe, read the completion once more.
+pub fn settle_subagent_pass(records: Vec<SubagentRecord>, probe: (u64) -> SubagentPeek from {}) -> Vec<SubagentRecord> needs { std.sys.Fs } {
     let out: Vec<SubagentRecord> = []
     for record in records {
         if record.status is SubagentStatus.Running {
-            let peek = probe(record.pid)
-            out.push(settle_record(record, peek))
+            if subagent_completion(record) is .Some(peek) {
+                out.push(settle_record(record, peek))
+            } else {
+                let peek = probe(record.pid)
+                let observed = if peek is .Gone { subagent_completion(record) ?? peek } else { peek }
+                out.push(settle_record(record, observed))
+            }
         } else {
             out.push(record.clone())
         }
@@ -784,18 +822,11 @@ pub fn subagent_has_running(records: [SubagentRecord]) -> bool {
     false
 }
 
-/// One report line for a settled record: the status line, plus the captured
-/// output block for completed tasks.
+/// One report line per task plus the captured output of a completed or
+/// failed task (failed children print their diagnostics to the same file).
 pub fn subagent_task_line(record: view SubagentRecord, output_text: view str) -> str {
-    match record.status {
-        SubagentStatus.Completed => {
-            let head = "background task ${record.id}: completed (exit 0)"
-            if output_text.len() == 0u64 {
-                head
-            } else {
-                "$head\noutput:\n$output_text"
-            }
-        },
+    let head = match record.status {
+        SubagentStatus.Completed => "background task ${record.id}: completed (exit 0)",
         SubagentStatus.Failed => {
             if record.exit_code >= 0 {
                 "background task ${record.id}: failed (exit ${record.exit_code})"
@@ -808,6 +839,7 @@ pub fn subagent_task_line(record: view SubagentRecord, output_text: view str) ->
         SubagentStatus.Unknown => "background task ${record.id}: state unknown (pid ${record.pid} is no longer a live child of this process)",
         SubagentStatus.Running => "background task ${record.id}: still running (pid ${record.pid})",
     }
+    if output_text.is_empty() { head } else { "$head\noutput:\n$output_text" }
 }
 
 /// Counts records by status: (completed, failed, running, unknown).
@@ -943,7 +975,7 @@ priv fn task_exec(
         std.Result.Ok(value) => value,
     }
     let cmd = build_subagent_command(binary, child_config_path.clone(), request.prompt)
-    cmd.env = std.Option.Some(build_subagent_child_env(env, depth + 1u64, resolved.model))
+    let child_env = build_subagent_child_env(env, depth + 1u64, resolved.model)
     cmd.timeout_ns = subagent_budget_ns(config)
     if request.background {
         // The record carries the profile the task actually resolved to, not
@@ -952,8 +984,9 @@ priv fn task_exec(
             std.Option.Some(name) => name,
             std.Option.None => request.profile.clone(),
         }
-        task_background(call_id, request, mut cmd, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid)
+        task_background(call_id, request, mut cmd, move child_env, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid)
     } else {
+        cmd.env = .Some(child_env)
         defer subagent_remove_quiet(child_config_path.clone())
         run_process_cancellable(cmd, config, call_id, false)?
     }
@@ -1095,7 +1128,7 @@ priv fn task_batch_run(
 /// Spawns a detached background subagent, records it in the tracker, and
 /// reports the pid. Spawn, detach, or tracker failures report honestly
 /// instead of pretending the task started.
-priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, move child_env: Vec<str>, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
     let output_path = subagent_output_path(artifact_dir, call_id)
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -1105,6 +1138,8 @@ priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: st
         reset_sigpipe: true,
         detached: true,
     }
+    child_env.push("${HARNESS_SUBAGENT_RESULT_BASE_ENV}=${output_path}")
+    cmd.env = .Some(child_env)
     cmd.timeout_ns = 0u64
     let child_opt: std.Option<std.sys.IoChild> = try {
         std.Option.Some(std.sys.spawn_io(cmd, options)?)
@@ -1140,7 +1175,8 @@ priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: st
     if !save_subagent_records(tracker, artifact_dir, records) {
         return subagent_failure(call_id, "background subagent started (pid ${pid}) but the subagent tracker could not be updated; wait cannot collect it")
     }
-    subagent_result(call_id, true, "started background subagent ${pid}; use wait to collect its output", "")
+    let notice = "started background subagent ${pid} (task ${call_id}); use wait to collect its output"
+    subagent_result(call_id, true, notice, "")
 }
 
 /// Runs the wait tool with the live liveness probe: settles tracked
@@ -1195,7 +1231,7 @@ pub fn wait_run_with_probe(
     }
     let lines: Vec<str> = []
     for record in settled {
-        let output_text = if record.status is SubagentStatus.Completed && record.output_path.len() > 0u64 {
+        let output_text = if (record.status is SubagentStatus.Completed || record.status is SubagentStatus.Failed) && !record.output_path.is_empty() {
             match subagent_read_output_text(record.output_path, cap) {
                 std.Option.Some(text) => text,
                 std.Option.None => "(output unavailable)",
@@ -1220,17 +1256,22 @@ pub fn wait_run_with_probe(
     for record in settled {
         if record.status is SubagentStatus.Running {
             remaining.push(record.clone())
-        } else {
-            // The task settled and its output was delivered: the isolated
-            // child config copy is no longer needed by anyone.
-            subagent_remove_quiet(subagent_child_config_path(artifact_dir, record.id))
         }
     }
     let out = summary
     for line in lines {
         out = "$out\n$line"
     }
-    if !save_subagent_records(tracker, artifact_dir, remaining) {
+    if save_subagent_records(tracker, artifact_dir, remaining) {
+        for record in settled {
+            if !(record.status is .Running) {
+                subagent_remove_quiet(subagent_child_config_path(artifact_dir, record.id))
+                if !record.output_path.is_empty() {
+                    subagent_remove_quiet(subagent_completion_path(record.output_path, record.pid))
+                }
+            }
+        }
+    } else {
         out = "$out\nwarning: could not update the subagent tracker; later waits may re-report settled tasks"
     }
     subagent_result(call_id, ok, out, error)
@@ -1241,7 +1282,7 @@ pub fn wait_run_with_probe(
 /// missing, unreadable, oversized, or malformed tracker reads as no records,
 /// so a corrupted file can never crash or exhaust the caller.
 pub fn subagent_records_for(artifact_dir: view str) -> Vec<SubagentRecord> needs { std.sys.Fs } {
-    load_subagent_records(subagent_tracker_path(artifact_dir))
+    settle_subagent_pass(load_subagent_records(subagent_tracker_path(artifact_dir)), { (_: u64) -> SubagentPeek => .Running })
 }
 
 /// Sends `SIGTERM` to `pid` through the process layer and reports whether the
@@ -1288,7 +1329,7 @@ pub fn cancel_subagent_with_kill(
         return false
     }
     let running = records[target].status is SubagentStatus.Running
-    if !running || !kill(records[target].pid) {
+    if !running || subagent_completion(records[target]).is_some() || !kill(records[target].pid) {
         return false
     }
     let remaining: Vec<SubagentRecord> = []
@@ -1305,6 +1346,9 @@ pub fn cancel_subagent_with_kill(
     // The cancelled child will not run again, so its isolated config copy is
     // dead weight; remove it quietly, mirroring the settle-time cleanup.
     subagent_remove_quiet(subagent_child_config_path(artifact_dir, id))
+    if !records[target].output_path.is_empty() {
+        subagent_remove_quiet(subagent_completion_path(records[target].output_path, records[target].pid))
+    }
     true
 }
 
@@ -1376,7 +1420,7 @@ priv fn subagent_status_line(record: view SubagentRecord) -> str {
 /// one line per record in tracker order. An empty or corrupted tracker yields
 /// no lines.
 pub fn subagent_status_lines(artifact_dir: view str) -> Vec<str> needs { std.sys.Fs } {
-    let records = load_subagent_records(subagent_tracker_path(artifact_dir))
+    let records = subagent_records_for(artifact_dir)
     let lines: Vec<str> = []
     for record in records {
         lines.push(subagent_status_line(record))
@@ -1853,27 +1897,29 @@ test "output file names sanitize ids and cap length" {
 }
 
 test "settle pass transitions running records by probe outcome" {
-    let records: Vec<SubagentRecord> = [
-        SubagentRecord { id: "a", prompt: "p", description: "", model: "", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
-        SubagentRecord { id: "b", prompt: "p", description: "", model: "", profile: "", pid: 2u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
-        SubagentRecord { id: "c", prompt: "p", description: "", model: "", profile: "", pid: 3u64, output_path: "o", status: SubagentStatus.Failed, exit_code: 3 },
-    ]
-    let settled = settle_subagent_pass(records, { (pid: u64) -> SubagentPeek =>
-        if pid == 1u64 {
-            SubagentPeek.Exited { code: 0 }
-        } else if pid == 2u64 {
-            SubagentPeek.Signaled { number: 9 }
-        } else {
-            SubagentPeek.Gone
-        }
-    })
-    assert settled.len() == 3u64
-    assert settled[0].status is SubagentStatus.Completed && settled[0].exit_code == 0
-    assert settled[1].status is SubagentStatus.Failed && settled[1].exit_code == -10
-    assert settled[2].status is SubagentStatus.Failed && settled[2].exit_code == 3
-    let (completed, failed, running, unknown) = subagent_wait_counts(settled.view_of())
-    assert completed == 1u64 && failed == 2u64 && running == 0u64 && unknown == 0u64
-    assert !subagent_has_running(settled.view_of())
+    provide { std.sys.MemFs } {
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "a", prompt: "p", description: "", model: "", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "b", prompt: "p", description: "", model: "", profile: "", pid: 2u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
+            SubagentRecord { id: "c", prompt: "p", description: "", model: "", profile: "", pid: 3u64, output_path: "o", status: SubagentStatus.Failed, exit_code: 3 },
+        ]
+        let settled = settle_subagent_pass(records, { (pid: u64) -> SubagentPeek =>
+            if pid == 1u64 {
+                SubagentPeek.Exited { code: 0 }
+            } else if pid == 2u64 {
+                SubagentPeek.Signaled { number: 9 }
+            } else {
+                SubagentPeek.Gone
+            }
+        })
+        assert settled.len() == 3u64
+        assert settled[0].status is SubagentStatus.Completed && settled[0].exit_code == 0
+        assert settled[1].status is SubagentStatus.Failed && settled[1].exit_code == -10
+        assert settled[2].status is SubagentStatus.Failed && settled[2].exit_code == 3
+        let (completed, failed, running, unknown) = subagent_wait_counts(settled.view_of())
+        assert completed == 1u64 && failed == 2u64 && running == 0u64 && unknown == 0u64
+        assert !subagent_has_running(settled.view_of())
+    }
 }
 
 test "task lines report status, output, and exit details" {
@@ -1929,18 +1975,17 @@ test "tracker round-trips parent linkage and omits it when unset" {
 }
 
 test "settle carries parent linkage over onto the settled record" {
-    let records: Vec<SubagentRecord> = [
-        SubagentRecord { id: "a", prompt: "p", description: "", model: "m", profile: "", pid: 1u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1, parent_session: .Some("/s.jsonl"), parent_pid: .Some(3u64) },
-    ]
-    let settled = settle_subagent_pass(records, { (pid: u64) -> SubagentPeek => SubagentPeek.Exited { code: 0 } })
-    assert settled.len() == 1u64
-    assert settled[0].status is SubagentStatus.Completed
-    assert match settled[0].parent_session { .Some(value) => value == "/s.jsonl", .None => false }
-    assert match settled[0].parent_pid { .Some(value) => value == 3u64, .None => false }
-    // A vanished child keeps its linkage but reports honestly as unknown.
-    let lost = settle_subagent_pass(vec_one_linked(), { (pid: u64) -> SubagentPeek => SubagentPeek.Gone })
-    assert lost[0].status is SubagentStatus.Unknown && lost[0].exit_code == -1
-    assert match lost[0].parent_pid { .Some(value) => value == 3u64, .None => false }
+    provide { std.sys.MemFs } {
+        let settled = settle_subagent_pass(vec_one_linked(), { (pid: u64) -> SubagentPeek => SubagentPeek.Exited { code: 0 } })
+        assert settled.len() == 1u64
+        assert settled[0].status is SubagentStatus.Completed
+        assert match settled[0].parent_session { .Some(value) => value == "/s.jsonl", .None => false }
+        assert match settled[0].parent_pid { .Some(value) => value == 3u64, .None => false }
+        // A vanished child keeps its linkage but reports honestly as unknown.
+        let lost = settle_subagent_pass(vec_one_linked(), { (pid: u64) -> SubagentPeek => SubagentPeek.Gone })
+        assert lost[0].status is SubagentStatus.Unknown && lost[0].exit_code == -1
+        assert match lost[0].parent_pid { .Some(value) => value == 3u64, .None => false }
+    }
 }
 
 /// Test helper: one linked Running record for settle probes.

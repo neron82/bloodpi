@@ -1351,13 +1351,18 @@ priv fn apply_layer_to_builder(
 /// built-in defaults, the global layer, the project layer, the target file,
 /// then the HARNESS_* environment overlay (`effective`). File layers merge
 /// per top-level key - a higher layer replaces whole keys, scalars and arrays
-/// alike. Missing global/project layers are inert; the target file must
-/// exist; any malformed layer fails closed with its path.
+/// alike. Missing global/project layers are inert; a target distinct from the
+/// canonical global path must exist; a target equal to the canonical global
+/// path is applied once as the global layer below the project layer, never
+/// re-applied on top. Any malformed layer fails closed with its path.
 pub fn load_layered_config(target: str) -> Result<LayeredConfig, ConfigLayerError> needs { std.sys.Fs, std.sys.Env } {
     let builder: std.json.ObjectBuilder = std.json.object()
     let layers: Vec<ConfigLayer> = []
     let global_path: str = global_config_path()
-    if !global_path.is_empty() && target != global_path {
+    // The global layer stacks below the project layer even when the launch
+    // target is the canonical global file itself: that file is applied once,
+    // at the global position, and never re-applied above the project.
+    if !global_path.is_empty() {
         match apply_layer_to_builder(mut builder, global_path.clone()) {
             .Ok(option) => {
                 if option is .Some(parsed) {
@@ -1378,17 +1383,20 @@ pub fn load_layered_config(target: str) -> Result<LayeredConfig, ConfigLayerErro
             .Err(error) => return .Err(error),
         }
     }
+    // Only a distinct target stacks last and must exist; a target equal to
+    // the canonical global path was already applied as the global layer.
     let target_is_default_global = !global_path.is_empty() && target == global_path
-    match apply_layer_to_builder(mut builder, target.clone()) {
-        .Ok(option) => {
-            if option is .Some(parsed) {
-                let scope = if target_is_default_global { ConfigScope.Global } else { ConfigScope.Config }
-                layers.push(ConfigLayer { scope: scope, path: target.clone(), config: parsed.config, keys: parsed.keys })
-            } else if !target_is_default_global {
-                return .Err(ConfigLayerError.Unreadable { path: target.clone() })
-            }
-        },
-        .Err(error) => return .Err(error),
+    if !target_is_default_global {
+        match apply_layer_to_builder(mut builder, target.clone()) {
+            .Ok(option) => {
+                if option is .Some(parsed) {
+                    layers.push(ConfigLayer { scope: ConfigScope.Config, path: target.clone(), config: parsed.config, keys: parsed.keys })
+                } else {
+                    return .Err(ConfigLayerError.Unreadable { path: target.clone() })
+                }
+            },
+            .Err(error) => return .Err(error),
+        }
     }
     let merged_text: str = std.json.encode(builder.finish())
     let decoded: Option<Config> = try {
@@ -1708,6 +1716,42 @@ test "layered config precedence: defaults < global < project < target < env" {
         assert layered.layers[0].scope is ConfigScope.Global
         assert layered.layers[1].scope is ConfigScope.Project
         assert layered.layers[2].scope is ConfigScope.Config
+    }
+}
+
+test "canonical default target keeps the project layer above the global file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("PWD", "/work")
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/config.json", r#"{"model":"global-model","workers":2}"#)?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/projects/work/config.json", r#"{"model":"project-model"}"#)?
+        // A launch whose target is the canonical global path applies the
+        // global file once, below the project layer: the project wins.
+        let layered = load_layered_config("/home/u/.bloodpi/config.json")?
+        assert layered.config.model == "project-model"
+        // Keys the project layer does not carry keep the global value.
+        assert layered.config.workers == 2u64
+        // Layers report lowest-precedence first: the global file once, then
+        // the project, with no duplicate top layer for the canonical target.
+        assert layered.layers.len() == 2u64
+        assert layered.layers[0].scope is ConfigScope.Global
+        assert layered.layers[0].path == "/home/u/.bloodpi/config.json"
+        assert layered.layers[1].scope is ConfigScope.Project
+        // Provenance matches the merge order: project outranks global.
+        let carrying = layer_carrying_codes(layered.layers.view_of(), "model")
+        assert carrying.len() == 2u64
+        assert carrying[0] == "project"
+        assert carrying[1] == "global"
+        // A missing default global target stays inert: only the project layer.
+        std.sys.Env.Test.set("HOME", "/home/v")
+        std.sys.Fs.make_dir_all("/home/v/.bloodpi/projects/work")?
+        std.sys.Fs.write_atomic("/home/v/.bloodpi/projects/work/config.json", r#"{"model":"project-model"}"#)?
+        let missing_global = load_layered_config("/home/v/.bloodpi/config.json")?
+        assert missing_global.config.model == "project-model"
+        assert missing_global.layers.len() == 1u64
+        assert missing_global.layers[0].scope is ConfigScope.Project
     }
 }
 

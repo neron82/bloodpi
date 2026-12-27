@@ -539,16 +539,8 @@ priv fn decode_responses_chunk(payload: str) -> Vec<StreamEvent> fails { std.jso
         let stop_reason = if event_type == "response.incomplete" { "length".clone() } else { "stop".clone() }
         let usage_opt: Option<StreamUsage> = .None
         if response is .Some(r) && r.kind()? is .Object {
-            if responses_output_has_tool_call(r)? {
-                stop_reason = "toolUse".clone()
-            } else if event_type == "response.incomplete" {
-                let details = r.opt_field("incomplete_details")?
-                if details is .Some(d) && d.kind()? is .Object {
-                    let reason = (d.opt_str("reason")?) ?? ""
-                    if reason != "max_output_tokens" && !reason.is_empty() {
-                        stop_reason = "stop".clone()
-                    }
-                }
+            if event_type == "response.completed" && (responses_output_has_tool_call(r)?) {
+                stop_reason = "toolUse"
             }
             let usage = r.opt_field("usage")?
             if usage is .Some(u) && u.kind()? is .Object {
@@ -1407,6 +1399,11 @@ test "responses failed and error frames become stream errors" {
         .Error { message } => message == "upstream down",
         _ => false,
     }
+}
+
+test "responses incomplete is length even if terminal output contains a tool call" {
+    let events = decode_responses_chunk(r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","name":"write","call_id":"c1","arguments":"{}"}]}}"#)?
+    assert events[0u64] is .Finish { stop_reason, .. } && stop_reason == "length"
 }
 
 test "responses completed maps plain text turn to stop" {

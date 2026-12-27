@@ -14,6 +14,7 @@ pub struct SkillInfo {
     pub name: str
     pub description: str
     pub path: str
+    pub disable_model_invocation: bool
 }
 
 @derive(std.Eq, std.Show)
@@ -119,6 +120,7 @@ pub fn parse_skill_document(dir_name: str, text: str) -> SkillInfo {
     let (frontmatter, body) = skill_frontmatter_body(text.clone())
     let name = ""
     let description = ""
+    let disable_model_invocation = false
     let position = 0u64
     while position < frontmatter.len() {
         let end = match std.text.find_sub_in(frontmatter, position, frontmatter.len(), "\n") {
@@ -136,6 +138,8 @@ pub fn parse_skill_document(dir_name: str, text: str) -> SkillInfo {
             if !value.is_empty() {
                 description = value
             }
+        } else if line.starts_with("disable-model-invocation:") {
+            disable_model_invocation = skill_unquote(line["disable-model-invocation:".len()..]) == "true"
         }
         position = end + 1u64
     }
@@ -147,7 +151,7 @@ pub fn parse_skill_document(dir_name: str, text: str) -> SkillInfo {
     }
     // One logical line: catalog entries must not break their rendering.
     let cleaned = std.text.replace(description.clone(), "\n", " ")
-    SkillInfo { id: dir_name.clone(), name: name.clone(), description: cleaned.clone(), path: dir_name.clone() }
+    SkillInfo { id: dir_name.clone(), name, description: cleaned, path: dir_name.clone(), disable_model_invocation }
 }
 
 /// Read a skill file bounded and UTF-8-safe, returning `.None` for missing,
@@ -210,15 +214,19 @@ pub fn discover_skills(root: str) -> Vec<SkillInfo> needs { std.sys.Fs } {
 
 /// Compact skills catalog for a prompt block; empty when no skills exist.
 pub fn render_skill_catalog(skills: Vec<SkillInfo>) -> str {
-    if skills.is_empty() {
-        return ""
-    }
-    let out = std.text.with_capacity(128u64 + skills.len() * 96u64)
-    out.push("<available_skills>\n")
+    let out = ""
     for skill in skills {
+        if skill.disable_model_invocation {
+            continue()
+        }
+        if out.is_empty() {
+            out.push("<available_skills>\n")
+        }
         out.push("- ${skill.name}: ${skill.description} (read with path `skill://${skill.id}`)\n")
     }
-    out.push("</available_skills>")
+    if !out.is_empty() {
+        out.push("</available_skills>")
+    }
     out
 }
 
@@ -392,6 +400,21 @@ test "skill discovery parses frontmatter and falls back to directory and heading
         assert catalog.contains("Alpha Tool: Does alpha things")
         assert catalog.contains("skill://beta")
         assert catalog.contains("</available_skills>")
+    }
+}
+
+test "manual-only skills stay readable but never enter the prompt catalog" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/skills/manual")?
+        std.sys.Fs.write_atomic("/skills/manual/SKILL.md", "---\nname: Manual skill\ndisable-model-invocation: true\n---\nManual instructions")?
+        let skills = discover_skills("/skills")
+        assert skills.len() == 1u64 && skills[0u64].name == "Manual skill"
+        assert render_skill_catalog(skills) == ""
+        assert resolve_skill_read_configured("/skills", [], [], [], "manual") is .Ok(text) && text.contains("Manual instructions")
+        std.sys.Fs.make_dir_all("/skills/automatic")?
+        std.sys.Fs.write_atomic("/skills/automatic/SKILL.md", "---\ndisable-model-invocation: false\n---\n# Automatic skill")?
+        let catalog = skills_catalog_for_root("/skills")
+        assert catalog.contains("skill://automatic") && !catalog.contains("skill://manual")
     }
 }
 

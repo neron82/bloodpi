@@ -24,11 +24,20 @@ namespace bloodpi
 // layer's contract).
 //
 // `append_journal_entry_file` encodes one entry with `journal_encode_entry`
-// and appends `line + "\n"` through an `OpenHow.Append` descriptor
-// (`O_WRONLY | O_CREAT | O_APPEND`: the kernel seeks to end, one write
-// syscall, no read-back, no size cap; the file is created when missing).
-// The caller owns header-first validity: appending to a missing or
-// header-less file produces a journal `journal_parse_lenient` reports
+// and appends it through an `OpenHow.Append` descriptor (`O_WRONLY | O_CREAT
+// | O_APPEND`: the kernel seeks to end, one write syscall, no size cap; the
+// file is created when missing). Before the write, a bounded tail probe
+// (one `stat` plus one byte `read_at`) decides whether a leading `\n`
+// separator is needed: when the existing file ends mid-line - an
+// unterminated final record or a torn trailing line from an interrupted
+// write - the record is emitted behind a separator so it lands on its own
+// line. Existing bytes are never modified or rewritten: a valid
+// unterminated record stays valid (now terminated), a torn tail stays one
+// malformed line for `journal_parse_lenient` to count and skip, and the
+// saved bytes remain a verbatim prefix of the appended file. Missing,
+// empty, and newline-terminated files need no separator and append exactly
+// as before. The caller owns header-first validity: appending to a missing
+// or header-less file produces a journal `journal_parse_lenient` reports
 // `invalid_header` for.
 //
 // Omitted deliberately: session-manager migration, branch/compaction logic,
@@ -68,13 +77,45 @@ pub fn write_journal_file_atomic(path: str, header: JournalSessionHeader, entrie
 
 /// Appends one entry as a single `line + "\n"` record in append mode. Creates
 /// `path` when missing; the caller owns header-first journal validity.
+///
+/// Record-boundary safety: when the existing file ends mid-line - an
+/// unterminated final record, or a torn trailing line from an interrupted
+/// write - the record is emitted behind a single `\n` separator so it lands
+/// on its own line instead of being glued onto the tail. Existing bytes are
+/// never modified or rewritten: a valid unterminated record stays valid
+/// (now terminated), and a torn tail stays one malformed line for
+/// `journal_parse_lenient` to count and skip. The boundary probe is bounded
+/// - one `stat` for the size plus one byte read at the tail offset - never
+/// a whole-file copy. Missing, empty and newline-terminated files append as
+/// before. Other I/O failures propagate instead of risking a glued record.
 pub fn append_journal_entry_file(path: str, entry: JournalEntry) needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
     let line: str = journal_encode_entry(entry)?
-    let record: str = "${line}\n"
+    let record: str = if (journal_tail_lacks_newline(path)?) { "\n${line}\n" } else { "${line}\n" }
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, record)?
     std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn journal_tail_lacks_newline(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return false
+            }
+            fail std.sys.io(kind, path)
+        },
+    }
+    if len == 0u64 {
+        return false
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let read = std.sys.Fs.read_at(fd, len - 1u64, 1u64, mut buf)?
+    read != 1u64 || buf.view_of()[0u64] != 10u8
 }
 
 priv fn journal_io_test_header() -> JournalSessionHeader {
@@ -191,5 +232,63 @@ test "journal io appends entry lines in append mode" {
         let expected_line: str = journal_encode_entry(first)?
         let fresh: str = std.sys.Fs.read_text("/fresh.jsonl")?
         assert fresh == "${expected_line}\n"
+        // An empty existing file gets the bare record: no leading separator.
+        std.sys.Fs.write_atomic("/empty.jsonl", "")?
+        append_journal_entry_file("/empty.jsonl", second)?
+        let expected_second_line: str = journal_encode_entry(second)?
+        let empty: str = std.sys.Fs.read_text("/empty.jsonl")?
+        assert empty == "${expected_second_line}\n"
+    }
+}
+
+test "journal io append separates an unterminated final record from the new entry" {
+    provide { std.sys.MemFs } {
+        let header = journal_io_test_header()
+        let first = journal_io_test_entry("e1", .None, r#"{"role":"user"}"#)?
+        let second = journal_io_test_entry("e2", .Some("e1"), r#"{"role":"assistant"}"#)?
+        let third = journal_io_test_entry("e3", .Some("e2"), r#"{"role":"user"}"#)?
+        // Header plus two entries, the final record deliberately unterminated.
+        let seeded: str = "${journal_encode_header(header)}\n${journal_encode_entry(first)?}\n${journal_encode_entry(second)?}"
+        std.sys.Fs.write_atomic("/journal.jsonl", seeded)?
+        append_journal_entry_file("/journal.jsonl", third)?
+        let text: str = std.sys.Fs.read_text("/journal.jsonl")?
+        // The original bytes survive verbatim as a prefix; the new record
+        // lands on its own line behind a single separator.
+        assert std.text.starts_with(text, seeded)
+        assert text == "${seeded}\n${journal_encode_entry(third)?}\n"
+        // Replay keeps the previously unterminated record and the new one.
+        let loaded_opt: Option<JournalLoadResult> = load_journal_file("/journal.jsonl", 65_536)?
+        assert loaded_opt is .Some(loaded) && loaded.malformed_lines == 0
+        assert loaded_opt is .Some(loaded2) && loaded2.invalid_header == false
+        assert loaded_opt is .Some(loaded3) && loaded3.header is .Some(value) && value.id == "s1"
+        assert loaded_opt is .Some(loaded4) && loaded4.entries.len() == 3
+        assert loaded_opt is .Some(loaded5) && loaded5.entries[2].id == "e3"
+    }
+}
+
+test "journal io append leaves a torn trailing line malformed and lands the new entry after it" {
+    provide { std.sys.MemFs } {
+        let header = journal_io_test_header()
+        let first = journal_io_test_entry("e1", .None, r#"{"role":"user"}"#)?
+        let second = journal_io_test_entry("e2", .Some("e1"), r#"{"role":"assistant"}"#)?
+        // Valid header plus one entry, then a half-written torn line with no
+        // terminating newline (an interrupted write mid-record).
+        let torn: str = "{\"type\":\"message\",\"id\":\"e9\",\"parentId\":null,\"timestamp\":\"t\",\"role\":\"user\",\"content\":\"hello w"
+        let seeded: str = "${journal_encode_header(header)}\n${journal_encode_entry(first)?}\n${torn}"
+        std.sys.Fs.write_atomic("/journal.jsonl", seeded)?
+        append_journal_entry_file("/journal.jsonl", second)?
+        let text: str = std.sys.Fs.read_text("/journal.jsonl")?
+        // The saved bytes are an exact prefix: nothing was rewritten.
+        assert std.text.starts_with(text, seeded)
+        assert text == "${seeded}\n${journal_encode_entry(second)?}\n"
+        // The torn tail stays one counted malformed line; the valid prefix
+        // and the newly appended record both survive replay.
+        let loaded_opt: Option<JournalLoadResult> = load_journal_file("/journal.jsonl", 65_536)?
+        assert loaded_opt is .Some(loaded) && loaded.malformed_lines == 1
+        assert loaded_opt is .Some(loaded2) && loaded2.invalid_header == false
+        assert loaded_opt is .Some(loaded3) && loaded3.header is .Some(value) && value.id == "s1"
+        assert loaded_opt is .Some(loaded4) && loaded4.entries.len() == 2
+        assert loaded_opt is .Some(loaded5) && loaded5.entries[0].id == "e1"
+        assert loaded_opt is .Some(loaded6) && loaded6.entries[1].id == "e2"
     }
 }

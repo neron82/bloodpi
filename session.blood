@@ -91,13 +91,37 @@ pub fn load_or_new_conversation(path: str, system_prompt: str, max_turns: u64) -
     conversation
 }
 
+/// Records a durable clear before replacing the live context. Missing
+/// journals represent sessions with no stored history and need no marker.
+pub fn append_conversation_clear(path: str) needs { std.sys.Fs, std.sys.Clock } fails { JournalWireError, std.sys.IoError, std.Malformed } {
+    if path.is_empty() {
+        return
+    }
+    let .Some(journal) = load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)? else { return }
+    if journal.invalid_header {
+        fail std.Malformed { at: 0 }
+    }
+    let id = "clear-${journal.entries.len()}"
+    let payload = std.json.object()
+    payload.push("clearsConversation", .Bool { value: true })
+    append_journal_entry_file(path, JournalEntry {
+        r#type: CONTEXT_NOTES_RESET_BOUNDARY_TYPE,
+        id,
+        parent_id: journal_auto_last_entry_id(journal.entries),
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        payload: std.json.ObjectBuilder.finish(payload),
+    })?
+}
+
 /// Appends the journal entries for this conversation to `path`, dispatching
-/// on the journal's compaction state:
+/// on the journal's active context boundary:
 ///
-/// * No journal, or a journal without a usable compaction entry: positional
+/// * No journal, or a journal without a clear or usable compaction: positional
 ///   append — refresh stale `conversation-init` metadata, then append the
 ///   message entries whose positional `msg-<i>` id is missing. Same rules as
 ///   `append_conversation_journal`.
+/// * Journal with a clear and no subsequent compaction: all live messages
+///   append under `<clear-entry-id>-msg-<i>`, never reusing old message ids.
 /// * Journal with a usable compaction entry: compacted append — the compacted
 ///   prefix (summary + kept tail) is already on disk under the compaction
 ///   entry's ids, so only the live messages after the boundary are appended,
@@ -110,7 +134,6 @@ pub fn load_or_new_conversation(path: str, system_prompt: str, max_turns: u64) -
 /// (or, for a missing, header-less, or unparsable file, repairs with a full
 /// atomic write, matching `append_conversation_journal`).
 pub fn append_conversation_journal_auto(path: str, conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
-    let (header, entries) = conversation_journal(conversation, session_id, timestamp, cwd)
     // Invalid UTF-8 cannot be parsed or appended to: repair with a full write,
     // the same way a missing or header-less file is repaired.
     let existing: Option<JournalLoadResult> = try {
@@ -119,18 +142,20 @@ pub fn append_conversation_journal_auto(path: str, conversation: view Conversati
         std.Malformed { .. } => .None,
         _ => ?,
     }
-    let .Some(loaded) = existing else {
-        write_journal_file_atomic(path, header, entries)?
-        return journal_auto_last_entry_id(entries)
+    if existing is .Some(loaded) && !loaded.invalid_header {
+        if conversation_journal_latest_compaction(loaded.entries) is .Some(state) {
+            return append_journal_segment(path, loaded, state.entry.id, state.tail_entry_ids.len() + 1u64, conversation, timestamp)?
+        }
+        let start = conversation_journal_active_start(loaded.entries.view_of())
+        if start > 0u64 {
+            return append_journal_segment(path, loaded, loaded.entries[start - 1u64].id, 0u64, conversation, timestamp)?
+        }
+        let (_, entries) = conversation_journal(conversation, session_id, timestamp, cwd)
+        return append_journal_positional(path, loaded, entries, conversation, timestamp)?
     }
-    if loaded.invalid_header {
-        write_journal_file_atomic(path, header, entries)?
-        return journal_auto_last_entry_id(entries)
-    }
-    match conversation_journal_latest_compaction(loaded.entries) {
-        .None => append_journal_positional(path, loaded, entries, conversation, timestamp)?,
-        .Some(state) => append_journal_compacted(path, loaded, state, conversation, timestamp)?,
-    }
+    let (header, entries) = conversation_journal(conversation, session_id, timestamp, cwd)
+    write_journal_file_atomic(path, header, entries)?
+    journal_auto_last_entry_id(entries)
 }
 
 /// The id of the last entry in `entries`, or `.None` when empty.
@@ -140,13 +165,6 @@ priv fn journal_auto_last_entry_id(entries: Vec<JournalEntry>) -> Option<str> {
         return .None
     }
     .Some(entries[count - 1].id.clone())
-}
-
-/// The kept-tail entry ids plus the summary message define the compacted
-/// prefix length: everything before it is already on disk under the
-/// compaction entry's ids.
-priv fn journal_compacted_prefix_len(state: JournalCompactionState) -> u64 {
-    state.tail_entry_ids.len() + 1
 }
 
 /// Positional append: refresh stale metadata, then append the message entries
@@ -190,13 +208,9 @@ priv fn append_journal_positional(path: str, loaded: JournalLoadResult, entries:
     if has_last { .Some(last_id) } else { .None }
 }
 
-/// Compacted append: only the live messages after the compaction boundary are
-/// appended, under `<compaction-entry-id>-msg-<j>` ids chained after the last
-/// disk entry. Stale metadata is still refreshed. Position `j` counts entries
-/// past the boundary, so a skipped (already-present) message keeps the chain
-/// stable across re-appends.
-priv fn append_journal_compacted(path: str, loaded: JournalLoadResult, state: JournalCompactionState, conversation: view Conversation, timestamp: str) -> Option<str> needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
-    let compacted_len: u64 = journal_compacted_prefix_len(state)
+/// Append messages after a clear or compaction boundary under the marker's
+/// namespace. A compaction also skips the summary and already-written tail.
+priv fn append_journal_segment(path: str, loaded: JournalLoadResult, boundary_id: str, kept_count: u64, conversation: view Conversation, timestamp: str) -> Option<str> needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
     let present_ids: Set<str> = Set.new()
     let last_id: str = ""
     let has_last: bool = false
@@ -222,11 +236,11 @@ priv fn append_journal_compacted(path: str, loaded: JournalLoadResult, state: Jo
         has_last = true
     }
     let messages = conversation.messages
-    let index: u64 = compacted_len
+    let index: u64 = kept_count
     let position: u64 = 0
     while index < messages.len() {
         let .Some(message) = messages.get_cloned(index) else { break }
-        let entry_id: str = "${state.entry.id}-msg-${position}"
+        let entry_id: str = "${boundary_id}-msg-${position}"
         if !present_ids.contains(entry_id) {
             let parent: Option<str> = if has_last { .Some(last_id.clone()) } else { .None }
             append_journal_entry_file(path, conversation_journal_message_entry(message, entry_id.clone(), parent, timestamp))?
@@ -366,6 +380,40 @@ test "auto append repairs a missing journal with a full write" {
         let loaded = load_conversation("/fresh.jsonl")?
         assert loaded.messages.len() == 1
         assert loaded.messages[0].content == "hello"
+    }
+}
+
+test "clear starts a durable empty context and keeps the previous journal" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        for compacted in [false, true] {
+            let path = if compacted { "/compacted.jsonl" } else { "/ordinary.jsonl" }
+            let old = Conversation.new("system", 3)
+            old.append_user("old prompt")
+            old.append_user("kept tail")
+            old.turns = 1u64
+            append_conversation_journal(path, old, "sess", "2026-01-01T00:00:00Z", ".")?
+            if compacted {
+                let summary = CompactionSummary { summary: "previous context", short_summary: .None }
+                let parent: Option<str> = .Some("msg-1")
+                let entry = compaction_entry_from_summary(summary, "compaction-0", parent.clone(), "2026-01-01T00:00:01Z", "msg-1", 500u64, .Some(50u64), .Some(CompactionMethod.Remote))
+                append_journal_entry_file(path, conversation_journal_compaction_entry(entry, parent)?)?
+            }
+            assert context_notes_append_reset_marker(path)
+            assert !load_conversation(path)?.messages.is_empty()
+            let original = std.sys.Fs.read_text(path)?
+            append_conversation_clear(path)?
+            assert load_conversation(path)?.messages.is_empty()
+            let fresh = Conversation.new("system", 3)
+            fresh.append_user("new prompt")
+            fresh.turns = 1u64
+            append_conversation_journal(path, fresh, "sess", "2026-01-01T00:01:00Z", ".")?
+            append_conversation_journal(path, fresh, "sess", "2026-01-01T00:01:00Z", ".")?
+            let replayed = load_conversation(path)?
+            assert replayed.messages.len() == 1u64
+            assert replayed.messages[0u64].content == "new prompt"
+            assert replayed.turns == 1u64
+            assert std.sys.Fs.read_text(path)?.starts_with(original)
+        }
     }
 }
 

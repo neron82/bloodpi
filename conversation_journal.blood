@@ -118,8 +118,25 @@ pub fn conversation_journal(conversation: view Conversation, session_id: str, ti
     (header, entries)
 }
 
-/// Rebuilds a `Conversation` from parsed journal entries. Unknown entry types
-/// and malformed message payloads are skipped (see the module header); message
+/// Index of the first entry in the active context. A note-only reset marker
+/// (used by `new_context` before any successful compaction) is not a clear.
+pub fn conversation_journal_active_start(entries: [JournalEntry]) -> u64 {
+    let i = entries.len()
+    while i > 0u64 {
+        let entry = entries[i - 1u64]
+        if entry.r#type == CONTEXT_NOTES_RESET_BOUNDARY_TYPE {
+            let clears = entry.payload.get("clearsConversation") ?? std.json.Value.Null
+            if clears is .Bool { value: true } {
+                return i
+            }
+        }
+        i -= 1u64
+    }
+    0u64
+}
+
+/// Rebuilds a `Conversation` from parsed journal entries after the last clear.
+/// Unknown entry types and malformed message payloads are skipped; message
 /// order is preserved. Conversation metadata comes from the last well-formed
 /// `conversation-init` entry, or the documented defaults when there is none.
 ///
@@ -141,7 +158,9 @@ pub fn conversation_from_journal(entries: Vec<JournalEntry>) -> Conversation {
     // entry-id -> position index compaction boundaries resolve against.
     let message_ids: Vec<str> = []
     let id_positions: Map<str, u64> = Map.new<str, u64>()
-    for entry in entries {
+    let start = conversation_journal_active_start(entries.view_of())
+    for i in start..entries.len() {
+        let entry = entries[i]
         if entry.r#type == CUSTOM_ENTRY_TYPE {
             match conversation_journal_init_from_payload(entry.payload) {
                 .Some(init) => {
@@ -214,9 +233,9 @@ pub struct JournalCompactionState {
 }
 
 pub fn conversation_journal_latest_compaction(entries: Vec<JournalEntry>) -> Option<JournalCompactionState> {
-    let count: u64 = entries.len()
-    let index: u64 = count
-    while index > 0 {
+    let start = conversation_journal_active_start(entries.view_of())
+    let index: u64 = entries.len()
+    while index > start {
         index -= 1
         if entries[index].r#type != COMPACTION_ENTRY_TYPE {
             continue()
@@ -228,7 +247,7 @@ pub fn conversation_journal_latest_compaction(entries: Vec<JournalEntry>) -> Opt
         // before the compaction entry; anything else is not a boundary this
         // reader can replay.
         let kept_index: Option<u64> = .None
-        let scan: u64 = 0
+        let scan: u64 = start
         while scan < index {
             if entries[scan].id == compaction.first_kept_entry_id {
                 if entries[scan].r#type == MESSAGE_ENTRY_TYPE {
@@ -324,16 +343,16 @@ pub fn conversation_journal_message_entry(message: Message, move id: str, move p
 /// well-formed init wins), so callers can compare a rebuilt conversation's
 /// metadata against what is on disk.
 pub fn conversation_journal_last_metadata(entries: Vec<JournalEntry>) -> Option<(str, u64, u64)> {
-    let found: Option<(str, u64, u64)> = .None
-    for entry in entries {
-        if entry.r#type == CUSTOM_ENTRY_TYPE {
-            match conversation_journal_init_from_payload(entry.payload) {
-                .Some(init) => found = .Some(init),
-                .None => (),
-            }
+    let start = conversation_journal_active_start(entries.view_of())
+    let i = entries.len()
+    while i > start {
+        i -= 1u64
+        let entry = entries[i]
+        if entry.r#type == CUSTOM_ENTRY_TYPE && conversation_journal_init_from_payload(entry.payload) is .Some(init) {
+            return .Some(init)
         }
     }
-    found
+    .None
 }
 
 /// The number of entries whose payload claims the `conversation-init` custom

@@ -113,6 +113,14 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         for item in messages:
             if isinstance(item, dict) and item.get("role") == "user":
                 last_user = str(item.get("content", ""))
+        if last_user == "background fixture failure":
+            payload = b'{"error":{"message":"background fixture failure"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -730,6 +738,50 @@ def launch(config: Path, cwd: Path, extra: list[str] | None = None) -> PtySessio
     return PtySession(argv, cwd, env)
 
 
+def check_print_without_prompt(cwd: Path, config: Path) -> bool:
+    s = launch(config, cwd, ["--print"])
+    try:
+        return s.wait_for("no prompt supplied", 5.0) and s.proc.wait(timeout=2.0) == 2
+    finally:
+        s.quit()
+
+
+def check_clear_context(tmp: Path, cwd: Path, config: Path) -> bool:
+    cfg = derived_config(tmp, config, "clear-context")
+    journal = Path(json.loads(cfg.read_text(encoding="utf-8"))["session_path"])
+    s = launch(cfg, cwd)
+    try:
+        if not s.wait_for("BLOOD", 8.0):
+            return False
+        for prompt, expected in (
+            ("before-clear-marker-81", "tui answer ok"),
+            ("/clear typo", "usage: /clear"),
+            ("/clear", "context cleared"),
+            ("after-clear-marker-82", "tui answer ok"),
+        ):
+            s.raw.clear()
+            s.send_text(prompt)
+            s.send_raw(b"\r", 0.1)
+            if not s.wait_for_fresh(expected, 8.0):
+                return False
+            if not prompt.startswith("/") and not s.wait_for_fresh("ready", 5.0):
+                return False
+    finally:
+        s.quit()
+    if not journal.exists():
+        return False
+    raw = journal.read_text(encoding="utf-8")
+    if "before-clear-marker-81" not in raw or "after-clear-marker-82" not in raw:
+        return False
+    if sum(json.loads(line).get("type") == "reset_boundary" for line in raw.splitlines()) != 1:
+        return False
+    resumed = launch(cfg, cwd)
+    try:
+        return resumed.wait_for("after-clear-marker-82", 8.0) and "before-clear-marker-81" not in resumed.normalized()
+    finally:
+        resumed.quit()
+
+
 def main() -> int:
     if not BIN.exists():
         print("missing built binary", BIN)
@@ -857,6 +909,9 @@ def main() -> int:
         ok = s.wait_for("tui answer ok", 8.0)
         checks.append(("continue-flag", ok, "--continue loads newest saved transcript"))
         s.quit()
+
+        checks.append(("durable-clear", check_clear_context(tmp, cwd, config), "/clear preserves earlier journal records and only replays the new context"))
+        checks.append(("tty-print-without-prompt", check_print_without_prompt(cwd, config), "--print without a prompt exits 2 instead of waiting for terminal EOF"))
 
         # 4. Settings menu (OMP prefs style) + search + choice editors + persistence.
         s = launch(config, cwd)

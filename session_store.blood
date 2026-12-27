@@ -115,15 +115,11 @@ pub fn append_conversation_message_journal(path: str, conversation: Conversation
         write_journal_file_atomic(path, header, entries)?
         return
     }
-    // Compacted journal: the positional ids on disk belong to the
-    // pre-compaction history, so hand the append to the auto dispatcher,
-    // which chains new entries after the compaction entry.
-    match conversation_journal_latest_compaction(loaded.entries) {
-        .Some(_) => {
-            let _ = append_conversation_journal_auto(path, conversation, session_id, timestamp, cwd)?
-            return
-        },
-        .None => {},
+    // After a clear or compaction, the original positional ids do not
+    // describe the live messages; delegate to the boundary-aware writer.
+    if conversation_journal_active_start(loaded.entries.view_of()) > 0u64 || conversation_journal_latest_compaction(loaded.entries).is_some() {
+        let _ = append_conversation_journal_auto(path, conversation, session_id, timestamp, cwd)?
+        return
     }
     // Collect the ids already on disk so only genuinely new entries append.
     let present_ids: Set<str> = Set.new()
@@ -141,43 +137,7 @@ pub fn append_conversation_message_journal(path: str, conversation: Conversation
 /// rewritten. A missing file, a header-less file, or a file that is not valid
 /// UTF-8 is replaced with a full atomic write instead of an append.
 pub fn append_conversation_journal(path: str, conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> () needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
-    let (header, entries) = conversation_journal(conversation, session_id, timestamp, cwd)
-    // Invalid UTF-8 cannot be parsed or appended to: repair with a full write,
-    // the same way a missing or header-less file is repaired.
-    let existing: Option<JournalLoadResult> = try {
-        load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
-    } catch {
-        std.Malformed { .. } => .None,
-        _ => ?,
-    }
-    let .Some(loaded) = existing else {
-        write_journal_file_atomic(path, header, entries)?
-        return
-    }
-    if loaded.invalid_header {
-        write_journal_file_atomic(path, header, entries)?
-        return
-    }
-    let present_ids: Set<str> = Set.new()
-    let last_entry_id: Option<str> = .None
-    for entry in loaded.entries {
-        present_ids.insert(entry.id.clone())
-        last_entry_id = .Some(entry.id.clone())
-    }
-    let disk_metadata: Option<(str, u64, u64)> = conversation_journal_last_metadata(loaded.entries)
-    let metadata_stale: bool = match disk_metadata {
-        .Some(metadata) => {
-            let (prompt, turns, max_turns) = metadata
-            prompt != conversation.system_prompt || turns != conversation.turns || max_turns != conversation.max_turns
-        },
-        .None => true,
-    }
-    if metadata_stale {
-        let init_count: u64 = conversation_journal_init_count(loaded.entries)
-        let init_id: str = if init_count == 0u64 { CONVERSATION_INIT_ENTRY_ID.clone() } else { "conv-init-${init_count}" }
-        append_journal_entry_file(path, conversation_journal_init_entry(init_id, last_entry_id, timestamp, conversation.system_prompt, conversation.turns, conversation.max_turns))?
-    }
-    append_missing_message_entries(path, entries, present_ids)?
+    let _ = append_conversation_journal_auto(path, conversation, session_id, timestamp, cwd)?
 }
 
 /// Appends the `message` entries of `entries` whose id is not in

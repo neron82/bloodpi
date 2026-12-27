@@ -23,10 +23,10 @@ from tui_pty_acceptance import BIN, make_config, start_stub  # noqa: E402
 ROOT = VERIFY_DIR.parents[1]
 
 
-def run(args: list[str], env: dict[str, str], stdin_data: str | None = None, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+def run(args: list[str], env: dict[str, str], stdin_data: str | None = None, timeout: float = 20.0, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(BIN), *args],
-        cwd=str(ROOT),
+        cwd=cwd,
         env=env,
         input=stdin_data,
         text=True,
@@ -138,14 +138,82 @@ def main() -> int:
         before = state.count()
         r = run(["--config", str(config)], env, stdin_data="prompt from stdin")
         check("piped-stdin-auto-print", r.returncode == 0 and "tui answer ok" in r.stdout and state.count() == before + 1, "piped stdin runs headless print")
+        before = state.count()
+        for stdin_data in ("", " \t\n"):
+            r = run(["--config", str(config)], env, stdin_data=stdin_data)
+            check(
+                f"empty-headless-input-{len(stdin_data)}",
+                r.returncode == 2 and "no prompt" in r.stderr and state.count() == before,
+                "empty input exits 2 without a provider request",
+            )
 
         # Explicit agent command and --config form.
         before = state.count()
         r = run(["agent", str(config), "hello agent"], env, stdin_data="")
         check("agent-command", r.returncode == 0 and "tui answer ok" in r.stdout and state.count() == before + 1, "agent command text output")
         before = state.count()
-        r = run(["--config", str(config), "--print", "flag prompt", "two"], env, stdin_data="")
-        check("print-prompt-join", r.returncode == 0 and state.count() == before + 1, f"prompt tokens join in headless launch (rc={r.returncode} count={before}->{state.count()} out={r.stdout[:80]!r} err={r.stderr[:80]!r})")
+        no_network_config = tmp / "no-network.json"
+        no_network_config.write_text('{"allow_http":false,"allow_private_ips":false}', encoding="utf-8")
+        r = run(
+            ["--config", str(no_network_config), f"--config={config}", "--print", "--output=text", "explain", "settings"],
+            env,
+            stdin_data="piped context",
+        )
+        with state.lock:
+            messages = state.requests[-1].get("messages", []) if state.requests else []
+        check(
+            "print-prompt-join",
+            r.returncode == 0 and state.count() == before + 1
+            and any(msg.get("role") == "user" and msg.get("content") == "piped context\nexplain settings" for msg in messages),
+            f"the last config controls networking and stdin and argv both reach the model (rc={r.returncode} err={r.stderr[:120]!r})",
+        )
+
+        # Direct tools run in a disposable workspace. A real separate
+        # Bloodpi process publishes each background result back to wait.
+        tool_dir = tmp / "tools"
+        tool_dir.mkdir()
+
+        def run_tool(name: str, arguments: dict[str, object]) -> dict[str, object]:
+            result = run(["tool", name, json.dumps(arguments)], env, cwd=tool_dir)
+            if result.returncode != 0:
+                return {"ok": False, "error": result.stderr}
+            try:
+                return json.loads(result.stdout)
+            except json.JSONDecodeError:
+                return {"ok": False, "error": result.stdout}
+
+        env["HARNESS_BIN"] = str(BIN)
+        env["PWD"] = str(tool_dir)
+        for prompt, expected_ok, needle in (
+            ("background fixture success", True, "tui answer ok"),
+            ("background fixture failure", False, "failed (exit 1)"),
+        ):
+            started = run_tool("task", {"prompt": prompt, "background": True})
+            settled = run_tool("wait", {"timeout_ms": 8_000})
+            check(
+                prompt.replace(" ", "-"),
+                bool(started["ok"] and settled["ok"] == expected_ok and needle in str(settled.get("output", ""))),
+                f"wait collects live child result: {settled}",
+            )
+            after = run_tool("wait", {})
+            check(
+                f"{prompt.replace(' ', '-')}-once",
+                after.get("output") == "no pending background tasks",
+                "a second wait does not redeliver the result",
+            )
+
+        (tool_dir / "scope").mkdir()
+        (tool_dir / "scope" / "sample.txt").write_text("hit-before\nhit-inside\nhit-after\n", encoding="utf-8")
+        (tool_dir / "literal:raw").write_text("hit-literal\n", encoding="utf-8")
+        scoped = run_tool("grep", {"pattern": "hit-", "path": "scope/sample.txt:2-2"})
+        scoped_output = str(scoped.get("output", ""))
+        check("grep-line-range", bool(scoped["ok"] and "hit-inside" in scoped_output and "hit-before" not in scoped_output and "hit-after" not in scoped_output), scoped_output)
+        for selector in ("scope/sample.txt:0", "scope/sample.txt:raw", "scope:1-2", "scope/*.txt:1-2"):
+            rejected = run_tool("grep", {"pattern": "hit-", "path": selector})
+            check(f"grep-reject-{selector}", not rejected["ok"] and selector in str(rejected.get("error", "")), str(rejected))
+        literal = run_tool("grep", {"pattern": "hit-", "path": "literal:raw"})
+        check("grep-literal-colon-path", bool(literal["ok"] and "hit-literal" in str(literal.get("output", ""))), str(literal))
+        env.pop("PWD", None)
 
         # Session CLI workflow.
         sdir = tmp / "cli-sessions"
@@ -236,19 +304,24 @@ def main() -> int:
         resume_cfg["session_path"] = str(session_path)
         resume_config = tmp / "resume-config.json"
         resume_config.write_text(json.dumps(resume_cfg, indent=2), encoding="utf-8")
-        r = run(["--config", str(resume_config), "--resume", str(session_path), "--print", "follow up"], env, stdin_data="")
-        check("headless-resume", r.returncode == 0 and "tui answer ok" in r.stdout, f"--resume + --print resumes session (rc={r.returncode} out={r.stdout[:100]!r} err={r.stderr[:120]!r})")
+        r = run(["--config", str(resume_config), f"--session={session_path}", "--print", "follow up"], env, stdin_data="")
+        check("headless-resume", r.returncode == 0 and "tui answer ok" in r.stdout, f"--session + --print resumes session (rc={r.returncode} out={r.stdout[:100]!r} err={r.stderr[:120]!r})")
 
         # --fork creates a new journal and persists its path for the launch.
         fork_cfg = json.loads(config.read_text())
         fork_cfg["session_path"] = str(session_path)
         fork_cfg_path = tmp / "fork-launch-config.json"
         fork_cfg_path.write_text(json.dumps(fork_cfg, indent=2), encoding="utf-8")
-        r = run(["--config", str(fork_cfg_path), "--fork", str(session_path), "--print", "fork follow up"], env, stdin_data="")
+        r = run(["--config", str(fork_cfg_path), "--fork", str(session_path), "--print", "--output", "json", "fork follow up"], env, stdin_data="")
+        try:
+            fork_result = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            fork_result = {}
         after_fork = json.loads(fork_cfg_path.read_text())
         check(
             "headless-fork-flag",
-            r.returncode == 0 and "tui answer ok" in r.stdout and after_fork.get("session_path") != str(session_path) and Path(after_fork.get("session_path", "")).exists(),
+            r.returncode == 0 and "tui answer ok" in json.dumps(fork_result) and "forked" in r.stderr
+            and after_fork.get("session_path") != str(session_path) and Path(after_fork.get("session_path", "")).is_file(),
             f"--fork creates and selects a fork (rc={r.returncode} out={r.stdout[:80]!r} err={r.stderr[:100]!r})",
         )
 

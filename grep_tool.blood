@@ -497,7 +497,7 @@ priv fn grep_compile_exclusions(patterns: Vec<str>, target: view GrepTarget) -> 
     compiled
 }
 
-priv fn grep_resolve_scope(entries: Vec<str>) -> GrepScope needs { std.sys.Fs } {
+priv fn grep_resolve_scope(entries: Vec<str>) -> Result<GrepScope, str> needs { std.sys.Fs } {
     let raw_targets: Vec<GrepTarget> = []
     let exclusions: Vec<str> = []
     let missing: Vec<str> = []
@@ -521,17 +521,20 @@ priv fn grep_resolve_scope(entries: Vec<str>) -> GrepScope needs { std.sys.Fs } 
             let parsed: Option<ReadSelector> = try {
                 .Some(parse_read_selector(split.sel.clone())?)
             } catch {
-                err => .None,
+                _ => .None,
             };
             match parsed {
-                .Some(.Lines { ranges: value, .. }) => value,
-                _ => [],
+                .Some(.Lines { ranges: value, raw: false }) => value,
+                _ => return .Err("Invalid grep selector in `${normalized}`: use a line range such as `file:2-8`."),
             }
         } else {
             []
         };
         let ranges = parsed_ranges
         let has_glob = grep_has_glob_chars(path_part.clone()) && !grep_literal_exists(path_part.clone())
+        if has_selector && has_glob {
+            return .Err("Grep line ranges require one regular file: `${normalized}` is a glob.")
+        }
         let base = if has_glob { grep_glob_base(path_part.clone()) } else { path_part.clone() }
         let pattern = if has_glob { grep_glob_pattern(path_part.clone()) } else { "".clone() }
         if !grep_literal_exists(base.clone()) {
@@ -545,6 +548,9 @@ priv fn grep_resolve_scope(entries: Vec<str>) -> GrepScope needs { std.sys.Fs } 
         };
         let is_dir = stat_kind is .Some(kind) && kind is std.sys.FileKind.Dir
         let is_file = stat_kind is .Some(kind) && kind is std.sys.FileKind.File
+        if has_selector && !is_file {
+            return .Err("Grep line ranges require one regular file: `${normalized}`.")
+        }
         if has_glob && !is_dir {
             missing.push(normalized)
             continue
@@ -587,7 +593,7 @@ priv fn grep_resolve_scope(entries: Vec<str>) -> GrepScope needs { std.sys.Fs } 
         let GrepTarget { base, glob, has_glob, bare_glob, is_dir, is_file, ranges, exclusions: _ } = move target
         targets.push(GrepTarget { base, glob, has_glob, bare_glob, is_dir, is_file, ranges, exclusions: compiled })
     }
-    GrepScope { targets, missing, root_refused }
+    .Ok(GrepScope { targets, missing, root_refused })
 }
 
 priv fn grep_basename(path: str) -> str {
@@ -1043,7 +1049,10 @@ pub fn grep_run(call_id: str, args: view std.json.Value, config: RunConfig, env:
     let entries = grep_expand_paths(raw_path)
     let multi_requested = entries.len() > 1u64
     let scope_path = grep_scope_display(entries.clone(), multi_requested)
-    let scope = grep_resolve_scope(entries)
+    let scope = match grep_resolve_scope(entries) {
+        .Ok(value) => value,
+        .Err(reason) => return failure(call_id.clone(), reason),
+    }
     if scope.root_refused is .Some(root) {
         return failure(call_id.clone(), "Refusing to search the filesystem root: ${root}. Search a subdirectory or name files explicitly.".clone())
     }

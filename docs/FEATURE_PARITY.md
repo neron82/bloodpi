@@ -59,6 +59,7 @@ Only `VerifiedBehavioralParity`, `VerifiedIntentionalDeviation`, `VerifiedCapabi
 
 - `docs/VERIFICATION.md` — current repository verification commands and results.
 - `docs/PARITY_VERIFICATION_REPORT.md` — Wave 11 parity campaign closure (historical snapshot).
+- [Outside parity review](OMP_PARITY_REVIEW.md) — source comparison beyond the counted scope and recommended next work.
 - `docs/CONFIGURATION_VERIFICATION_REPORT.md` — configuration/profile campaign verification report.
 - `docs/OMP_REFERENCE_INVENTORY.md` — exhaustive OMP reference inventory used to derive the matrices.
 - `tests/acceptance/` — CLI and real-PTY acceptance harnesses plus the parity-integrity checker.

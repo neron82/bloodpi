@@ -2900,13 +2900,21 @@ priv fn process_slash_command(
             return .Some(.Redraw)
         },
     }
+    if command.args.is_empty() && !args.trim().is_empty() {
+        push_ui_status(mut state, "usage: ${slash_command_usage(command)}")
+        return .Some(.Redraw)
+    }
     match command.action {
         .Help => {
-            let mut_help: Option<str> = .None
-            let full_help = "${slash_help_text()}${custom_commands_help_section()}"
-            mut_help = .Some(full_help)
-            if mut_help is .Some(text) {
-                overlay_open_help_text(mut state, text)
+            let requested = args.trim()
+            if requested.is_empty() {
+                overlay_open_help_text(mut state, "${slash_help_text()}${custom_commands_help_section()}")
+            } else if find_slash_command(requested) is .Some(spec) {
+                overlay_open_help_text(mut state, "${slash_command_usage(spec)}  ·  ${spec.description}\n")
+            } else if lookup_custom_command(discover_custom_commands("."), normalize_slash_name(requested)) is .Some(spec) {
+                overlay_open_help_text(mut state, "/${spec.name} ${spec.argument_hint}  ·  ${spec.description}\n")
+            } else {
+                push_ui_status(mut state, "unknown slash command: $requested")
             }
             .Some(.Redraw)
         },
@@ -4296,12 +4304,16 @@ priv fn composer_kill_line_backward(mut state: ComposerState) -> tui.Action {
     composer_kill_range(mut state, start, caret, true)
 }
 
-/// Ctrl+K: kill forward to the end of the line.
+/// Ctrl+K: kill forward to the end of the line. At the end of a non-final
+/// line the newline itself is killed and the next line joins (OMP
+/// `deleteToLineEnd`: `to = end === cursor ? min(len, cursor + 1) : end`);
+/// Ctrl+Y restores it. At the end of the document nothing remains to kill.
 priv fn composer_kill_line_forward(mut state: ComposerState) -> tui.Action {
     let text = state.composer.text()
     let caret = state.composer.caret()
     let le = line_end_at(text, caret)
-    composer_kill_range(mut state, caret, le, false)
+    let end = if le == caret && caret < text.len() { le + 1u64 } else { le }
+    composer_kill_range(mut state, caret, end, false)
 }
 
 /// Alt+D / Alt+Delete / Ctrl+Delete: kill the word after the caret.
@@ -4789,10 +4801,17 @@ priv fn composer_on_key(
             }
             return tui.Action.Redraw
         }
-        if state.composer.line_count() <= 1u64 {
-            let direction = if key.code == terminal.KEY_UP { -1i64 } else { 1i64 }
-            if history_step_composer(mut state, direction) {
-                return tui.Action.Redraw
+        // A live nonempty draft is never replaced by plain-arrow recall: the
+        // caret moves instead (OMP `#historyUp` starts recall only from an
+        // empty composer). Browsing continues while an entry is shown; the
+        // line gate keeps caret movement inside multiline recalls. Explicit
+        // Ctrl+P/N recall ignores the draft entirely.
+        if state.history.index >= 0i64 || state.composer.text().is_empty() {
+            if state.composer.line_count() <= 1u64 {
+                let direction = if key.code == terminal.KEY_UP { -1i64 } else { 1i64 }
+                if history_step_composer(mut state, direction) {
+                    return tui.Action.Redraw
+                }
             }
         }
     }
@@ -4844,6 +4863,10 @@ priv fn composer_on_key(
             match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
                 .Ok(()) => {
                     record_prompt_history(mut state, text.clone())
+                    // A successful submit ends browsing: the recalled text is
+                    // gone, so the next recall starts fresh from the newest
+                    // entry instead of a stale index and captured draft.
+                    state.history = tui_history_note_edit(state.history)
                     state.composer.clear()
                     state.pastes = []
                     state.popup_selected = 0u64
@@ -5147,14 +5170,18 @@ priv fn composer_on_event(
                 if !pasted.is_empty() {
                     // OMP parity: large pastes collapse into a `📄 #N` chip while
                     // the full text is retained and expanded back on submit.
+                    // Either way a paste is a live edit: it releases history
+                    // browsing like any typed change (the `.Changed` path).
                     if paste_collapses(pasted) && state.pastes.len() < TUI_PASTE_STORE_MAX {
                         state.pastes.push(pasted.clone())
                         let chip = paste_chip(state.pastes.len())
                         let _ = state.composer.insert(chip)
+                        state.history = tui_history_note_edit(state.history)
                         state.status_note = "pasted ${slen} chars as ${chip} (expands on send)".clone()
                         return .Redraw
                     }
                     let _ = state.composer.paste(pasted)
+                    state.history = tui_history_note_edit(state.history)
                     return .Redraw
                 }
             }
@@ -5850,11 +5877,19 @@ pub fn run_agent_tui(
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .ClearContext => {
-                            // Record the reset boundary in the session journal so
-                            // context notes written before /clear stop being
-                            // re-injected into the rebuilt system prompt.
-                            if config.context_management_enabled {
-                                let _ = context_notes_append_reset_marker(active_session_path.clone())
+                            // Persist the boundary before replacing live state.
+                            let cleared = try {
+                                append_conversation_clear(active_session_path)?
+                                true
+                            } catch {
+                                JournalWireError.PayloadNotObject => false,
+                                std.sys.IoError { .. } => false,
+                                std.Malformed { .. } => false,
+                            }
+                            if !cleared {
+                                let _ = publish_ui(producer_sink, waker, TuiMsg.Error { message: "cannot clear context: session journal could not be updated" })
+                                let _ = publish_event(producer_sink, waker, Event.Done)
+                                continue()
                             }
                             let fresh_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             conversation = Conversation.new(fresh_prompt, run.max_turns)
@@ -7519,6 +7554,13 @@ test "slash help and model picker switch active model" {
         let _ = composer_on_key(mut state, esc, sink)
         assert state.overlay.kind is .None
 
+        state.composer.set_text("/help models")
+        assert composer_on_key(mut state, enter, sink) is .Redraw
+        assert state.overlay.kind is .Help
+        assert state.overlay.help_text.contains("/model [model|next|prev|refresh]")
+        assert !state.overlay.help_text.contains("/quit")
+        let _ = composer_on_key(mut state, esc, sink)
+
         state.composer.set_text("/model".clone())
         let enter2 = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, enter2, sink)
@@ -7839,6 +7881,77 @@ test "prompt history navigation and Ctrl+R search recall entries" {
         let _ = composer_on_key(mut state, enter, sink)
         assert state.composer.text() == "older"
         assert state.overlay.kind is .None
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "plain arrows guard the live draft and reset browsing on submit and paste" {
+    provide { std.sys.Stdio.Capture, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.Clock.Live, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/s")?
+        let saved: Vec<str> = ["newer".clone(), "older".clone()]
+        tui_history_save("/s/history.jsonl", saved)?
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(Config { session_path: "/s/history.jsonl", ..Config.default() }, "".clone())
+        assert state.history.entries.len() == 2u64
+        let up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
+        let down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let ctrl_p = terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'p', us_key: Option<u32>.None }
+        let ctrl_n = terminal.Event.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'n', us_key: Option<u32>.None }
+        // A live nonempty draft is never replaced by plain-arrow recall.
+        state.composer.set_text("draft".clone())
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "draft"
+        assert state.history.index == -1i64
+        // A multiline draft moves the caret instead of recalling history.
+        state.composer.set_text("one\ntwo".clone())
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "one\ntwo"
+        assert state.composer.caret() == 3u64
+        assert state.history.index == -1i64
+        // From an empty composer plain Up recalls the newest entry, and
+        // plain arrows keep browsing the one-line entries.
+        state.composer.clear()
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "newer"
+        assert state.history.index == 0i64
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "older"
+        assert state.history.index == 1i64
+        let _ = composer_on_key(mut state, down, sink)
+        assert state.composer.text() == "newer"
+        let _ = composer_on_key(mut state, down, sink)
+        assert state.composer.is_empty()
+        assert state.history.index == -1i64
+        // Submitting a recalled prompt ends browsing: the next recall starts
+        // from the newest entry instead of the stale index.
+        let _ = composer_on_key(mut state, up, sink)
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "older"
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.composer.is_empty()
+        assert state.history.index == -1i64
+        let sent = match prompt_ch.try_recv() { .Ok(TuiInput.Prompt { text }) => text, .Ok(_) => "".clone(), .Err(_) => "".clone() }
+        assert sent == "older"
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "older"
+        // A paste during browsing is a live edit: it releases the browsing
+        // index, and the pasted draft stays protected from plain Up recall.
+        let pasted = b"tail"
+        let paste = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: pasted.len().to_u32() } }
+        assert composer_on_event(mut state, paste, pasted, sink) is .Redraw
+        assert state.composer.text() == "oldertail"
+        assert state.history.index == -1i64
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "oldertail"
+        // Explicit Ctrl+P/N still recall over a live draft and restore it.
+        let _ = composer_on_key(mut state, ctrl_p, sink)
+        assert state.composer.text() == "older"
+        let _ = composer_on_key(mut state, ctrl_n, sink)
+        assert state.composer.text() == "oldertail"
+        std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -8167,7 +8280,8 @@ test "ctrl+u ctrl+k kill line ranges and join at column zero" {
         let ctrl_u = terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'u', us_key: Option<u32>.None }
         let ctrl_k = terminal.Event.Key { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'k', us_key: Option<u32>.None }
         let ctrl_w = terminal.Event.Key { code: 'w', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'w', us_key: Option<u32>.None }
-        // Ctrl+K at end of line kills nothing.
+        let ctrl_y = terminal.Event.Key { code: 'y', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'y', us_key: Option<u32>.None }
+        // Ctrl+K at the end of the whole draft kills nothing.
         let _ = composer_on_key(mut state, ctrl_k, sink)
         assert state.composer.text() == "first line\nsecond line"
         // Ctrl+U kills back to the start of the current line.
@@ -8179,6 +8293,20 @@ test "ctrl+u ctrl+k kill line ranges and join at column zero" {
         // Ctrl+W then kills the joined word.
         let _ = composer_on_key(mut state, ctrl_w, sink)
         assert state.composer.text() == "first "
+        // Ctrl+K at the end of a non-final line kills the newline and joins
+        // the next line; Ctrl+Y restores it (OMP deleteToLineEnd parity).
+        state.composer.set_text("alpha\nbeta".clone())
+        let left = terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{0}', us_key: Option<u32>.None }
+        let step = 0u64
+        while step < 5u64 {
+            let _ = composer_on_key(mut state, left, sink)
+            step = step + 1u64
+        }
+        assert state.composer.caret() == 5u64
+        assert composer_on_key(mut state, ctrl_k, sink) is .Redraw
+        assert state.composer.text() == "alphabeta"
+        assert composer_on_key(mut state, ctrl_y, sink) is .Redraw
+        assert state.composer.text() == "alpha\nbeta"
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)

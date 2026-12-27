@@ -94,21 +94,13 @@ pub fn default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
     "./.bloodpi/config.json".clone()
 }
 
-priv fn launch_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
-    let args = std.os.args()
-    // --config PATH also feeds the network reactor policy lookup, so a bare
-    // launch with an explicit config uses the same file everywhere.
-    let cursor = 0u64
-    while cursor + 1u64 < args.len() {
-        if args[cursor] == "--config" {
-            return args[cursor + 1u64].clone()
-        }
-        cursor = cursor + 1u64
+priv fn launch_config_path(launch: CliLaunch) -> str needs { std.sys.Env, std.sys.Fs } {
+    if launch.config_path is .Some(path) {
+        return path.clone()
     }
-    if args.len() >= 2u64 {
-        let command = args[0].clone()
-        if command == "agent" || command == "tui" || command == "settings" || command == "config" || command == "advisor" || command == "replace-model" || command == "providers" || command == "settings-tui" {
-            return args[1].clone()
+    if launch.command is .Agent || launch.command is .Tui || launch.command is .Settings || launch.command is .Config || launch.command is .Advisor || launch.command is .ReplaceModel || launch.command is .Providers || launch.command is .SettingsTui {
+        if !launch.command_args.is_empty() && !launch.command_args[0u64].starts_with("-") {
+            return launch.command_args[0u64].clone()
         }
     }
     default_config_path()
@@ -2487,7 +2479,12 @@ priv fn resolve_launch_session(move launch: CliLaunch) -> Result<str, u8> needs 
                 return .Err(1)
             },
         }
-        let _ = try { std.sys.Stdio.write_out("harness: forked ${selector} to ${dest_path}\n")? } catch { std.sys.IoError { .. } => () }
+        let notice = "harness: forked ${selector} to ${dest_path}"
+        if launch.output_format is .Some(format) && format != "text" {
+            std.sys.Stdio.eprintln(notice)
+        } else {
+            let _ = try { std.sys.Stdio.write_out("$notice\n")? } catch { std.sys.IoError { .. } => () }
+        }
         return .Ok(config_path)
     }
     // --continue / --resume: the selector when given, else the newest session.
@@ -2591,20 +2588,7 @@ priv fn run_bench_cli(samples: u64) -> u8 needs { std.sys.Stdio } fails { std.sy
     0
 }
 
-priv fn dispatch_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
-    let args = std.os.args()
-    let parsed: CliLaunch = match parse_cli_args(args.clone()) {
-        .Ok(value) => value,
-        .Err(error) => {
-            match error {
-                .UnknownFlag { flag } => std.sys.Stdio.eprintln("harness: unknown flag: ${flag} (try --help)"),
-                .MissingValue { flag } => std.sys.Stdio.eprintln("harness: ${flag} requires a value"),
-                .InvalidOutputFormat { value } => std.sys.Stdio.eprintln("harness: invalid --output value: ${value} (expected text, json, or ndjson)"),
-                .InvalidValue { flag, value } => std.sys.Stdio.eprintln("harness: invalid value for ${flag}: ${value} (expected a positive integer)"),
-            }
-            return 2
-        },
-    }
+priv fn dispatch_cli(parsed: CliLaunch) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     if parsed.version {
         try {
             std.sys.Stdio.write_out("bloodpi 0.1.0\n")?
@@ -2653,6 +2637,38 @@ priv fn dispatch_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
             std.sys.IoError { .. } => return 1,
         }
         return 0
+    }
+    let headless = false
+    let launch_prompt = ""
+    if parsed.command is .None {
+        let stdin_is_tty = std.sys.Stdio.is_tty(0i32)
+        headless = parsed.print_mode || !stdin_is_tty
+        if !headless && (parsed.model.is_some() || parsed.provider.is_some() || parsed.output_format.is_some()) {
+            std.sys.Stdio.eprintln("harness: --model/--provider/--output apply to headless runs only (use --print or pipe stdin)")
+            return 2
+        }
+        if !stdin_is_tty {
+            launch_prompt = try { read_stdin_text()? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("harness: cannot read prompt from stdin"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("harness: prompt from stdin is not UTF-8"); return 1 },
+            }
+            if launch_prompt.trim().is_empty() {
+                launch_prompt = ""
+            }
+        }
+        let positional_prompt = std.text.join(parsed.prompt_tokens, " ")
+        if !positional_prompt.trim().is_empty() {
+            if launch_prompt.is_empty() {
+                launch_prompt = positional_prompt
+            } else {
+                launch_prompt.push("\n")
+                launch_prompt.push(positional_prompt)
+            }
+        }
+        if headless && launch_prompt.is_empty() {
+            std.sys.Stdio.eprintln("harness: no prompt supplied (pass prompt text or pipe it on stdin)")
+            return 2
+        }
     }
     // --continue/--resume/--fork resolve a session into the config before launch.
     let resolved_config: Option<str> = .None
@@ -2760,56 +2776,15 @@ priv fn dispatch_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
     }
     if parsed.command is .None {
         let config_path: str = resolved_config ?? (parsed.config_path.clone() ?? default_config_path())
-        // Piped stdin with no prompt tokens auto-runs the headless path with
-        // the default config; an interactive TTY launch keeps the TUI.
-        let stdin_is_tty: bool = std.sys.Stdio.is_tty(0i32)
-        let headless: bool = parsed.print_mode || !stdin_is_tty
-        if !headless && (parsed.model.is_some() || parsed.provider.is_some() || parsed.output_format.is_some()) {
-            std.sys.Stdio.eprintln("harness: --model/--provider/--output apply to headless runs only (use --print or pipe stdin)")
-            return 2
-        }
-        let format: CliOutputFormat = match parsed.output_format.clone() {
-            .Some(value) => parse_cli_output_format(value) ?? CliOutputFormat.Text,
-            .None => CliOutputFormat.Text,
-        }
-        if parsed.prompt_tokens.len() > 0u64 {
-            let prompt = std.text.join(parsed.prompt_tokens.clone(), " ")
-            if headless {
-                try {
-                    return run_agent_headless_with(config_path, prompt, parsed.model.clone(), parsed.provider.clone(), format, launch_overrides(parsed))?
-                } catch {
-                    std.sys.IoError { .. } => { std.sys.Stdio.eprintln("harness: I/O error"); return 1 },
-                    std.Malformed { .. } => { std.sys.Stdio.eprintln("harness: malformed input"); return 1 },
-                    std.json.Bad { .. } => { std.sys.Stdio.eprintln("harness: invalid JSON"); return 1 },
-                }
-            }
-            try {
-                return run_tui_with_overrides(config_path, prompt, launch_overrides(parsed))?
-            } catch {
-                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("harness: I/O error"); return 1 },
-                std.Malformed { .. } => { std.sys.Stdio.eprintln("harness: malformed input"); return 1 },
-                std.json.Bad { .. } => { std.sys.Stdio.eprintln("harness: invalid JSON"); return 1 },
-            }
-        }
-        if headless {
-            let stdin_text: Option<str> = try { .Some(read_stdin_text()?) } catch {
-                std.sys.IoError { .. } => .None,
-                std.Malformed { .. } => .None,
-            }
-            let .Some(prompt_text) = stdin_text else {
-                std.sys.Stdio.eprintln("harness: cannot read prompt from stdin")
-                return 1
-            }
-            try {
-                return run_agent_headless_with(config_path, prompt_text, parsed.model.clone(), parsed.provider.clone(), format, launch_overrides(parsed))?
-            } catch {
-                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("harness: I/O error"); return 1 },
-                std.Malformed { .. } => { std.sys.Stdio.eprintln("harness: malformed input"); return 1 },
-                std.json.Bad { .. } => { std.sys.Stdio.eprintln("harness: invalid JSON"); return 1 },
-            }
-        }
         try {
-            return run_tui_with_overrides(config_path, "".clone(), launch_overrides(parsed))?
+            if headless {
+                let format = match parsed.output_format {
+                    .Some(value) => parse_cli_output_format(value) ?? CliOutputFormat.Text,
+                    .None => CliOutputFormat.Text,
+                }
+                return run_agent_headless_with(config_path, launch_prompt, parsed.model, parsed.provider, format, launch_overrides(parsed))?
+            }
+            return run_tui_with_overrides(config_path, launch_prompt, launch_overrides(parsed))?
         } catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("harness: I/O error"); return 1 },
             std.Malformed { .. } => { std.sys.Stdio.eprintln("harness: malformed input"); return 1 },
@@ -2836,13 +2811,35 @@ priv fn dispatch_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let network_config = config_for_network(launch_config_path())
+        let parsed = match parse_cli_args(std.os.args()) {
+            .Ok(value) => value,
+            .Err(error) => {
+                match error {
+                    .UnknownFlag { flag } => std.sys.Stdio.eprintln("harness: unknown flag: ${flag} (try --help)"),
+                    .MissingValue { flag } => std.sys.Stdio.eprintln("harness: ${flag} requires a value"),
+                    .InvalidOutputFormat { value } => std.sys.Stdio.eprintln("harness: invalid --output value: ${value} (expected text, json, or ndjson)"),
+                    .InvalidValue { flag, value } => std.sys.Stdio.eprintln("harness: invalid value for ${flag}: ${value} (expected a positive integer)"),
+                }
+                return 2
+            },
+        }
+        let network_config = config_for_network(launch_config_path(parsed))
         let reactor_config = http.ClientReactorConfig.default()
         let reactor_config = http.ClientReactorConfig.with_allow_http(reactor_config, network_config.allow_http || env_flag("HARNESS_ALLOW_HTTP"))
         let reactor_config = http.ClientReactorConfig.with_allow_private_ips(reactor_config, network_config.allow_private_ips || env_flag("HARNESS_ALLOW_PRIVATE_IPS"))
-        provide { http.Client.Reactor(reactor_config) } {
-            dispatch_cli()
+        let code = provide { http.Client.Reactor(reactor_config) } {
+            dispatch_cli(parsed)
         }
+        if parsed.command is .Agent && std.sys.Env.var(HARNESS_SUBAGENT_DEPTH_ENV).is_some() {
+            if std.sys.Env.var(HARNESS_SUBAGENT_RESULT_BASE_ENV) is .Some(path) && !path.is_empty() {
+                try {
+                    record_subagent_completion(path, std.sys.Process.pid().to_u64(), code)?
+                } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("harness: could not record background subagent completion"),
+                }
+            }
+        }
+        code
     }
 }
 
@@ -4010,10 +4007,8 @@ test "command help prints per-command usage" {
 
 test "launch config path prefers the --config flag" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
-        std.sys.Env.Test.push_arg("--config")
-        std.sys.Env.Test.push_arg("/explicit/config.json")
-        std.sys.Env.Test.push_arg("hello")
-        assert launch_config_path() == "/explicit/config.json"
+        let parsed = parse_cli_args(["--config", "/first.json", "--config=/explicit/config.json", "--", "--config", "/literal.json"])?
+        assert launch_config_path(parsed) == "/explicit/config.json"
     }
 }
 

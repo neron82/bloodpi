@@ -28,8 +28,10 @@ The default launch is the interactive TUI. Common one-liners:
 ./bloodpi "fix the failing test"
 ./bloodpi --continue                 # resume the newest saved session
 ./bloodpi --resume PATH              # resume a session path or selector
+./bloodpi --session=PATH             # OMP-compatible alias; long value flags accept "="
 ./bloodpi --print -o json "summarize README.md"
 printf 'list the project files' | ./bloodpi --print
+printf 'raw context' | ./bloodpi --print "summarize the input"  # both reach one turn
 ./bloodpi --config config.json       # use the shipped generic config explicitly
 ```
 

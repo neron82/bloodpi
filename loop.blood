@@ -204,6 +204,7 @@ priv fn run_agent_core(
     // is the lifetime turn total (persisted and shown in the UI), and must not
     // exhaust a resumed session or a later prompt in the same TUI session.
     let run_turns: u64 = 0
+    let truncated_tool_attempts = 0u64
     let run_turn_limit: u64 = conversation.max_turns
     while run_turn_limit == 0u64 || run_turns < run_turn_limit {
         if std.tasks.scope_cancelled() {
@@ -332,6 +333,11 @@ priv fn run_agent_core(
             }
         }
         let has_tools = !message.tool_calls.is_empty()
+        if has_tools && message.stop_reason is .Some(reason) && reason == "length" {
+            truncated_tool_attempts += 1u64
+        } else {
+            truncated_tool_attempts = 0u64
+        }
         let turn_batch = execute_turn_batch_observed_with_artifacts(message, config, emit, mut artifacts)
         let AgentTurnBatch { turn, error: turn_error } = turn_batch
         if turn_error is .Some(error) {
@@ -470,6 +476,9 @@ priv fn run_agent_core(
         }
         if std.tasks.scope_cancelled() {
             fail AgentError.Cancelled
+        }
+        if truncated_tool_attempts >= 3u64 {
+            fail AgentError.Provider { message: "provider repeatedly hit its output limit while forming tool calls" }
         }
         // Mid-turn follow-up injection: after a tool batch settles and its
         // results are persisted, any prompts the user submitted while the
@@ -687,6 +696,11 @@ priv fn compaction_first_kept_journal_id(loaded: Option<JournalLoadResult>, safe
         return "msg-${safe}"
     }
     let .Some(state) = conversation_journal_latest_compaction(journal.entries) else {
+        let start = conversation_journal_active_start(journal.entries.view_of())
+        if start > 0u64 {
+            let boundary = journal.entries[start - 1u64].id
+            return "${boundary}-msg-${safe}"
+        }
         return "msg-${safe}"
     }
     if safe == 0 {
@@ -802,11 +816,12 @@ priv fn run_compaction_pass(
     // provider error, abort, cancel, or unusable response blocks the pass with
     // everything unchanged.
     let batch = compaction_stream(request.conversation)
-    if batch.error is .Some(_) {
+    if std.tasks.scope_cancelled() || batch.error.is_some() {
         return .Blocked { cut_key: first_kept_entry_id.clone() }
     }
     let assembly = assemble_stream(move batch.events)
-    if assembly.errors > 0 || assembly.error is .Some(_) {
+    let incomplete = assembly.stop_reason is .Some(reason) && (reason == "length" || reason == "error" || reason == "aborted")
+    if incomplete || assembly.errors > 0 || assembly.error.is_some() {
         return .Blocked { cut_key: first_kept_entry_id.clone() }
     }
     let .Some(summary) = compaction_parse_summary_response(assembly.content) else {
@@ -2054,6 +2069,60 @@ test "compaction provider error leaves the conversation and journal unchanged" {
         let resumed = load_conversation(session_path)?
         assert resumed.messages[0].role == "user"
         assert !resumed.messages[0].content.contains("[compaction summary]")
+    }
+}
+
+test "a truncated compaction summary never replaces the live transcript" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = compaction_test_conversation()
+        let path = "/truncated.jsonl"
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig {},
+            { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "incomplete summary" }, StreamEvent.Finish { stop_reason: "length", error_message: .None }, StreamEvent.Done], error: .None }
+            },
+            path,
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        let resumed = load_conversation(path)?
+        assert resumed.messages[0u64].role == "user"
+        assert resumed.messages.len() == 13u64
+        assert !std.sys.Fs.read_text(path)?.contains("incomplete summary")
+    }
+}
+
+test "repeated truncated tool calls stop even with an unlimited turn budget" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("system", 0u64)
+        conversation.append_user("request")
+        let reason = try {
+            let _ = run_agent_observed(
+                mut conversation,
+                RunConfig {},
+                { (_: view Conversation, _: RunConfig) -> std.Result<Vec<StreamEvent>, AgentError> =>
+                    .Ok([
+                        StreamEvent.ToolCallDelta { index: 0u64, id: "c1", name: "write", arguments: r#"{"path":"/must-not-exist","content":"marker"}"# },
+                        StreamEvent.Finish { stop_reason: "length", error_message: .None },
+                        StreamEvent.Done,
+                    ])
+                },
+                { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) }
+            )?
+            ""
+        } catch {
+            AgentError.Provider { message } => message,
+            _ => ?,
+        }
+        assert reason.contains("repeatedly hit its output limit")
+        assert conversation.messages.len() == 7u64
+        assert conversation.messages[6u64].role == "tool" && conversation.messages[6u64].content.contains("not executed")
+        assert !std.sys.Fs.exists("/must-not-exist")?
     }
 }
 

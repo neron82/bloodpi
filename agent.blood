@@ -447,10 +447,35 @@ pub fn StreamAssembly.into_aborted_message(move assembly: StreamAssembly) -> Mes
     }
 }
 
+/// A provider-truncated reply cannot authorize any side effects. Keep
+/// correlated errors in history so a later request can ask for smaller calls.
+priv fn truncated_tool_results(mut message: Message) -> Option<Vec<ToolResult>> {
+    if !(message.stop_reason is .Some(reason) && reason == "length") {
+        return .None
+    }
+    let results: Vec<ToolResult> = Vec.with_capacity(message.tool_calls.len())
+    for call in mut message.tool_calls {
+        if !valid_tool_arguments(call.arguments) {
+            // The chat wire needs a JSON object in each retained call.
+            call.arguments = "{}"
+        }
+        results.push(ToolResult {
+            call_id: call.id.clone(),
+            ok: false,
+            output: "",
+            error: "Tool call not executed: the provider hit its output limit. Retry with smaller arguments.",
+        })
+    }
+    .Some(results)
+}
+
 pub fn execute_turn(move message: Message, config: RunConfig) -> AgentTurn needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
     let message = repair_tool_call_ids(message, [], std.sys.Clock.now())
     let unresolved = unresolved_tool_call_ids(message.tool_calls.view_of())
-    let results = execute_tools_parallel(message.tool_calls, config)
+    let results = match truncated_tool_results(mut message) {
+        .Some(results) => results,
+        .None => execute_tools_parallel(message.tool_calls, config),
+    }
     AgentTurn { message, results, unresolved_tool_call_ids: unresolved }
 }
 
@@ -484,7 +509,10 @@ pub fn execute_turn_batch_observed_with_artifacts(
 ) -> AgentTurnBatch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } {
     let message = repair_tool_call_ids(message, [], std.sys.Clock.now())
     let unresolved = unresolved_tool_call_ids(message.tool_calls.view_of())
-    let batch = execute_tools_batch_observed_with_artifacts(message.tool_calls, config, emit, mut artifacts)
+    let batch = match truncated_tool_results(mut message) {
+        .Some(results) => ToolBatch { results, error: .None },
+        .None => execute_tools_batch_observed_with_artifacts(message.tool_calls, config, emit, mut artifacts),
+    }
     let ToolBatch { results, error } = batch
     AgentTurnBatch {
         turn: AgentTurn { message, results, unresolved_tool_call_ids: unresolved },
@@ -633,6 +661,28 @@ test "turn reports unresolved tool call ids" {
         assert turn.results.len() == 2
         assert turn.unresolved_tool_call_ids.len() == 1
         assert turn.unresolved_tool_call_ids[0] == "unknown"
+    }
+}
+
+test "truncated tool calls return errors without side effects in both turn paths" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let events: Vec<StreamEvent> = [
+            StreamEvent.ToolCallDelta { index: 0u64, id: "c1", name: "write", arguments: r#"{"path":"/must-not-exist","content":"marker"}"# },
+            StreamEvent.ToolCallDelta { index: 1u64, id: "c2", name: "write", arguments: "{" },
+            StreamEvent.Finish { stop_reason: "length", error_message: .None },
+            StreamEvent.Done,
+        ]
+        let stream_turn = run_stream_turn(events.clone(), RunConfig {})?
+        let message = assemble_stream(events).into_message()?
+        let live_turn = execute_turn_observed(message, RunConfig {}, { (move _: Event) -> std.Result<(), AgentError> => .Ok(()) })?
+        for turn in [stream_turn, live_turn] {
+            assert turn.results.len() == 2u64
+            assert turn.results[0u64].call_id == "c1" && !turn.results[0u64].ok
+            assert turn.results[1u64].call_id == "c2" && !turn.results[1u64].ok
+            assert turn.results[0u64].error.contains("output limit")
+            assert turn.message.tool_calls[1u64].arguments == "{}"
+        }
+        assert !std.sys.Fs.exists("/must-not-exist")?
     }
 }
 
