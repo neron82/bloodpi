@@ -43,6 +43,8 @@ class StubState:
         self.requests: list[dict] = []
         self.slow_cancel_seen = False
         self.search_count = 0
+        self.mcp_requests: list[tuple[str, str, str]] = []
+        self.task_pair = threading.Barrier(2)
 
     def record(self, body: dict) -> None:
         with self.lock:
@@ -100,6 +102,58 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         self.wfile.flush()
 
+    def _mcp(self, body: dict) -> None:
+        method = body.get("method", "DELETE")
+        session = self.headers.get("Mcp-Session-Id", "")
+        version = self.headers.get("Mcp-Protocol-Version", "")
+        with self.state.lock:
+            self.state.mcp_requests.append((method, session, version))
+        if self.headers.get("Authorization") != "Bearer mcp-fixture":
+            self.send_error(401)
+            return
+        if method != "initialize" and (session != "fixture-session" or version != "2025-06-18"):
+            self.send_error(400)
+            return
+        if method in {"notifications/initialized", "DELETE"}:
+            self.send_response(202 if method != "DELETE" else 204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        sse = False
+        if method == "initialize":
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+        elif method == "tools/list":
+            if body.get("params", {}).get("cursor") == "page-2":
+                result = {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+                sse = True
+            else:
+                result = {"tools": [{"name": "first", "inputSchema": {"type": "object"}}], "nextCursor": "page-2"}
+        elif method == "tools/call" and body.get("params", {}).get("name") == "echo":
+            payload = body["params"]["arguments"].get("value", "")
+            result = {"content": [{"type": "text", "text": f"mcp echo {payload}"}], "isError": payload == "refused"}
+            sse = True
+        else:
+            self.send_error(400)
+            return
+        envelope = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result})
+        if sse:
+            notification = '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
+            envelope = f"data: {notification}\r\n\r\ndata: {envelope}\r\n\r\n"
+        raw = envelope.encode()
+        self.send_response(200)
+        if method == "initialize":
+            self.send_header("Mcp-Session-Id", "fixture-session")
+        self.send_header("Content-Type", "text/event-stream" if sse else "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_DELETE(self) -> None:
+        if self.path == "/mcp":
+            self._mcp({})
+        else:
+            self.send_error(404)
+
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
@@ -107,12 +161,29 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             body = json.loads(raw.decode("utf-8"))
         except Exception:
             body = {}
+        if self.path == "/mcp":
+            self._mcp(body)
+            return
         self.state.record(body)
         messages = body.get("messages", []) if isinstance(body, dict) else []
         last_user = ""
         for item in messages:
             if isinstance(item, dict) and item.get("role") == "user":
                 last_user = str(item.get("content", ""))
+        if last_user == "route selector fixture" and (
+            self.path != "/routing/v1/chat/completions"
+            or self.headers.get("Authorization") != "Bearer route-fixture-key"
+            or body.get("model") != "literal:fast"
+            or "service_tier" in body
+        ):
+            self.send_error(422, "wrong model/provider route")
+            return
+        if last_user in ("parallel fixture A", "parallel fixture B"):
+            try:
+                self.state.task_pair.wait(timeout=4.0)
+            except threading.BrokenBarrierError:
+                self.send_error(503, "the task pair did not overlap")
+                return
         if last_user == "background fixture failure":
             payload = b'{"error":{"message":"background fixture failure"}}'
             self.send_response(401)
@@ -300,9 +371,14 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.15)
                 return
             last_tool = None
-            for item in messages:
-                if isinstance(item, dict) and item.get("role") == "tool":
+            for item in reversed(messages):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("role") == "user":
+                    break
+                if item.get("role") == "tool":
                     last_tool = str(item.get("content", ""))
+                    break
             if last_tool is not None:
                 cleaned = re.sub(r"\s+", " ", last_tool)[:300]
                 if "ask me" in last_user:
@@ -368,6 +444,30 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                     }
                 )
                 self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if last_user in ("todo footer fixture", "batch wait fixture") and messages[-1].get("role") != "tool":
+                calls = (
+                    [("todo", {"op": "init", "items": ["First fixture item", "Second fixture item"]}),
+                     ("todo", {"op": "done", "task": "First fixture item"})]
+                    if last_user == "todo footer fixture"
+                    else [("task", {"prompt": "same-response child", "background": True}),
+                          ("wait", {"timeout_ms": 8_000})]
+                )
+                chunk = [
+                    {"index": i, "id": f"ordered-{i}", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args)}}
+                    for i, (name, args) in enumerate(calls)
+                ]
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {"tool_calls": chunk}}]})
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if last_user == "same-response child":
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {"content": "same-response child answer"}}]})
+                self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
@@ -449,7 +549,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
-            chunks = ["tui ", "answer", " ok"]
+            chunks = ["user command answer"] if last_user == "user prompt: gamma" else ["tui ", "answer", " ok"]
             for piece in chunks:
                 chunk = {
                     "id": "stub",
@@ -717,7 +817,7 @@ def start_stub() -> tuple[http.server.ThreadingHTTPServer, StubState, int]:
     return server, state, server.server_address[1]
 
 
-def launch(config: Path, cwd: Path, extra: list[str] | None = None) -> PtySession:
+def launch(config: Path, cwd: Path, extra: list[str] | None = None, *, home: Path | None = None) -> PtySession:
     argv = [str(BIN)]
     if extra is not None:
         argv.extend(extra)
@@ -727,6 +827,8 @@ def launch(config: Path, cwd: Path, extra: list[str] | None = None) -> PtySessio
     env["TERM"] = "xterm-256color"
     env["HARNESS_CONFIG_PATH"] = str(config)
     env["PWD"] = str(cwd)
+    if home is not None:
+        env["HOME"] = str(home)
     env.setdefault("HARNESS_BIN", str(BIN))
     try:
         provider_url = json.loads(config.read_text(encoding="utf-8")).get("provider_url", "")
@@ -736,6 +838,121 @@ def launch(config: Path, cwd: Path, extra: list[str] | None = None) -> PtySessio
         env["LLAMA_CPP_BASE_URL"] = provider_url
     env.pop("NO_COLOR", None)
     return PtySession(argv, cwd, env)
+
+
+def check_todos_and_failed_resume(tmp: Path, config: Path) -> list[tuple[str, bool, str]]:
+    cfg = derived_config(tmp, config, "todos-and-resume", session_path=str(tmp / "todo-sessions" / "active.jsonl"))
+    journal = Path(json.loads(cfg.read_text(encoding="utf-8"))["session_path"])
+    workspace = tmp / "todo-workspace"
+    workspace.mkdir()
+    s = launch(cfg, workspace)
+    try:
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("todo footer fixture")
+        s.send_raw(b"\r", 0.1)
+        footer = "todo 1/2 · Second fixture item"
+        live = s.wait_for_loose(footer, 5.0) and s.wait_for("search complete:", 5.0)
+    finally:
+        s.quit()
+    s = launch(cfg, workspace)
+    try:
+        restored = s.wait_for_loose(footer, 5.0)
+        s.send_text("/plan")
+        s.send_raw(b"\r", 0.1)
+        plan = s.wait_for_loose("Plan mode: on", 5.0)
+        s.send_text("/sessions")
+        s.send_raw(b"\r", 0.1)
+        picker = s.wait_for("Saved sessions", 5.0)
+        # Invalidate the selected file after listing, before opening it.
+        old = journal.read_bytes()
+        journal.write_text("invalid journal\n", encoding="utf-8")
+        try:
+            s.send_raw(b"\r", 0.1)
+            rejected = s.wait_for_loose("session is unavailable or invalid", 5.0)
+        finally:
+            journal.write_bytes(old)
+        s.send_text("/status")
+        s.send_raw(b"\r", 0.1)
+        preserved = s.wait_for_loose("mode=plan (read-only)", 5.0)
+    finally:
+        s.quit()
+    return [
+        ("todo-footer-live", live, "ordered todo calls advance the active task"),
+        ("todo-footer-restored", restored, "relaunch restores the active task"),
+        ("resume-rejects-corrupt-journal", plan and picker and rejected and preserved, "failed resume leaves the active run in plan mode"),
+    ]
+
+
+def check_custom_commands(tmp: Path, cwd: Path, config: Path, state: StubState) -> list[tuple[str, bool, str]]:
+    cmd_dir = cwd / ".blood" / "commands"
+    cmd_dir.mkdir(parents=True)
+    (cmd_dir / "echoargs.md").write_text(
+        "---\nname: echoargs\ndescription: Echo arguments fixture\nargument-hint: <words>\n---\ncustom prompt: $ARGUMENTS\n",
+        encoding="utf-8",
+    )
+    home = tmp / "command-home"
+    user_dir = home / ".omp" / "agent" / "commands"
+    user_dir.mkdir(parents=True)
+    (user_dir / "echoargs.md").write_text("wrong scope", encoding="utf-8")
+    (user_dir / "user-basics.md").write_text(
+        "---\naliases: cmd-user\ndescription: User command fixture\n---\nuser prompt: $ARGUMENTS\n",
+        encoding="utf-8",
+    )
+    cfg = derived_config(tmp, config, "custom-commands")
+    s = launch(cfg, cwd, home=home)
+    try:
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("/help")
+        s.send_raw(b"\r", 0.1)
+        s.wait_for("Slash commands", 4.0)
+        project_help = scroll_help_until(s, "Echo arguments fixture")
+        s.send_raw(b"\x1b", 0.15)
+        s.send_text("/echoar")
+        project_popup = s.wait_for_loose("❯/echoargs <words>", 5.0)
+        s.send_raw(b"\t", 0.1)
+        s.send_text("alpha beta")
+        s.send_raw(b"\r", 0.1)
+        s.wait_for("tui answer ok", 8.0)
+        s.send_text("/help user-basics")
+        s.send_raw(b"\r", 0.1)
+        user_help = s.wait_for("User command fixture", 5.0)
+        s.send_raw(b"\x1b", 0.15)
+        s.raw.clear()
+        s.send_text("/cmd-us")
+        user_popup = s.wait_for_loose("user-basics", 5.0)
+        s.send_raw(b"\t", 0.1)
+        s.send_text("gamma")
+        s.send_raw(b"\r", 0.1)
+        user_answer = s.wait_for_loose("user command answer", 5.0)
+        with state.lock:
+            prompts = {m["content"] for req in state.requests for m in req.get("messages", [])
+                       if m.get("role") == "user" and isinstance(m.get("content"), str)}
+        return [
+            ("project-command-catalog", project_help and project_popup and "custom prompt: alpha beta" in prompts, "project command wins over the user file of the same name"),
+            ("user-command-catalog", user_help and user_popup and user_answer and "user prompt: gamma" in prompts,
+             f"user command appears in help and completes by alias (help={user_help}, popup={user_popup}, response={user_answer})"),
+        ]
+    finally:
+        s.quit()
+
+
+def check_retained_transcript(tmp: Path, cwd: Path, config: Path) -> bool:
+    cfg = derived_config(tmp, config, "retained-transcript")
+    session = Path(json.loads(cfg.read_text(encoding="utf-8"))["session_path"])
+    content = "\n".join(["oldest retained fixture"] + [f"fixture line {i}" for i in range(220)] + ["newest retained fixture"])
+    session.write_text(json.dumps({
+        "system_prompt": "", "turns": 1, "max_turns": 5,
+        "messages": [{"role": "assistant", "content": content, "tool_calls": [], "tool_call_id": None}],
+    }), encoding="utf-8")
+    s = launch(cfg, cwd)
+    try:
+        if not s.wait_for("newest retained fixture", 5.0):
+            return False
+        s.raw.clear()
+        s.send_raw(b"\x1b[1;5H", 0.15)
+        return s.wait_for_loose("oldest retained fixture", 5.0)
+    finally:
+        s.quit()
 
 
 def check_print_without_prompt(cwd: Path, config: Path) -> bool:
@@ -793,12 +1010,6 @@ def main() -> int:
     cwd = tmp / "project"
     cwd.mkdir()
     (cwd / "README.md").write_text("pty acceptance fixture\n", encoding="utf-8")
-    cmd_dir = cwd / ".blood" / "commands"
-    cmd_dir.mkdir(parents=True)
-    (cmd_dir / "echoargs.md").write_text(
-        "---\nname: echoargs\ndescription: Echo arguments fixture\nargument-hint: <words>\n---\ncustom prompt: $ARGUMENTS\n",
-        encoding="utf-8",
-    )
     config = make_config(tmp, port)
     try:
         # 1. Launch, command discovery, status, clean exit.
@@ -910,6 +1121,9 @@ def main() -> int:
         checks.append(("continue-flag", ok, "--continue loads newest saved transcript"))
         s.quit()
 
+        checks.extend(check_todos_and_failed_resume(tmp, config))
+        checks.append(("retained-transcript-scroll", check_retained_transcript(tmp, cwd, config), "Ctrl+Home reaches beyond the default tail window"))
+
         checks.append(("durable-clear", check_clear_context(tmp, cwd, config), "/clear preserves earlier journal records and only replays the new context"))
         checks.append(("tty-print-without-prompt", check_print_without_prompt(cwd, config), "--print without a prompt exits 2 instead of waiting for terminal EOF"))
 
@@ -976,26 +1190,9 @@ def main() -> int:
         s.quit()
 
         # 4b. Custom Markdown slash command fixture and session picker.
+        checks.extend(check_custom_commands(tmp, cwd, config, state))
         s = launch(config, cwd)
         s.wait_for("BLOOD", 8.0)
-        s.send_text("/help")
-        s.send_raw(b"\r", 0.1)
-        s.wait_for("Slash commands", 4.0)
-        ok = scroll_help_until(s, "Custom commands") and s.wait_for("echoargs", 2.0)
-        checks.append(("custom-command-help", ok, "project custom command listed in scrollable help"))
-        s.send_raw(b"\x1b", 0.15)
-        s.send_text("/echoargs alpha beta")
-        s.send_raw(b"\r", 0.1)
-        ok = s.wait_for("tui answer ok", 8.0)
-        with state.lock:
-            custom_seen = any(
-                isinstance(m, dict)
-                and m.get("role") == "user"
-                and "custom prompt: alpha beta" in str(m.get("content", ""))
-                for req in state.requests
-                for m in req.get("messages", [])
-            )
-        checks.append(("custom-command-dispatch", ok and custom_seen, "custom command expands and submits"))
         s.send_text("/sessions")
         s.send_raw(b"\r", 0.1)
         ok = s.wait_for("Saved sessions", 5.0)

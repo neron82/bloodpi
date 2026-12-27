@@ -173,6 +173,46 @@ def main() -> int:
         tool_dir = tmp / "tools"
         tool_dir.mkdir()
 
+        routing = {**cfg_fixture, "session_path": ""}
+        routing["providers"] = [*cfg_fixture["providers"], {
+            "id": "route", "kind": "openai-compatible", "base_url": f"http://127.0.0.1:{port}/routing/v1", "api_key_env": "HARNESS_ROUTE_FIXTURE_KEY",
+        }]
+        routing["models"] = [*cfg_fixture["models"], {
+            "id": "literal:fast", "provider": "route", "context_window": 8192, "max_output_tokens": 1024, "local": True,
+        }]
+        route_path = tmp / "routing.json"
+        route_path.write_text(json.dumps(routing), encoding="utf-8")
+        route_env = {**env, "HARNESS_ROUTE_FIXTURE_KEY": "route-fixture-key"}
+        for label, flags in (
+            ("qualified-model-provider-route", ["--model", "route/literal:fast"]),
+            ("named-provider-override", ["--provider", "route", "--model", "literal:fast"]),
+        ):
+            routed = run(["--config", str(route_path), "--print", *flags, "route selector fixture"], route_env, stdin_data="", cwd=tool_dir)
+            check(label, routed.returncode == 0 and "tui answer ok" in routed.stdout, routed.stderr)
+        before_conflict = state.count()
+        conflict = run(["--config", str(route_path), "--print", "--provider", "stub", "--model", "route/literal:fast", "route selector fixture"], route_env, stdin_data="", cwd=tool_dir)
+        check("provider-route-conflict", conflict.returncode == 1 and "conflicts with model route" in conflict.stderr and state.count() == before_conflict, conflict.stderr)
+
+        (tool_dir / "file one.txt").write_text("attachment payload", encoding="utf-8")
+        attachment = run(["--print", "@file one.txt", "summarize", "--", "@literal"], env, stdin_data="", cwd=tool_dir)
+        with state.lock:
+            request = state.requests[-1] if state.requests else {}
+        attached_prompt = '<file name="file one.txt">\nattachment payload\n</file>\nsummarize @literal'
+        check(
+            "text-attachment",
+            attachment.returncode == 0 and any(m.get("role") == "user" and m.get("content") == attached_prompt for m in request.get("messages", [])),
+            attachment.stderr,
+        )
+        (tool_dir / "binary.dat").write_bytes(b"\xff")
+        before_attachment_error = state.count()
+        for bad_path in ("@missing.txt", "@binary.dat"):
+            bad_attachment = run(["--print", bad_path, "summarize"], env, stdin_data="", cwd=tool_dir)
+            check(
+                f"reject-attachment-{bad_path}",
+                bad_attachment.returncode == 1 and "attachment" in bad_attachment.stderr and state.count() == before_attachment_error,
+                bad_attachment.stderr,
+            )
+
         def run_tool(name: str, arguments: dict[str, object]) -> dict[str, object]:
             result = run(["tool", name, json.dumps(arguments)], env, cwd=tool_dir)
             if result.returncode != 0:
@@ -184,6 +224,40 @@ def main() -> int:
 
         env["HARNESS_BIN"] = str(BIN)
         env["PWD"] = str(tool_dir)
+        lsp_bin = tool_dir / "pyright-langserver"
+        lsp_bin.write_text(f"#!{sys.executable}\n" + r"""
+import json, sys
+stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+while (header := stdin.readline()):
+    size = int(header.split(b":", 1)[1])
+    while stdin.readline().strip():
+        pass
+    request = json.loads(stdin.read(size))
+    method = request["method"]
+    if "id" not in request:
+        continue
+    if method == "textDocument/definition":
+        params = request["params"]
+        position = params["position"]
+        result = {"uri": params["textDocument"]["uri"], "range": {"start": position, "end": position}}
+    else:
+        result = {"capabilities": {}} if method == "initialize" else None
+    response = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+    stdout.write(f"Content-Length: {len(response)}\r\n\r\n".encode() + response)
+    stdout.flush()
+""", encoding="utf-8")
+        lsp_bin.chmod(0o755)
+        (tool_dir / "symbols.py").write_text("foobar\n# 😀 target\ntarget = 1\n", encoding="utf-8")
+        lsp_env = {**env, "HARNESS_LSP_ENABLED": "1", "PATH": f"{tool_dir}{os.pathsep}{env.get('PATH', '')}"}
+        for args, expected, needle in (
+            ({"symbol": "target", "line": 2}, True, "symbols.py:2:6"),
+            ({"symbol": "target"}, False, "ambiguous"),
+            ({"symbol": "foo"}, False, "not found"),
+        ):
+            call = {"action": "definition", "file": "symbols.py", **args}
+            completed = run(["tool", "lsp", json.dumps(call)], lsp_env, cwd=tool_dir)
+            result = json.loads(completed.stdout) if completed.returncode == 0 else {"ok": False, "error": completed.stderr}
+            check(f"lsp-symbol-{needle}", result["ok"] == expected and needle in result.get("output" if expected else "error", ""), str(result))
         for prompt, expected_ok, needle in (
             ("background fixture success", True, "tui answer ok"),
             ("background fixture failure", False, "failed (exit 1)"),
@@ -213,6 +287,45 @@ def main() -> int:
             check(f"grep-reject-{selector}", not rejected["ok"] and selector in str(rejected.get("error", "")), str(rejected))
         literal = run_tool("grep", {"pattern": "hit-", "path": "literal:raw"})
         check("grep-literal-colon-path", bool(literal["ok"] and "hit-literal" in str(literal.get("output", ""))), str(literal))
+        ordered = run(["--print", "batch wait fixture"], env, stdin_data="", cwd=tool_dir)
+        with state.lock:
+            final = state.requests[-1] if state.requests else {}
+        collected = any(
+            row.get("role") == "tool" and row.get("tool_call_id") == "ordered-1"
+            and "same-response child answer" in str(row.get("content", ""))
+            for row in final.get("messages", [])
+        )
+        check("task-and-wait-same-response", ordered.returncode == 0 and collected, ordered.stderr)
+        paired = run_tool("task", {"tasks": [
+            {"name": "first batch item", "task": "parallel fixture A"},
+            {"name": "second batch item", "task": "parallel fixture B"},
+        ]})
+        report = str(paired.get("output", ""))
+        check(
+            "task-batch-overlap-and-order",
+            paired["ok"] and 0 <= report.find("Task 1 (first batch item)") < report.find("Task 2 (second batch item)")
+            and "2 succeeded, 0 failed" in report,
+            str(paired),
+        )
+        (tool_dir / ".mcp.json").write_text(json.dumps({
+            "mcpServers": {"fixture": {"url": f"http://127.0.0.1:{port}/mcp", "headers": {"Authorization": "Bearer mcp-fixture"}}}
+        }), encoding="utf-8")
+        listed = run(["--print", "MCP catalog probe"], env, stdin_data="", cwd=tool_dir)
+        with state.lock:
+            tools = {item["function"]["name"] for item in state.requests[-1].get("tools", [])} if state.requests else set()
+        check("mcp-http-paged-discovery", listed.returncode == 0 and {"mcp__fixture_first", "mcp__fixture_echo"} <= tools, listed.stderr)
+        echoed = run_tool("mcp__fixture_echo", {"value": "round trip"})
+        check("mcp-http-sse-call", bool(echoed["ok"] and echoed.get("output") == "mcp echo round trip"), str(echoed))
+        refused = run_tool("mcp__fixture_echo", {"value": "refused"})
+        check("mcp-http-tool-error", not refused["ok"] and refused.get("error") == "mcp echo refused", str(refused))
+        with state.lock:
+            mcp_requests = list(state.mcp_requests)
+        check(
+            "mcp-http-session-lifecycle",
+            sum(method == "DELETE" for method, _, _ in mcp_requests) == 3
+            and all(method == "initialize" or (session, version) == ("fixture-session", "2025-06-18") for method, session, version in mcp_requests),
+            str(mcp_requests),
+        )
         env.pop("PWD", None)
 
         # Session CLI workflow.

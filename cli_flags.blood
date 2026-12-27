@@ -121,6 +121,8 @@ pub struct CliLaunch {
     pub command_args: Vec<str>,
     /// Positional prompt tokens, joined with spaces by the launcher.
     pub prompt_tokens: Vec<str>,
+    /// Text files attached with `@path` on a bare launch.
+    pub attachment_paths: Vec<str>,
 }
 
 /// True for flag tokens: leading dash, more than one character. A lone `-`
@@ -175,6 +177,7 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliLaunch, CliFlagError> {
         command: CliCommand.None,
         command_args: Vec.new<str>(),
         prompt_tokens: Vec.new<str>(),
+        attachment_paths: [],
     }
     let options_done = false
     let index = 0u64
@@ -271,9 +274,16 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliLaunch, CliFlagError> {
             }
             return .Err(CliFlagError.UnknownFlag { flag: token })
         }
+        if !options_done && token.starts_with("@") && token.len() > 1u64 {
+            let path = token[1u64..token.len()]
+            let quoted = path.len() > 2u64 && ((path.starts_with("\"") && path.ends_with("\"")) || (path.starts_with("'") && path.ends_with("'")))
+            launch.attachment_paths.push(if quoted { path[1u64..path.len() - 1u64].clone() } else { path.clone() })
+            index += 1u64
+            continue()
+        }
         // Only the first positional can name a command; all later words belong
         // to the prompt, even if they happen to match a command name.
-        if !options_done && launch.prompt_tokens.is_empty() {
+        if !options_done && launch.prompt_tokens.is_empty() && launch.attachment_paths.is_empty() {
             let command = cli_command_from_token(token)
             if command is .Some(found) {
                 launch.command = found
@@ -371,6 +381,14 @@ pub fn launch_overrides(launch: view CliLaunch) -> LaunchOverrides {
         profile: launch.profile.clone(),
         yolo: launch.yolo,
     }
+}
+
+test "bare launch attaches files before the separator and preserves literal at arguments after it" {
+    let args = parse_cli_args(["--print", "@'a b.txt'", "@other.txt", "summarize", "--", "@literal"])?
+    assert args.attachment_paths == ["a b.txt", "other.txt"]
+    assert args.prompt_tokens == ["summarize", "@literal"]
+    let command = parse_cli_args(["agent", "config.json", "@literal"])?
+    assert command.attachment_paths.is_empty() && command.command_args[1u64] == "@literal"
 }
 
 test "empty argv parses to defaults" {

@@ -1,0 +1,248 @@
+namespace bloodpi
+
+// A Streamable HTTP MCP operation owns its negotiated session. POSTs go to
+// the configured URL only; this client neither follows redirects nor retries
+// tool calls. Closing an SSE body after the matching response avoids waiting
+// for a server that keeps the stream open.
+priv const MCP_HTTP_MAX_BODY: u64 = 4_194_304u64
+priv const MCP_HTTP_MAX_PAGES: u64 = 32u64
+
+priv struct McpHttpSession {
+    id: Option<str> = .None,
+    version: str = "",
+    deadline: Option<u64> = .None,
+}
+
+priv struct McpHttpReply {
+    result: std.json.Value,
+    session_id: Option<str>,
+}
+
+priv fn mcp_http_string(object: view std.json.Value, key: str) -> str {
+    match object.get_view(key) {
+        .Some(value) => value.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn mcp_http_envelope(text: str, expected: str) -> Result<Option<std.json.Value>, str> {
+    let value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => return .Err("invalid MCP JSON-RPC response"),
+    }
+    let version = mcp_http_string(value, "jsonrpc")
+    if version != "2.0" {
+        return .Err("invalid MCP JSON-RPC version")
+    }
+    if value.get_view("method").is_some() {
+        return .Ok(.None)
+    }
+    let id = mcp_http_string(value, "id")
+    if id != expected {
+        return .Ok(.None)
+    }
+    if value.get_view("error") is .Some(error) {
+        let detail = mcp_http_string(error, "message")
+        let message = if detail.is_empty() { "unknown error" } else { detail }
+        return .Err("MCP server error: ${memory_bound_chars(message, 2048u64)}")
+    }
+    let .Some(result) = value.get_view("result") else { return .Err("MCP response has no result") }
+    .Ok(.Some(result.to_owned()))
+}
+
+priv fn mcp_http_read_chunk(mut body: http.BodyHandle) -> Result<http.ClientBodyChunk, str> needs { http.Client } {
+    try { .Ok(http.Client.read_body(mut body, 16_384u64)?) } catch {
+        http.ClientError.Request { kind: .Cancelled, .. } => .Err("MCP HTTP request cancelled"),
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => .Err("MCP HTTP response timed out"),
+        _ => .Err("MCP HTTP response could not be read"),
+    }
+}
+
+priv fn mcp_http_read_response(mut body: http.BodyHandle, content_type: str, id: str) -> Result<std.json.Value, str> needs { http.Client } {
+    let media = std.text.ascii_lower_str(content_type[0u64..(content_type.find(";") ?? content_type.len())].trim())
+    if media != "application/json" && media != "text/event-stream" {
+        return .Err("MCP HTTP response must be JSON or text/event-stream")
+    }
+    let parser = http.SseParser.new()
+    let buffer = std.bytes.Bytes.new()
+    let total = 0u64
+    while true {
+        let chunk = match mcp_http_read_chunk(mut body) {
+            .Ok(value) => value,
+            .Err(reason) => return .Err(reason),
+        }
+        if chunk.data.len() > MCP_HTTP_MAX_BODY - total {
+            return .Err("MCP HTTP response exceeded its byte limit")
+        }
+        total += chunk.data.len()
+        if media == "text/event-stream" {
+            let at = 0u64
+            while at < chunk.data.len() {
+                let event = try { parser.step(chunk.data.view_of(), mut at)? } catch {
+                    http.BadReply { .. } => return .Err("invalid MCP server-sent event"),
+                }
+                let .Some(event) = event else { break }
+                match mcp_http_envelope(event.data, id) {
+                    .Ok(.Some(value)) => return .Ok(value),
+                    .Ok(.None) => {},
+                    .Err(reason) => return .Err(reason),
+                }
+            }
+        } else {
+            buffer.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done {
+            break
+        }
+    }
+    if media == "application/json" {
+        let text = try { buffer.to_str()? } catch {
+            std.Malformed { .. } => return .Err("MCP HTTP response is not UTF-8"),
+        }
+        match mcp_http_envelope(text, id) {
+            .Ok(.Some(value)) => return .Ok(value),
+            .Ok(.None) => {},
+            .Err(reason) => return .Err(reason),
+        }
+    }
+    .Err("MCP HTTP response did not contain the matching request id")
+}
+
+priv fn mcp_http_request(server: McpHttpServer, session: McpHttpSession, method: http.Method, payload: str, id: str) -> Result<McpHttpReply, str> needs { http.Client, std.sys.Clock } {
+    let timeout = 0u64
+    if session.deadline is .Some(deadline) {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err("MCP HTTP operation timed out")
+        }
+        timeout = (deadline - now) / 1_000_000u64 + 1u64
+    }
+    let request = http.ClientRequest.new(method, server.url)
+        .with_max_response_bytes(MCP_HTTP_MAX_BODY)
+        .with_timeout(http.ClientTimeout { connect_ms: timeout, headers_ms: timeout, total_ms: timeout, idle_ms: timeout })
+    if method is .Post {
+        request = request.with_json_body(payload)
+    }
+    request = try { request.with_header("accept", "application/json, text/event-stream")? } catch {
+        _ => return .Err("invalid MCP HTTP Accept header"),
+    }
+    for header in server.headers {
+        let (name, value) = header
+        request = try { request.with_header(name, value)? } catch {
+            _ => return .Err("invalid header in MCP HTTP configuration"),
+        }
+    }
+    if !session.version.is_empty() {
+        request = try { request.with_header("mcp-protocol-version", session.version)? } catch {
+            _ => return .Err("invalid MCP protocol version header"),
+        }
+    }
+    if session.id is .Some(value) {
+        request = try { request.with_header("mcp-session-id", value)? } catch {
+            _ => return .Err("invalid MCP session id header"),
+        }
+    }
+    let opened = try { http.Client.open(request)? } catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => return .Err("MCP HTTP request timed out"),
+        http.ClientError.Request { kind: .Cancelled, .. } => return .Err("MCP HTTP request cancelled"),
+        _ => return .Err("MCP HTTP connection failed or was blocked by network policy"),
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer { body.close_quiet() }
+    if status < 200u16 || status >= 300u16 {
+        return .Err("MCP HTTP status ${status}")
+    }
+    let session_id: Option<str> = if session.version.is_empty() { headers.get("mcp-session-id") } else { .None }
+    let result = if id.is_empty() {
+        std.json.Value.Null
+    } else {
+        match mcp_http_read_response(mut body, headers.get("content-type") ?? "", id) {
+            .Ok(value) => value,
+            .Err(reason) => return .Err(reason),
+        }
+    }
+    .Ok(McpHttpReply { result, session_id })
+}
+
+priv fn mcp_http_close(server: McpHttpServer, session: McpHttpSession) needs { http.Client, std.sys.Clock } {
+    if session.id.is_some() {
+        let _ = mcp_http_request(server, session, .Delete, "", "")
+    }
+}
+
+priv fn mcp_http_initialize(server: McpHttpServer, timeout_ms: u64) -> Result<McpHttpSession, str> needs { http.Client, std.sys.Clock } {
+    let session = McpHttpSession { deadline: if timeout_ms == 0u64 { .None } else { .Some(http.read_deadline(std.sys.Clock.now(), timeout_ms)) } }
+    let initialization = mcp_build_request("init", "initialize", .Some(mcp_build_initialize_params("bloodpi", "0.1.0")))
+    let reply = match mcp_http_request(server, session, .Post, initialization, "init") {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason),
+    }
+    session.id = reply.session_id
+    let version = mcp_http_string(reply.result, "protocolVersion")
+    if version != MCP_PROTOCOL_VERSION && version != "2024-11-05" && version != "2025-03-26" && version != "2025-06-18" && version != "2025-11-25" {
+        mcp_http_close(server, session)
+        return .Err("MCP HTTP server selected an unsupported protocol version")
+    }
+    session.version = version
+    let notification = mcp_build_notification("notifications/initialized", .None)
+    match mcp_http_request(server, session, .Post, notification, "") {
+        .Ok(_) => .Ok(session),
+        .Err(reason) => {
+            mcp_http_close(server, session)
+            .Err(reason)
+        },
+    }
+}
+
+pub fn mcp_http_list_tools(server: McpHttpServer, timeout_ms: u64) -> Result<Vec<McpTool>, str> needs { http.Client, std.sys.Clock } {
+    let session = match mcp_http_initialize(server, timeout_ms) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason),
+    }
+    defer mcp_http_close(server, session)
+    let tools: Vec<McpTool> = []
+    let seen: Set<str> = Set.new()
+    let params: Option<std.json.Value> = .None
+    for page in 0u64..MCP_HTTP_MAX_PAGES {
+        let id = "list-${page}"
+        let reply = match mcp_http_request(server, session, .Post, mcp_build_request(id, "tools/list", params), id) {
+            .Ok(value) => value,
+            .Err(reason) => return .Err(reason),
+        }
+        let page_tools = match mcp_parse_tools_result(reply.result) {
+            .Ok(value) => value,
+            .Err(reason) => return .Err(reason),
+        }
+        if page_tools.len() > MCP_MAX_TOOLS - tools.len() {
+            return .Err("MCP server advertised too many tools across pages")
+        }
+        page_tools.drain_with { move tool => tools.push(tool) }
+        let .Some(cursor) = reply.result.get_view("nextCursor") else { return .Ok(tools) }
+        let .Some(value) = cursor.as_str() else { return .Err("MCP tools/list cursor must be a string") }
+        if value.is_empty() {
+            return .Ok(tools)
+        }
+        if !seen.insert(value.clone()) {
+            return .Err("MCP tools/list repeated a cursor")
+        }
+        let next = std.json.object()
+        next.push("cursor", .Str { value })
+        params = .Some(std.json.ObjectBuilder.finish(next))
+    }
+    .Err("MCP tools/list exceeded its page limit")
+}
+
+pub fn mcp_http_call_tool(server: McpHttpServer, timeout_ms: u64, name: str, arguments: view std.json.Value) -> Result<McpToolResult, str> needs { http.Client, std.sys.Clock } {
+    let session = match mcp_http_initialize(server, timeout_ms) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason),
+    }
+    defer mcp_http_close(server, session)
+    let params = std.json.object()
+    params.push("name", .Str { value: name.clone() })
+    params.push("arguments", arguments)
+    let request = mcp_build_request("call", "tools/call", .Some(std.json.ObjectBuilder.finish(params)))
+    match mcp_http_request(server, session, .Post, request, "call") {
+        .Ok(reply) => mcp_parse_tool_result(reply.result),
+        .Err(reason) => .Err(reason),
+    }
+}

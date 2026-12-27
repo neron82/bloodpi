@@ -1,13 +1,14 @@
 namespace bloodpi
 
 // mcp_client — local stdio MCP client: one spawn, one initialize handshake,
-// one request, one teardown per operation.
+// one teardown per operation.
 //
 // Design note (documented choice, per the wiring contract): this is a
 // one-shot-per-operation client, NOT a persistent session. Every
 // `mcp_client_*` call spawns the configured server with `std.sys.spawn_io`,
 // runs the MCP `initialize` / `notifications/initialized` handshake, sends
-// exactly one JSON-RPC request, reads the matching response (ignoring
+// the operation's JSON-RPC requests (`tools/list` follows `nextCursor`
+// across pages on the same child), reads each matching response (ignoring
 // notifications and answering server-to-client requests safely), then closes
 // stdin and aborts the child on every exit path. Rationale: Blood's
 // `IoChild` is a linear handle with no cross-fiber sharing story, the harness
@@ -23,6 +24,9 @@ priv const MCP_CLIENT_READ_SLICE_NS: u64 = 20_000_000
 priv const MCP_CLIENT_REAP_WAIT_NS: u64 = 1_000_000_000
 priv const MCP_CLIENT_STDERR_MAX_BYTES: u64 = 8_192
 priv const MCP_CLIENT_STDERR_TAIL_BYTES: u64 = 512
+/// Cap on `tools/list` pages walked over one stdio connection (mirrors
+/// `MCP_HTTP_MAX_PAGES` in mcp_http.blood).
+priv const MCP_CLIENT_MAX_PAGES: u64 = 32
 priv const MCP_CLIENT_NAME: str = "bloodpi"
 priv const MCP_CLIENT_VERSION: str = "0.1.0"
 
@@ -496,23 +500,103 @@ priv fn mcp_client_response_result(line: view str) -> std.Result<std.json.Value,
 // Public operations
 // ---------------------------------------------------------------------------
 
-/// Lists the tools a stdio MCP server advertises. Returns the parsed tools
-/// (name, description, and the raw `inputSchema` JSON text when declared).
+/// Walks every `tools/list` page on an already-initialized child: one request
+/// per page (the first without params, the rest with `cursor`), each page's
+/// tools appended in order. Every page shares the operation deadline and the
+/// scope's cancellation, so a paging walk cannot outlive the operation
+/// budget. Bounded by `MCP_CLIENT_MAX_PAGES`; a cursor the server hands back
+/// twice is rejected instead of looping.
+priv fn mcp_client_list_pages(
+    mut child: std.sys.IoChild,
+    mut state: McpClientSession,
+    deadline_ns: u64,
+) -> std.Result<Vec<McpTool>, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let tools: Vec<McpTool> = []
+    let seen: std.Set<str> = std.Set.new()
+    let params: Option<std.json.Value> = .None
+    let page: u64 = 0u64
+    loop {
+        if page >= MCP_CLIENT_MAX_PAGES {
+            return .Err { error: "MCP tools/list exceeded its page limit" }
+        }
+        if mcp_client_send_request(mut child, mut state, "tools/list", params) is .Some(message) {
+            return .Err { error: "could not write to the MCP server: ${message}" }
+        }
+        match mcp_client_wait(mut child, mut state, deadline_ns) {
+            .Done => (),
+            .Timeout => return .Err { error: "timed out waiting for the tools/list response" },
+            .Cancelled => return .Err { error: "cancelled" },
+            .Eof { detail } => return .Err { error: "the MCP server closed the connection during tools/list${detail}" },
+            .Failed { message } => return .Err { error: message },
+        }
+        let response_json = match state.response_json {
+            .Some(json) => json,
+            .None => return .Err { error: "the MCP server did not answer tools/list" },
+        }
+        let result = match mcp_client_response_result(response_json) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        let page_tools = match mcp_parse_tools_result(result) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        if page_tools.len() > MCP_MAX_TOOLS - tools.len() {
+            return .Err { error: "MCP server advertised too many tools across pages" }
+        }
+        page_tools.drain_with { move tool => tools.push(tool) }
+        let .Some(cursor) = result.get_view("nextCursor") else {
+            return .Ok { value: tools }
+        }
+        let .Some(next_cursor) = cursor.as_str() else {
+            return .Err { error: "MCP tools/list cursor must be a string" }
+        }
+        if next_cursor.is_empty() {
+            return .Ok { value: tools }
+        }
+        if !seen.insert(next_cursor.clone()) {
+            return .Err { error: "MCP tools/list repeated a cursor" }
+        }
+        let next_params = std.json.object()
+        next_params.push("cursor", .Str { value: next_cursor })
+        params = .Some(std.json.ObjectBuilder.finish(next_params))
+        page += 1u64
+    }
+}
+
+/// Lists the tools a stdio MCP server advertises. Follows `tools/list`
+/// `nextCursor` across pages on one spawned child; returns the parsed tools
+/// (name, description, and the raw `inputSchema` JSON text when declared) in
+/// page order.
 pub fn mcp_client_list_tools(
     server: view McpServerConfig,
     env: view std.sys.EnvMap,
 ) -> std.Result<Vec<McpTool>, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
-    let line = match mcp_client_once(server, env, "tools/list", .None) {
+    if std.tasks.scope_cancelled() {
+        return .Err { error: "cancelled" }
+    }
+    let timeout_ms = if server.timeout_ms > 0u64 { server.timeout_ms } else { MCP_DEFAULT_TIMEOUT_MS }
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + timeout_ms * 1_000_000u64
+    let child = match mcp_client_spawn(server, env) {
         .Ok { value } => value,
         .Err { error } => return .Err { error },
     }
-    let result = match mcp_client_response_result(line) {
-        .Ok { value } => value,
-        .Err { error } => return .Err { error },
+    let state = mcp_client_session_new()
+    if mcp_client_initialize(mut child, mut state, deadline_ns) is .Some(error) {
+        child.abort()
+        return .Err { error }
     }
-    match mcp_parse_tools_result(result) {
-        .Ok { value: tools } => .Ok { value: tools },
-        .Err { error } => .Err { error },
+    let listed = mcp_client_list_pages(mut child, mut state, deadline_ns)
+    match listed {
+        .Ok { value: tools } => {
+            mcp_client_teardown(move child)
+            .Ok { value: tools }
+        },
+        .Err { error } => {
+            child.abort()
+            .Err { error }
+        },
     }
 }
 

@@ -306,6 +306,35 @@ pub fn todo_task_targets(phases: [TodoPhase], input: TodoTaskInput) -> Vec<str> 
     }
 }
 
+/// One-line todo footer for the TUI status row: `todo closed/total`, where
+/// completed and abandoned tasks both count as closed and the totals aggregate
+/// every phase's tasks. The first active task (in progress preferred, else the
+/// earliest pending one) is appended after a ` · ` separator when one exists.
+/// Returns an empty string when the list holds no tasks, so callers can skip
+/// rendering the footer entirely.
+pub fn todo_footer_text(phases: [TodoPhase]) -> str {
+    let total = 0u64
+    let closed = 0u64
+    for phase in phases {
+        for task in phase.tasks {
+            total = total + 1u64
+            if todo_is_closed(task.status) {
+                closed = closed + 1u64
+            }
+        }
+    }
+    if total == 0u64 {
+        return ""
+    }
+    let out = std.text.with_capacity(32u64)
+    out.push("todo ${closed}/${total}")
+    if next_actionable_task(phases) is .Some(task) {
+        out.push(" · ")
+        out.push(task.content)
+    }
+    out
+}
+
 test "todo description matching normalizes punctuation and uses bounded substrings" {
     let descriptions: [str] = ["Sonnet #2: bug scan", "Review auth deployment"]
     assert todo_matches_any_description("sonnet 2 bug scan", descriptions)
@@ -358,4 +387,56 @@ test "todo closed states and JSON shapes" {
     assert std.json.encode(item).contains("\"status\":\"in_progress\"")
     let outcome = TodoApplyOutcome.Refused { message: "no" }
     assert std.json.encode(outcome).contains("\"kind\":\"refused\"")
+}
+
+test "todo footer is empty when the list has no tasks" {
+    let no_phases: Vec<TodoPhase> = []
+    assert todo_footer_text(no_phases.view_of()) == ""
+    let empty_phases: Vec<TodoPhase> = [TodoPhase { name: "Work", tasks: [] }]
+    assert todo_footer_text(empty_phases.view_of()) == ""
+}
+
+test "todo footer counts closed tasks across phases and names the pending one" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "First",
+            tasks: [
+                TodoItem { content: "done", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "dropped", status: TodoStatus.Abandoned, details: .None, notes: .None },
+            ],
+        },
+        TodoPhase {
+            name: "Second",
+            tasks: [
+                TodoItem { content: "pending one", status: TodoStatus.Pending, details: .None, notes: .None },
+            ],
+        },
+    ]
+    assert todo_footer_text(phases.view_of()) == "todo 2/3 · pending one"
+}
+
+test "todo footer prefers the in-progress task over pending ones" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "Work",
+            tasks: [
+                TodoItem { content: "queued", status: TodoStatus.Pending, details: .None, notes: .None },
+                TodoItem { content: "running", status: TodoStatus.InProgress, details: .None, notes: .None },
+            ],
+        },
+    ]
+    assert todo_footer_text(phases.view_of()) == "todo 0/2 · running"
+}
+
+test "todo footer drops the task suffix when everything is closed" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase {
+            name: "Done",
+            tasks: [
+                TodoItem { content: "x", status: TodoStatus.Completed, details: .None, notes: .None },
+                TodoItem { content: "y", status: TodoStatus.Abandoned, details: .None, notes: .None },
+            ],
+        },
+    ]
+    assert todo_footer_text(phases.view_of()) == "todo 2/2"
 }

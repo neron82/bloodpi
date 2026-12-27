@@ -1,6 +1,6 @@
 namespace bloodpi
 
-// mcp_bridge — project `.mcp.json` stdio MCP tools wired into the harness.
+// mcp_bridge — project `.mcp.json` MCP tools wired into the harness.
 //
 // Loading `.mcp.json` from `<PWD>/.mcp.json` (or `HARNESS_MCP_CONFIG_PATH`)
 // spawns each enabled server once per catalog refresh to list its tools; each
@@ -11,9 +11,8 @@ namespace bloodpi
 // as warnings in McpBridgeLoad and never fabricate tools; a missing config
 // file is inert.
 //
-// One-shot MCP client note: every catalog refresh and every tool call spawns
-// the server for initialize + one request + teardown (mcp_client.blood
-// documents the isolation rationale).
+// Each catalog refresh or tool call initializes an isolated stdio process or
+// Streamable HTTP session and closes it after the operation.
 
 pub const MCP_CONFIG_PATH_ENV: str = "HARNESS_MCP_CONFIG_PATH"
 pub const MCP_CONFIG_MAX_BYTES: u64 = 1_048_576
@@ -73,7 +72,7 @@ priv fn mcp_empty_schema() -> std.json.Value {
 /// Build the tool specs from `.mcp.json` (each enabled server queried with
 /// tools/list). Missing config yields empty specs + no warnings; per-server
 /// spawn/list failures are returned as warnings so one bad server isolates.
-pub fn mcp_bridge_load(env: view std.sys.EnvMap) -> McpBridgeLoad needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn mcp_bridge_load(env: view std.sys.EnvMap) -> McpBridgeLoad needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let specs: Vec<ToolSpec> = []
     let warnings: Vec<str> = []
     let servers = match mcp_bridge_read_config(env) {
@@ -88,7 +87,10 @@ pub fn mcp_bridge_load(env: view std.sys.EnvMap) -> McpBridgeLoad needs { std.ta
         if !server.enabled {
             continue
         }
-        let listed = mcp_client_list_tools(server, env)
+        let listed = match server.http {
+            .Some(remote) => mcp_http_list_tools(remote, server.timeout_ms),
+            .None => mcp_client_list_tools(server, env),
+        }
         match listed {
             .Ok { value: tools } => {
                 for tool in tools.view_of() {
@@ -120,14 +122,6 @@ pub fn mcp_bridge_load(env: view std.sys.EnvMap) -> McpBridgeLoad needs { std.ta
     McpBridgeLoad { specs: specs, warnings: warnings }
 }
 
-/// Convenience wrapper for spec assembly: returns only the successfully
-/// discovered MCP tool specs (warnings are dropped; callers that can surface
-/// diagnostics should use {@link mcp_bridge_load}).
-pub fn mcp_bridge_tool_specs(env: view std.sys.EnvMap) -> Vec<ToolSpec> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let loaded = mcp_bridge_load(env)
-    loaded.specs
-}
-
 priv fn mcp_bridge_failure(call_id: str, message: str) -> ToolResult {
     ToolResult { call_id: call_id.clone(), ok: false, output: "", error: message.clone() }
 }
@@ -135,7 +129,7 @@ priv fn mcp_bridge_failure(call_id: str, message: str) -> ToolResult {
 /// Dispatch one `mcp__<server>_<tool>` call. Arguments must be a JSON object;
 /// the server's `tools/call` result text becomes output (or error when the
 /// server marks isError).
-pub fn mcp_bridge_dispatch(call: view ToolCall, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn mcp_bridge_dispatch(call: view ToolCall, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     if !call.name.starts_with("mcp__") {
         return mcp_bridge_failure(call.id.clone(), "not an MCP tool name: ${call.name}")
     }
@@ -174,7 +168,11 @@ pub fn mcp_bridge_dispatch(call: view ToolCall, config: RunConfig, env: view std
     if tool_name.is_empty() {
         return mcp_bridge_failure(call.id.clone(), "MCP tool name is empty in '${call.name}'")
     }
-    match mcp_client_call_tool(server, env, tool_name, arguments) {
+    let called = match server.http {
+        .Some(remote) => mcp_http_call_tool(remote, server.timeout_ms, tool_name, arguments),
+        .None => mcp_client_call_tool(server, env, tool_name, arguments),
+    }
+    match called {
         .Ok { value: result } => {
             let bound: u64 = if config.max_output_bytes > 0u64 { config.max_output_bytes } else { 1_048_576u64 }
             let text: str = memory_bound_chars(result.text, bound)
@@ -223,7 +221,12 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"protocolVersion": "2026-07-28", "capabilities": {"tools": {}}, "serverInfo": {"name": "probe", "version": "1"}}
     elif method == "tools/list":
-        result = {"tools": [{"name": "echo", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}, {"name": "fail", "description": "Fail tool", "inputSchema": {"type": "object", "properties": {}}}]}
+        if not params:
+            result = {"tools": [{"name": "echo", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}], "nextCursor":"page-2"}
+        elif params.get("cursor") == "page-2":
+            result = {"tools": [{"name": "fail", "description": "Fail tool", "inputSchema": {"type": "object", "properties": {}}}]}
+        else:
+            result = {"tools": []}
     elif method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
@@ -284,7 +287,7 @@ for line in sys.stdin:
 }
 
 test "mcp bridge excludes disabled servers from specs and dispatch" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
         std.sys.Fs.make_dir_all("/work-mcp-off")?
         std.sys.Fs.write_atomic("/work-mcp-off/.mcp.json", r#"{"mcpServers":{"off":{"command":"definitely-not-spawned","enabled":false}}}"#)?
         let env = std.sys.EnvMap.from([("PWD", "/work-mcp-off")])?
@@ -297,7 +300,7 @@ test "mcp bridge excludes disabled servers from specs and dispatch" {
 }
 
 test "mcp bridge missing config is inert and malformed config warns" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs } {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
         let empty_env = std.sys.EnvMap.from([("PWD", "/no-such-project")])?
         let loaded = mcp_bridge_load(empty_env)
         assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 0u64

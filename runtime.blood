@@ -35,6 +35,27 @@ pub fn execute_tools_observed_with_artifacts(
 }
 
 
+priv fn tool_can_share_stage(name: str) -> bool {
+    let resolved = resolve_tool_name(name)
+    // Everything except known workspace readers is a barrier. Shell, MCP,
+    // custom tools, and future tools may write or observe shared tool state.
+    resolved == "read" || resolved == "grep" || resolved == "glob"
+}
+
+priv fn execute_staged_tool(call: view ToolCall, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap, sink: std.sync.Sink<Event>) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let _ = sink.send(Event.ToolCall { call: call.to_owned() })
+    let _ = sink.send(Event.ToolCallStarted { call_id: call.id.clone(), name: call.name.clone() })
+    let started_ns = std.sys.Clock.now()
+    let result = execute_tool_with_artifact_dir_env_notify(call, config, artifact_dir, env, { (move text: str) -> std.Result<(), AgentError> =>
+        let _ = sink.send(Event.Status { text })
+        .Ok(())
+    })
+    let finished_ns = std.sys.Clock.now()
+    let duration_ms = if finished_ns >= started_ns { (finished_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+    let _ = sink.send(Event.ToolCallEnded { call_id: result.call_id.clone(), name: call.name.clone(), ok: result.ok, duration_ms })
+    result
+}
+
 pub fn execute_tools_batch_observed_with_artifacts(
     calls: Vec<ToolCall>,
     config: RunConfig,
@@ -50,19 +71,27 @@ pub fn execute_tools_batch_observed_with_artifacts(
     let task: std.tasks.Task<Vec<ToolResult>, std.tasks.NoError> = fork {
         let borrowed = calls.view_of()
         let worker_sink = sink.share()
-        let results = std.tasks.for_n_bounded(call_count, workers, { (i: u64) -> ToolResult =>
-            let _ = worker_sink.send(Event.ToolCall { call: borrowed[i].clone() })
-            let _ = worker_sink.send(Event.ToolCallStarted { call_id: borrowed[i].id.clone(), name: borrowed[i].name.clone() })
-            let started_ns = std.sys.Clock.now()
-            let result = execute_tool_with_artifact_dir_env_notify(borrowed[i], config, artifacts.dir, env, { (move text: str) -> std.Result<(), AgentError> => {
-                let _ = worker_sink.send(Event.Status { text })
-                .Ok(())
-            } })
-            let finished_ns = std.sys.Clock.now()
-            let duration_ms = if finished_ns >= started_ns { (finished_ns - started_ns) / 1_000_000u64 } else { 0u64 }
-            let _ = worker_sink.send(Event.ToolCallEnded { call_id: result.call_id.clone(), name: borrowed[i].name.clone(), ok: result.ok, duration_ms })
-            result
-        })
+        let results = Vec.with_capacity<ToolResult>(call_count)
+        let at = 0u64
+        while at < call_count {
+            if workers == 1u64 || !tool_can_share_stage(borrowed[at].name) {
+                results.push(execute_staged_tool(borrowed[at], config, artifacts.dir, env, worker_sink))
+                at += 1u64
+                continue()
+            }
+            let start = at
+            let end = start + 1u64
+            while end < call_count && tool_can_share_stage(borrowed[end].name) { end += 1u64 }
+            if end == start + 1u64 {
+                results.push(execute_staged_tool(borrowed[start], config, artifacts.dir, env, worker_sink))
+            } else {
+                let stage = std.tasks.for_n_bounded(end - start, workers, { (i: u64) -> ToolResult =>
+                    execute_staged_tool(borrowed[start + i], config, artifacts.dir, env, worker_sink)
+                })
+                stage.drain_with { move result => results.push(result) }
+            }
+            at = end
+        }
         std.sync.Sink.close(worker_sink)
         std.sync.Sink.release(worker_sink)
         results
@@ -92,6 +121,22 @@ pub fn execute_tools_batch_observed_with_artifacts(
     std.sync.Channel.release(channel)
     let settled = apply_spills(results, SpillConfig {}, mut artifacts)
     ToolBatch { results: settled, error: failure }
+    }
+}
+
+test "tool stages preserve a write-read-write dependency" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let calls: Vec<ToolCall> = [
+            ToolCall { id: "write-1", name: "write", arguments: r#"{"path":"/ordered","content":"first revision"}"# },
+            ToolCall { id: "read-1", name: "read", arguments: r#"{"path":"/ordered"}"# },
+            ToolCall { id: "read-2", name: "read", arguments: r#"{"path":"/ordered"}"# },
+            ToolCall { id: "write-2", name: "write", arguments: r#"{"path":"/ordered","content":"second revision"}"# },
+            ToolCall { id: "read-3", name: "read", arguments: r#"{"path":"/ordered"}"# },
+        ]
+        let results = execute_tools_parallel(calls, RunConfig { workers: 4u64 })
+        assert results[1u64].ok && results[1u64].output.contains("first revision")
+        assert results[2u64].ok && results[2u64].output.contains("first revision")
+        assert results[4u64].ok && results[4u64].output.contains("second revision")
     }
 }
 

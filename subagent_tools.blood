@@ -110,19 +110,20 @@ pub fn parse_subagent_request(args: view std.json.Value) -> std.Result<SubagentR
     if !args.is_object() {
         return std.Result.Err { error: "tool arguments must be a JSON object" }
     }
-    let prompt_view = args.get_view("prompt")
+    let prompt_key = if args.get_view("prompt").is_some() { "prompt" } else if args.get_view("task").is_some() { "task" } else { "prompt" }
+    let prompt_view = args.get_view(prompt_key)
     let .Some(prompt_field) = prompt_view else {
         return std.Result.Err { error: "missing required argument: prompt" }
     }
     let .Some(prompt) = prompt_field.as_str() else {
-        return std.Result.Err { error: "argument 'prompt' must be a string" }
+        return std.Result.Err { error: "argument '${prompt_key}' must be a string" }
     }
     let trimmed = std.text.trim_matches(prompt, " \t\n\r")
     if trimmed.len() == 0u64 {
-        return std.Result.Err { error: "argument 'prompt' must not be empty" }
+        return std.Result.Err { error: "argument '${prompt_key}' must not be empty" }
     }
     if trimmed.len() > MAX_SUBAGENT_PROMPT_BYTES {
-        return std.Result.Err { error: "argument 'prompt' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes" }
+        return std.Result.Err { error: "argument '${prompt_key}' must not exceed ${MAX_SUBAGENT_PROMPT_BYTES} bytes" }
     }
     let description = match parse_optional_trimmed_str(args, "description") {
         std.Result.Ok(value) => value,
@@ -132,16 +133,28 @@ pub fn parse_subagent_request(args: view std.json.Value) -> std.Result<SubagentR
         std.Result.Ok(value) => value,
         std.Result.Err(message) => return std.Result.Err { error: message },
     }
-    let profile = match parse_optional_trimmed_str(args, "profile") {
-        std.Result.Ok(value) => value,
-        std.Result.Err(message) => return std.Result.Err { error: message },
+    let profile = parse_optional_trimmed_str(args, "profile")?
+    let agent = parse_optional_trimmed_str(args, "agent")?
+    if !profile.is_empty() && !agent.is_empty() && profile != agent {
+        return .Err("arguments 'profile' and 'agent' must agree")
     }
-    let background_view = args.get_view("background")
-    let background = match background_view {
-        std.Option.Some(value) => value.as_bool() ?? false,
-        std.Option.None => false,
+    let label = if description.is_empty() { parse_optional_trimmed_str(args, "name")? } else { description }
+    let background = parse_task_background(args, "")?
+    .Ok(SubagentRequest { prompt: trimmed, description: label, model, profile: if profile.is_empty() { agent } else { profile }, background })
+}
+
+priv fn parse_task_background(args: view std.json.Value, prefix: str) -> Result<bool, str> {
+    let background: Option<bool> = .None
+    for name in ["background", "async"] {
+        if args.get_view(name) is .Some(field) {
+            let .Some(value) = field.as_bool() else { return .Err("argument '${prefix}${name}' must be a boolean") }
+            if background.is_some() && background != .Some(value) {
+                return .Err("arguments '${prefix}background' and '${prefix}async' must agree")
+            }
+            background = .Some(value)
+        }
     }
-    std.Result.Ok { value: SubagentRequest { prompt: trimmed, description, model, profile, background } }
+    .Ok(background ?? false)
 }
 
 /// Parses one optional string field, trimmed; absent means the empty string.
@@ -310,10 +323,7 @@ priv fn parse_task_batch_item(item: view std.json.Value, index: u64) -> std.Resu
     if resolved_profile.len() == 0u64 {
         resolved_profile = agent
     }
-    let background = match item.get_view("background") {
-        std.Option.Some(value) => value.as_bool() ?? false,
-        std.Option.None => false,
-    }
+    let background = parse_task_background(item, "${at}.")?
     std.Result.Ok { value: TaskBatchItem { prompt: trimmed, name, description, model, profile: resolved_profile, background } }
 }
 
@@ -556,7 +566,14 @@ pub fn apply_task_profile_to_child_config(config: Config, env: view std.sys.EnvM
                 updated.workers = value
             }
         },
-        .None => {},
+        .None => {
+            for agent in updated.agents {
+                if agent.name == request.profile {
+                    updated.default_agent = agent.name.clone()
+                    break
+                }
+            }
+        },
     }
     updated
 }
@@ -895,9 +912,8 @@ priv fn subagent_failure(move call_id: str, move message: str) -> ToolResult {
 /// background with its output captured to a file and tracked for `wait`.
 /// Depth-guarded: a subagent may not spawn subagents.
 ///
-/// Accepts both the flat single-prompt shape and the batch shape
-/// ([[parse_task_request]]); batch items run in order and their results are
-/// aggregated into one report.
+/// Accepts a single task or an ordered batch report. Independent foreground
+/// tasks can run concurrently; background starts serialize tracker updates.
 pub fn task_run(
     move call_id: str,
     args: view std.json.Value,
@@ -1066,14 +1082,22 @@ pub fn task_batch_result(move call_id: str, sections: Vec<str>, succeeded: u64, 
     subagent_result(call_id, ok, output, error)
 }
 
-/// Runs the batch shape: the shared setup runs once, then every item in
-/// order through [[task_exec]]. Each item gets its own child call id
-/// (`<call_id>-b<n>`) so its config file, output file, and tracker record
-/// stay unique, and its own resolved model/profile. A failing item is
-/// reported in its section and never aborts the remaining items; items run
-/// sequentially in item order (the foreground runner blocks, and background
-/// items detach per item through the existing tracker path). Cancellation
-/// stops further items from starting; the depth guard ran in [[task_run]].
+priv fn execute_task_batch_item(call_id: str, index: u64, batch: TaskBatchRequest, config: RunConfig, artifact_dir: view str, env: view std.sys.EnvMap, depth: u64, binary: view str, parent_config: view Config) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let item_id = "${call_id}-b${index + 1u64}"
+    if std.tasks.scope_cancelled() {
+        return subagent_failure(item_id, "cancelled before start")
+    }
+    let request = task_batch_item_request(batch.context, batch.items[index])
+    try {
+        task_exec(item_id.clone(), request, config, artifact_dir, env, depth, binary, parent_config)?
+    } catch {
+        std.sys.IoError { .. } => subagent_failure(item_id, "the subagent run failed"),
+    }
+}
+
+/// Execute a contiguous foreground run with the configured worker limit.
+/// Keep background starts serial because their tracker update is a
+/// read-modify-write. Results (including failures) remain in request order.
 priv fn task_batch_run(
     move call_id: str,
     batch: TaskBatchRequest,
@@ -1096,31 +1120,30 @@ priv fn task_batch_run(
     let sections: Vec<str> = []
     let succeeded = 0u64
     let failed = 0u64
+    let workers = std.num.max(config.workers, 1u64)
     let index = 0u64
     while index < total {
-        let number = index + 1u64
-        let item_id = "${call_id}-b${number}"
-        let item_result = if std.tasks.scope_cancelled() {
-            subagent_failure(item_id, "cancelled before start")
-        } else {
-            let request = task_batch_item_request(batch.context, batch.items[index])
-            let outcome: std.Result<ToolResult, str> = try {
-                std.Result.Ok(task_exec(item_id.clone(), request, config, artifact_dir, env, depth, binary, parent_config)?)
-            } catch {
-                std.sys.IoError { .. } => std.Result.Err { error: "the subagent run failed" },
-            }
-            match outcome {
-                std.Result.Ok(value) => value,
-                std.Result.Err(message) => subagent_failure(item_id, message),
-            }
+        let end = index + 1u64
+        if !batch.items[index].background {
+            while end < total && !batch.items[end].background { end += 1u64 }
         }
-        if item_result.ok {
-            succeeded += 1u64
+        let start = index
+        let results = if end == start + 1u64 || workers == 1u64 {
+            let ordered: Vec<ToolResult> = []
+            for i in start..end {
+                ordered.push(execute_task_batch_item(call_id, i, batch, config, artifact_dir, env, depth, binary, parent_config))
+            }
+            ordered
         } else {
-            failed += 1u64
+            std.tasks.for_n_bounded(end - start, workers, { (i: u64) -> ToolResult =>
+                execute_task_batch_item(call_id, start + i, batch, config, artifact_dir, env, depth, binary, parent_config)
+            })
         }
-        sections.push(task_batch_section(index, batch.items[index], item_result))
-        index += 1u64
+        for item_result in results {
+            if item_result.ok { succeeded += 1u64 } else { failed += 1u64 }
+            sections.push(task_batch_section(index, batch.items[index], item_result))
+            index += 1u64
+        }
     }
     task_batch_result(call_id, sections, succeeded, failed)
 }
@@ -1492,7 +1515,7 @@ test "task request parsing rejects missing, empty, oversized, and mistyped promp
     let typed: std.json.Value = std.json.Value.parse("{\"prompt\":5}")?
     assert test_request_error(typed) is .Some("argument 'prompt' must be a string")
     let bad_background: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"background\":\"yes\"}")?
-    assert parse_subagent_request(bad_background) is std.Result.Ok
+    assert test_request_error(bad_background) is .Some("argument 'background' must be a boolean")
     let not_object: std.json.Value = std.json.Value.parse("[1]")?
     assert test_request_error(not_object) is .Some("tool arguments must be a JSON object")
     let bad_optional: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"model\":5}")?

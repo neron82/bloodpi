@@ -383,6 +383,34 @@ fn config_raw_object_valid(raw: str) -> bool {
     }
 }
 
+/// An explicit route is only a qualifier when the prefix names a configured
+/// provider; arbitrary wire IDs such as `org/model` keep their prefix.
+pub fn Config.qualified_model_provider(config: Config, reference: str) -> Option<ProviderProfile> {
+    let name = reference.trim()
+    let slash = name.find("/") ?? name.len()
+    if slash == name.len() { return .None }
+    for profile in config.providers {
+        if profile.id == name[0u64..slash] { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+pub fn Config.literal_model_profile(config: Config, reference: str) -> Option<ModelProfile> {
+    let name = reference.trim()
+    if name.is_empty() { return .None }
+    if Config.qualified_model_provider(config, name) is .Some(route) {
+        if route.disabled { return .None }
+        let scoped = find_model_scoped(config.models, .Some(route.id.clone()), name)
+        if scoped.is_some() { return scoped }
+        return find_model_scoped(config.models, .Some(route.id.clone()), name[route.id.len() + 1u64..name.len()])
+    }
+    if !config.active_provider.is_empty() {
+        let scoped = find_model_scoped(config.models, .Some(config.active_provider.clone()), name)
+        if scoped.is_some() { return scoped }
+    }
+    find_model(config.models, name)
+}
+
 /// Find the configured model record for a model id, alias, or qualified
 /// reference (qualifiers stripped only for lookup after exact match). Bare
 /// ids that appear under multiple providers prefer the active provider.
@@ -391,17 +419,13 @@ pub fn Config.model_profile(config: Config, model_id: str) -> Option<ModelProfil
     if trimmed.is_empty() {
         return .None
     }
-    if !config.active_provider.is_empty() {
-        let scoped = find_model_scoped(config.models.clone(), .Some(config.active_provider.clone()), trimmed.clone())
-        if scoped is .Some(_) {
-            return scoped
-        }
+    let direct = Config.literal_model_profile(config, trimmed)
+    if direct.is_some() { return direct }
+    let parsed = parse_model_ref(trimmed)
+    if Config.qualified_model_provider(config, trimmed) is .Some(route) {
+        if route.disabled { return .None }
+        return find_model_scoped(config.models, .Some(route.id.clone()), parsed.model)
     }
-    let direct = find_model(config.models.clone(), trimmed.clone())
-    if direct is .Some(_) {
-        return direct
-    }
-    let parsed = parse_model_ref(trimmed.clone())
     if parsed.provider is .Some(provider) && !parsed.model.is_empty() {
         let scoped = find_model_scoped(config.models.clone(), .Some(provider.clone()), parsed.model.clone())
         if scoped is .Some(_) {
@@ -439,6 +463,9 @@ pub fn Config.resolve_model_id(config: Config, reference: str) -> str {
             }
         },
         .None => {
+            if Config.qualified_model_provider(config, trimmed) is .Some(_) {
+                return parse_model_ref(trimmed).model
+            }
             let known: Vec<str> = []
             for model in config.models {
                 if !model.disabled {
@@ -453,9 +480,13 @@ pub fn Config.resolve_model_id(config: Config, reference: str) -> str {
     }
 }
 
-/// Effective provider profile: explicit active provider first, then the active
-/// model's bound provider. Disabled providers are ignored.
+/// Effective provider: qualified model route, active provider, then the
+/// active model's bound provider. Disabled providers never supply credentials.
 pub fn Config.resolved_provider_profile(config: Config) -> Option<ProviderProfile> {
+    if Config.qualified_model_provider(config, config.model) is .Some(route) {
+        if route.disabled { return .None }
+        return .Some(route)
+    }
     if !config.active_provider.is_empty() {
         for profile in config.providers {
             if profile.id == config.active_provider && !profile.disabled {

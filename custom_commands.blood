@@ -308,12 +308,12 @@ priv fn command_from_file(path: str, source: CustomCommandSource) -> Option<Cust
 
 /// Scan `root/.omp/commands` and `root/.blood/commands` (in that order) and
 /// return the usable command records, deduplicated by name (first wins).
-priv fn scan_root(root: str, source: CustomCommandSource, exclude: Set<str>) -> Vec<CustomCommand> needs { std.sys.Fs } {
+priv fn scan_custom_command_dirs(root: str, dirs: [str], source: CustomCommandSource, exclude: Set<str>) -> Vec<CustomCommand> needs { std.sys.Fs } {
     let cmds: Vec<CustomCommand> = []
     let seen: Set<str> = []
     let processed = 0u64
-    for i in 0u64..CUSTOM_COMMAND_DIRS.len() {
-        let dir = std.path.join(root, CUSTOM_COMMAND_DIRS[i])
+    for name in dirs {
+        let dir = std.path.join(root, name)
         let files: Vec<str> = collect_markdown_files(dir, 0u64, Vec.new())
         for path in files {
             if processed >= CUSTOM_COMMAND_MAX_FILES {
@@ -343,7 +343,7 @@ priv fn scan_root(root: str, source: CustomCommandSource, exclude: Set<str>) -> 
 /// first, then `<root>/.blood/commands`, project source, deduplicated by name.
 pub fn discover_custom_commands(root: str) -> Vec<CustomCommand> needs { std.sys.Fs } {
     let exclude: Set<str> = []
-    scan_root(root, CustomCommandSource.Project, exclude)
+    scan_custom_command_dirs(root, CUSTOM_COMMAND_DIRS, CustomCommandSource.Project, exclude)
 }
 
 /// Discover custom slash commands under `root` plus an optional absolute user
@@ -359,11 +359,25 @@ pub fn discover_custom_commands_with_user(root: str, user_root: str) -> Vec<Cust
     for cmd in cmds {
         exclude.insert(cmd.name.clone())
     }
-    let user_cmds: Vec<CustomCommand> = scan_root(user_root, CustomCommandSource.User, exclude)
+    let user_cmds = scan_custom_command_dirs(user_root, CUSTOM_COMMAND_DIRS, CustomCommandSource.User, exclude)
     for cmd in user_cmds {
         cmds.push(cmd.clone())
     }
     cmds
+}
+
+pub fn discover_composer_commands() -> Vec<CustomCommand> needs { std.sys.Fs, std.sys.Env } {
+    let commands = discover_custom_commands(".")
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") {
+        let exclude: Set<str> = []
+        for command in commands {
+            exclude.insert(command.name.clone())
+        }
+        let user = scan_custom_command_dirs(home, [".bloodpi/commands", ".omp/agent/commands"], CustomCommandSource.User, exclude)
+        user.drain_with { move command => commands.push(command) }
+    }
+    commands
 }
 
 /// Look up a command by primary name first (project before user, since

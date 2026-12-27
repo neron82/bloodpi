@@ -48,16 +48,18 @@ pub fn lsp_declared_fields() -> Vec<(str, str, bool)> {
         ("file", "string", true),
         ("line", "integer", false),
         ("column", "integer", false),
+        ("symbol", "string", false),
     ]
 }
 
 pub fn lsp_tool_parameters() -> std.json.Value {
     let properties = std.json.object()
-    let names: [(str, str); 4] = [
+    let names: [(str, str); 5] = [
         ("action", "string"),
         ("file", "string"),
         ("line", "integer"),
         ("column", "integer"),
+        ("symbol", "string"),
     ]
     let i = 0u64
     while i < names.len() {
@@ -70,6 +72,8 @@ pub fn lsp_tool_parameters() -> std.json.Value {
                 actions.push(.Str { value: action.clone() })
             }
             property.push("enum", .List { items: actions })
+        } else if name == "symbol" {
+            property.push("description", .Str { value: "Find a whole symbol instead of specifying column; provide line to disambiguate repeated symbols" })
         }
         properties.push(name, std.json.ObjectBuilder.finish(property))
         i += 1u64
@@ -143,6 +147,19 @@ pub fn lsp_validate_arguments(args: view std.json.Value) -> Option<str> {
             return .Some("argument 'file' must not be empty")
         }
     }
+    if args.get_view("symbol") is .Some(value) {
+        let .Some(text) = value.as_str() else { return .Some("argument 'symbol' must be a string") }
+        if text.trim().is_empty() || text.contains("\n") || text.contains("\r") || text.len() > 512u64 {
+            return .Some("argument 'symbol' must contain 1–512 bytes on one line")
+        }
+        let name = lsp_arg_str(args, "action")
+        if name == "diagnostics" || name == "document_symbol" {
+            return .Some("argument 'symbol' applies only to position-based navigation")
+        }
+        if args.get_view("column").is_some() {
+            return .Some("provide 'symbol' or 'column', not both")
+        }
+    }
     if args.get_view("line") is .Some(value) {
         if !value.is_number() {
             return .Some("argument 'line' must be an integer")
@@ -193,6 +210,55 @@ priv fn lsp_opt_arg_u64(args: view std.json.Value, key: str) -> Option<u64> {
         },
         .None => .None,
     }
+}
+
+priv fn lsp_identifier_byte(b: u8) -> bool {
+    b >= 128u8 || b == 95u8 || b == 36u8 || (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn lsp_symbol_position(text: view str, symbol: str, requested_line: Option<u64>) -> Result<(u64, u64), str> {
+    let line = 1u64
+    let start = 0u64
+    let found: Option<(u64, u64)> = .None
+    while start <= text.len() {
+        let end = std.text.find_sub_in(text, start, text.len(), "\n") ?? text.len()
+        if requested_line.is_none() || requested_line == .Some(line) {
+            let at = start
+            while at < end {
+                let .Some(hit) = std.text.find_sub_in(text, at, end, symbol) else { break }
+                at = hit + symbol.len()
+                if (hit > start && lsp_identifier_byte(text.byte(hit - 1u64)))
+                    || (at < end && lsp_identifier_byte(text.byte(at))) {
+                    continue()
+                }
+                if found.is_some() {
+                    return .Err("symbol '${symbol}' is ambiguous; specify a line or an explicit line and column")
+                }
+                let units = 0u64
+                for c in text[start..hit].chars() {
+                    units += if c > 65535u32 { 2u64 } else { 1u64 }
+                }
+                found = .Some((line - 1u64, units))
+            }
+            if requested_line.is_some() { break }
+        }
+        if end == text.len() { break }
+        start = end + 1u64
+        line += 1u64
+    }
+    match found {
+        .Some(position) => .Ok(position),
+        .None => .Err("symbol '${symbol}' was not found${if requested_line.is_some() { " on the requested line" } else { "" }}"),
+    }
+}
+
+test "lsp symbol positions recognize whole identifiers and count UTF-16" {
+    let source = "foobar _foo\n😀 foo\nfoo\n"
+    assert lsp_symbol_position(source, "foo", .Some(2u64)) == .Ok((1u64, 3u64))
+    assert lsp_symbol_position(source, "foo", .None) is .Err(_)
+    assert lsp_symbol_position(source, "foo", .Some(1u64)) is .Err(_)
+    assert lsp_symbol_position(source, "missing", .None) is .Err(_)
 }
 
 priv fn lsp_failure(call_id: str, message: str) -> ToolResult {
@@ -825,6 +891,7 @@ pub fn lsp_run(
     }
     let action = lsp_arg_str(args, "action")
     let file = lsp_arg_str(args, "file")
+    let symbol = lsp_arg_str(args, "symbol")
     let line1 = match lsp_opt_arg_u64(args, "line") {
         .Some(value) => value,
         .None => 1u64,
@@ -904,6 +971,11 @@ pub fn lsp_run(
     // Position, 1-based line/column from the caller, 0-based for the wire.
     let position: std.Option<(u64, u64)> = if action == "document_symbol" {
         .Some((0u64, 0u64))
+    } else if !symbol.is_empty() {
+        match lsp_symbol_position(file_text, symbol.trim(), lsp_opt_arg_u64(args, "line")) {
+            .Ok(pair) => .Some(pair),
+            .Err(message) => return lsp_failure(call_id, message),
+        }
     } else {
         match lsp_position(file_text, line1, column1) {
             .Some(pair) => .Some(pair),
@@ -1010,7 +1082,8 @@ test "lsp tool schema and declared fields advertise the seven actions" {
     assert encoded.contains("document_symbol")
     assert encoded.contains("\"required\":[\"action\",\"file\"]")
     let fields = lsp_declared_fields()
-    assert fields.len() == 4u64
+    assert fields.len() == 5u64
+    assert fields[4].0 == "symbol" && fields[4].1 == "string" && !fields[4].2
     assert fields[0].0 == "action" && fields[0].1 == "string" && fields[0].2 == true
     assert fields[1].0 == "file" && fields[1].2 == true
     assert fields[2].0 == "line" && fields[2].2 == false

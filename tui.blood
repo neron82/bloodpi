@@ -4,7 +4,7 @@ pub enum TuiMsg {
     Text { delta: str },
     Reasoning { delta: str },
     TranscriptReset { text: str },
-    SessionChanged { path: str, title: str },
+    SessionChanged { path: str, title: str, resumed: bool },
     ConfigUpdated { config: Config },
     // Ephemeral models from automatic local-provider polling; merged into the
     // effective picker config without rewriting the config file.
@@ -505,6 +505,17 @@ priv fn publish_ui(sink: std.sync.Sink<TuiMsg>, waker: terminal.Waker, move msg:
 /// only by the UI waiter after draining, which tui.blood cannot observe, so a local
 /// "wake pending" flag could suppress the wake that unblocks `WakeChannel.wait` (a lost
 /// wake). Coalescing therefore stays at the `Waker` layer where the handshake lives.
+priv fn publish_required_ui(sink: std.sync.Sink<TuiMsg>, waker: terminal.Waker, move msg: TuiMsg) -> std.Result<(), AgentError> needs { terminal.TermWakeSys } {
+    match sink.send(msg) {
+        .Ok(()) => {
+            let _ = waker.wake()
+            .Ok(())
+        },
+        .Err(.Closed { .. }) => .Err(AgentError.Cancelled),
+        .Err(.Full { .. }) => .Err(AgentError.Provider { message: "terminal event queue full" }),
+    }
+}
+
 priv fn publish_event(sink: std.sync.Sink<TuiMsg>, waker: terminal.Waker, move event: Event) -> std.Result<(), AgentError> needs { terminal.TermWakeSys } {
     match event {
         .Text { delta } => match sink.try_send(TuiMsg.Text { delta: delta.clone() }) {
@@ -515,14 +526,7 @@ priv fn publish_event(sink: std.sync.Sink<TuiMsg>, waker: terminal.Waker, move e
             .Err(.Full { .. }) => .Ok(()),
             .Err(.Closed { .. }) => .Err(AgentError.Cancelled),
         },
-        _ => match sink.send(event_message(event)) {
-            .Ok(()) => {
-                let _ = waker.wake()
-                .Ok(())
-            },
-            .Err(.Closed { .. }) => .Err(AgentError.Cancelled),
-            .Err(.Full { .. }) => .Err(AgentError.Provider { message: "terminal event queue full" }),
-        },
+        _ => publish_required_ui(sink, waker, event_message(event)),
     }
 }
 
@@ -582,6 +586,7 @@ priv struct ComposerState {
     pub selection: TextSelection,
     pub dragging: bool,
     pub scroll_from_bottom: u64,
+    pub scroll_anchor: Option<SelectionPoint>,
     pub status_note: str,
     pub view: TuiViewCache,
     pub config: Config,
@@ -638,6 +643,8 @@ priv struct ComposerState {
     /// arrived yet. Result rendering combines this metadata into one box
     /// instead of printing separate call and result fragments.
     pub pending_tools: Vec<PendingToolView>,
+    pub todo_status: str,
+    pub custom_commands: Vec<CustomCommand>,
     /// Toggleable left session list (Ctrl+B, /sidebar). When open it shows the
     /// same saved-session listing as `/sessions` and Enter/click resumes one.
     pub sidebar: SidebarState,
@@ -692,6 +699,7 @@ priv fn ComposerState.new() -> ComposerState {
         selection: TextSelection.new(),
         dragging: false,
         scroll_from_bottom: 0u64,
+        scroll_anchor: .None,
         status_note: "",
         view: TuiViewCache.new(),
         config: Config.default(),
@@ -719,6 +727,8 @@ priv fn ComposerState.new() -> ComposerState {
         last_emitted_title: "",
         plan_mode: false,
         pending_tools: [],
+        todo_status: "",
+        custom_commands: [],
         sidebar: SidebarState.new(),
     }
 }
@@ -786,6 +796,7 @@ priv fn ComposerState.with_config(move config: Config, move config_path: str) ->
         state.session_path = provided_session_path.clone()
     }
     state.session_path = state.config.session_path.clone()
+    state.custom_commands = discover_composer_commands()
     state.metrics = TuiMetrics.new(provider_label(state.config.clone()), state.config.model.clone(), state.config.resolved_context_window())
     state.config_path = config_path
     // Prompt history is global (`~/.bloodpi/history.jsonl`) so Up/Down recall
@@ -835,11 +846,13 @@ priv fn ComposerState.with_config(move config: Config, move config_path: str) ->
 /// Tool specs visible in read-only plan mode: only read-tier tools (same
 /// classification used by dispatch enforcement) are advertised; act mode
 /// returns the original vector unchanged.
-priv fn tui_agent_specs(config: Config, env: view std.sys.EnvMap) -> Vec<ToolSpec> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.json.Bad } {
+priv fn tui_agent_specs(config: Config, env: view std.sys.EnvMap, sink: std.sync.Sink<TuiMsg>, waker: terminal.Waker) -> Vec<ToolSpec> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, terminal.TermWakeSys } fails { std.json.Bad } {
     let specs = default_tool_specs_for(config)?
-    for mcp_spec in mcp_bridge_tool_specs(env) {
-        specs.push(mcp_spec.clone())
+    let loaded = mcp_bridge_load(env)
+    for warning in loaded.warnings {
+        let _ = publish_ui(sink, waker, TuiMsg.Status { text: "MCP: ${warning}" })
     }
+    loaded.specs.drain_with { move spec => specs.push(spec) }
     specs
 }
 
@@ -1071,8 +1084,8 @@ pub fn producer_turn_limit_notice(completed: bool, turn_failed: bool, cancelled:
 }
 
 priv fn provider_label(config: Config) -> str {
-    if !config.active_provider.is_empty() {
-        return config.active_provider.clone()
+    if config.resolved_provider_profile() is .Some(profile) {
+        return profile.id
     }
     config.provider.clone()
 }
@@ -1364,25 +1377,51 @@ priv fn draw_welcome(state: ComposerState, mut v: tui.View<TuiMsg>) {
     }
 }
 
+priv fn transcript_source_rows(window: TranscriptWindow, viewport_h: u64, scrolled: bool) -> Vec<RawRow> {
+    // At the tail, keep streaming redraws bounded to a few screens. While
+    // browsing, use the whole retained window so wrapping and flow cards
+    // cannot make older rows unreachable.
+    let fetch = if scrolled { transcript_total_height(window) } else { viewport_h * 3u64 + 40u64 }
+    let snap = transcript_snapshot(window, fetch, 2u64, .None, true)
+    let rows: Vec<RawRow> = []
+    if snap.range.first_row == 0u64 && !snap.head_marker.is_empty() {
+        rows.push(RawRow { row_id: 0u64, text: snap.head_marker })
+    }
+    snap.rows.drain_with { move row => rows.push(RawRow { row_id: row.row_id, text: row.text }) }
+    rows
+}
+
+priv fn transcript_view_start(rows: [DisplayRow], viewport_h: u64, offset: u64, anchor: Option<SelectionPoint>) -> u64 {
+    let max_start = if rows.len() > viewport_h { rows.len() - viewport_h } else { 0u64 }
+    if offset == 0u64 { return max_start }
+    if anchor is .Some(point) {
+        for i in 0u64..rows.len() {
+            let row = rows[i]
+            if row.row_id == point.row_id && row.start_byte <= point.byte_off && (point.byte_off < row.end_byte || row.last) {
+                return std.num.min(i, max_start)
+            }
+        }
+        // The previously visible row was evicted; stay at the oldest retained row.
+        return 0u64
+    }
+    if offset < max_start { max_start - offset } else { 0u64 }
+}
+
 priv fn draw_transcript(mut state: ComposerState, mut v: tui.View<TuiMsg>, content_width: u64, viewport_h: u64) {
     let th = v.theme()
-    let fetch_raw = viewport_h * 3u64 + 40u64
-    let snap = transcript_snapshot(state.frame.window, fetch_raw, 2u64, .None, true)
-    let source_rows: Vec<RawRow> = []
-    if !snap.head_marker.is_empty() {
-        source_rows.push(RawRow { row_id: 0u64, text: snap.head_marker.clone() })
-    }
-    for row in snap.rows {
-        source_rows.push(RawRow { row_id: row.row_id, text: row.text.clone() })
-    }
+    let source_rows = transcript_source_rows(state.frame.window, viewport_h, state.scroll_from_bottom > 0u64)
     let raw_rows = expand_flow_boxes(source_rows, content_width)
-    let display_rows = wrap_rows(raw_rows.clone(), content_width)
-    let md_rows = markdown_analyze_rows(raw_rows.clone())
+    let display_rows = wrap_rows(raw_rows, content_width)
+    let md_rows = markdown_analyze_rows(raw_rows)
     let total = display_rows.len()
-    let max_scroll = if total > viewport_h { total - viewport_h } else { 0u64 }
-    if state.scroll_from_bottom > max_scroll { state.scroll_from_bottom = max_scroll }
-    let end = if total > state.scroll_from_bottom { total - state.scroll_from_bottom } else { 0u64 }
-    let start = if end > viewport_h { end - viewport_h } else { 0u64 }
+    let start = transcript_view_start(display_rows.view_of(), viewport_h, state.scroll_from_bottom, state.scroll_anchor)
+    let end = std.num.min(start + viewport_h, total)
+    state.scroll_from_bottom = total - end
+    state.scroll_anchor = if state.scroll_from_bottom > 0u64 {
+        .Some(SelectionPoint { row_id: display_rows[start].row_id, byte_off: display_rows[start].start_byte })
+    } else {
+        .None
+    }
     let visible: Vec<DisplayRow> = []
     for i in start..end {
         visible.push(display_rows[i].clone())
@@ -1411,6 +1450,30 @@ priv fn draw_transcript(mut state: ComposerState, mut v: tui.View<TuiMsg>, conte
     }
 }
 
+test "scrolled transcript reaches retained history and anchors across appends" {
+    let window = transcript_window_new(240u64, 80u64)
+    for i in 0u64..200u64 {
+        let _ = transcript_append_stream(mut window, "line ${i}\n")
+    }
+    let tail = transcript_source_rows(window, 10u64, false)
+    assert tail[0u64].text != "line 0"
+    let before = wrap_rows(transcript_source_rows(window, 10u64, true), 80u64)
+    assert before[transcript_view_start(before.view_of(), 10u64, std.u64.MAX, .None)].text == "line 0"
+    let old = before[150u64]
+    let anchor = SelectionPoint { row_id: old.row_id, byte_off: old.start_byte }
+    for i in 200u64..300u64 {
+        let _ = transcript_append_stream(mut window, "line ${i}\n")
+    }
+    let after = wrap_rows(transcript_source_rows(window, 10u64, true), 80u64)
+    let start = transcript_view_start(after.view_of(), 10u64, 50u64, .Some(anchor))
+    assert after[start].text == "line 150"
+}
+
+priv fn refresh_todo_status(mut state: ComposerState) needs { std.sys.Fs } {
+    let phases = load_session_todos(state.session_path)
+    state.todo_status = clip_one_line(todo_footer_text(phases.view_of()), 50u64)
+}
+
 priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let status_pen = if state.busy { th.warn } else { th.ok }
@@ -1418,6 +1481,9 @@ priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
     v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), gap: 1, background: th.raised, align: .Center }) { mut v =>
         v.text(status_text, foreground: status_pen.foreground, attributes: status_pen.attributes, bold: true)
         v.text("tools ${state.metrics.tools_done}/${state.metrics.tools_started}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        if !state.todo_status.is_empty() {
+            v.text(state.todo_status.clone(), foreground: th.accent.foreground, attributes: th.accent.attributes)
+        }
         if state.metrics.errors > 0u64 {
             v.text("errors ${state.metrics.errors}", foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
         }
@@ -2006,14 +2072,14 @@ priv fn overlay_open_help(mut state: ComposerState) {
     overlay_open_help_text(mut state, slash_help_text())
 }
 
-priv fn custom_commands_help_section() -> str needs { std.sys.Fs } {
-    let commands = discover_custom_commands(".".clone())
+priv fn custom_commands_help_section(commands: [CustomCommand]) -> str {
     if commands.len() == 0u64 {
         return "".clone()
     }
     let out = std.text.with_capacity(512u64)
-    out.push("\nCustom commands (project .omp/commands or .blood/commands):\n")
+    out.push("\nCustom commands:\n")
     for command in commands {
+        if find_slash_command(command.name).is_some() { continue() }
         let hint = if command.argument_hint.is_empty() { "".clone() } else { " ${command.argument_hint}".clone() }
         out.push("  /${command.name}${hint}  ·  ${command.description}\n")
     }
@@ -2521,12 +2587,12 @@ priv fn resume_session_path(
     mut state: ComposerState,
     move path: str,
     prompt_sink: std.sync.Sink<TuiInput>
-) needs { std.sys.Fs, std.sys.Env } {
-    let updated = apply_setting(state.file_config.clone(), "session_path", path.clone()) ?? state.file_config.clone()
+) {
     overlay_close(mut state)
-    state.plan_mode = false
-    let _ = apply_composer_config(mut state, updated, "resuming ${path}".clone(), prompt_sink)
-    let _ = prompt_sink.try_send(TuiInput.ResumeSession { path })
+    state.status_note = match prompt_sink.try_send(TuiInput.ResumeSession { path }) {
+        .Ok(()) => "opening session…",
+        .Err(_) => "could not queue session switch",
+    }
 }
 
 priv fn overlay_activate_item(
@@ -2875,7 +2941,7 @@ priv fn process_slash_command(
     let command = match find_slash_command(parsed.name.clone()) {
         .Some(value) => value,
         .None => {
-            let custom = lookup_custom_command(discover_custom_commands(".".clone()), parsed.name.clone())
+            let custom = lookup_custom_command(state.custom_commands, parsed.name)
             let .Some(spec) = custom else {
                 return .None
             }
@@ -2908,10 +2974,11 @@ priv fn process_slash_command(
         .Help => {
             let requested = args.trim()
             if requested.is_empty() {
-                overlay_open_help_text(mut state, "${slash_help_text()}${custom_commands_help_section()}")
+                let help = "${slash_help_text()}${custom_commands_help_section(state.custom_commands.view_of())}"
+                overlay_open_help_text(mut state, help)
             } else if find_slash_command(requested) is .Some(spec) {
                 overlay_open_help_text(mut state, "${slash_command_usage(spec)}  ·  ${spec.description}\n")
-            } else if lookup_custom_command(discover_custom_commands("."), normalize_slash_name(requested)) is .Some(spec) {
+            } else if lookup_custom_command(state.custom_commands, normalize_slash_name(requested)) is .Some(spec) {
                 overlay_open_help_text(mut state, "/${spec.name} ${spec.argument_hint}  ·  ${spec.description}\n")
             } else {
                 push_ui_status(mut state, "unknown slash command: $requested")
@@ -3540,7 +3607,8 @@ priv fn process_slash_command(
                         } else {
                             for server in servers.view_of() {
                                 let enabled = if server.enabled { "enabled" } else { "disabled" }
-                                push_ui_status(mut state, "mcp server ${server.name} (${enabled}): ${server.command}".clone())
+                                let transport = if server.http.is_some() { "http" } else { "stdio" }
+                                push_ui_status(mut state, "mcp server ${server.name} (${enabled}, ${transport})")
                             }
                         }
                     },
@@ -3679,8 +3747,14 @@ priv fn draw_overlay_hints(mut v: tui.View<TuiMsg>) {
     ])
 }
 
-priv fn slash_suggestions_for_draft(draft: str) -> Vec<SlashCommand> {
-    let trimmed = std.text.trim(draft)
+priv struct SlashSuggestion {
+    name: str,
+    args: str,
+    description: str,
+}
+
+priv fn slash_suggestions_for_draft(draft: str, custom: [CustomCommand]) -> Vec<SlashSuggestion> {
+    let trimmed = std.text.trim_start(draft)
     if !trimmed.starts_with("/") || trimmed.len() < 1u64 {
         return []
     }
@@ -3693,15 +3767,36 @@ priv fn slash_suggestions_for_draft(draft: str) -> Vec<SlashCommand> {
         }
         i = i + 1u64
     }
-    slash_completions(trimmed)
+    let query = normalize_slash_name(trimmed)
+    let builtins = slash_completions(trimmed)
+    let out: Vec<SlashSuggestion> = []
+    for prefix in [true, false] {
+        for command in builtins {
+            if out.len() == TUI_POPUP_MAX_ROWS { return out }
+            if command.name.starts_with(query) == prefix {
+                out.push(SlashSuggestion { name: command.name.clone(), args: command.args.clone(), description: command.description.clone() })
+            }
+        }
+        for command in custom {
+            if out.len() == TUI_POPUP_MAX_ROWS { return out }
+            let name_matches = command.name.starts_with(query)
+            if name_matches != prefix { continue() }
+            let matched = name_matches || command.name.contains(query)
+            if !matched {
+                for alias in command.aliases {
+                    if alias.contains(query) { matched = true; break }
+                }
+            }
+            if matched && find_slash_command(command.name).is_none() {
+                out.push(SlashSuggestion { name: command.name.clone(), args: command.argument_hint.clone(), description: command.description.clone() })
+            }
+        }
+    }
+    out
 }
 
-priv fn draw_slash_popup(state: ComposerState, mut v: tui.View<TuiMsg>) {
+priv fn draw_slash_popup(state: ComposerState, suggestions: [SlashSuggestion], mut v: tui.View<TuiMsg>) {
     let th = v.theme()
-    if state.popup_dismissed {
-        return
-    }
-    let suggestions = slash_suggestions_for_draft(state.composer.text())
     if suggestions.len() == 0u64 {
         return
     }
@@ -3771,7 +3866,7 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
     let total_cols = v.width().to_u64()
     let composer_view = composer_viewport(state, composer_text_width(total_cols), composer_max_lines(total_rows))
     let box_rows = composer_view.lines.len() + 2u64
-    let suggestions = slash_suggestions_for_draft(state.composer.text())
+    let suggestions = slash_suggestions_for_draft(state.composer.text(), state.custom_commands.view_of())
     let popup_rows = if state.popup_dismissed || suggestions.len() == 0u64 {
         0u64
     } else if suggestions.len() > TUI_POPUP_MAX_ROWS {
@@ -3813,7 +3908,7 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         }
         draw_status_bar(state, mut v)
         if popup_rows > 0u64 {
-            draw_slash_popup(state, mut v)
+            draw_slash_popup(state, suggestions.view_of(), mut v)
         }
         draw_composer(state, mut v, composer_view)
         draw_key_hints(mut v, state.busy)
@@ -4125,6 +4220,8 @@ priv fn composer_update(
         thinking_clear_indicator(mut state)
         state.reasoning_live = false
         state.pending_tools = []
+        state.scroll_from_bottom = 0u64
+        state.scroll_anchor = .None
         if text.is_empty() {
             // /clear (and /new) wipe the conversation to empty text; the
             // session ledger resets with it. Compaction resets to a rewritten
@@ -4134,9 +4231,14 @@ priv fn composer_update(
         update(mut state.frame, .TranscriptReset { text: text.clone() })
         return .Redraw
     }
-    if msg is .SessionChanged { path, title } {
+    if msg is .SessionChanged { path, title, resumed } {
         state.session_path = path.clone()
+        state.config.session_path = path.clone()
         state.session_title = title.clone()
+        if resumed {
+            state.plan_mode = false
+            state.file_config.session_path = path.clone()
+        }
         // A new or resumed session starts with a clean ledger: the journal
         // does not persist usage, so there is nothing to restore.
         state.usage_ledger = UsageLedger.new()
@@ -4685,11 +4787,11 @@ priv fn composer_on_key(
     if tui.matches_chord(tui.chord('q', 0), ev) && state.composer.is_empty() {
         return tui.Action.Quit
     }
-    let suggestions = slash_suggestions_for_draft(state.composer.text())
+    let suggestions = slash_suggestions_for_draft(state.composer.text(), state.custom_commands.view_of())
     let popup_visible = suggestions.len() > 0u64 && !state.popup_dismissed
     if key.kind == terminal.KEY_PRESS && key.mods == 0u8 && key.code == terminal.KEY_TAB {
-        if suggestions.len() > 0u64 {
-            let count = if suggestions.len() > TUI_POPUP_MAX_ROWS { TUI_POPUP_MAX_ROWS } else { suggestions.len() }
+        if popup_visible {
+            let count = suggestions.len()
             let selected = if state.popup_selected < count { state.popup_selected } else { count - 1u64 }
             state.composer.set_text("/${suggestions[selected].name} ")
             state.popup_selected = 0u64
@@ -4831,10 +4933,10 @@ priv fn composer_on_key(
             // Expand any collapsed-paste chips so the full pasted text is sent.
             let text = paste_expand_chips(raw.clone(), state.pastes.clone())
             let known_parsed: Option<ParsedSlash> = match parse_slash(text.clone()) {
-                .Some(parsed) => if slash_command_known(parsed.name.clone()) { Option.Some(parsed) } else { Option.None },
+                .Some(parsed) => if slash_command_known(state, parsed.name) { Option.Some(parsed) } else { Option.None },
                 .None => Option.None,
             }
-            if popup_visible && known_parsed is .None {
+            if popup_visible && (known_parsed.is_none() || state.popup_selected > 0u64) {
                 // Enter accepts the highlighted command instead of sending a
                 // partial token as a prompt.
                 let count = if suggestions.len() > TUI_POPUP_MAX_ROWS { TUI_POPUP_MAX_ROWS } else { suggestions.len() }
@@ -5191,11 +5293,13 @@ priv fn composer_on_event(
             let c: u64 = col.to_u64()
             let r: u64 = row.to_u64()
             if kind == terminal.MOUSE_SCROLL_UP {
+                state.scroll_anchor = .None
                 state.scroll_from_bottom += 3u64
                 state.status_note = ""
                 return .Redraw
             }
             if kind == terminal.MOUSE_SCROLL_DOWN {
+                state.scroll_anchor = .None
                 state.scroll_from_bottom = if state.scroll_from_bottom >= 3u64 { state.scroll_from_bottom - 3u64 } else { 0u64 }
                 state.status_note = ""
                 return .Redraw
@@ -5261,12 +5365,14 @@ priv fn composer_on_event(
                 return .Redraw
             }
             if mods == 0u8 && code == terminal.KEY_PAGE_UP {
+                state.scroll_anchor = .None
                 let page = if state.view.content_height > 1u64 { state.view.content_height - 1u64 } else { 1u64 }
                 state.scroll_from_bottom += page
                 state.status_note = ""
                 return .Redraw
             }
             if mods == 0u8 && code == terminal.KEY_PAGE_DOWN {
+                state.scroll_anchor = .None
                 let page = if state.view.content_height > 1u64 { state.view.content_height - 1u64 } else { 1u64 }
                 state.scroll_from_bottom = if state.scroll_from_bottom > page { state.scroll_from_bottom - page } else { 0u64 }
                 state.status_note = ""
@@ -5283,6 +5389,7 @@ priv fn composer_on_event(
                     return .Redraw
                 }
                 if code == terminal.KEY_HOME {
+                    state.scroll_anchor = .None
                     state.scroll_from_bottom = 1000000000u64
                     state.status_note = ""
                     return .Redraw
@@ -5294,11 +5401,12 @@ priv fn composer_on_event(
     }
 }
 
-priv fn slash_command_known(name: str) -> bool needs { std.sys.Fs } {
-    if find_slash_command(name.clone()).is_some() {
-        return true
+priv fn slash_command_known(state: ComposerState, name: str) -> bool {
+    if find_slash_command(name).is_some() { return true }
+    for command in state.custom_commands {
+        if command.name == name || command.aliases.contains(name) { return true }
     }
-    lookup_custom_command(discover_custom_commands(".".clone()), name).is_some()
+    false
 }
 
 pub fn conversation_display_title(conversation: Conversation) -> str {
@@ -5690,7 +5798,7 @@ pub fn run_agent_tui(
                 } else {
                     load_or_new_conversation(active_session_path.clone(), system_prompt.clone(), run.max_turns)?
                 }
-                let specs = tui_agent_specs(config.clone(), std.sys.Env.snapshot())?
+                let specs = tui_agent_specs(config, std.sys.Env.snapshot(), producer_sink, waker)?
                 let plan_mode = false
                 // Session thinking-display override from `/thinking on|off`;
                 // None follows the config. Used when replaying history so
@@ -5739,7 +5847,7 @@ pub fn run_agent_tui(
                     }
                 }
                 let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
-                let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path: active_session_path.clone(), title: conversation_display_title(conversation.clone()) })
+                let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path: active_session_path.clone(), title: conversation_display_title(conversation.clone()), resumed: false })
                 if startup_error is .Some(reason) {
                     let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
                     let _ = publish_event(producer_sink, waker, Event.Done)
@@ -5793,7 +5901,7 @@ pub fn run_agent_tui(
                             run = config.run_config()
                             run.plan_mode = plan_mode
                             conversation.max_turns = run.max_turns
-                            specs = tui_agent_specs(config.clone(), hook_env)?
+                            specs = tui_agent_specs(config, hook_env, producer_sink, waker)?
                             key = runtime_api_key(config.clone())
                             let updated_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             if conversation.system_prompt != updated_prompt {
@@ -5829,7 +5937,7 @@ pub fn run_agent_tui(
                             run = config.run_config()
                             run.plan_mode = plan_mode
                             conversation.max_turns = run.max_turns
-                            specs = tui_agent_specs(config.clone(), hook_env)?
+                            specs = tui_agent_specs(config, hook_env, producer_sink, waker)?
                             key = runtime_api_key(config.clone())
                             let updated_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             if conversation.system_prompt != updated_prompt {
@@ -5919,20 +6027,29 @@ pub fn run_agent_tui(
                             run.plan_mode = false
                             last_prompt = "".clone()
                             let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: "".clone() })
-                            let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title })
+                            let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title, resumed: false })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "new session ready".clone() })
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .ResumeSession { path } => {
+                            let loaded: Option<Conversation> = try { .Some(load_conversation(path.clone())?) } catch {
+                                std.sys.IoError { .. } => .None,
+                                std.Malformed { .. } => .None,
+                                std.json.Bad { .. } => .None,
+                            }
+                            let .Some(replacement) = loaded else {
+                                let _ = publish_event(producer_sink, waker, Event.Error { message: "cannot resume ${path}: session is unavailable or invalid" })
+                                let _ = publish_event(producer_sink, waker, Event.Done)
+                                continue()
+                            }
                             active_session_path = path.clone()
-                            // Keep the config session path (which feeds both the
-                            // context-notes prompt injection and the gated
-                            // context tools' RunConfig) on the resumed journal.
+                            // The prompt and context tools must use the same journal.
                             config.session_path = path.clone()
                             run.session_path = path.clone()
                             let _ = interactive_dir_sink.try_send(interactive_dir_for_session(active_session_path.clone(), interactive_fallback.clone()))
-                            let prompt_for_session = agent_system_prompt(config.clone(), config_path.clone())
-                            conversation = load_or_new_conversation(path.clone(), prompt_for_session, run.max_turns)?
+                            replacement.system_prompt = agent_system_prompt(config.clone(), config_path.clone())
+                            replacement.max_turns = run.max_turns
+                            conversation = replacement
                             // The resumed session replaces the guarded message
                             // list (and resets plan mode): sanction the next
                             // observation as a re-anchor.
@@ -5940,8 +6057,8 @@ pub fn run_agent_tui(
                             plan_mode = false
                             run.plan_mode = false
                             last_prompt = "".clone()
-                            let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
-                            let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title: conversation_display_title(conversation.clone()) })
+                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
+                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title: conversation_display_title(conversation.clone()), resumed: true })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: render_resume_recap(conversation.clone()) })
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
@@ -5994,7 +6111,7 @@ pub fn run_agent_tui(
                             let _ = reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config)
                             run = config.run_config()
                             run.plan_mode = plan_mode
-                            specs = tui_agent_specs(config.clone(), hook_env)?
+                            specs = tui_agent_specs(config, hook_env, producer_sink, waker)?
                             key = runtime_api_key(config.clone())
                             let _ = publish_ui(producer_sink, waker, TuiMsg.ConfigUpdated { config: saved_config.clone() })
                             let detail = if saved {
@@ -6080,7 +6197,7 @@ pub fn run_agent_tui(
                             let _ = reconcile_prefix_identity(mut prefix_monitor, mut seen_model, mut seen_provider, config)
                             run = config.run_config()
                             run.plan_mode = plan_mode
-                            specs = tui_agent_specs(config.clone(), hook_env)?
+                            specs = tui_agent_specs(config, hook_env, producer_sink, waker)?
                             key = runtime_api_key(config.clone())
                             let _ = publish_ui(producer_sink, waker, TuiMsg.ConfigUpdated { config: saved_config.clone() })
                             let detail = if saved {
@@ -6169,6 +6286,7 @@ pub fn run_agent_tui(
         }
         let state = ComposerState.with_config(config.clone(), config_path.clone())
         state.interactive_dir = interactive_fallback.clone()
+        refresh_todo_status(mut state)
         // Seed the OSC 2 window title once; the update/event closures re-emit
         // it whenever the model or session title changes.
         let _ = note_terminal_title(mut state)
@@ -6190,7 +6308,17 @@ pub fn run_agent_tui(
             let errored = msg is .Error
             let done = msg is .Done
             let turn_errored = s.turn_errored
+            let resumed = msg is .SessionChanged { resumed: true, .. }
+            let refresh_todos = match msg {
+                .SessionChanged { .. } => true,
+                .ToolCallEnded { name, ok, .. } => ok && resolve_tool_name(name) == "todo",
+                _ => false,
+            }
             let action = composer_update(mut s, move msg, quit_requested)
+            if refresh_todos { refresh_todo_status(mut s) }
+            if resumed && !persist_composer_config(mut s) {
+                push_ui_status(mut s, "session resumed, but could not save the selected path")
+            }
             // Gate the spinner ticker on the live indicator: ticks only while
             // a minimal-mode thinking block is streaming on screen.
             let _ = ticker_active.store(if s.thinking_indicator_live && !thinking_full(s) { 1u64 } else { 0u64 }, .SeqCst)
@@ -6954,7 +7082,7 @@ test "session usage ledger accumulates and /usage reports it" {
         let _ = composer_update(mut state, TuiMsg.Usage { usage, model: "m1".clone() }, quit)
         let _ = composer_update(mut state, TuiMsg.TranscriptReset { text: "compacted transcript".clone() }, quit)
         assert !UsageLedger.is_empty(state.usage_ledger)
-        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/other.jsonl".clone(), title: "t".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/other.jsonl".clone(), title: "t".clone(), resumed: false }, quit)
         assert UsageLedger.is_empty(state.usage_ledger)
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
@@ -7995,8 +8123,10 @@ test "session slash actions rename, fork, and confirm-delete" {
 
         state.composer.set_text("/sessions fork /sessions/forked.jsonl".clone())
         let _ = composer_on_key(mut state, enter, sink)
-        assert state.session_path == "/sessions/forked.jsonl"
+        assert state.session_path == path
         assert std.sys.Fs.exists("/sessions/forked.jsonl") ?? false
+        let quit = std.sync.Atomic.new<u64>(0u64)
+        let _ = composer_update(mut state, .SessionChanged { path: "/sessions/forked.jsonl", title: "Renamed session", resumed: true }, quit)
 
         state.composer.set_text("/sessions delete".clone())
         let _ = composer_on_key(mut state, enter, sink)
@@ -8497,28 +8627,14 @@ test "session picker lists saved sessions and Enter resumes the selected one" {
         assert state.overlay.items[0].label.contains("One")
         assert !state.overlay.items[0].current
 
-        // Enter activates the row: the producer is asked to resume and the
-        // composer state switches to the selected session path.
         let _ = composer_on_key(mut state, enter, sink)
         assert state.overlay.kind is .None
-        assert state.session_path == path
-        assert state.status_note.starts_with("resuming ")
-        let saw_resume = false
-        let saw_reload = false
-        let n = prompt_ch.len()
-        let i = 0u64
-        while i < n {
-            match prompt_ch.try_recv() {
-                .Ok(TuiInput.ResumeSession { path: resumed }) => {
-                    assert resumed == path
-                    saw_resume = true
-                },
-                .Ok(TuiInput.ReloadConfig) => saw_reload = true,
-                _ => {},
-            }
-            i = i + 1u64
-        }
-        assert saw_resume && saw_reload
+        assert state.session_path == "/sessions/old.jsonl"
+        let .Ok(TuiInput.ResumeSession { path: requested }) = prompt_ch.try_recv() else { assert false; return }
+        assert requested == path
+        let quit = std.sync.Atomic.new<u64>(0u64)
+        let _ = composer_update(mut state, .SessionChanged { path, title: "One", resumed: true }, quit)
+        assert state.session_path == requested
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -8895,9 +9011,8 @@ test "session sidebar toggles, lists sessions, highlights the current one and re
         assert selected_path != older
         let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, enter, sink)
-        // resume_session_path persists the new session path and asks the producer
-        // (a ReloadConfig is queued first by apply_composer_config).
-        assert state.session_path == selected_path
+        // The producer must load the target before the UI changes session.
+        assert state.session_path == older
         let sent = ""
         let drained = 0u64
         while drained < 4u64 {
@@ -8912,6 +9027,9 @@ test "session sidebar toggles, lists sessions, highlights the current one and re
             drained = drained + 1u64
         }
         assert sent == selected_path
+        let quit = std.sync.Atomic.new<u64>(0u64)
+        let _ = composer_update(mut state, .SessionChanged { path: sent, title: "Newer", resumed: true }, quit)
+        assert state.session_path == selected_path
         // Esc closes the list.
         let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, esc, sink)

@@ -30,12 +30,15 @@ The default launch is the interactive TUI. Common one-liners:
 ./bloodpi --resume PATH              # resume a session path or selector
 ./bloodpi --session=PATH             # OMP-compatible alias; long value flags accept "="
 ./bloodpi --print -o json "summarize README.md"
+./bloodpi --print @README.md "summarize the attached file"
 printf 'list the project files' | ./bloodpi --print
 printf 'raw context' | ./bloodpi --print "summarize the input"  # both reach one turn
 ./bloodpi --config config.json       # use the shipped generic config explicitly
 ```
 
 Copy `config.json` to `~/.bloodpi/config.json` (or pass `--config`) and replace the generic local placeholder endpoint/model/key names with your local setup. `config-examples/minimal-local.json` and `config-examples/advanced-local.json` show local-only and profiles/agents/task-profile setups; they load directly with `./bloodpi config <path>`.
+
+Bare launches accept `@path` arguments for UTF-8 text files (1 MiB total). A missing or unreadable attachment stops the launch before a provider request. Put a literal `@word` after `--` to pass it as prompt text instead.
 
 The binary is intentionally ignored by git; build it after cloning. `blood build` is a one-command transfusion from source to executable.
 
@@ -133,13 +136,19 @@ The default `./bloodpi` launch opens a responsive interactive TUI with OMP's inf
 - **Reasoning effort switch**: `/effort` opens a picker over `off · minimal · low · medium · high · xhigh · max` (plus `(default)`/inherit), `/effort <level>` sets it directly, `/effort next|prev` cycles, `/effort status` reports the effective value. The choice persists as `reasoning_effort` (clearing a masking model-profile override so the wire value really changes) and reaches the provider as `reasoning_effort` (`off` is sent as `none`).
 - **Thinking display**: `thinking_display` (`minimal` default · `full`) controls how reasoning renders: `minimal` replaces each thinking block with a `∴ Thinking...` indicator plus a spinner while it streams (settling to a static indicator and replayed per block on resume), `full` shows the complete thinking text. `/thinking on|off|status` overrides the mode for the session, `/status` reports it, and the Tools → Display settings row plus `HARNESS_THINKING_DISPLAY` set the default.
 - **Background tasks**: `/tasks` tracks background subagents; Enter or `/tasks cancel ID` requests SIGTERM and reports honestly if nothing was signalled.
+- **Todos**: the bottom status line shows closed/total tasks and the next active task; opening a saved session restores its own todo list.
+
 - **Terminal title**: deduped OSC `2` title tracks model/session updates; `HARNESS_NOTIFY` enables OSC 9/777 notifications when desired.
+
+Custom Markdown slash commands are available in completion, help, and dispatch. Project `.omp/commands/` and `.blood/commands/` take precedence over user `~/.bloodpi/commands/` and `~/.omp/agent/commands/`.
 
 ## The circulatory system: tools and runtime
 
-Always-advertised tools: `bash`, `read`, `write`, `search` (legacy alias of `grep` for prompt-prefix stability), `edit`, `glob`, `grep`, `todo`, `task`, `wait`, `eval`. `task` accepts both the flat single-prompt shape and a batch shape (`context` plus up to 16 `tasks`) that fans out sequentially with one aggregated report. Advertised tool schemas carry per-field documentation, including `bash`'s `timeout` in seconds (1–3600; `0` disables) versus the legacy `timeout_ms` in milliseconds.
+Always-advertised tools: `bash`, `read`, `write`, `search` (legacy alias of `grep` for prompt-prefix stability), `edit`, `glob`, `grep`, `todo`, `task`, `wait`, `eval`. `task` accepts a single prompt or a batch (`context` plus up to 16 `tasks`). Independent foreground tasks run up to the configured `workers` limit, and the report keeps request order. Background tasks can be collected with `wait`. Advertised tool schemas carry per-field documentation, including `bash`'s `timeout` in seconds (1–3600; `0` disables) versus the legacy `timeout_ms` in milliseconds.
 
-Config-gated tools activate only when enabled: `web_search` (keyless SearXNG or Hacker News; cloud/grounded refused), `github` (`gh` CLI adapter; PR writes explicit unsupported), `gitlab` (`glab` CLI adapter for projects, issues, merge requests, search, and CI pipelines; checkout/push ops report an explicit unsupported error), `lsp` (stdlib server discovery), `debug` (28-action DAP debugger via Python broker, default enabled), `ast_grep` and `ast_edit` (external `ast-grep` CLI; `ast_edit` stages every rewrite through a dry-run pass before writing), `manage_skill` (create/update/delete managed `SKILL.md` files under the skills root), `context_notes`/`new_context` (journal-backed session notes plus forced fresh-context rollover), `checkpoint`/`rewind` (mark conversation state and roll back with a findings report), edit mode `patch`, memory tools (`retain`/`recall`/`memory_edit`/`reflect`/`learn`), MCP stdio tools (`mcp__<server>_<tool>`), and custom tools declared in config.
+Config-gated tools activate only when enabled: `web_search` (keyless SearXNG or Hacker News; cloud/grounded refused), `github` (`gh` CLI adapter; PR writes explicit unsupported), `gitlab` (`glab` CLI adapter for projects, issues, merge requests, search, and CI pipelines; checkout/push ops report an explicit unsupported error), `lsp` (stdlib server discovery), `debug` (28-action DAP debugger via Python broker, default enabled), `ast_grep` and `ast_edit` (external `ast-grep` CLI; `ast_edit` stages every rewrite through a dry-run pass before writing), `manage_skill` (create/update/delete managed `SKILL.md` files under the skills root), `context_notes`/`new_context` (journal-backed session notes plus forced fresh-context rollover), `checkpoint`/`rewind` (mark conversation state and roll back with a findings report), edit mode `patch`, memory tools (`retain`/`recall`/`memory_edit`/`reflect`/`learn`), and custom tools declared in config.
+
+Project `.mcp.json` entries can use stdio (`command`/`args`) or Streamable HTTP (`url`, optional `headers`). The latter obeys the same HTTP and private-address policy as providers. Tools appear as `mcp__<server>_<tool>`; `/mcp` lists configured transports, and discovery failures are reported without inventing tool specs. Only use MCP configuration from projects you trust.
 
 Bash supports PTY execution, live `notify` patterns, named project-local services with readiness probes/logs/restart/stop/detach, and `o2ctl services` control. Approval policy defaults to auto-run (`yolo`); deny/prompt fail closed without an interactive UI. Large tool outputs spill to `local://<id>.log` artifacts with `:raw` readback. Session journals are bounded append-only JSONL under `~/.bloodpi/sessions/<timestamp>/`.
 
@@ -149,13 +158,13 @@ Bloodpi deliberately refuses or omits some OMP surfaces rather than faking them:
 
 - **Providers**: OpenAI-compatible local/cloud kinds and the OpenAI Codex Responses wire (`openai_codex`, OAuth credential JSON with automatic token refresh) are supported; Anthropic and Google wire protocols are explicitly refused before requests are built. No encrypted SQLite/account-pool credential store.
 - **Web search**: keyless SearXNG or Hacker News Algolia only; cloud/grounded providers refused.
-- **Images**: no image/attachment pipeline (text-first local harness).
-- **MCP**: local stdio one-shot initialize/request/teardown sessions; HTTP/SSE/OAuth transports and persistent sessions are not implemented.
+- **Images**: `@path` attachments are text-only; no image, audio, or document conversion pipeline.
+- **MCP**: stdio and Streamable HTTP initialize and close a session per operation. Legacy standalone SSE, OAuth, and persistent MCP sessions are not implemented.
 - **Debug**: Python-hosted project-local DAP broker (`debug_broker.py`) with one active session; socket-only adapters and custom `dap.json` definitions refused explicitly.
 - **Services**: project-local `.blood/services` records and util-linux `script` PTY; `restart` reuses command/cwd/PTY but not readiness conditions.
 - **`find`**: not faked with a static search; OMP's model-driven `find` remains out of scope.
 - **Compaction/advisor**: concrete-request validation against effective context limits; advisor defaults off and performs one review per run.
-- **Subagents**: task profiles, agent roles, model routing, background tracking/cancel and batch replacement are exposed; the task tool's batch argument shape fans out sequentially, and OMP speculative/steps/IRC parallel batch modes remain out of scope.
+- **Subagents**: task profiles, agent roles, model routing, and background tracking/cancel are exposed. OMP speculative, steps, and IRC batch modes remain out of scope.
 - **External CLI tools**: `github`/`gitlab`/`ast_grep`/`ast_edit` delegate to `gh`/`glab`/`ast-grep` on PATH and report an honest install error when the binary is missing; `grep` resolves `ripgrep` the same way.
 
 Full list with row-level evidence is in `docs/BEHAVIORAL_PARITY_MATRIX.md` and `docs/CONFIGURATION_PARITY_MATRIX.md`.

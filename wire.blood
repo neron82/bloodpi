@@ -203,6 +203,29 @@ priv fn model_qualifier_service_tier(model: str) -> Option<str> {
     .None
 }
 
+test "qualified model routes keep exact IDs and use the selected provider" {
+    let config = Config {
+        active_provider: "a",
+        model: "b/local:fast",
+        providers: [
+            ProviderProfile { id: "a", kind: .OpenAiCompatible, base_url: "https://a.example/v1", api_key_env: .Some("A_KEY") },
+            ProviderProfile { id: "b", kind: .OpenAiCompatible, base_url: "https://b.example/v1", api_key_env: .Some("B_KEY") },
+        ],
+        models: [ModelProfile { id: "local:fast", provider: .Some("b"), context_window: 8192u64, max_output_tokens: 100u64, local: true }],
+        ..Config.default()
+    }
+    let conversation = Conversation.new("", 1u64)
+    let request = build_request(conversation, config, [], true)?
+    assert config.resolved_provider_url() == "https://b.example/v1" && config.resolved_api_key_env() == "B_KEY"
+    assert request.model == "local:fast" && request.service_tier.is_none()
+    config.model = "b/unknown:fast"
+    let fallback = build_request(conversation, config, [], true)?
+    assert fallback.model == "unknown" && fallback.service_tier == .Some("priority")
+    config.model = "org/model"
+    assert config.resolved_provider_url() == "https://a.example/v1"
+    assert (build_request(conversation, config, [], true)?).model == "org/model"
+}
+
 pub fn build_request(conversation: view Conversation, config: Config, specs: [ToolSpec], stream: bool) -> ProviderRequest fails { std.json.Bad } {
     let messages = []
     if !conversation.system_prompt.is_empty() {
@@ -237,7 +260,8 @@ pub fn build_request(conversation: view Conversation, config: Config, specs: [To
     }
     let resolved_max_tokens = config.resolved_max_tokens()
     let wire_model_id = config.resolve_model_id(config.model.clone())
-    let qualifier_effort = model_qualifier_reasoning_effort(config.model.clone())
+    let literal = config.literal_model_profile(config.model).is_some()
+    let qualifier_effort: Option<str> = if literal { .None } else { model_qualifier_reasoning_effort(config.model) }
     let config_effort = config.resolved_reasoning_effort()
     let reasoning_effort: Option<str> = if qualifier_effort is .Some(_) {
         qualifier_effort
@@ -254,7 +278,7 @@ pub fn build_request(conversation: view Conversation, config: Config, specs: [To
         stream_options: if stream { .Some(ProviderStreamOptions { include_usage: true }) } else { .None },
         max_tokens: if resolved_max_tokens > 0u64 { .Some(resolved_max_tokens) } else { .None },
         reasoning_effort,
-        service_tier: model_qualifier_service_tier(config.model.clone()),
+        service_tier: if literal { .None } else { model_qualifier_service_tier(config.model) },
         temperature: config.resolved_temperature(),
         top_p: config.resolved_top_p(),
         seed: config.resolved_seed(),
@@ -553,6 +577,7 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
             ToolField { name: "file", r#type: .Str, required: true },
             ToolField { name: "line", r#type: .Int, required: false },
             ToolField { name: "column", r#type: .Int, required: false },
+            ToolField { name: "symbol", r#type: .Str, required: false, description: "Whole symbol to locate instead of column; optional line limits the search" },
         ])
     } else if name == "debug" {
         // The debug schema is hand-built by debug_tool_parameters(); this
@@ -823,7 +848,7 @@ priv fn edit_patch_schema_value() -> std.json.Value {
 /// the right shape without changing the stable base tool list.
 priv fn task_schema_value() -> std.json.Value {
     let parsed: std.json.Value = try {
-        std.json.Value.parse(r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete, self-contained instructions for one subagent (flat shape)"},"description":{"type":"string","description":"Short label describing the task"},"model":{"type":"string","description":"Model override for the subagent"},"profile":{"type":"string","description":"Agent profile to run"},"background":{"type":"boolean","description":"Run in the background; collect results later with wait"},"context":{"type":"string","description":"Shared background prepended to every task in a batch: goal, constraints, and shared contract"},"tasks":{"type":"array","minItems":1,"maxItems":16,"description":"Batch shape: task items to run; each has task (or prompt) plus optional name/description/model/profile/agent/background","items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task"},"name":{"type":"string","description":"Label for this task in the batch report"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean"}},"required":["task"]}}},"anyOf":[{"required":["prompt"]},{"required":["tasks"]}]}"#)?
+        std.json.Value.parse(r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete, self-contained instructions for one subagent"},"task":{"type":"string","description":"Alias for prompt"},"name":{"type":"string","description":"Short task label"},"description":{"type":"string","description":"Short label describing the task"},"model":{"type":"string","description":"Model override for the subagent"},"profile":{"type":"string","description":"Task profile or named agent to run"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean","description":"Run in the background; collect results later with wait"},"async":{"type":"boolean","description":"Alias for background"},"context":{"type":"string","description":"Shared background prepended to every task in a batch: goal, constraints, and shared contract"},"tasks":{"type":"array","minItems":1,"maxItems":16,"description":"Independent tasks, reported in request order","items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task"},"prompt":{"type":"string","description":"Alias for task"},"name":{"type":"string","description":"Label for this task in the batch report"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean"},"async":{"type":"boolean","description":"Alias for background"}},"anyOf":[{"required":["task"]},{"required":["prompt"]}]}}},"anyOf":[{"required":["prompt"]},{"required":["task"]},{"required":["tasks"]}]}"#)?
     } catch {
         std.json.Bad { .. } => std.json.Value.Null,
     }
@@ -1393,20 +1418,9 @@ pub fn validate_tool_arguments(name: str, arguments: view std.json.Value) -> Opt
         }
     }
     if resolved == "task" {
-        if arguments.get_view("tasks") is .Some(_) {
-            match parse_task_request(arguments) {
-                .Ok(_) => return .None,
-                .Err(message) => return .Some(message),
-            }
-        }
-        let prompt = arguments.get_view("prompt")
-        if prompt is .Some(value) {
-            if value.is_str() {
-                let text = value.as_str() ?? ""
-                if std.text.trim_matches(text, " \t\n\r").len() == 0 {
-                    return .Some("argument 'prompt' must not be empty")
-                }
-            }
+        return match parse_task_request(arguments) {
+            .Ok(_) => .None,
+            .Err(message) => .Some(message),
         }
     }
     for field in fields {
@@ -1544,7 +1558,6 @@ test "declared schemas pin the provider wire format" {
     assert std.json.Value.encode(specs[4].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"old_string":{"type":"string","description":"Exact text to replace; must be unique unless replace_all is set"},"new_string":{"type":"string","description":"Replacement text"},"replace_all":{"type":"boolean","description":"Replace every occurrence instead of requiring a unique match"}},"required":["path","old_string","new_string"]}"#
     assert std.json.Value.encode(specs[5].parameters) == r#"{"type":"object","properties":{"path":{"type":"string","description":"Glob pattern or directory to search; omitted searches the workspace root"},"hidden":{"type":"boolean","description":"Include hidden (dot) files and directories (default false)"},"gitignore":{"type":"boolean","description":"Respect .gitignore rules (default true)"},"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#
     assert std.json.Value.encode(specs[6].parameters) == r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for (Rust regex syntax, ripgrep engine)"},"path":{"type":"string","description":"File, directory, or glob to search; omitted searches the workspace"},"case":{"type":"boolean","description":"Case-sensitive match (default true)"},"gitignore":{"type":"boolean","description":"Respect .gitignore rules (default true)"},"skip":{"type":["number","null"],"description":"Matches to skip for pagination"}},"required":["pattern"]}"#
-    assert std.json.Value.encode(specs[8].parameters) == r#"{"type":"object","properties":{"prompt":{"type":"string","description":"Complete, self-contained instructions for one subagent (flat shape)"},"description":{"type":"string","description":"Short label describing the task"},"model":{"type":"string","description":"Model override for the subagent"},"profile":{"type":"string","description":"Agent profile to run"},"background":{"type":"boolean","description":"Run in the background; collect results later with wait"},"context":{"type":"string","description":"Shared background prepended to every task in a batch: goal, constraints, and shared contract"},"tasks":{"type":"array","minItems":1,"maxItems":16,"description":"Batch shape: task items to run; each has task (or prompt) plus optional name/description/model/profile/agent/background","items":{"type":"object","properties":{"task":{"type":"string","description":"Complete, self-contained instructions for this task"},"name":{"type":"string","description":"Label for this task in the batch report"},"description":{"type":"string"},"model":{"type":"string"},"profile":{"type":"string"},"agent":{"type":"string","description":"Alias for profile"},"background":{"type":"boolean"}},"required":["task"]}}},"anyOf":[{"required":["prompt"]},{"required":["tasks"]}]}"#
     assert std.json.Value.encode(specs[9].parameters) == r#"{"type":"object","properties":{"timeout_ms":{"type":"integer","description":"Milliseconds to wait for background tasks"}},"required":[]}"#
 }
 
@@ -2169,6 +2182,12 @@ test "task and wait validation rejects missing, empty, and mistyped arguments" {
     assert validate_tool_arguments("task", bad_background) is .Some("argument 'background' must be a boolean")
     let ok: std.json.Value = std.json.Value.parse("{\"prompt\":\"go\",\"description\":\"d\",\"model\":\"m\",\"profile\":\"p\",\"background\":true}")?
     assert validate_tool_arguments("task", ok) is .None
+    let alias = std.json.Value.parse(r#"{"task":"go","agent":"scout","async":true}"#)?
+    let .Ok(TaskRequest.Flat { request }) = parse_task_request(alias) else { assert false; return }
+    assert request.prompt == "go" && request.profile == "scout" && request.background
+    assert validate_tool_arguments("task", alias).is_none()
+    let conflict = std.json.Value.parse(r#"{"tasks":[{"task":"go","background":true,"async":false}]}"#)?
+    assert validate_tool_arguments("task", conflict) is .Some("arguments 'tasks[0].background' and 'tasks[0].async' must agree")
     let batch: std.json.Value = std.json.Value.parse("{\"context\":\"shared\",\"tasks\":[{\"task\":\"one\"},{\"task\":\"two\",\"profile\":\"p\"}]}")?
     assert validate_tool_arguments("task", batch) is .None
     let bad_batch: std.json.Value = std.json.Value.parse("{\"tasks\":[]}")?
