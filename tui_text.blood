@@ -704,7 +704,7 @@ test "paste chip token format matches OMP" {
 }
 
 test "paste_expand_chips restores stored pastes and leaves unknown chips" {
-    let pastes: Vec<str> = ["first paste".clone(), std.text.repeat("line\n", 20u64)]
+    let pastes: Vec<str> = ["first paste", std.text.repeat("line\n", 20u64)]
     let expanded = paste_expand_chips("before 📄 #1 middle 📄 #2 after", pastes.clone())
     assert expanded == "before first paste middle ${pastes[1]} after"
     // Unknown index stays literal; chips without digits stay literal.
@@ -764,21 +764,21 @@ test "word boundaries glue hyphens and keep UTF-8 on character boundaries" {
 test "kill ring merges consecutive kills and caps at the limit" {
     let ring = KillRing.new()
     // First kill at rev 1, caret lands at 4.
-    ring = kill_ring_push(ring, "foo".clone(), true, true, 1u64, 4u64)
+    ring = kill_ring_push(ring, "foo", true, true, 1u64, 4u64)
     assert ring.entries.len() == 1u64 && ring.entries[0] == "foo"
     // Backward kill at the same rev/caret prepends into one entry.
     assert kill_ring_mergeable(ring, 1u64, 4u64)
-    ring = kill_ring_push(ring, "bar".clone(), true, true, 2u64, 0u64)
+    ring = kill_ring_push(ring, "bar", true, true, 2u64, 0u64)
     assert ring.entries.len() == 1u64 && ring.entries[0] == "barfoo"
     // A different caret starts a fresh entry.
     assert !kill_ring_mergeable(ring, 2u64, 9u64)
-    ring = kill_ring_push(ring, "baz".clone(), false, false, 3u64, 9u64)
+    ring = kill_ring_push(ring, "baz", false, false, 3u64, 9u64)
     assert ring.entries.len() == 2u64 && ring.entries[1] == "baz"
     // Forward merge appends after the prior entry.
-    ring = kill_ring_push(ring, "qux".clone(), false, true, 4u64, 9u64)
+    ring = kill_ring_push(ring, "qux", false, true, 4u64, 9u64)
     assert ring.entries.len() == 2u64 && ring.entries[1] == "bazqux"
     // Empty kills never enter the ring.
-    ring = kill_ring_push(ring, "".clone(), true, false, 5u64, 9u64)
+    ring = kill_ring_push(ring, "", true, false, 5u64, 9u64)
     assert ring.entries.len() == 2u64
 
     let capped = KillRing.new()
@@ -798,8 +798,8 @@ test "kill ring yank re-yanks while active and pops through entries" {
     let ring = KillRing.new()
     assert kill_ring_yank(ring, 0u64, 0u64) is .None
     assert kill_ring_yank_pop(ring, 0u64, 0u64) is .None
-    ring = kill_ring_push(ring, "one".clone(), false, false, 1u64, 3u64)
-    ring = kill_ring_push(ring, "two".clone(), false, false, 2u64, 3u64)
+    ring = kill_ring_push(ring, "one", false, false, 1u64, 3u64)
+    ring = kill_ring_push(ring, "two", false, false, 2u64, 3u64)
     // Fresh yank takes the newest entry at the caret.
     let first = kill_ring_yank(ring, 2u64, 3u64)
     let .Some((first_index, first_text)) = first else { assert false; return }
@@ -849,7 +849,7 @@ test "mention token tracks the live @ token and ignores ordinary @ text" {
 }
 
 test "mention resolve completes unique, common-prefix, and no-match queries" {
-    let candidates: Vec<str> = ["src/main.blood".clone(), "src/metrics.blood", "docs/readme.md"]
+    let candidates: Vec<str> = ["src/main.blood", "src/metrics.blood", "docs/readme.md"]
     let unique = mention_resolve("src/main", candidates.clone())
     assert unique.matched == 1u64
     let .Some(completion) = unique.completion else { assert false; return }
@@ -861,7 +861,7 @@ test "mention resolve completes unique, common-prefix, and no-match queries" {
     assert shared_completion == "src/m"
 
     // Common prefix equal to the query adds nothing.
-    let stalled = mention_resolve("src/m", ["src/m".clone(), "src/mm".clone()])
+    let stalled = mention_resolve("src/m", ["src/m", "src/mm"])
     assert stalled.matched == 2u64 && stalled.completion is .None
 
     let none = mention_resolve("zzz", candidates)
@@ -993,43 +993,43 @@ pub fn path_candidate_summary(candidates: Vec<str>, limit: u64) -> str {
 }
 
 test "path tokens split at whitespace and skip mentions and slash commands" {
-    let tok = path_token_at("read src/main", 13u64) ?? PathToken { start: 0u64, end: 0u64, query: "".clone() }
+    let tok = path_token_at("read src/main", 13u64) ?? PathToken { start: 0u64, end: 0u64, query: "" }
     assert tok.start == 5u64 && tok.end == 13u64 && tok.query == "src/main"
     assert path_token_at("@src/main", 9u64) is .None
     assert path_token_at("/model", 6u64) is .None
     assert path_token_at("text ", 5u64) is .None
     assert path_token_at("", 0u64) is .None
     // An absolute path at column zero is still a completable path token.
-    let abs = path_token_at("/etc/ho", 7u64) ?? PathToken { start: 0u64, end: 0u64, query: "".clone() }
+    let abs = path_token_at("/etc/ho", 7u64) ?? PathToken { start: 0u64, end: 0u64, query: "" }
     assert abs.query == "/etc/ho" && abs.start == 0u64
     // ...and so is one after a command word.
-    let arg = path_token_at("cat /etc/ho", 11u64) ?? PathToken { start: 0u64, end: 0u64, query: "".clone() }
+    let arg = path_token_at("cat /etc/ho", 11u64) ?? PathToken { start: 0u64, end: 0u64, query: "" }
     assert arg.query == "/etc/ho" && arg.start == 4u64
 }
 
 test "path query split separates directory and file halves" {
-    let (dir, file) = path_query_split("src/ma".clone())
+    let (dir, file) = path_query_split("src/ma")
     assert dir == "src/" && file == "ma"
-    let (dir2, file2) = path_query_split("main".clone())
+    let (dir2, file2) = path_query_split("main")
     assert dir2 == "" && file2 == "main"
-    let (dir3, file3) = path_query_split("/etc/".clone())
+    let (dir3, file3) = path_query_split("/etc/")
     assert dir3 == "/etc/" && file3 == ""
-    let (dir4, file4) = path_query_split("~/Doc".clone())
+    let (dir4, file4) = path_query_split("~/Doc")
     assert dir4 == "~/" && file4 == "Doc"
 }
 
 test "path common prefix extends only when longer than the query" {
-    assert path_common_prefix("sr".clone(), ["src/a".clone(), "src/b".clone()]) is .Some("src/")
-    assert path_common_prefix("src/".clone(), ["src/a".clone(), "src/b".clone()]) is .None
-    assert path_common_prefix("x".clone(), []).is_none()
-    assert path_common_prefix("ma".clone(), ["main.blood".clone()]) is .Some("main.blood")
+    assert path_common_prefix("sr", ["src/a", "src/b"]) is .Some("src/")
+    assert path_common_prefix("src/", ["src/a", "src/b"]) is .None
+    assert path_common_prefix("x", []).is_none()
+    assert path_common_prefix("ma", ["main.blood"]) is .Some("main.blood")
     // Differing first scalars of the same byte width truncate at a boundary, not
     // inside the scalar: the shared prefix is empty, so nothing extends "".
-    assert path_common_prefix("".clone(), ["é.ts".clone(), "ê.ts".clone()]) is .None
+    assert path_common_prefix("", ["é.ts", "ê.ts"]) is .None
     // Shared multi-byte scalars survive: "é.ts" / "éx" share "é".
-    assert path_common_prefix("".clone(), ["é.ts".clone(), "éx".clone()]) is .Some("é")
-    assert path_common_prefix("é".clone(), ["é.ts".clone(), "éx".clone()]) is .None
-    assert path_query_is_dir("src/".clone()) && !path_query_is_dir("src".clone())
-    let summary = path_candidate_summary(["a".clone(), "b".clone(), "c".clone()], 2u64)
+    assert path_common_prefix("", ["é.ts", "éx"]) is .Some("é")
+    assert path_common_prefix("é", ["é.ts", "éx"]) is .None
+    assert path_query_is_dir("src/") && !path_query_is_dir("src")
+    let summary = path_candidate_summary(["a", "b", "c"], 2u64)
     assert summary == "a, b … +1"
 }

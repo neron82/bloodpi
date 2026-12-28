@@ -42,7 +42,7 @@ pub enum ProfileError {
 
 pub fn ProfileError.message(error: ProfileError) -> str {
     match error {
-        .EmptyName => "profile name must not be empty".clone(),
+        .EmptyName => "profile name must not be empty",
         .InvalidName { name } => "invalid profile name '${name}' (use letters, digits, '.', '_', or '-')".clone(),
         .NotFound { name } => "profile not found: ${name}".clone(),
         .Disabled { name } => "profile is disabled: ${name}".clone(),
@@ -137,7 +137,7 @@ pub fn resolve_profile_chain(profiles: Vec<UserProfile>, name: str) -> Result<Ve
         chain.push(profile.clone())
         let next = match profile.extends {
             .Some(value) => value.trim().clone(),
-            .None => "".clone(),
+            .None => "",
         }
         if next.is_empty() {
             break()
@@ -171,7 +171,7 @@ pub fn resolve_agent_chain(agents: Vec<AgentProfile>, name: str) -> Result<Vec<A
         chain.push(profile.clone())
         let next = match profile.extends {
             .Some(value) => value.trim().clone(),
-            .None => "".clone(),
+            .None => "",
         }
         if next.is_empty() {
             break()
@@ -202,21 +202,21 @@ priv fn json_str_field(value: view std.json.Value, key: str) -> Option<str> {
 
 priv fn named_collection_key(key: str) -> str {
     if key == "providers" {
-        return "id".clone()
+        return "id"
     }
     if key == "models" {
         // Models are scoped by provider: two backends may expose the same
         // wire id without collapsing into one layered entry.
-        return "__model__".clone()
+        return "__model__"
     }
     if key == "model_prices" {
         // ModelPricing identifies entries by `model`, not `id`.
-        return "model".clone()
+        return "model"
     }
     if key == "profiles" || key == "agents" || key == "task_profiles" {
-        return "name".clone()
+        return "name"
     }
-    "".clone()
+    ""
 }
 
 /// The identity value of one named-collection item. Models compose the
@@ -224,11 +224,11 @@ priv fn named_collection_key(key: str) -> str {
 /// distinct across configuration layers.
 priv fn collection_item_identity(item: view std.json.Value, identity: str) -> str {
     if identity == "__model__" {
-        let id = json_str_field(item, "id".clone()) ?? ""
+        let id = json_str_field(item, "id") ?? ""
         if id.is_empty() {
-            return "".clone()
+            return ""
         }
-        let provider = json_str_field(item, "provider".clone()) ?? ""
+        let provider = json_str_field(item, "provider") ?? ""
         if provider.is_empty() {
             return id
         }
@@ -364,10 +364,10 @@ pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: st
         std.json.Bad { .. } => .None,
     }
     let .Some(patch_value) = patch else {
-        return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings is not valid JSON".clone() } }
+        return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings is not valid JSON" } }
     }
     if !(patch_value is .Object) {
-        return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings must be a JSON object".clone() } }
+        return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings must be a JSON object" } }
     }
     // Recursive profile/agent definitions cannot appear inside a profile patch.
     let .Object { keys: pk, values: _ } = patch_value else { assert false; return Result.Err { error: ProfileError.InvalidSettings { name: profile_name.clone(), message: "settings must be a JSON object".clone() } } }
@@ -386,7 +386,7 @@ pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: st
         std.json.Bad { .. } => .None,
     }
     let .Some(base_json) = base_value else {
-        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "could not encode base config".clone() } }
+        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "could not encode base config" } }
     }
     let merged = merge_json_values_inner(base_json, patch_value.clone(), true, 0u64)
     let merged_text = std.json.encode(merged)
@@ -396,14 +396,14 @@ pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: st
         std.json.Bad { .. } => .None,
     }
     let .Some(config) = decoded else {
-        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings contain an unknown key or wrong value type".clone() } }
+        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings contain an unknown key or wrong value type" } }
     }
     // A profile that selects a model without naming its limits inherits the
     // base's explicit window/output cap; carry the selected model's own limits
     // so the compaction trigger and KV gauge follow the profile's model.
     let config = config.reconcile_patch_model_limits(base.clone(), patch_sets_model_limits(patch_value.clone()))
     if config_validation_errors(config.clone()) {
-        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings violate configuration validation rules".clone() } }
+        return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings violate configuration validation rules" } }
     }
     Result.Ok { value: config }
 }
@@ -415,26 +415,26 @@ pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: st
 pub fn apply_config_json_patch(base: Config, patch_json: str) -> Result<Config, str> {
     let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(patch_json.clone())?) } catch { std.json.Bad { .. } => .None }
     let .Some(patch_value) = parsed else {
-        return Result.Err { error: "patch is not valid JSON".clone() }
+        return Result.Err { error: "patch is not valid JSON" }
     }
     if !(patch_value is .Object) {
-        return Result.Err { error: "patch must be a JSON object".clone() }
+        return Result.Err { error: "patch must be a JSON object" }
     }
     let base_text = std.json.encode(base)
     let base_value: Option<std.json.Value> = try { .Some(std.json.Value.parse(base_text.clone())?) } catch { std.json.Bad { .. } => .None }
     let .Some(base_json) = base_value else {
-        return Result.Err { error: "could not encode base config".clone() }
+        return Result.Err { error: "could not encode base config" }
     }
     let sets_limits = patch_sets_model_limits(patch_value.clone())
     let merged = merge_json_values_inner(base_json, patch_value, true, 0u64)
     let merged_text = std.json.encode(merged)
     let decoded: Option<Config> = try { .Some(std.json.decode<Config>(merged_text.clone())?) } catch { std.json.Bad { .. } => .None }
     let .Some(config) = decoded else {
-        return Result.Err { error: "patch contains an unknown key or wrong value type".clone() }
+        return Result.Err { error: "patch contains an unknown key or wrong value type" }
     }
     let config = config.reconcile_patch_model_limits(base.clone(), sets_limits)
     if config_validation_errors(config.clone()) {
-        return Result.Err { error: "patch violates configuration validation rules".clone() }
+        return Result.Err { error: "patch violates configuration validation rules" }
     }
     if validate_profiles(config.clone()) is .Some(message) {
         return Result.Err { error: message }
@@ -477,7 +477,7 @@ pub fn resolve_agent_config(base: Config, agent_name: str) -> Result<Config, Pro
 /// chain. This is the canonical effective-config resolution used by loaders.
 pub fn resolve_effective_config(base: Config) -> Result<Config, ProfileError> {
     let profiled = resolve_config_profiles(base.clone())?
-    let agented = resolve_agent_config(profiled.clone(), "".clone())?
+    let agented = resolve_agent_config(profiled.clone(), "")?
     Result.Ok { value: agented }
 }
 
@@ -624,20 +624,20 @@ pub fn validate_profiles(config: Config) -> Option<str> {
 
 test "profile inheritance resolves base to child and rejects cycles" {
     let profiles: Vec<UserProfile> = [
-        UserProfile { name: "base", settings: r#"{"model":"base-model","workers":2}"#.clone() },
-        UserProfile { name: "fast", extends: .Some("base".clone()), settings: r#"{"model":"fast-model"}"#.clone() },
+        UserProfile { name: "base", settings: r#"{"model":"base-model","workers":2}"# },
+        UserProfile { name: "fast", extends: .Some("base"), settings: r#"{"model":"fast-model"}"# },
     ]
-    let chain = resolve_profile_chain(profiles.clone(), "fast".clone())?
+    let chain = resolve_profile_chain(profiles.clone(), "fast")?
     assert chain.len() == 2u64 && chain[0].name == "base" && chain[1].name == "fast"
-    let base = Config { profiles: profiles.clone(), active_profile: "fast".clone(), ..Config.default() }
+    let base = Config { profiles: profiles.clone(), active_profile: "fast", ..Config.default() }
     let resolved = resolve_config_profiles(base)?
     assert resolved.model == "fast-model"
     assert resolved.workers == 2u64
     let cyclic: Vec<UserProfile> = [
-        UserProfile { name: "a", extends: .Some("b".clone()) },
-        UserProfile { name: "b", extends: .Some("a".clone()) },
+        UserProfile { name: "a", extends: .Some("b") },
+        UserProfile { name: "b", extends: .Some("a") },
     ]
-    match resolve_profile_chain(cyclic, "a".clone()) {
+    match resolve_profile_chain(cyclic, "a") {
         .Err(ProfileError.Cycle { .. }) => {},
         _ => assert false,
     }
@@ -645,18 +645,18 @@ test "profile inheritance resolves base to child and rejects cycles" {
 
 test "profile settings merge nested objects and named collections with explicit disable" {
     let base = Config {
-        providers: [ProviderProfile { id: "local".clone(), kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8080/v1".clone(), api_key_env: .Some("KEY".clone()), ..ProviderProfile { id: "".clone(), kind: ProviderKind.Vllm, base_url: "".clone(), api_key_env: .None } }],
-        models: [ModelProfile { id: "local-model".clone(), context_window: 8192, max_output_tokens: 1024, local: true, ..ModelProfile { id: "".clone(), context_window: 0, max_output_tokens: 0, local: false } }],
+        providers: [ProviderProfile { id: "local", kind: ProviderKind.Vllm, base_url: "http://127.0.0.1:8080/v1", api_key_env: .Some("KEY"), ..ProviderProfile { id: "", kind: ProviderKind.Vllm, base_url: "", api_key_env: .None } }],
+        models: [ModelProfile { id: "local-model", context_window: 8192, max_output_tokens: 1024, local: true, ..ModelProfile { id: "", context_window: 0, max_output_tokens: 0, local: false } }],
         ..Config.default()
     }
-    let updated = apply_profile_settings(base, "local-fast".clone(), r#"{"provider_url":"http://127.0.0.1:9000/v1","providers":[{"id":"local","request_params":{"chat_template_kwargs":{"enable_thinking":false}}}],"models":[{"id":"alias-model","context_window":8192,"max_output_tokens":1024,"local":true,"aliases":["q"]},{"id":"other","context_window":4096,"max_output_tokens":512,"local":true}],"tools_disabled":["web_search"],"temperature":0.4,"request_params":{"top_k":40}}"#.clone())?
+    let updated = apply_profile_settings(base, "local-fast", r#"{"provider_url":"http://127.0.0.1:9000/v1","providers":[{"id":"local","request_params":{"chat_template_kwargs":{"enable_thinking":false}}}],"models":[{"id":"alias-model","context_window":8192,"max_output_tokens":1024,"local":true,"aliases":["q"]},{"id":"other","context_window":4096,"max_output_tokens":512,"local":true}],"tools_disabled":["web_search"],"temperature":0.4,"request_params":{"top_k":40}}"#)?
     assert updated.provider_url == "http://127.0.0.1:9000/v1"
     assert updated.providers.len() == 1u64
     assert updated.providers[0].request_params.contains("enable_thinking")
     assert updated.models.len() == 3u64
     assert updated.models[0].id == "local-model" || updated.models[1].id == "local-model"
     assert (updated.models[1].aliases.len() > 0u64) || (updated.models[2].aliases.len() > 0u64)
-    assert updated.tools_disabled == ["web_search".clone()]
+    assert updated.tools_disabled == ["web_search"]
     let temperature = updated.temperature ?? 0.0
     assert temperature == 0.4
     assert updated.request_params.contains("top_k")
@@ -664,32 +664,32 @@ test "profile settings merge nested objects and named collections with explicit 
 
 test "agent profiles inherit and apply over resolved config" {
     let agents: Vec<AgentProfile> = [
-        AgentProfile { name: "reader".clone(), settings: r#"{"tools_enabled":["read","glob","grep"],"reasoning_effort":"low"}"#.clone() },
-        AgentProfile { name: "reviewer".clone(), extends: .Some("reader".clone()), settings: r#"{"tools_disabled":["bash"],"model":"review-model"}"#.clone() },
+        AgentProfile { name: "reader", settings: r#"{"tools_enabled":["read","glob","grep"],"reasoning_effort":"low"}"# },
+        AgentProfile { name: "reviewer", extends: .Some("reader"), settings: r#"{"tools_disabled":["bash"],"model":"review-model"}"# },
     ]
-    let base = Config { agents: agents, default_agent: "reviewer".clone(), ..Config.default() }
-    let resolved = resolve_agent_config(base, "".clone())?
+    let base = Config { agents: agents, default_agent: "reviewer", ..Config.default() }
+    let resolved = resolve_agent_config(base, "")?
     assert resolved.model == "review-model"
     assert resolved.reasoning_effort == "low"
-    assert resolved.tools_enabled == ["read".clone(), "glob".clone(), "grep".clone()]
-    assert resolved.tools_disabled == ["bash".clone()]
+    assert resolved.tools_enabled == ["read", "glob", "grep"]
+    assert resolved.tools_disabled == ["bash"]
 }
 
 test "profile invalid settings and unknown keys fail closed" {
     let base = Config.default()
-    match apply_profile_settings(base.clone(), "bad".clone(), r#"{"not_a_setting":1}"#.clone()) {
+    match apply_profile_settings(base.clone(), "bad", r#"{"not_a_setting":1}"#) {
         .Err(ProfileError.InvalidConfig { .. }) => {},
         _ => assert false,
     }
-    match apply_profile_settings(base.clone(), "bad".clone(), r#"{"profiles":[]}"#.clone()) {
+    match apply_profile_settings(base.clone(), "bad", r#"{"profiles":[]}"#) {
         .Err(ProfileError.InvalidSettings { .. }) => {},
         _ => assert false,
     }
-    match resolve_profile_chain([], "missing".clone()) {
+    match resolve_profile_chain([], "missing") {
         .Err(ProfileError.NotFound { .. }) => {},
         _ => assert false,
     }
-    assert !profile_name_valid("bad/name".clone())
+    assert !profile_name_valid("bad/name")
 }
 
 test "model prices merge by model identity across layers" {
@@ -697,13 +697,13 @@ test "model prices merge by model identity across layers" {
     // Identity is `model`, so m1 deep-merges (higher wins) instead of
     // appending a duplicate that pricing_for_model would shadow.
     let base = Config {
-        model_prices: [ModelPricing { model: "m1".clone(), input_micros_per_mtok: 100u64, output_micros_per_mtok: 200u64, cache_read_micros_per_mtok: 10u64 }],
+        model_prices: [ModelPricing { model: "m1", input_micros_per_mtok: 100u64, output_micros_per_mtok: 200u64, cache_read_micros_per_mtok: 10u64 }],
         ..Config.default()
     }
-    match apply_config_json_patch(base, r#"{"model_prices":[{"model":"m1","input_micros_per_mtok":999},{"model":"m2","input_micros_per_mtok":1,"output_micros_per_mtok":2,"cache_read_micros_per_mtok":3}]}"#.clone()) {
+    match apply_config_json_patch(base, r#"{"model_prices":[{"model":"m1","input_micros_per_mtok":999},{"model":"m2","input_micros_per_mtok":1,"output_micros_per_mtok":2,"cache_read_micros_per_mtok":3}]}"#) {
         .Ok(patched) => {
             assert patched.model_prices.len() == 2u64
-            match pricing_for_model(patched.model_prices.clone(), "m1".clone()) {
+            match pricing_for_model(patched.model_prices.clone(), "m1") {
                 .Some(price) => assert price.input_micros_per_mtok == 999u64 && price.output_micros_per_mtok == 200u64,
                 .None => assert false,
             }
@@ -711,9 +711,9 @@ test "model prices merge by model identity across layers" {
         .Err(_) => assert false,
     }
     // Profiles merge model_prices through the same identity rule.
-    match apply_profile_settings(base, "prices".clone(), r#"{"model_prices":[{"model":"m1","input_micros_per_mtok":777}]}"#.clone()) {
+    match apply_profile_settings(base, "prices", r#"{"model_prices":[{"model":"m1","input_micros_per_mtok":777}]}"#) {
         .Ok(profiled) => {
-            match pricing_for_model(profiled.model_prices.clone(), "m1".clone()) {
+            match pricing_for_model(profiled.model_prices.clone(), "m1") {
                 .Some(price) => assert price.input_micros_per_mtok == 777u64,
                 .None => assert false,
             }
@@ -725,25 +725,25 @@ test "model prices merge by model identity across layers" {
 test "disabled profile tombstones skip validation but references fail closed" {
     // A disabled tombstone with placeholder settings validates clean.
     let tombstoned = Config {
-        profiles: [UserProfile { name: "dead".clone(), disabled: true, settings: r#"{"not_a_setting":1}"#.clone() }],
-        agents: [AgentProfile { name: "ghost".clone(), disabled: true, settings: r#"{"not_a_setting":1}"#.clone() }],
+        profiles: [UserProfile { name: "dead", disabled: true, settings: r#"{"not_a_setting":1}"# }],
+        agents: [AgentProfile { name: "ghost", disabled: true, settings: r#"{"not_a_setting":1}"# }],
         ..Config.default()
     }
     assert validate_profiles(tombstoned.clone()) is .None
     // Referencing the disabled profile still fails closed.
-    let active_ref = Config { profiles: tombstoned.profiles.clone(), active_profile: "dead".clone(), ..Config.default() }
+    let active_ref = Config { profiles: tombstoned.profiles.clone(), active_profile: "dead", ..Config.default() }
     match validate_profiles(active_ref) {
         .Some(message) => assert message.contains("disabled"),
         .None => assert false,
     }
-    let agent_ref = Config { agents: tombstoned.agents.clone(), default_agent: "ghost".clone(), ..Config.default() }
+    let agent_ref = Config { agents: tombstoned.agents.clone(), default_agent: "ghost", ..Config.default() }
     match validate_profiles(agent_ref) {
         .Some(message) => assert message.contains("disabled"),
         .None => assert false,
     }
     // An enabled profile extending a disabled profile fails closed too.
     let extends_ref = Config {
-        profiles: [UserProfile { name: "dead".clone(), disabled: true }, UserProfile { name: "child".clone(), extends: .Some("dead".clone()) }],
+        profiles: [UserProfile { name: "dead", disabled: true }, UserProfile { name: "child", extends: .Some("dead") }],
         ..Config.default()
     }
     match validate_profiles(extends_ref) {
@@ -752,16 +752,16 @@ test "disabled profile tombstones skip validation but references fail closed" {
     }
 }
 test "a profile that switches model carries the new model's window" {
-    let work = UserProfile { name: "work".clone(), settings: r#"{"model":"big"}"#.clone() }
+    let work = UserProfile { name: "work", settings: r#"{"model":"big"}"# }
     let base = Config {
-        model: "small".clone(),
+        model: "small",
         context_window: 8192u64,
         max_tokens: 1024u64,
-        active_profile: "work".clone(),
+        active_profile: "work",
         profiles: [work],
         models: [
-            ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
-            ModelProfile { id: "big".clone(), context_window: 262144u64, max_output_tokens: 32768u64, local: true },
+            ModelProfile { id: "small", context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ModelProfile { id: "big", context_window: 262144u64, max_output_tokens: 32768u64, local: true },
         ],
         ..Config.default()
     }
@@ -771,8 +771,8 @@ test "a profile that switches model carries the new model's window" {
     assert resolved.max_tokens == 32768u64
     assert resolved.resolved_context_window() == 262144u64
     // A profile that names the limits itself keeps them.
-    let pinned = UserProfile { name: "pinned".clone(), settings: r#"{"model":"big","context_window":4096}"#.clone() }
-    let pinned_base = Config { profiles: [pinned], active_profile: "pinned".clone(), ..base }
+    let pinned = UserProfile { name: "pinned", settings: r#"{"model":"big","context_window":4096}"# }
+    let pinned_base = Config { profiles: [pinned], active_profile: "pinned", ..base }
     let kept = match resolve_effective_config(pinned_base) { .Ok(v) => v, .Err(_) => Config.default() }
     assert kept.model == "big"
     assert kept.context_window == 4096u64
@@ -780,20 +780,20 @@ test "a profile that switches model carries the new model's window" {
 
 test "a settings JSON patch that switches model carries the new model's window" {
     let base = Config {
-        model: "small".clone(),
+        model: "small",
         context_window: 8192u64,
         max_tokens: 1024u64,
         models: [
-            ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
-            ModelProfile { id: "big".clone(), context_window: 262144u64, max_output_tokens: 32768u64, local: true },
+            ModelProfile { id: "small", context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ModelProfile { id: "big", context_window: 262144u64, max_output_tokens: 32768u64, local: true },
         ],
         ..Config.default()
     }
-    let patched = match apply_config_json_patch(base.clone(), r#"{"model":"big"}"#.clone()) { .Ok(v) => v, .Err(_) => Config.default() }
+    let patched = match apply_config_json_patch(base.clone(), r#"{"model":"big"}"#) { .Ok(v) => v, .Err(_) => Config.default() }
     assert patched.model == "big"
     assert patched.context_window == 262144u64
     assert patched.max_tokens == 32768u64
     // An explicit limit in the patch still wins.
-    let explicit = match apply_config_json_patch(base, r#"{"model":"big","context_window":2048}"#.clone()) { .Ok(v) => v, .Err(_) => Config.default() }
+    let explicit = match apply_config_json_patch(base, r#"{"model":"big","context_window":2048}"#) { .Ok(v) => v, .Err(_) => Config.default() }
     assert explicit.context_window == 2048u64
 }

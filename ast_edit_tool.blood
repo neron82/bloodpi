@@ -289,26 +289,26 @@ priv fn ast_edit_plurals(count: u64, noun: str) -> str {
 /// no guard.
 pub fn ast_edit_build_apply_argv(pat: view str, out: view str, lang: view Option<str>, target: view AstGrepTarget) -> Vec<str> {
     let argv: Vec<str> = []
-    argv.push("run".clone())
-    argv.push("--pattern".clone())
+    argv.push("run")
+    argv.push("--pattern")
     argv.push(pat.to_owned())
-    argv.push("--rewrite".clone())
+    argv.push("--rewrite")
     argv.push(out.to_owned())
-    argv.push("--update-all".clone())
-    argv.push("--silent".clone())
+    argv.push("--update-all")
+    argv.push("--silent")
     match lang {
         .Some(value) => {
-            argv.push("--lang".clone())
+            argv.push("--lang")
             argv.push(value.clone())
         },
         .None => {},
     }
     if target.glob.len() > 0u64 {
-        argv.push("--globs".clone())
+        argv.push("--globs")
         argv.push(target.glob.clone())
     } else if target.base.len() > 0u64 {
         if target.base.starts_with("-") {
-            argv.push("--".clone())
+            argv.push("--")
         }
         argv.push(target.base.clone())
     }
@@ -323,7 +323,7 @@ priv fn ast_edit_target_desc(target: view AstGrepTarget) -> str {
     if target.base.len() > 0u64 {
         return target.base.clone()
     }
-    ".".clone()
+    "."
 }
 
 // ── process execution ──────────────────────────────────────────────────────
@@ -622,7 +622,7 @@ pub fn ast_edit_run(call: view ToolCall, args: view std.json.Value, config: RunC
     }
     if total == 0u64 {
         let details = AstEditDetails { total_replacements: 0u64, files_touched: 0u64, files: [], applied: false }
-        return ast_edit_result(call_id, true, "No replacements made".clone(), "", details, .Some(true))
+        return ast_edit_result(call_id, true, "No replacements made", "", details, .Some(true))
     }
 
     // Apply pass: every (op, target) pair is rewritten with --update-all.
@@ -725,31 +725,31 @@ test "ast_edit validation rejects missing, empty, and malformed paths" {
 }
 
 test "ast_edit path entries flatten per-item semicolon lists and arrays" {
-    let entries = ast_edit_path_entries(["src; tests".clone(), "src/*.ts".clone()])
+    let entries = ast_edit_path_entries(["src; tests", "src/*.ts"])
     assert entries.len() == 3u64
     assert entries[0] == "src" && entries[1] == "tests" && entries[2] == "src/*.ts"
-    let encoded = ast_edit_path_entries(["[\"a\", \"b\"]".clone()])
+    let encoded = ast_edit_path_entries(["[\"a\", \"b\"]"])
     assert encoded.len() == 2u64 && encoded[0] == "a" && encoded[1] == "b"
-    let quoted = ast_edit_path_entries(["\"src/a.ts\"".clone()])
+    let quoted = ast_edit_path_entries(["\"src/a.ts\""])
     assert quoted.len() == 1u64 && quoted[0] == "src/a.ts"
-    let root = ast_edit_path_entries([".".clone()])
+    let root = ast_edit_path_entries(["."])
     assert root.len() == 1u64 && root[0] == "."
 }
 
 test "ast_edit rewrite argv is plain and carries the update-all flag" {
     // Raw literals: the pattern metavariables are verbatim text.
     let no_lang: Option<str> = .None
-    let plain = AstGrepTarget { base: "src".clone(), glob: "".clone() }
+    let plain = AstGrepTarget { base: "src", glob: "" }
     let argv = ast_edit_build_apply_argv(r#"console.log($$$ARGS)"#, r#"logger.info($$$ARGS)"#, no_lang, plain)
     assert std.text.join(argv, " ") == r#"run --pattern console.log($$$ARGS) --rewrite logger.info($$$ARGS) --update-all --silent src"#
-    let ts_lang: Option<str> = .Some("typescript".clone())
+    let ts_lang: Option<str> = .Some("typescript")
     let with_lang = ast_edit_build_apply_argv("foo", "bar", ts_lang, plain)
     assert std.text.join(with_lang, " ") == "run --pattern foo --rewrite bar --update-all --silent --lang typescript src"
-    let glob_target = AstGrepTarget { base: "".clone(), glob: "src/*.ts".clone() }
+    let glob_target = AstGrepTarget { base: "", glob: "src/*.ts" }
     let glob_argv = ast_edit_build_apply_argv("foo", "bar", no_lang, glob_target)
     assert std.text.join(glob_argv, " ") == "run --pattern foo --rewrite bar --update-all --silent --globs src/*.ts"
     // A dash-leading path is guarded by a `--` end-of-options separator.
-    let dash_target = AstGrepTarget { base: "-weird".clone(), glob: "".clone() }
+    let dash_target = AstGrepTarget { base: "-weird", glob: "" }
     let dash_argv = ast_edit_build_apply_argv("foo", "bar", no_lang, dash_target)
     assert std.text.join(dash_argv, " ") == "run --pattern foo --rewrite bar --update-all --silent -- -weird"
     assert dash_argv[dash_argv.len() - 2u64] == "--"
@@ -785,16 +785,16 @@ test "ast_edit summary pluralizes counts" {
 
 test "ast_edit apply outcome mapping is honest about exits and streams" {
     // A zero exit is success.
-    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: true, message: "".clone(), stdout: "".clone(), stderr: "".clone() }) is .None
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: true, message: "", stdout: "", stderr: "" }) is .None
     // A process-level failure (cancel/timeout/cap) reports its message verbatim.
-    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "cancelled".clone(), stdout: "".clone(), stderr: "".clone() }) is .Some("cancelled")
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "cancelled", stdout: "", stderr: "" }) is .Some("cancelled")
     // A non-zero exit with a diagnostic stderr is that stderr (e.g. an
     // unknown flag the CLI rejected).
-    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "".clone(), stdout: "".clone(), stderr: "error: unexpected argument '--bogus' found".clone() }) is .Some("error: unexpected argument '--bogus' found")
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "", stdout: "", stderr: "error: unexpected argument '--bogus' found" }) is .Some("error: unexpected argument '--bogus' found")
     // A non-zero exit with only empty/[] stdout means no match remained.
-    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "".clone(), stdout: "[]".clone(), stderr: "".clone() }) is .None
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "", stdout: "[]", stderr: "" }) is .None
     // A non-zero exit with other stdout and no stderr is the generic failure.
-    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "".clone(), stdout: "diff output".clone(), stderr: "".clone() }) is .Some("ast-grep rewrite failed")
+    assert ast_edit_apply_outcome(AstEditProcOutcome { ok: false, message: "", stdout: "diff output", stderr: "" }) is .Some("ast-grep rewrite failed")
 }
 
 test "ast_edit reports the missing binary honestly and validates before running" {

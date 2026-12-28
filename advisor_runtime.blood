@@ -182,7 +182,7 @@ pub fn advisor_error_status(error: AgentError) -> str {
                 "provider error: $message".clone()
             }
         },
-        .Cancelled => "cancelled".clone(),
+        .Cancelled => "cancelled",
     }
 }
 
@@ -208,7 +208,7 @@ pub fn run_advisor_review(
     }
     let assembly = assemble_stream(move batch.events)
     if assembly.errors > 0u64 || assembly.error is .Some(_) {
-        return .Failed { status: "malformed advisor response".clone() }
+        return .Failed { status: "malformed advisor response" }
     }
     match advisor_parse_advice(assembly.content, config.max_advice_chars) {
         .Some(advice) => .Reviewed { advice },
@@ -259,7 +259,7 @@ test "advisor transcript window is byte-bounded and keeps the newest lines" {
 }
 
 test "advisor parse advice trims, bounds, and rejects empty" {
-    assert advisor_parse_advice("  be careful  ", 100) == .Some("be careful".clone())
+    assert advisor_parse_advice("  be careful  ", 100) == .Some("be careful")
     assert advisor_parse_advice("", 100) is .None
     assert advisor_parse_advice("   \n ", 100) is .None
     let long = std.text.repeat("x", 3000)
@@ -308,7 +308,7 @@ test "enabled advisor issues exactly one bounded review call" {
         }
     })
     assert calls.load(.SeqCst) == 1u64
-    assert outcome == .Reviewed { advice: "verify the edge cases".clone() }
+    assert outcome == .Reviewed { advice: "verify the edge cases" }
 }
 
 test "advisor provider errors and cancellations degrade to bounded failures" {
@@ -318,15 +318,15 @@ test "advisor provider errors and cancellations degrade to bounded failures" {
     let offline = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
         StreamBatch { events: [], error: .Some(AgentError.Provider { message: "provider offline" }) }
     })
-    assert offline == .Failed { status: "provider error: provider offline".clone() }
+    assert offline == .Failed { status: "provider error: provider offline" }
     let cancelled = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
         StreamBatch { events: [], error: .Some(AgentError.Cancelled) }
     })
-    assert cancelled == .Failed { status: "cancelled".clone() }
+    assert cancelled == .Failed { status: "cancelled" }
     let malformed = run_advisor_review(conversation, config, { (_: view Conversation) -> StreamBatch =>
         StreamBatch { events: [StreamEvent.Error { message: "boom" }, StreamEvent.Done], error: .None }
     })
-    assert malformed == .Failed { status: "malformed advisor response".clone() }
+    assert malformed == .Failed { status: "malformed advisor response" }
     let huge = std.text.repeat("y", 400)
     let status = advisor_error_status(AgentError.Provider { message: huge })
     assert status.len() <= ADVISOR_MAX_STATUS_MESSAGE_CHARS + 32u64

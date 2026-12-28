@@ -1855,23 +1855,23 @@ test "subagent binary and config path come from env only when non-blank" {
 }
 
 test "subagent env set replaces blank and duplicate session ids" {
-    let blank: Vec<str> = ["HARNESS_SESSION_ID=".clone(), "OTHER=1".clone()]
-    let filled = subagent_env_set(blank.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    let blank: Vec<str> = ["HARNESS_SESSION_ID=", "OTHER=1"]
+    let filled = subagent_env_set(blank.clone(), "HARNESS_SESSION_ID", "abc")
     assert filled.len() == 2u64
     assert filled[0u64] == "HARNESS_SESSION_ID=abc"
     assert filled[1u64] == "OTHER=1"
-    let dup: Vec<str> = ["HARNESS_SESSION_ID=first".clone(), "HARNESS_SESSION_ID=second".clone()]
-    let deduped = subagent_env_set(dup.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    let dup: Vec<str> = ["HARNESS_SESSION_ID=first", "HARNESS_SESSION_ID=second"]
+    let deduped = subagent_env_set(dup.clone(), "HARNESS_SESSION_ID", "abc")
     assert deduped.len() == 1u64
     assert deduped[0u64] == "HARNESS_SESSION_ID=abc"
-    let absent: Vec<str> = ["OTHER=1".clone()]
-    let appended = subagent_env_set(absent.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    let absent: Vec<str> = ["OTHER=1"]
+    let appended = subagent_env_set(absent.clone(), "HARNESS_SESSION_ID", "abc")
     assert appended.len() == 2u64
     assert appended[0u64] == "OTHER=1"
     assert appended[1u64] == "HARNESS_SESSION_ID=abc"
     // A name that merely shares a prefix is not a match.
-    let prefixed: Vec<str> = ["HARNESS_SESSION_ID_EXTRA=1".clone()]
-    let untouched = subagent_env_set(prefixed.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    let prefixed: Vec<str> = ["HARNESS_SESSION_ID_EXTRA=1"]
+    let untouched = subagent_env_set(prefixed.clone(), "HARNESS_SESSION_ID", "abc")
     assert untouched.len() == 2u64
     assert untouched[0u64] == "HARNESS_SESSION_ID_EXTRA=1"
     assert untouched[1u64] == "HARNESS_SESSION_ID=abc"
@@ -1964,7 +1964,7 @@ test "task profile injection applies agent and budgets to child config" {
         TaskProfile { name: "scout", model: .Some("scout-model"), agent: .Some("scout-agent"), max_turns: .Some(16u64), workers: .Some(2u64) },
         TaskProfile { name: "worker", agent: .Some("worker-agent") },
     ]
-    let config = Config { default_agent: "parent-agent", task_profiles: task_profiles.clone(), ..Config.default() }
+    let config = Config { default_agent: "parent-agent", task_profiles: task_profiles, ..Config.default() }
     let request = SubagentRequest { prompt: "p", description: "", model: "", profile: "scout", background: false }
     let child = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), request)
     assert child.default_agent == "scout-agent"
@@ -1985,7 +1985,7 @@ test "task profile injection honours default profile and harness env override" {
         TaskProfile { name: "cfg-profile", agent: .Some("cfg-agent") },
         TaskProfile { name: "env-profile", agent: .Some("env-agent") },
     ]
-    let config = Config { default_profile: "cfg-profile", task_profiles: task_profiles.clone(), ..Config.default() }
+    let config = Config { default_profile: "cfg-profile", task_profiles: task_profiles, ..Config.default() }
     let request = SubagentRequest { prompt: "p", description: "", model: "", profile: "", background: false }
     let by_config = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), request)
     assert by_config.default_agent == "cfg-agent"
@@ -2001,7 +2001,7 @@ test "task profile injection keeps role profile agent and leaves session path" {
         TaskProfile { name: "smol", agent: .Some("smol-agent") },
         TaskProfile { name: "default", model: .Some("default-model"), agent: .Some("default-agent") },
     ]
-    let config = Config { session_path: "/tmp/parent-session.json".clone(), task_profiles: task_profiles.clone(), ..Config.default() }
+    let config = Config { session_path: "/tmp/parent-session.json", task_profiles: task_profiles, ..Config.default() }
     let request = SubagentRequest { prompt: "p", description: "", model: "", profile: "smol", background: false }
     let child = apply_task_profile_to_child_config(config, std.sys.EnvMap.empty(), request)
     assert child.default_agent == "smol-agent"
@@ -2470,8 +2470,8 @@ test "subagent_status_lines clips an oversized task summary" {
 
 test "subagent model resolution inherits role profile chains" {
     let config = Config {
-        model: "main-model".clone(),
-        task_profiles: [TaskProfile { name: "default".clone(), model: .Some("profile-model".clone()) }],
+        model: "main-model",
+        task_profiles: [TaskProfile { name: "default", model: .Some("profile-model") }],
         ..Config.default()
     }
     let env = std.sys.EnvMap.empty()
@@ -2482,10 +2482,10 @@ test "subagent model resolution inherits role profile chains" {
     let memory = resolve_subagent_model(config.clone(), env, SubagentRequest { prompt: "p", description: "", model: "", profile: "memory", background: false })
     assert memory.model == "profile-model" && memory.origin is .Profile
     let explicit = Config {
-        model: "main-model".clone(),
+        model: "main-model",
         task_profiles: [
-            TaskProfile { name: "default".clone(), model: .Some("profile-model".clone()) },
-            TaskProfile { name: "tiny".clone(), model: .Some("tiny-model".clone()) },
+            TaskProfile { name: "default", model: .Some("profile-model") },
+            TaskProfile { name: "tiny", model: .Some("tiny-model") },
         ],
         ..Config.default()
     }

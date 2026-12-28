@@ -64,21 +64,21 @@ priv fn session_headers(config: Config, kind: ProviderKind) -> Vec<HeaderEntry> 
     if session_id.is_empty() { return [] }
     let profile_id = match config.resolved_provider_profile() {
         .Some(profile) => profile.id.clone(),
-        .None => "".clone(),
+        .None => "",
     }
     let base_url = config.resolved_provider_url()
     let out: Vec<HeaderEntry> = []
     if kind is .OpenAiCodex {
-        out.push(HeaderEntry { name: "session-id".clone(), value: session_id.clone() })
-        out.push(HeaderEntry { name: "thread-id".clone(), value: session_id.clone() })
-        out.push(HeaderEntry { name: "x-client-request-id".clone(), value: session_id.clone() })
-        out.push(HeaderEntry { name: "window-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "session-id", value: session_id.clone() })
+        out.push(HeaderEntry { name: "thread-id", value: session_id.clone() })
+        out.push(HeaderEntry { name: "x-client-request-id", value: session_id.clone() })
+        out.push(HeaderEntry { name: "window-id", value: session_id.clone() })
     } else if kind is .OpenAi {
-        out.push(HeaderEntry { name: "session-id".clone(), value: session_id.clone() })
-        out.push(HeaderEntry { name: "thread-id".clone(), value: session_id.clone() })
-        out.push(HeaderEntry { name: "x-client-request-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "session-id", value: session_id.clone() })
+        out.push(HeaderEntry { name: "thread-id", value: session_id.clone() })
+        out.push(HeaderEntry { name: "x-client-request-id", value: session_id.clone() })
     } else if is_opencode_provider(profile_id, base_url) {
-        out.push(HeaderEntry { name: "x-opencode-session".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "x-opencode-session", value: session_id.clone() })
     } else {
         let configured = config.resolved_request_headers()
         let has_session = false
@@ -86,7 +86,7 @@ priv fn session_headers(config: Config, kind: ProviderKind) -> Vec<HeaderEntry> 
             if std.text.eq_ignore_ascii_case(header.name, "x-session-id") { has_session = true }
         }
         if !has_session && provider_url_is_loopback(base_url) {
-            out.push(HeaderEntry { name: "x-session-id".clone(), value: session_id.clone() })
+            out.push(HeaderEntry { name: "x-session-id", value: session_id.clone() })
         }
     }
     out
@@ -447,7 +447,7 @@ priv fn codex_sse_response_message(body: Vec<u8>) -> std.Result<Message, AgentEr
         },
     }
     if parse_failed {
-        return .Err(AgentError.Provider { message: "invalid provider response".clone() })
+        return .Err(AgentError.Provider { message: "invalid provider response" })
     }
     try {
         .Ok(assemble_stream(move events).into_message()?)
@@ -2588,11 +2588,11 @@ test "first meaningful event clears the streaming prefill guard" {
 
 test "provider request body merges arbitrary params while protocol fields win" {
     let config = Config {
-        model: "protocol-model".clone(),
-        request_params: r#"{"model":"evil-model","chat_template_kwargs":{"enable_thinking":false},"top_k":32}"#.clone(),
+        model: "protocol-model",
+        request_params: r#"{"model":"evil-model","chat_template_kwargs":{"enable_thinking":false},"top_k":32}"#,
         ..Config.default()
     }
-    let conversation = Conversation.new("system".clone(), 4u64)
+    let conversation = Conversation.new("system", 4u64)
     let request = build_request(conversation, config.clone(), [], true)?
     let body = provider_request_body(config, request)
     assert body.contains(r#""model":"protocol-model""#)
@@ -2606,19 +2606,19 @@ test "provider request body carries a prompt cache key for the default kind" {
     // The default provider kind is OpenAI-compatible, and local engines behind
     // it key their KV cache on prompt_cache_key like the Codex path does.
     let config = Config {
-        model: "protocol-model".clone(),
-        session_path: "/sessions/a.jsonl".clone(),
+        model: "protocol-model",
+        session_path: "/sessions/a.jsonl",
         ..Config.default()
     }
-    let conversation = Conversation.new("system".clone(), 4u64)
+    let conversation = Conversation.new("system", 4u64)
     let request = build_request(conversation, config.clone(), [], true)?
     let body = provider_request_body(config.clone(), request)
     let expected = config.prompt_cache_key()
     assert expected.len() == 36u64
     assert body.contains("\"prompt_cache_key\":\"${expected}\"")
     // Without a session identity there is no cache key to send.
-    let anonymous = Config { model: "protocol-model".clone(), ..Config.default() }
-    let anonymous_request = build_request(Conversation.new("system".clone(), 4u64), anonymous.clone(), [], true)?
+    let anonymous = Config { model: "protocol-model", ..Config.default() }
+    let anonymous_request = build_request(Conversation.new("system", 4u64), anonymous.clone(), [], true)?
     let anonymous_body = provider_request_body(anonymous, anonymous_request)
     assert !anonymous_body.contains("prompt_cache_key")
 }
@@ -2627,18 +2627,18 @@ test "provider profile custom headers are attached to outbound requests" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
         let provider = ProviderProfile {
-            id: "local".clone(),
+            id: "local",
             kind: ProviderKind.OpenAiCompatible,
-            base_url: "http://127.0.0.1:8080/v1".clone(),
+            base_url: "http://127.0.0.1:8080/v1",
             api_key_env: .None,
-            headers: [HeaderEntry { name: "X-Local-Engine".clone(), value: "vllm".clone() }],
+            headers: [HeaderEntry { name: "X-Local-Engine", value: "vllm" }],
         }
-        let config = Config { active_provider: "local".clone(), providers: [provider], model: "test-model".clone(), ..Config.default() }
-        let conversation = Conversation.new("system".clone(), 4u64)
+        let config = Config { active_provider: "local", providers: [provider], model: "test-model", ..Config.default() }
+        let conversation = Conversation.new("system", 4u64)
         let result = complete(conversation, config, [], "")
         assert result is .Ok
         let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
-        assert sent[0u64].headers.get("x-local-engine") == .Some("vllm".clone())
+        assert sent[0u64].headers.get("x-local-engine") == .Some("vllm")
     }
 }
 
@@ -2646,21 +2646,21 @@ test "session identity headers override configured opencode session and stay sta
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
         let provider = ProviderProfile {
-            id: "opencode-go".clone(),
+            id: "opencode-go",
             kind: ProviderKind.OpenAiCompatible,
-            base_url: "http://127.0.0.1:8080/v1".clone(),
-            headers: [HeaderEntry { name: "x-opencode-session".clone(), value: "static-old".clone() }],
+            base_url: "http://127.0.0.1:8080/v1",
+            headers: [HeaderEntry { name: "x-opencode-session", value: "static-old" }],
         }
         let config = Config {
-            active_provider: "opencode-go".clone(),
+            active_provider: "opencode-go",
             providers: [provider],
-            model: "test-model".clone(),
-            session_path: "/sessions/a.jsonl".clone(),
+            model: "test-model",
+            session_path: "/sessions/a.jsonl",
             ..Config.default()
         }
         let expected = config.session_transport_id()
         assert expected.len() == 36u64
-        let result = complete(Conversation.new("system".clone(), 4u64), config, [], "")
+        let result = complete(Conversation.new("system", 4u64), config, [], "")
         assert result is .Ok
         let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert sent[0u64].headers.get("x-opencode-session") == .Some(expected)
@@ -2671,33 +2671,33 @@ test "generic x-session-id header stays on loopback providers only" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
         let local_provider = ProviderProfile {
-            id: "local".clone(),
+            id: "local",
             kind: ProviderKind.OpenAiCompatible,
-            base_url: "http://127.0.0.1:8080/v1".clone(),
+            base_url: "http://127.0.0.1:8080/v1",
         }
         let local = Config {
-            active_provider: "local".clone(),
+            active_provider: "local",
             providers: [local_provider],
-            model: "test-model".clone(),
-            session_path: "/sessions/a.jsonl".clone(),
+            model: "test-model",
+            session_path: "/sessions/a.jsonl",
             ..Config.default()
         }
         let expected = local.session_transport_id()
-        let local_result = complete(Conversation.new("system".clone(), 4u64), local, [], "")
+        let local_result = complete(Conversation.new("system", 4u64), local, [], "")
         assert local_result is .Ok
         let remote_provider = ProviderProfile {
-            id: "remote".clone(),
+            id: "remote",
             kind: ProviderKind.OpenAiCompatible,
-            base_url: "https://api.example.com/v1".clone(),
+            base_url: "https://api.example.com/v1",
         }
         let remote = Config {
-            active_provider: "remote".clone(),
+            active_provider: "remote",
             providers: [remote_provider],
-            model: "test-model".clone(),
-            session_path: "/sessions/a.jsonl".clone(),
+            model: "test-model",
+            session_path: "/sessions/a.jsonl",
             ..Config.default()
         }
-        let remote_result = complete(Conversation.new("system".clone(), 4u64), remote, [], "")
+        let remote_result = complete(Conversation.new("system", 4u64), remote, [], "")
         assert remote_result is .Ok
         let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert sent[0u64].headers.get("x-session-id") == .Some(expected)
@@ -2710,18 +2710,18 @@ test "codex buffered completion posts responses body and decodes sse" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n"
         http.ClientStubCtrl.on_post("/backend-api/codex/responses", 200, sse)
-        let conversation = Conversation.new("system".clone(), 4u64)
+        let conversation = Conversation.new("system", 4u64)
         conversation.append_user("hello")
         let provider = ProviderProfile {
-            id: "openai-codex".clone(),
+            id: "openai-codex",
             kind: ProviderKind.OpenAiCodex,
-            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            base_url: "https://chatgpt.com/backend-api/codex",
             api_key_env: .None,
-            headers: [HeaderEntry { name: "chatgpt-account-id".clone(), value: "acct-1".clone() }],
+            headers: [HeaderEntry { name: "chatgpt-account-id", value: "acct-1" }],
         }
         let config = Config {
-            model: "gpt-6-luna".clone(),
-            active_provider: "openai-codex".clone(),
+            model: "gpt-6-luna",
+            active_provider: "openai-codex",
             providers: [provider],
             ..Config.default()
         }
@@ -2733,8 +2733,8 @@ test "codex buffered completion posts responses body and decodes sse" {
         assert message.content == "pong"
         let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert sent[0u64].url == "https://chatgpt.com/backend-api/codex/responses"
-        assert sent[0u64].headers.get("authorization") == .Some("Bearer oauth-token".clone())
-        assert sent[0u64].headers.get("chatgpt-account-id") == .Some("acct-1".clone())
+        assert sent[0u64].headers.get("authorization") == .Some("Bearer oauth-token")
+        assert sent[0u64].headers.get("chatgpt-account-id") == .Some("acct-1")
     }
 }
 
@@ -2742,17 +2742,17 @@ test "codex streaming completion decodes responses frames" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\"}],\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n"
         http.ClientStubCtrl.on_post("/backend-api/codex/responses", 200, sse)
-        let conversation = Conversation.new("system".clone(), 4u64)
+        let conversation = Conversation.new("system", 4u64)
         conversation.append_user("hello")
         let provider = ProviderProfile {
-            id: "openai-codex".clone(),
+            id: "openai-codex",
             kind: ProviderKind.OpenAiCodex,
-            base_url: "https://chatgpt.com/backend-api/codex".clone(),
+            base_url: "https://chatgpt.com/backend-api/codex",
             api_key_env: .None,
         }
         let config = Config {
-            model: "gpt-6-luna".clone(),
-            active_provider: "openai-codex".clone(),
+            model: "gpt-6-luna",
+            active_provider: "openai-codex",
             providers: [provider],
             ..Config.default()
         }

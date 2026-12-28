@@ -285,7 +285,7 @@ priv fn hashline_parse_op(lines: [str], index: u64) -> HashlineOpParse {
             let row = lines[next].clone()
             if row.starts_with("+") {
                 if row.len() == 1u64 {
-                    body.push("".clone())
+                    body.push("")
                 } else {
                     body.push(row[1u64..row.len()].clone())
                 }
@@ -462,7 +462,7 @@ priv fn hashline_split_lines(text: str) -> Vec<str> {
 
 priv fn hashline_join_lines(lines: Vec<str>, trailing_newline: bool) -> str {
     if lines.is_empty() {
-        return "".clone()
+        return ""
     }
     let joined = std.text.join(lines, "\n")
     if trailing_newline {
@@ -777,7 +777,7 @@ priv fn hashline_run(call_id: str, input: str, config: RunConfig) -> ToolResult 
                 return moved
             }
         } else if file.removed {
-            let args: [str] = ["-f".clone(), file.path.clone()]
+            let args: [str] = ["-f", file.path.clone()]
             let removed = hashline_shell(call_id.clone(), config, "rm", args)?
             if !removed.ok {
                 return removed
@@ -802,7 +802,7 @@ test "hashline applies range put and cut against original line numbers" {
         std.sys.Fs.write_atomic("/h.txt", "one\ntwo\nthree\n")?
         let tag = hashline_file_hash("/h.txt") ?? ""
         let input = "[/h.txt#${tag}]\nPUT 2.=2:\n+TWO\nCUT 3.=3\n"
-        let result = execute_hashline("h1".clone(), input, RunConfig {})
+        let result = execute_hashline("h1", input, RunConfig {})
         assert result.ok && result.error == ""
         assert std.sys.Fs.read_text("/h.txt")? == "one\nTWO\n"
     }
@@ -813,7 +813,7 @@ test "hashline supports insert before/after, append, and register paste" {
         std.sys.Fs.write_atomic("/h2.txt", "a\nb\n")?
         let tag = hashline_file_hash("/h2.txt") ?? ""
         let input = "[/h2.txt#${tag}]\nPUT <2:\n+first\nPUT >1:\n+second\nPUT >$:\n+last\nCUT 1.=1 @keep\nPUT >$ @keep\n"
-        let result = execute_hashline("h2".clone(), input, RunConfig {})
+        let result = execute_hashline("h2", input, RunConfig {})
         assert result.ok
         assert std.sys.Fs.read_text("/h2.txt")? == "first\nsecond\nb\nlast\na\n"
     }
@@ -822,15 +822,15 @@ test "hashline supports insert before/after, append, and register paste" {
 test "hashline rejects stale tags and reports invalid headers" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
         std.sys.Fs.write_atomic("/h3.txt", "a\n")?
-        let stale = execute_hashline("h3".clone(), "[/h3.txt#ABCD]\nPUT 1.=1:\n+b\n", RunConfig {})
+        let stale = execute_hashline("h3", "[/h3.txt#ABCD]\nPUT 1.=1:\n+b\n", RunConfig {})
         assert !stale.ok && stale.error.contains("file changed between read and edit")
-        let placeholder = execute_hashline("h4".clone(), "[/h3.txt#ZZZZ]\nPUT 1.=1:\n+b\n", RunConfig {})
+        let placeholder = execute_hashline("h4", "[/h3.txt#ZZZZ]\nPUT 1.=1:\n+b\n", RunConfig {})
         assert !placeholder.ok && placeholder.error.contains("the header needs this file's current tag")
-        let bad = execute_hashline("h5".clone(), "[/h3.txt#12G4 ]\nPUT 1.=1:\n+b\n", RunConfig {})
+        let bad = execute_hashline("h5", "[/h3.txt#12G4 ]\nPUT 1.=1:\n+b\n", RunConfig {})
         assert !bad.ok && bad.error.contains("Invalid file tag")
-        let missing = execute_hashline("h6".clone(), "[/h3.txt]\nPUT 1.=1:\n+b\n", RunConfig {})
+        let missing = execute_hashline("h6", "[/h3.txt]\nPUT 1.=1:\n+b\n", RunConfig {})
         assert !missing.ok && missing.error.contains("the header needs this file's current tag")
-        let absent = execute_hashline("h7".clone(), "[/missing.txt#ABCD]\nPUT 1.=1:\n+b\n", RunConfig {})
+        let absent = execute_hashline("h7", "[/missing.txt#ABCD]\nPUT 1.=1:\n+b\n", RunConfig {})
         assert !absent.ok && absent.error == "File not found: /missing.txt. Use the write tool to create new files."
     }
 }
@@ -839,16 +839,16 @@ test "hashline explicit empty body deletes and empty files accept edits" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Process.Test, std.sys.Clock.Live } {
         std.sys.Fs.write_atomic("/h8.txt", "a\nb\nc\n")?
         let tag = hashline_file_hash("/h8.txt") ?? ""
-        let deleted = execute_hashline("h8".clone(), "[/h8.txt#${tag}]\nPUT 2.=2:\n", RunConfig {})
+        let deleted = execute_hashline("h8", "[/h8.txt#${tag}]\nPUT 2.=2:\n", RunConfig {})
         assert deleted.ok
         assert std.sys.Fs.read_text("/h8.txt")? == "a\nc\n"
         std.sys.Fs.write_atomic("/h9.txt", "")?
         let empty_tag = hashline_file_hash("/h9.txt") ?? ""
-        let created = execute_hashline("h9".clone(), "[/h9.txt#${empty_tag}]\nPUT 1.=1:\n+hello\n", RunConfig {})
+        let created = execute_hashline("h9", "[/h9.txt#${empty_tag}]\nPUT 1.=1:\n+hello\n", RunConfig {})
         assert created.ok
         assert std.sys.Fs.read_text("/h9.txt")? == "hello"
         let after = hashline_file_hash("/h9.txt") ?? ""
-        let appended = execute_hashline("h10".clone(), "[/h9.txt#${after}]\nPUT >$:\n+world\n", RunConfig {})
+        let appended = execute_hashline("h10", "[/h9.txt#${after}]\nPUT >$:\n+world\n", RunConfig {})
         assert appended.ok
         assert std.sys.Fs.read_text("/h9.txt")? == "hello\nworld"
     }
@@ -859,14 +859,14 @@ test "hashline merges duplicate same-tag sections and rejects placeholders" {
         std.sys.Fs.write_atomic("/h11.txt", "a\nb\n")?
         let tag = hashline_file_hash("/h11.txt") ?? ""
         let input = "[/h11.txt#${tag}]\nPUT 1.=1:\n+A\n[/h11.txt#${tag}]\nPUT 2.=2:\n+B\n"
-        let merged = execute_hashline("h11".clone(), input, RunConfig {})
+        let merged = execute_hashline("h11", input, RunConfig {})
         assert merged.ok
         assert std.sys.Fs.read_text("/h11.txt")? == "A\nB\n"
         let current = hashline_file_hash("/h11.txt") ?? ""
-        let placeholder = execute_hashline("h12".clone(), "[/h11.txt#AUTO]\nPUT 1.=1:\n+C\n[/h11.txt#${current}]\nPUT 2.=2:\n+D\n", RunConfig {})
+        let placeholder = execute_hashline("h12", "[/h11.txt#AUTO]\nPUT 1.=1:\n+C\n[/h11.txt#${current}]\nPUT 2.=2:\n+D\n", RunConfig {})
         assert !placeholder.ok && placeholder.error.contains("the header needs this file's current tag")
         assert std.sys.Fs.read_text("/h11.txt")? == "A\nB\n"
-        let colon = execute_hashline("h13".clone(), "[/h11.txt#${current}]\nCUT 1 @x\nPUT >$ @x:\n+body\n", RunConfig {})
+        let colon = execute_hashline("h13", "[/h11.txt#${current}]\nCUT 1 @x\nPUT >$ @x:\n+body\n", RunConfig {})
         assert !colon.ok && colon.error.contains("colon")
         assert std.sys.Fs.read_text("/h11.txt")? == "A\nB\n"
     }

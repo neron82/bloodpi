@@ -65,11 +65,11 @@ priv fn auth_raw_provider_key(config: Config, profile: ProviderProfile) -> (str,
     }
     if !env_name.is_empty() {
         match std.sys.Env.var(env_name) {
-            .Some(value) if !value.is_empty() => return (value, "".clone()),
+            .Some(value) if !value.is_empty() => return (value, ""),
             _ => {},
         }
     }
-    ("".clone(), "".clone())
+    ("", "")
 }
 
 priv fn auth_now_ms() -> u64 needs { std.sys.Clock } {
@@ -138,7 +138,7 @@ priv fn auth_form_encode(value: str) -> str {
     try {
         std.text.from_utf8_slice(out.view_of())?
     } catch {
-        std.Malformed { .. } => "".clone(),
+        std.Malformed { .. } => "",
     }
 }
 
@@ -278,7 +278,7 @@ priv fn auth_codex_access(file_path: str, raw: str) -> str needs { std.sys.Fs, s
         return trimmed
     }
     if cred.access.is_empty() {
-        return "".clone()
+        return ""
     }
     let now_ms = auth_now_ms()
     if cred.expires == 0u64 || cred.expires > now_ms + CODEX_OAUTH_REFRESH_SKEW_MS {
@@ -333,20 +333,20 @@ test "provider key precedence: provider file over global file and env" {
         std.sys.Fs.write_atomic("/global.key", "  global-key\n")?
         std.sys.Env.Test.set("PROVIDER_KEY_ENV", "provider-env")
         std.sys.Env.Test.set("GLOBAL_KEY_ENV", "global-env")
-        let base = Config { api_key_file: "/global.key".clone(), api_key_env: "GLOBAL_KEY_ENV".clone(), ..Config.default() }
+        let base = Config { api_key_file: "/global.key", api_key_env: "GLOBAL_KEY_ENV", ..Config.default() }
         let provider = ProviderProfile {
-            id: "p".clone(),
+            id: "p",
             kind: ProviderKind.OpenAiCompatible,
-            base_url: "https://api.example.com/v1".clone(),
-            api_key_file: .Some("/provider.key".clone()),
-            api_key_env: .Some("PROVIDER_KEY_ENV".clone()),
-            ..ProviderProfile { id: "".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "".clone() }
+            base_url: "https://api.example.com/v1",
+            api_key_file: .Some("/provider.key"),
+            api_key_env: .Some("PROVIDER_KEY_ENV"),
+            ..ProviderProfile { id: "", kind: ProviderKind.OpenAiCompatible, base_url: "" }
         }
         assert provider_profile_api_key(base.clone(), provider.clone()) == "provider-key"
         assert provider_profile_api_key(base.clone(), ProviderProfile { api_key_file: .None, ..provider.clone() }) == "global-key"
         std.sys.Fs.write_atomic("/missing.key", "   ")?
         let env_only = ProviderProfile { api_key_file: .None, ..provider.clone() }
-        let config_env = Config { api_key_file: "/missing.key".clone(), api_key_env: "GLOBAL_KEY_ENV".clone(), ..Config.default() }
+        let config_env = Config { api_key_file: "/missing.key", api_key_env: "GLOBAL_KEY_ENV", ..Config.default() }
         assert provider_profile_api_key(config_env, env_only) == "provider-env"
     }
 }
@@ -361,11 +361,11 @@ test "codex oauth credential refreshes an expired access token and persists rota
         })
         let config = Config { ..Config.default() }
         let provider = ProviderProfile {
-            id: "openai-codex".clone(),
+            id: "openai-codex",
             kind: ProviderKind.OpenAiCodex,
-            base_url: "https://chatgpt.com/backend-api/codex".clone(),
-            api_key_file: .Some("/codex.json".clone()),
-            ..ProviderProfile { id: "".clone(), kind: ProviderKind.OpenAiCodex, base_url: "".clone() }
+            base_url: "https://chatgpt.com/backend-api/codex",
+            api_key_file: .Some("/codex.json"),
+            ..ProviderProfile { id: "", kind: ProviderKind.OpenAiCodex, base_url: "" }
         }
         // The stub matches by path, so the absolute OAuth endpoint also
         // exercises that the refresh request targets the token endpoint.
@@ -383,11 +383,11 @@ test "codex oauth credential uses an unexpired access token without network" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         std.sys.Fs.write_atomic("/fresh.json", r#"{"access":"fresh-access","refresh":"r","expires":99999999999999}"#)?
         let provider = ProviderProfile {
-            id: "openai-codex".clone(),
+            id: "openai-codex",
             kind: ProviderKind.OpenAiCodex,
-            base_url: "https://chatgpt.com/backend-api/codex".clone(),
-            api_key_file: .Some("/fresh.json".clone()),
-            ..ProviderProfile { id: "".clone(), kind: ProviderKind.OpenAiCodex, base_url: "".clone() }
+            base_url: "https://chatgpt.com/backend-api/codex",
+            api_key_file: .Some("/fresh.json"),
+            ..ProviderProfile { id: "", kind: ProviderKind.OpenAiCodex, base_url: "" }
         }
         let key = provider_profile_api_key(Config { ..Config.default() }, provider)
         assert key == "fresh-access"

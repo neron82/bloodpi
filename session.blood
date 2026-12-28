@@ -259,7 +259,7 @@ priv fn append_journal_segment(path: str, loaded: JournalLoadResult, boundary_id
     let index: u64 = kept_count
     let position: u64 = 0
     while index < messages.len() {
-        let .Some(message) = messages.get_cloned(index) else { break }
+        let .Some(message) = messages.get_view(index) else { break }
         let entry_id: str = "${boundary_id}-msg-${position}"
         if !present_ids.contains(entry_id) {
             let parent: Option<str> = if has_last { .Some(last_id.clone()) } else { .None }
@@ -380,11 +380,11 @@ test "auto append journals positionally without a compaction entry" {
         conversation.append_user("hello")
         conversation.append_user("world")
         let last: Option<str> = append_conversation_journal_auto("/auto.jsonl", conversation, "sess", "2026-01-01T00:00:00Z", ".")?
-        assert last == .Some("msg-1".clone())
+        assert last == .Some("msg-1")
         // A second append with one more message only adds the missing entry.
         conversation.append_user("again")
         let last2: Option<str> = append_conversation_journal_auto("/auto.jsonl", conversation, "sess", "2026-01-01T00:00:01Z", ".")?
-        assert last2 == .Some("msg-2".clone())
+        assert last2 == .Some("msg-2")
         let loaded = load_conversation("/auto.jsonl")?
         assert loaded.messages.len() == 3
         assert loaded.messages[2].content == "again"
@@ -396,7 +396,7 @@ test "auto append repairs a missing journal with a full write" {
         let conversation = Conversation.new("system", 3)
         conversation.append_user("hello")
         let last: Option<str> = append_conversation_journal_auto("/fresh.jsonl", conversation, "sess", "2026-01-01T00:00:00Z", ".")?
-        assert last == .Some("msg-0".clone())
+        assert last == .Some("msg-0")
         let loaded = load_conversation("/fresh.jsonl")?
         assert loaded.messages.len() == 1
         assert loaded.messages[0].content == "hello"
@@ -448,9 +448,9 @@ test "auto append switches to compaction ids after a compaction entry" {
         conversation.append_user("m4")
         append_conversation_journal_auto("/cj.jsonl", conversation, "sess", "2026-01-01T00:00:00Z", ".")?
         // Append a compaction boundary that keeps msg-2 .. msg-4.
-        let summary = CompactionSummary { summary: "kept recent".clone(), short_summary: .None }
-        let entry = compaction_entry_from_summary(summary, "compaction-0".clone(), .Some("msg-4".clone()), "2026-01-01T00:00:01Z".clone(), "msg-2".clone(), 500u64, .Some(50u64), .Some(CompactionMethod.Remote))
-        let journal_entry: JournalEntry = conversation_journal_compaction_entry(entry, .Some("msg-4".clone()))?
+        let summary = CompactionSummary { summary: "kept recent", short_summary: .None }
+        let entry = compaction_entry_from_summary(summary, "compaction-0", .Some("msg-4"), "2026-01-01T00:00:01Z", "msg-2", 500u64, .Some(50u64), .Some(CompactionMethod.Remote))
+        let journal_entry: JournalEntry = conversation_journal_compaction_entry(entry, .Some("msg-4"))?
         append_journal_entry_file("/cj.jsonl", journal_entry)?
         // The live conversation is now the compacted one (summary + kept tail)
         // plus one new message; the next append must use compaction ids.
@@ -461,7 +461,7 @@ test "auto append switches to compaction ids after a compaction entry" {
         compacted.append_user("m4")
         compacted.append_user("m5")
         let last: Option<str> = append_conversation_journal_auto("/cj.jsonl", compacted, "sess", "2026-01-01T00:00:02Z", ".")?
-        assert last == .Some("compaction-0-msg-0".clone())
+        assert last == .Some("compaction-0-msg-0")
         // Resume reconstructs the compacted conversation plus the new message.
         let resumed = load_conversation("/cj.jsonl")?
         assert resumed.messages.len() == 5

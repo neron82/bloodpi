@@ -28,10 +28,10 @@ priv fn abort_message(
     move message: Message,
     turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
 ) {
-    let reason = if message.stop_reason == .Some("error".clone()) {
-        message.error_message.clone() ?? "provider error".clone()
+    let reason = if message.stop_reason == .Some("error") {
+        message.error_message.clone() ?? "provider error"
     } else {
-        "cancelled".clone()
+        "cancelled"
     }
     let results = aborted_results(message.tool_calls.view_of(), reason)
     conversation.append_assistant(message)
@@ -48,7 +48,7 @@ priv fn abort_empty(
         content: "",
         tool_calls: [],
         tool_call_id: .None,
-        stop_reason: .Some("aborted".clone()),
+        stop_reason: .Some("aborted"),
     }, turn_emit)
 }
 
@@ -57,7 +57,7 @@ priv fn abort_settled(
     move turn: AgentTurn,
     turn_emit: (view Conversation) -> std.Result<(), AgentError> from {}
 ) {
-    turn.message.stop_reason = .Some("aborted".clone())
+    turn.message.stop_reason = .Some("aborted")
     conversation.append_assistant(turn.message)
     conversation.append_tool_results(turn.results)
     let _ = turn_emit(conversation)
@@ -137,7 +137,7 @@ priv fn abort_stream_events(
 }
 
 priv fn recover_transient_tool_message(message: view Message) -> Option<Message> {
-    if message.stop_reason != .Some("error".clone()) || message.tool_calls.is_empty() {
+    if message.stop_reason != .Some("error") || message.tool_calls.is_empty() {
         return .None
     }
     for call in message.tool_calls {
@@ -154,7 +154,7 @@ priv fn recover_transient_tool_message(message: view Message) -> Option<Message>
         return .None
     }
     let recovered: Message = message.to_owned()
-    recovered.stop_reason = .Some("toolUse".clone())
+    recovered.stop_reason = .Some("toolUse")
     recovered.error_message = .None
     .Some(recovered)
 }
@@ -366,7 +366,7 @@ priv fn run_agent_core(
                 .Ok(()) => {},
                 .Err(error) => {
                     if std.tasks.scope_cancelled() || error is .Cancelled {
-                        message.stop_reason = .Some("aborted".clone())
+                        message.stop_reason = .Some("aborted")
                         abort_message(mut conversation, message, turn_emit)
                         fail AgentError.Cancelled
                     }
@@ -818,7 +818,7 @@ priv fn run_compaction_pass(
     let stored_estimate: u64 = compaction_estimate_tokens(conversation.system_prompt)
     let index: u64 = 0
     while index < total {
-        let .Some(message) = messages.get_cloned(index) else { break }
+        let .Some(message) = messages.get_view(index) else { break }
         stored_estimate += compaction_message_estimate_tokens(message)
         index += 1
     }
@@ -839,7 +839,7 @@ priv fn run_compaction_pass(
             let turn_tokens: u64 = 0
             let turn_index: u64 = turn_start
             while turn_index < total {
-                let .Some(turn_message) = messages.get_cloned(turn_index) else { break }
+                let .Some(turn_message) = messages.get_view(turn_index) else { break }
                 turn_tokens += compaction_message_estimate_tokens(turn_message)
                 turn_index += 1u64
             }
@@ -942,7 +942,7 @@ priv fn run_compaction_pass(
     let residual_estimate: u64 = compaction_estimate_tokens(new_conversation.system_prompt)
     let residual_index: u64 = 0
     while residual_index < new_conversation.messages.len() {
-        let .Some(message) = new_conversation.messages.get_cloned(residual_index) else { break }
+        let .Some(message) = new_conversation.messages.get_view(residual_index) else { break }
         residual_estimate += compaction_message_estimate_tokens(message)
         residual_index += 1
     }
@@ -1403,12 +1403,12 @@ test "cancelled batch persists partial assistant output and placeholder results"
         let saw_assistant = false
         let saw_placeholder = false
         for message in saved.messages.view_of() {
-            if message.role == "assistant" && message.stop_reason == .Some("aborted".clone()) {
+            if message.role == "assistant" && message.stop_reason == .Some("aborted") {
                 assert message.content == "partial"
                 assert message.tool_calls.len() == 1
                 saw_assistant = true
             }
-            if message.role == "tool" && message.tool_call_id == .Some("c1".clone()) {
+            if message.role == "tool" && message.tool_call_id == .Some("c1") {
                 assert message.content == "cancelled"
                 saw_placeholder = true
             }
@@ -1441,7 +1441,7 @@ test "cancelled text observer persists aborted partial message" {
         assert saved.messages.len() == 2
         assert saved.messages[1].role == "assistant"
         assert saved.messages[1].content == "partial"
-        assert saved.messages[1].stop_reason == .Some("aborted".clone())
+        assert saved.messages[1].stop_reason == .Some("aborted")
     }
 }
 test "cancelled tool observer persists settled results" {
@@ -1467,7 +1467,7 @@ test "cancelled tool observer persists settled results" {
         assert saved.turns == 0
         assert saved.messages.len() == 3
         assert saved.messages[1].role == "assistant"
-        assert saved.messages[1].stop_reason == .Some("aborted".clone())
+        assert saved.messages[1].stop_reason == .Some("aborted")
         assert saved.messages[2].role == "tool"
         assert saved.messages[2].content == "Tool missing not found"
     }
@@ -1519,13 +1519,13 @@ data: [DONE]
 
 "#)
         let first = Config {
-            provider_url: "http://local/v1/one".clone(),
-            model: "test-model".clone(),
+            provider_url: "http://local/v1/one",
+            model: "test-model",
             ..Config.default()
         }
         let second = Config {
-            provider_url: "http://local/v1/two".clone(),
-            model: "test-model".clone(),
+            provider_url: "http://local/v1/two",
+            model: "test-model",
             ..Config.default()
         }
         let conversation = Conversation.new("system", 4)
@@ -1681,8 +1681,8 @@ test "provider stream errors persist an error message without done or tool dispa
         assert conversation.messages[1].role == "assistant"
         assert conversation.messages[1].content == "partial"
         assert conversation.messages[1].tool_calls.len() == 0
-        assert conversation.messages[1].stop_reason == .Some("error".clone())
-        assert conversation.messages[1].error_message == .Some("offline".clone())
+        assert conversation.messages[1].stop_reason == .Some("error")
+        assert conversation.messages[1].error_message == .Some("offline")
         assert conversation.turns == 0
         let saved = load_conversation("/conversation.json")?
         assert saved.messages.len() == 2
@@ -1786,8 +1786,8 @@ test "provider failures persist an error message without discarding prior histor
         assert failed
         assert conversation.messages.len() == 2
         assert conversation.messages[1].role == "assistant"
-        assert conversation.messages[1].stop_reason == .Some("error".clone())
-        assert conversation.messages[1].error_message == .Some("offline".clone())
+        assert conversation.messages[1].stop_reason == .Some("error")
+        assert conversation.messages[1].error_message == .Some("offline")
         assert conversation.turns == 0
     }
 }
@@ -1800,7 +1800,7 @@ test "transport provider errors retain partial batch content" {
             run_agent_persistent_batch(mut conversation, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
                 StreamBatch {
                     events: [StreamEvent.Text { delta: "partial" }],
-                    error: .Some(AgentError.Provider { message: "offline".clone() }),
+                    error: .Some(AgentError.Provider { message: "offline" }),
                 }
             }, "/provider-batch.json")?
             false
@@ -1813,8 +1813,8 @@ test "transport provider errors retain partial batch content" {
         assert saved.turns == 0
         assert saved.messages.len() == 2
         assert saved.messages[1].content == "partial"
-        assert saved.messages[1].stop_reason == .Some("error".clone())
-        assert saved.messages[1].error_message == .Some("offline".clone())
+        assert saved.messages[1].stop_reason == .Some("error")
+        assert saved.messages[1].error_message == .Some("offline")
     }
 }
 
@@ -1834,11 +1834,11 @@ test "cancelled provider result persists an empty aborted assistant message" {
         assert cancelled
         assert conversation.messages.len() == 2
         assert conversation.messages[1].role == "assistant"
-        assert conversation.messages[1].stop_reason == .Some("aborted".clone())
+        assert conversation.messages[1].stop_reason == .Some("aborted")
         assert conversation.turns == 0
         let saved = load_conversation("/conversation.json")?
         assert saved.messages.len() == 2
-        assert saved.messages[1].stop_reason == .Some("aborted".clone())
+        assert saved.messages[1].stop_reason == .Some("aborted")
     }
 }
 
@@ -1866,7 +1866,7 @@ test "cancelled clean stream persists partial text and placeholder results" {
             assert conversation.messages.len() == 3
             assert conversation.messages[1].content == "partial"
             assert conversation.messages[1].tool_calls.len() == 1
-            assert conversation.messages[1].stop_reason == .Some("aborted".clone())
+            assert conversation.messages[1].stop_reason == .Some("aborted")
             assert conversation.messages[2].role == "tool"
             assert conversation.messages[2].tool_call_id == .Some("c1")
             assert conversation.messages[2].content == "cancelled"
@@ -1902,7 +1902,7 @@ test "cancellation after tool settlement persists real results without a turn in
             }
             assert cancelled
             assert conversation.messages.len() == 3
-            assert conversation.messages[1].stop_reason == .Some("aborted".clone())
+            assert conversation.messages[1].stop_reason == .Some("aborted")
             assert conversation.messages[2].role == "tool"
             assert conversation.messages[2].content == "Tool missing not found"
             assert conversation.turns == 0
@@ -1975,7 +1975,7 @@ test "cancellation inside the stream callback persists the abort without Done" {
             let saved = load_conversation("/conversation.json")?
             assert saved.messages.len() == 3
             assert saved.messages[1].content == "partial"
-            assert saved.messages[1].stop_reason == .Some("aborted".clone())
+            assert saved.messages[1].stop_reason == .Some("aborted")
             assert saved.messages[2].role == "tool"
             assert saved.messages[2].content == "cancelled"
         }
@@ -1990,7 +1990,7 @@ test "recoverable provider errors execute retained tool calls through transport"
                 prefix: std.bytes.of_str(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"write","arguments":"{\"path\":\"/http-recovered.txt\",\"content\":\"ok\"}"}},{"index":1,"id":"unsafe","function":{"name":"bash","arguments":"{"}}]}}]}
 
 "#),
-                kind: http.RequestError.BodyRead { detail: "connection reset".clone() },
+                kind: http.RequestError.BodyRead { detail: "connection reset" },
             },
         })
         let conversation = Conversation.new("system", 4)
@@ -1999,8 +1999,8 @@ test "recoverable provider errors execute retained tool calls through transport"
             let completed = run_agent_persistent_batch(mut conversation, RunConfig {}, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
                 if c.turns == 0 {
                     stream_completion_batch(c, Config {
-                        provider_url: "http://local/v1".clone(),
-                        model: "test-model".clone(),
+                        provider_url: "http://local/v1",
+                        model: "test-model",
                         ..Config.default()
                     }, [], "")
                 } else {
@@ -2010,16 +2010,16 @@ test "recoverable provider errors execute retained tool calls through transport"
                     }
                 }
             }, "/recovered-http.json")?
-            if completed { "completed".clone() } else { "incomplete".clone() }
+            if completed { "completed" } else { "incomplete" }
         } catch {
             AgentError.Provider { message } => "provider: $message".clone(),
-            AgentError.Cancelled => "cancelled".clone(),
+            AgentError.Cancelled => "cancelled",
         }
         assert outcome == "completed"
         let saved = load_conversation("/recovered-http.json")?
         assert saved.turns == 2
         assert saved.messages.len() == 4
-        assert saved.messages[1].stop_reason == .Some("toolUse".clone())
+        assert saved.messages[1].stop_reason == .Some("toolUse")
         assert saved.messages[1].error_message is .None
         assert saved.messages[1].tool_calls.len() == 1
         assert saved.messages[1].tool_calls[0].name == "write"
@@ -2042,7 +2042,7 @@ test "provider errors retain ended calls and pair placeholder results" {
                         StreamEvent.ToolCallEnd { index: 0, call: ToolCall { id: "c1", name: "read", arguments: "{}" } },
                         StreamEvent.ToolCallDelta { index: 1, id: "unsafe", name: "bash", arguments: "{" },
                     ],
-                    error: .Some(AgentError.Provider { message: "offline".clone() }),
+                    error: .Some(AgentError.Provider { message: "offline" }),
                 }
             }, "/provider-ended.json")?
             false
@@ -2054,12 +2054,12 @@ test "provider errors retain ended calls and pair placeholder results" {
         let saved = load_conversation("/provider-ended.json")?
         assert saved.turns == 0
         assert saved.messages.len() == 3
-        assert saved.messages[1].stop_reason == .Some("error".clone())
-        assert saved.messages[1].error_message == .Some("offline".clone())
+        assert saved.messages[1].stop_reason == .Some("error")
+        assert saved.messages[1].error_message == .Some("offline")
         assert saved.messages[1].tool_calls.len() == 1
         assert saved.messages[1].tool_calls[0].id == "c1"
         assert saved.messages[2].role == "tool"
-        assert saved.messages[2].tool_call_id == .Some("c1".clone())
+        assert saved.messages[2].tool_call_id == .Some("c1")
         assert saved.messages[2].content == "offline"
     }
 }
@@ -2133,7 +2133,7 @@ test "a long single-turn run still compacts on the threshold path" {
                     round += 1u64
                     StreamBatch {
                         events: [
-                            StreamEvent.ToolCallDelta { index: 0, id: "c${round}".clone(), name: "read".clone(), arguments: "{\"path\":\"/big.txt\"}" },
+                            StreamEvent.ToolCallDelta { index: 0, id: "c${round}".clone(), name: "read", arguments: "{\"path\":\"/big.txt\"}" },
                             StreamEvent.Done,
                         ],
                         error: .None,
@@ -2297,12 +2297,12 @@ test "compaction keeps a tool-call group intact across the cut" {
         conversation.append_assistant(Message {
             role: "assistant",
             content: "",
-            tool_calls: [ToolCall { id: "c1".clone(), name: "read".clone(), arguments: std.text.repeat("j", 600) }],
+            tool_calls: [ToolCall { id: "c1", name: "read", arguments: std.text.repeat("j", 600) }],
             tool_call_id: .None,
             stop_reason: .None,
             error_message: .None,
         })
-        let results: Vec<ToolResult> = [ToolResult { call_id: "c1".clone(), ok: true, output: std.text.repeat("t", 100), error: "" }]
+        let results: Vec<ToolResult> = [ToolResult { call_id: "c1", ok: true, output: std.text.repeat("t", 100), error: "" }]
         conversation.append_tool_results(results)
         let completed = run_agent_persistent_batch_compaction(
             mut conversation,
@@ -2329,7 +2329,7 @@ test "compaction keeps a tool-call group intact across the cut" {
         assert resumed.messages[2].tool_calls.len() == 1
         assert resumed.messages[2].tool_calls[0].id == "c1"
         assert resumed.messages[3].role == "tool"
-        assert resumed.messages[3].tool_call_id == .Some("c1".clone())
+        assert resumed.messages[3].tool_call_id == .Some("c1")
     }
 }
 test "advisor disabled facts issue zero advisor requests" {
@@ -2529,7 +2529,7 @@ test "advisor reviews once across a multi-turn run" {
 }
 
 test "compaction status text names the entry id" {
-    assert compaction_status_text("compaction-0".clone()) == "compacted: compaction-0"
+    assert compaction_status_text("compaction-0") == "compacted: compaction-0"
 }
 
 test "follow-up drain injects queued prompts after a tool batch and before the next stream" {
@@ -2610,7 +2610,7 @@ test "a long single-turn run compacts at real world scale" {
                     round += 1u64
                     StreamBatch {
                         events: [
-                            StreamEvent.ToolCallDelta { index: 0, id: "c${round}".clone(), name: "read".clone(), arguments: "{\"path\":\"/big.txt\"}" },
+                            StreamEvent.ToolCallDelta { index: 0, id: "c${round}".clone(), name: "read", arguments: "{\"path\":\"/big.txt\"}" },
                             StreamEvent.Done,
                         ],
                         error: .None,

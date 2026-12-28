@@ -77,7 +77,7 @@ priv fn repair_tool_call_ids(move message: Message, reserved: [str], nonce: u64)
         let candidate = if old_id.is_empty() {
             "ptc_${nonce}_${i}".clone()
         } else {
-            append_duplicate_suffix(old_id, "_dup1".clone())
+            append_duplicate_suffix(old_id, "_dup1")
         }
         let suffix = 1u64
         while id_present(reserved, candidate) || id_present(current.view_of(), candidate) || id_present(seen.view_of(), candidate) {
@@ -157,7 +157,7 @@ priv fn route_stream_call(mut assembly: StreamAssembly, index: u64, id: str, nam
     if index >= 256u64 {
         assembly.errors += 1
         if assembly.error is .None {
-            assembly.error = .Some("invalid tool call index".clone())
+            assembly.error = .Some("invalid tool call index")
         }
         return .None
     }
@@ -247,7 +247,7 @@ priv fn apply_stream_event(mut assembly: StreamAssembly, move event: StreamEvent
                 } else {
                     assembly.errors += 1
                     if assembly.error is .None {
-                        assembly.error = .Some("invalid object tool arguments".clone())
+                        assembly.error = .Some("invalid object tool arguments")
                     }
                 }
             }
@@ -257,12 +257,12 @@ priv fn apply_stream_event(mut assembly: StreamAssembly, move event: StreamEvent
                 if assembly.calls[slot].name.is_empty() {
                     assembly.errors += 1
                     if assembly.error is .None {
-                        assembly.error = .Some("invalid tool call completion".clone())
+                        assembly.error = .Some("invalid tool call completion")
                     }
                 } else if !valid_tool_arguments(call.arguments.clone()) {
                     assembly.errors += 1
                     if assembly.error is .None {
-                        assembly.error = .Some("invalid tool call arguments".clone())
+                        assembly.error = .Some("invalid tool call arguments")
                     }
                 } else {
                     assembly.calls[slot].arguments = call.arguments.clone()
@@ -386,7 +386,7 @@ pub fn StreamAssembly.into_message(move assembly: StreamAssembly) -> Message fai
     if markup_text_needs_heal(content) {
         let healed = heal_leaked_markup(content)
         for call in healed.calls {
-            tool_calls.push(ToolCall { id: "".clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+            tool_calls.push(ToolCall { id: "", name: call.name.clone(), arguments: call.arguments.clone() })
         }
         content = healed.visible
     }
@@ -425,7 +425,7 @@ pub fn StreamAssembly.into_error_message(move assembly: StreamAssembly, message:
         content: assembly.content,
         tool_calls: calls,
         tool_call_id: .None,
-        stop_reason: .Some("error".clone()),
+        stop_reason: .Some("error"),
         error_message: .Some(message.clone()),
         reasoning: clean_reasoning(reasoning),
     }
@@ -442,7 +442,7 @@ pub fn StreamAssembly.into_aborted_message(move assembly: StreamAssembly) -> Mes
         content: assembly.content,
         tool_calls: calls,
         tool_call_id: .None,
-        stop_reason: .Some("aborted".clone()),
+        stop_reason: .Some("aborted"),
         reasoning: clean_reasoning(reasoning),
     }
 }
@@ -821,7 +821,7 @@ test "abort synthesis requires terminal completion instead of identifiers" {
     let incomplete = assemble_stream(incomplete_events).into_aborted_message()
     assert incomplete.content == "partial"
     assert incomplete.tool_calls.len() == 0
-    assert incomplete.stop_reason == .Some("aborted".clone())
+    assert incomplete.stop_reason == .Some("aborted")
     let complete_events: Vec<StreamEvent> = [
         StreamEvent.ToolCallDelta { index: 0, id: "done-id", name: "read", arguments: "{}" },
         StreamEvent.Done,
@@ -839,7 +839,7 @@ test "abort synthesis drops calls from an errored completed stream" {
     ]
     let message = assemble_stream(events).into_aborted_message()
     assert message.tool_calls.len() == 0
-    assert message.stop_reason == .Some("aborted".clone())
+    assert message.stop_reason == .Some("aborted")
 }
 
 test "transport error finalization retains only valid complete calls" {
@@ -847,7 +847,7 @@ test "transport error finalization retains only valid complete calls" {
         StreamEvent.ToolCallDelta { index: 0, id: "c1", name: "read", arguments: "{}" },
         StreamEvent.ToolCallDelta { index: 1, id: "c2", name: "bash", arguments: "{" },
     ]
-    let message = assemble_stream_for_error(events).into_error_message("stream read error".clone())
+    let message = assemble_stream_for_error(events).into_error_message("stream read error")
     assert message.tool_calls.len() == 1
     assert message.tool_calls[0].id == "c1"
 }
@@ -860,7 +860,7 @@ test "explicit tool call end retains only completed calls on stopped streams" {
         StreamEvent.Error { message: "offline" },
     ]
     let assembly = assemble_stream(events)
-    let errored = StreamAssembly.into_error_message(assembly, "offline".clone())
+    let errored = StreamAssembly.into_error_message(assembly, "offline")
     assert errored.tool_calls.len() == 1
     assert errored.tool_calls[0].id == "c1"
     assert errored.tool_calls[0].arguments == "{}"
@@ -1040,7 +1040,7 @@ test "error and aborted synthesis never heal leaked markup" {
             StreamEvent.Text { delta: leaked.clone() },
             StreamEvent.Error { message: "offline" },
         ]),
-        "offline".clone(),
+        "offline",
     )
     assert errored.content == leaked
     assert errored.tool_calls.len() == 0

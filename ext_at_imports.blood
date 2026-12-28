@@ -478,7 +478,7 @@ test "relative import is resolved and inlined" {
         std.sys.Fs.make_dir_all("/proj/sub")?
         std.sys.Fs.write_atomic("/proj/AGENTS.md", "see @./sub/extra.md for more")?
         std.sys.Fs.write_atomic("/proj/sub/extra.md", "EXTRA CONTENT")?
-        let out = expand_at_imports("see @./sub/extra.md for more".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("see @./sub/extra.md for more", "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == "see EXTRA CONTENT for more"
     }
 }
@@ -488,7 +488,7 @@ test "parent-relative and dot-segments collapse" {
         std.sys.Fs.make_dir_all("/proj/a")?
         std.sys.Fs.write_atomic("/proj/a/AGENTS.md", "@../shared.md")?
         std.sys.Fs.write_atomic("/proj/shared.md", "SHARED")?
-        let out = expand_at_imports("@../shared.md".clone(), "/proj/a/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("@../shared.md", "/proj/a/AGENTS.md", "", 128 * 1024u64)
         assert out == "SHARED"
     }
 }
@@ -497,7 +497,7 @@ test "mid-word at-sign is not an import" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/shared.md", "SHARED")?
-        let content = "contact git@example.com and x@y\n".clone()
+        let content = "contact git@example.com and x@y\n"
         let out = expand_at_imports(content.clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == content
     }
@@ -507,7 +507,7 @@ test "fenced code block is left untouched" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/secret.md", "SECRET")?
-        let content = "before\n```\n@./secret.md\n```\nafter".clone()
+        let content = "before\n```\n@./secret.md\n```\nafter"
         let out = expand_at_imports(content.clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == content
     }
@@ -517,7 +517,7 @@ test "inline code span is left untouched" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/secret.md", "SECRET")?
-        let out = expand_at_imports("use `@./secret.md` here".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("use `@./secret.md` here", "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == "use `@./secret.md` here"
     }
 }
@@ -526,7 +526,7 @@ test "trailing sentence punctuation is trimmed from the token" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/target.md", "imported")?
-        let out = expand_at_imports("See @./target.md.".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("See @./target.md.", "/proj/AGENTS.md", "", 128 * 1024u64)
         // The trailing period stays as literal text; the token itself is target.md.
         assert out == "See imported."
     }
@@ -536,7 +536,7 @@ test "backslash-space is a literal space inside the path" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/my notes.md", "NOTES")?
-        let out = expand_at_imports("read @./my\\ notes.md now".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("read @./my\\ notes.md now", "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == "read NOTES now"
     }
 }
@@ -546,7 +546,7 @@ test "a cycle in the import chain is skipped, keeping the token" {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/a.md", "A @./b.md")?
         std.sys.Fs.write_atomic("/proj/b.md", "B @./a.md")?
-        let out = expand_at_imports("A @./b.md".clone(), "/proj/a.md", "", 128 * 1024u64)
+        let out = expand_at_imports("A @./b.md", "/proj/a.md", "", 128 * 1024u64)
         // b is expanded once; its reference back to a is cyclic and stays literal.
         assert out == "A B @./a.md"
     }
@@ -556,7 +556,7 @@ test "the same file from unrelated places is expanded twice" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
         std.sys.Fs.write_atomic("/proj/b.md", "B")?
-        let out = expand_at_imports("@./b.md\n@./b.md".clone(), "/proj/a.md", "", 128 * 1024u64)
+        let out = expand_at_imports("@./b.md\n@./b.md", "/proj/a.md", "", 128 * 1024u64)
         assert out == "B\nB"
     }
 }
@@ -564,7 +564,7 @@ test "the same file from unrelated places is expanded twice" {
 test "a missing target keeps the original token text" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
-        let out = expand_at_imports("go @./nope.md now".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("go @./nope.md now", "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == "go @./nope.md now"
     }
 }
@@ -575,9 +575,9 @@ test "absolute and home references resolve" {
         std.sys.Fs.make_dir_all("/home/u")?
         std.sys.Fs.write_atomic("/etc/global.md", "GLOBAL")?
         std.sys.Fs.write_atomic("/home/u/notes.md", "HOME NOTES")?
-        let abs = expand_at_imports("@/etc/global.md".clone(), "/proj/AGENTS.md", "/home/u", 128 * 1024u64)
+        let abs = expand_at_imports("@/etc/global.md", "/proj/AGENTS.md", "/home/u", 128 * 1024u64)
         assert abs == "GLOBAL"
-        let tilde = expand_at_imports("@~/notes.md".clone(), "/proj/AGENTS.md", "/home/u", 128 * 1024u64)
+        let tilde = expand_at_imports("@~/notes.md", "/proj/AGENTS.md", "/home/u", 128 * 1024u64)
         assert tilde == "HOME NOTES"
     }
 }
@@ -585,7 +585,7 @@ test "absolute and home references resolve" {
 test "home reference with no home stays literal" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
-        let out = expand_at_imports("@~/notes.md".clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
+        let out = expand_at_imports("@~/notes.md", "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == "@~/notes.md"
     }
 }
@@ -602,7 +602,7 @@ test "recursion stops at the maximum depth" {
             i += 1u64
         }
         std.sys.Fs.write_atomic("/proj/f6.md", "LEAF6")?
-        let out = expand_at_imports("M0 @./f1.md".clone(), "/proj/f0.md", "", 128 * 1024u64)
+        let out = expand_at_imports("M0 @./f1.md", "/proj/f0.md", "", 128 * 1024u64)
         assert out.contains("M0")
         assert out.contains("M5")
         assert out.contains("@./f6.md")
@@ -613,7 +613,7 @@ test "recursion stops at the maximum depth" {
 test "content without an at-sign is returned unchanged" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proj")?
-        let content = "plain instructions, no imports here".clone()
+        let content = "plain instructions, no imports here"
         let out = expand_at_imports(content.clone(), "/proj/AGENTS.md", "", 128 * 1024u64)
         assert out == content
     }
