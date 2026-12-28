@@ -4400,14 +4400,23 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
     // (phases, branch rows, walking window) built from the persisted
     // session state, instead of the raw summary text. The body carries
     // the card lines; output stays the summary so failures still show.
+    // Task tool results show subagent status cards.
     let (body, card_ok) = if pending.name == "todo" {
         let phases = load_session_todos(state.session_path)
         let touched = todo_touched_phases(pending.arguments.clone(), phases.clone())
         (todo_card_lines(phases, touched), ok)
+    } else if pending.name == "task" {
+        // Load subagent records and show status cards
+        let tracker = subagent_tracker_path(state.session_path)
+        let records = load_subagent_records(tracker)
+        let content_width = 80u64  // Default width for card
+        (subagent_card_lines(records, content_width), ok)
     } else {
         (flow_tool_body(pending.name.clone(), pending.arguments.clone()), ok)
     }
-    let encoded = encode_flow_box(kind, title, body, card_ok, if pending.name == "todo" { "" } else { output }, error, pending.duration_ms)
+    // Todo and task cards show their content in the body, not as separate output
+    let output_for_box = if pending.name == "todo" || pending.name == "task" { "" } else { output }
+    let encoded = encode_flow_box(kind, title, body, card_ok, output_for_box, error, pending.duration_ms)
     match pending.entry_id {
         .Some(id) => {
             if !pending.rendered.is_empty() {
