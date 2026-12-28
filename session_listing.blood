@@ -209,6 +209,25 @@ priv fn session_listing_row(path: str, relative: str) -> Option<SessionListingRo
     })
 }
 
+/// Resolves a listed row for `path` and defers to
+/// `session_listed_workspace_mismatch`.
+pub fn session_workspace_mismatch(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(row) = session_listing_row(path, path) else { return .None }
+    return session_listed_workspace_mismatch(row)
+}
+
+/// Older journals used the storage directory as cwd. Only refuse a switch
+/// when the recorded workspace differs from both that legacy value and the
+/// selected process workspace.
+pub fn session_listed_workspace_mismatch(row: SessionListingRow) -> Option<str> needs { std.sys.Fs } {
+    if !row.cwd.starts_with("/") { return .None }
+    let workspace = std.path.normalize(row.cwd)
+    let parent = std.path.parent(row.path) ?? "."
+    let current = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return .None }
+    let legacy_parent = try { std.sys.Fs.resolve(parent)? } catch { std.sys.IoError { .. } => std.path.normalize(parent) }
+    if workspace == current || workspace == legacy_parent { .None } else { .Some(workspace) }
+}
+
 /// Decodes the bounded prefix window as UTF-8. When the window cuts a
 /// multi-byte sequence, retries on the complete lines only (cutting at the
 /// last newline); `.None` when even that fails.

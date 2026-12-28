@@ -1464,3 +1464,18 @@ test "session transfer markers encode, decode, and resolve in append order" {
 priv fn session_transfer_test_unrelated_entry() -> JournalEntry {
     conversation_journal_title_entry("session-title", .None, "t0", "unrelated")
 }
+
+/// Message content carrying newlines, quotes, tabs, and multi-byte text
+/// survives the full encode -> parse -> rebuild chain byte-exactly, one record
+/// per line.
+test "conversation journal round-trips multiline and quoted content through the wire" {
+    let conversation = Conversation.new("sys", 2)
+    conversation.append_user("first line\nsecond \"quoted\" line\tcafé")
+    let (header, entries) = conversation_journal(conversation, "s1", "t0", "/w")
+    let text: str = journal_encode(header, entries)?
+    let loaded = journal_parse_lenient(text)
+    assert loaded.malformed_lines == 0
+    let rebuilt = conversation_from_journal(loaded.entries)
+    assert rebuilt.messages.len() == 1
+    assert rebuilt.messages[0].content == "first line\nsecond \"quoted\" line\tcafé"
+}

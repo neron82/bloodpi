@@ -18,30 +18,40 @@ namespace bloodpi
 //     uncounted, unparsable or ill-typed lines counted, `invalid_header` per
 //     the reference formula, nesting depth capped at 128 by the pure parser.
 //
+// `load_journal_file_strict` runs the same bounded read for the resume and
+// exact-history views, then fails closed instead of handing back a partial
+// history: no decodable session header (empty file, entry-first file, or a
+// header-shaped record that fails the strict decode) is
+// `JournalStrictError.InvalidHeader`, and any line the lenient parser skipped
+// is `JournalStrictError.MalformedLines` carrying the skipped count. A journal
+// that passes is byte-complete: every non-blank line decoded into the header
+// or an entry, so `entries` is the exact history.
+//
 // `write_journal_file_atomic` encodes with `journal_encode` and replaces `path`
 // through `std.sys.Fs.write_atomic` (sibling temp file plus rename; no
 // `fsync`, so a power loss may lose the write - durability is not this
 // layer's contract).
 //
-// `append_journal_entry_file` encodes one entry with `journal_encode_entry`
-// and appends it through an `OpenHow.Append` descriptor (`O_WRONLY | O_CREAT
-// | O_APPEND`: the kernel seeks to end, one write syscall, no size cap; the
-// file is created when missing). Before the write, a bounded tail probe
-// (one `stat` plus one byte `read_at`) decides whether a leading `\n`
-// separator is needed: when the existing file ends mid-line - an
-// unterminated final record or a torn trailing line from an interrupted
-// write - the record is emitted behind a separator so it lands on its own
-// line. Existing bytes are never modified or rewritten: a valid
-// unterminated record stays valid (now terminated), a torn tail stays one
-// malformed line for `journal_parse_lenient` to count and skip, and the
-// saved bytes remain a verbatim prefix of the appended file. Missing,
-// empty, and newline-terminated files need no separator and append exactly
-// as before. The caller owns header-first validity: appending to a missing
-// or header-less file produces a journal `journal_parse_lenient` reports
-// `invalid_header` for.
+// Append holds an exclusive descriptor lock while checking the tail, size
+// limit, and writing the record. It never rewrites existing bytes.
+// Header-first validity belongs to the caller.
 //
 // Omitted deliberately: session-manager migration, branch/compaction logic,
 // streaming windows over huge journals, and `O_NOFOLLOW` open variants.
+
+/// Why `load_journal_file_strict` refused an otherwise readable journal.
+@derive(std.Show)
+pub enum JournalStrictError {
+    /// The journal carries no decodable session header: an empty file, a first
+    /// record that is not a header, or a header-shaped record that fails the
+    /// strict decode. A header-less journal cannot be resumed or exported as
+    /// an exact history.
+    InvalidHeader,
+    /// At least one line was not a valid record; `count` is the number the
+    /// lenient parser counted and skipped. The journal is not byte-complete,
+    /// so any view built from it would silently drop history.
+    MalformedLines { count: u64 },
+}
 
 /// Reads the journal at `path`, refusing anything larger than `max_bytes`
 /// before allocating. `.None` means the file is missing; every other failure
@@ -65,57 +75,76 @@ pub fn load_journal_file(path: str, max_bytes: u64) -> Option<JournalLoadResult>
     .Some(journal_parse_lenient(text))
 }
 
+/// Strict whole-file load for the resume and exact-history views: the same
+/// bounded read as `load_journal_file`, but a journal that is not complete
+/// fails closed instead of handing back a partial history.
+///
+/// * missing file -> `.None`;
+/// * oversize, directory, permission, or any other IO failure -> `std.sys.IoError`
+///   propagates, the same bounded refusal as `load_journal_file`;
+/// * invalid UTF-8 -> `std.Malformed` propagates;
+/// * no decodable session header (empty file, entry-first file, or a
+///   header-shaped record that fails the strict decode) ->
+///   `JournalStrictError.InvalidHeader`;
+/// * any line the lenient parser skipped -> `JournalStrictError.MalformedLines`
+///   carrying the skipped count.
+///
+/// A journal that passes is byte-complete: every non-blank line decoded into
+/// the header or an entry, so `entries` is the exact history.
+pub fn load_journal_file_strict(path: str, max_bytes: u64) -> Option<JournalLoadResult> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, JournalStrictError } {
+    let loaded: Option<JournalLoadResult> = load_journal_file(path, max_bytes)?
+    let .Some(result) = loaded else {
+        return .None
+    };
+    if result.header.is_none() {
+        fail JournalStrictError.InvalidHeader
+    }
+    if result.malformed_lines > 0u64 {
+        fail JournalStrictError.MalformedLines { count: result.malformed_lines }
+    }
+    .Some(result)
+}
+
 /// Encodes `header` plus `entries` and replaces `path` atomically: a sibling
 /// temp file is written, then renamed over `path`. Not durable (no `fsync`).
 pub fn write_journal_file_atomic(path: str, header: JournalSessionHeader, entries: Vec<JournalEntry>) needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
     let text: str = journal_encode(header, entries)?
+    if text.len() > SESSION_STORE_JOURNAL_MAX_BYTES {
+        fail std.sys.io(.Invalid, path)
+    }
     // Timestamped session folders (`~/.bloodpi/sessions/<stamp>/session.jsonl`)
     // are created on demand; explicit paths with an existing parent are no-ops.
     bloodpi_ensure_parent_dir(path)?
     std.sys.Fs.write_atomic(path, text)?
 }
 
-/// Appends one entry as a single `line + "\n"` record in append mode. Creates
-/// `path` when missing; the caller owns header-first journal validity.
-///
-/// Record-boundary safety: when the existing file ends mid-line - an
-/// unterminated final record, or a torn trailing line from an interrupted
-/// write - the record is emitted behind a single `\n` separator so it lands
-/// on its own line instead of being glued onto the tail. Existing bytes are
-/// never modified or rewritten: a valid unterminated record stays valid
-/// (now terminated), and a torn tail stays one malformed line for
-/// `journal_parse_lenient` to count and skip. The boundary probe is bounded
-/// - one `stat` for the size plus one byte read at the tail offset - never
-/// a whole-file copy. Missing, empty and newline-terminated files append as
-/// before. Other I/O failures propagate instead of risking a glued record.
+/// Appends a record at the locked descriptor's current end; an unterminated
+/// tail is separated from the record without changing any existing bytes.
 pub fn append_journal_entry_file(path: str, entry: JournalEntry) needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
-    let line: str = journal_encode_entry(entry)?
-    let record: str = if (journal_tail_lacks_newline(path)?) { "\n${line}\n" } else { "${line}\n" }
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-    errdefer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, record)?
-    std.sys.Fs.close_quiet(move fd)
-}
-
-priv fn journal_tail_lacks_newline(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let len = try {
-        std.sys.Fs.stat(path)?.len
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound {
-                return false
-            }
-            fail std.sys.io(kind, path)
-        },
-    }
-    if len == 0u64 {
-        return false
-    }
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let line = journal_encode_entry(entry)?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move fd)
-    let buf = std.bytes.Bytes.new()
-    let read = std.sys.Fs.read_at(fd, len - 1u64, 1u64, mut buf)?
-    read != 1u64 || buf.view_of()[0u64] != 10u8
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let len = std.sys.Fs.size(fd)?
+    if line.len() + 1u64 > SESSION_STORE_JOURNAL_MAX_BYTES.saturating_sub(len) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let separator = ""
+    if len > 0u64 {
+        let byte = std.bytes.Bytes.new()
+        let read = std.sys.Fs.read_at(fd, len - 1u64, 1u64, mut byte)?
+        if read != 1u64 { fail std.sys.io(.Invalid, path) }
+        if byte.view_of()[0u64] != 10u8 { separator = "\n" }
+    }
+    let record = "${separator}${line}\n"
+    if record.len() > SESSION_STORE_JOURNAL_MAX_BYTES.saturating_sub(len) {
+        fail std.sys.io(.Invalid, path)
+    }
+    let written = std.sys.Fs.write_at(fd, len, std.bytes.of_str(record).view_of())?
+    if written != record.len() {
+        std.sys.Fs.truncate(fd, len)?
+        fail std.sys.io(.Invalid, path)
+    }
 }
 
 priv fn journal_io_test_header() -> JournalSessionHeader {
@@ -290,5 +319,139 @@ test "journal io append leaves a torn trailing line malformed and lands the new 
         assert loaded_opt is .Some(loaded4) && loaded4.entries.len() == 2
         assert loaded_opt is .Some(loaded5) && loaded5.entries[0].id == "e1"
         assert loaded_opt is .Some(loaded6) && loaded6.entries[1].id == "e2"
+    }
+}
+
+test "journal io append separates a non-newline tail byte from the new entry" {
+    provide { std.sys.MemFs } {
+        let header = journal_io_test_header()
+        let first = journal_io_test_entry("e1", .None, r#"{"role":"user"}"#)?
+        let second = journal_io_test_entry("e2", .Some("e1"), r#"{"role":"assistant"}"#)?
+        // A valid header plus one entry, then a torn tail cut off mid-record:
+        // the file ends with a lone UTF-8 lead byte (0xC3), never `\n`. The
+        // byte-level probe must still separate the record even though the file
+        // is not valid UTF-8 (append works on bytes).
+        let torn_tail: str = "{\"type\":\"message\",\"id\":\"e9\",\"parentId\":null,\"timestamp\":\"t\",\"role\":\"user\",\"content\":\"h"
+        let seeded: str = "${journal_encode_header(header)}\n${journal_encode_entry(first)?}\n${torn_tail}"
+        let seeded_bytes: Vec<u8> = std.bytes.of_str(seeded)
+        seeded_bytes.push_byte(0xC3u8)
+        std.sys.Fs.write("/journal.jsonl", seeded_bytes)?
+        append_journal_entry_file("/journal.jsonl", second)?
+        // The saved bytes are the seeded prefix verbatim, then a single
+        // separator and the new record on its own line.
+        let expected_line: str = journal_encode_entry(second)?
+        let expected_bytes: Vec<u8> = seeded_bytes.clone()
+        expected_bytes.push_bytes(std.bytes.of_str("\n${expected_line}\n").view_of())
+        let raw: Vec<u8> = std.sys.Fs.read("/journal.jsonl")?
+        assert raw == expected_bytes
+        // The invalid UTF-8 tail is not papered over: the loader reports it.
+        let outcome: Option<bool> = try {
+            let _ = load_journal_file("/journal.jsonl", 65_536)?
+            .Some(true)
+        } catch {
+            std.Malformed { .. } => .Some(false),
+            _ => ?
+        }
+        assert outcome is .Some(ok) && !ok
+    }
+}
+
+test "journal io strict load accepts a byte-complete journal" {
+    provide { std.sys.MemFs } {
+        let header = journal_io_test_header()
+        let entries: Vec<JournalEntry> = []
+        entries.push(journal_io_test_entry("e1", .None, r#"{"role":"user"}"#)?)
+        entries.push(journal_io_test_entry("e2", .Some("e1"), r#"{"role":"assistant"}"#)?)
+        write_journal_file_atomic("/journal.jsonl", header, entries)?
+        let loaded_opt: Option<JournalLoadResult> = load_journal_file_strict("/journal.jsonl", 65_536)?
+        assert loaded_opt is .Some(loaded) && loaded.entries.len() == 2
+        assert loaded_opt is .Some(loaded2) && loaded2.malformed_lines == 0
+        assert loaded_opt is .Some(loaded3) && loaded3.header is .Some(value) && value.id == "s1"
+        assert loaded_opt is .Some(loaded4) && loaded4.entries[0].id == "e1"
+        assert loaded_opt is .Some(loaded5) && loaded5.entries[1].id == "e2"
+    }
+}
+
+test "journal io strict load reports a missing journal as none" {
+    provide { std.sys.MemFs } {
+        assert load_journal_file_strict("/absent.jsonl", 4096)? is .None
+    }
+}
+
+test "journal io strict load fails closed on a torn or malformed line" {
+    provide { std.sys.MemFs } {
+        let header = journal_io_test_header()
+        let entry = journal_io_test_entry("e1", .None, r#"{"role":"user"}"#)?
+        // Valid header plus one entry, then a torn final line: the lenient
+        // parser skips it, the strict loader must refuse the whole journal.
+        let torn: str = "{\"type\":\"message\",\"id\":\"e2\",\"parentId\":null,\"timestamp\":\"t\""
+        let seeded: str = "${journal_encode_header(header)}\n${journal_encode_entry(entry)?}\n${torn}"
+        std.sys.Fs.write_atomic("/journal.jsonl", seeded)?
+        let refused: Option<str> = try {
+            let _ = load_journal_file_strict("/journal.jsonl", 65_536)?
+            .None
+        } catch {
+            JournalStrictError.MalformedLines { count } => .Some("malformed:${count}"),
+            JournalStrictError.InvalidHeader => .Some("invalid-header"),
+            _ => ?,
+        }
+        assert refused is .Some(label) && label == "malformed:1"
+    }
+}
+
+test "journal io strict load fails closed on every header-less journal shape" {
+    provide { std.sys.MemFs } {
+        // Empty file: no header to resume.
+        std.sys.Fs.write_atomic("/empty.jsonl", "")?
+        let empty_refused: Option<str> = try {
+            let _ = load_journal_file_strict("/empty.jsonl", 4096)?
+            .None
+        } catch {
+            JournalStrictError.MalformedLines { count } => .Some("malformed:${count}"),
+            JournalStrictError.InvalidHeader => .Some("invalid-header"),
+            _ => ?,
+        }
+        assert empty_refused is .Some(label) && label == "invalid-header"
+        // Entry-first file: the first record is an entry, not a header.
+        let entry_first: str = r#"{"type":"message","id":"e1","parentId":null,"timestamp":"t"}"#
+        std.sys.Fs.write_atomic("/entry-first.jsonl", entry_first)?
+        let entry_refused: Option<str> = try {
+            let _ = load_journal_file_strict("/entry-first.jsonl", 4096)?
+            .None
+        } catch {
+            JournalStrictError.MalformedLines { count } => .Some("malformed:${count}"),
+            JournalStrictError.InvalidHeader => .Some("invalid-header"),
+            _ => ?,
+        }
+        assert entry_refused is .Some(label2) && label2 == "invalid-header"
+        // Header-shaped but strict-undecodable (missing `cwd`): the lenient
+        // parser keeps `invalid_header == false` and demotes the record to an
+        // entry; the strict loader still refuses it, matching the reference's
+        // "header missing or malformed: rejected without modification".
+        let shallow: str = r#"{"type":"session","id":"s1","timestamp":"t0"}"#
+        std.sys.Fs.write_atomic("/shallow.jsonl", shallow)?
+        let shallow_refused: Option<str> = try {
+            let _ = load_journal_file_strict("/shallow.jsonl", 4096)?
+            .None
+        } catch {
+            JournalStrictError.MalformedLines { count } => .Some("malformed:${count}"),
+            JournalStrictError.InvalidHeader => .Some("invalid-header"),
+            _ => ?,
+        }
+        assert shallow_refused is .Some(label3) && label3 == "invalid-header"
+    }
+}
+
+test "journal io strict load rejects an oversize journal honestly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/big.jsonl", "{\"type\":\"session\",\"id\":\"s1\",\"timestamp\":\"t0\",\"cwd\":\"/w\"}\n")?
+        let outcome: Option<std.sys.IoKind> = try {
+            let _ = load_journal_file_strict("/big.jsonl", 8)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+            _ => ?
+        }
+        assert outcome is .Some(kind) && kind is std.sys.IoKind.Invalid
     }
 }

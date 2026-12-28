@@ -172,6 +172,7 @@ def main() -> int:
         # Bloodpi process publishes each background result back to wait.
         tool_dir = tmp / "tools"
         tool_dir.mkdir()
+        env["HARNESS_SESSION_PATH"] = str(tool_dir / "tool-session.jsonl")
 
         routing = {**cfg_fixture, "session_path": ""}
         routing["providers"] = [*cfg_fixture["providers"], {
@@ -307,9 +308,28 @@ while (header := stdin.readline()):
             and "2 succeeded, 0 failed" in report,
             str(paired),
         )
-        (tool_dir / ".mcp.json").write_text(json.dumps({
+        mcp_config = tool_dir / ".mcp.json"
+        mcp_config.write_text(json.dumps({
             "mcpServers": {"fixture": {"url": f"http://127.0.0.1:{port}/mcp", "headers": {"Authorization": "Bearer mcp-fixture"}}}
         }), encoding="utf-8")
+        # Without opt-in the project .mcp.json stays inert: neither catalog
+        # load nor dispatch may touch it, and the warning names the opt-in knob.
+        denied = run(["--print", "MCP catalog probe"], env, stdin_data="", cwd=tool_dir)
+        with state.lock:
+            denied_tools = {item["function"]["name"] for item in state.requests[-1].get("tools", [])} if state.requests else set()
+        check(
+            "mcp-project-denied-without-optin",
+            denied.returncode == 0 and not any(name.startswith("mcp__") for name in denied_tools)
+            and "HARNESS_MCP_CONFIG_PATH" in denied.stderr,
+            denied.stderr,
+        )
+        denied_call = run_tool("mcp__fixture_echo", {"value": "round trip"})
+        check(
+            "mcp-project-dispatch-denied",
+            not denied_call["ok"] and "HARNESS_MCP_CONFIG_PATH" in str(denied_call.get("error", "")),
+            str(denied_call),
+        )
+        env["HARNESS_MCP_CONFIG_PATH"] = str(mcp_config)
         listed = run(["--print", "MCP catalog probe"], env, stdin_data="", cwd=tool_dir)
         with state.lock:
             tools = {item["function"]["name"] for item in state.requests[-1].get("tools", [])} if state.requests else set()
@@ -326,7 +346,9 @@ while (header := stdin.readline()):
             and all(method == "initialize" or (session, version) == ("fixture-session", "2025-06-18") for method, session, version in mcp_requests),
             str(mcp_requests),
         )
+        env.pop("HARNESS_MCP_CONFIG_PATH", None)
         env.pop("PWD", None)
+        env.pop("HARNESS_SESSION_PATH", None)
 
         # Session CLI workflow.
         sdir = tmp / "cli-sessions"

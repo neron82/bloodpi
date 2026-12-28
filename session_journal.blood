@@ -628,3 +628,52 @@ test "journal resolves the active leaf like the reference" {
     // The single-entry helper agrees with the resolver.
     assert journal_entry_leaf_id(odd[0]) is .Some(single) && single == "a"
 }
+
+/// One entry encodes to exactly one JSONL line even when its payload strings
+/// carry raw newlines, tabs, quotes, backslashes, and multi-byte UTF-8 - the
+/// escape discipline the record-boundary rules of the IO layer rely on.
+test "journal entry lines never carry a raw newline inside one record" {
+    let header = JournalSessionHeader {
+        r#type: "session",
+        version: .Some(JOURNAL_CURRENT_VERSION),
+        id: "s1",
+        timestamp: "t0",
+        cwd: "/work",
+        title: .None,
+        parent_session: .None,
+        generation: .None,
+    }
+    let content: str = "line one\nline two\t\"quoted\" \\ backslash \u{e9} café"
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("role", .Str { value: "user".clone() })
+    payload.push("content", .Str { value: content.clone() })
+    let entry = JournalEntry {
+        r#type: "message",
+        id: "e1",
+        parent_id: .None,
+        timestamp: "t1",
+        payload: std.json.ObjectBuilder.finish(payload),
+    }
+    let line: str = journal_encode_entry(entry)?
+    assert !line.contains("\n")
+    let text: str = journal_encode(header, [entry])?
+    let non_blank: u64 = 0
+    for text_line in text.split("\n") {
+        if !text_line.trim().is_empty() {
+            non_blank = non_blank + 1
+        }
+    }
+    assert non_blank == 2
+    let loaded = journal_parse_lenient(text)
+    assert loaded.malformed_lines == 0
+    assert loaded.entries.len() == 1
+    let field: Option<std.json.Value> = try { .Some(std.json.Value.get(loaded.entries[0].payload, "content")?) } catch { NotFound {} => .None }
+    let .Some(field) = field else {
+        assert false
+        return
+    }
+    match field {
+        .Str { value: decoded } => assert decoded == content,
+        _ => assert false,
+    }
+}

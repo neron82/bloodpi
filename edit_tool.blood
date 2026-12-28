@@ -164,15 +164,22 @@ priv fn edit_patch_warnings_text(warnings: Vec<str>) -> str {
     out
 }
 
+/// One prepared, fully-applied `patch` plan: everything persist_edit_patch
+/// needs to write the final state without recomputing the edit.
+priv struct PreparedEditPatch {
+    path: str,
+    target: str,
+    existed: bool,
+    content: Option<str>,
+    op: EditPatchOp,
+    warnings: str,
+}
+
 /// Structured `patch` edit mode: parse one path + edits[] plan, apply it in
 /// memory with the pure edit_patch engine, then persist the final result
 /// atomically (delete, create, update, optional move). No partial write occurs
 /// when parsing or applying fails.
-priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfig, home: Option<str>) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    let plan = match parse_edit_patch_args(args) {
-        .Ok(value) => value,
-        .Err(message) => return failure(call_id.clone(), message),
-    }
+priv fn prepare_edit_patch(plan: EditPatchPlan, home: Option<str>) -> Result<PreparedEditPatch, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     // Leading `~` expands against the resolved home root (tool parity);
     // absolute and relative paths pass through unchanged.
     let path = expand_tilde_path(plan.path.clone(), home)
@@ -203,21 +210,25 @@ priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfi
     let content = std.text.replace(body, "\r\n", "\n")
     let applied = match apply_edit_patch(plan, content, source_exists, destination_exists, edit_patch_default_options()) {
         .Ok(value) => value,
-        .Err(message) => return failure(call_id.clone(), message),
+        .Err(message) => return .Err(message),
     }
     let warnings = edit_patch_warnings_text(applied.warnings)
     if applied.op is .Delete {
-        if source_exists {
-            std.sys.Fs.remove(path.clone())?
-        }
-        return make_result(call_id.clone(), true, "Deleted ${path}.${warnings}", "")
+        return .Ok(PreparedEditPatch {
+            path: path.clone(),
+            target: path,
+            existed: source_exists,
+            content: .None,
+            op: .Delete,
+            warnings,
+        })
     }
     let updated = match applied.content {
         .Some(value) => value,
-        .None => return failure(call_id.clone(), "patch produced no file content"),
+        .None => return .Err("patch produced no file content"),
     }
     if updated.len() > FILE_READ_MAX_BYTES {
-        return failure(call_id.clone(), "edited content exceeds limit")
+        return .Err("edited content exceeds limit")
     }
     let restored_body: str = if crlf {
         std.text.replace(updated, "\n", "\r\n")
@@ -233,25 +244,118 @@ priv fn edit_patch_run(call_id: str, args: view std.json.Value, config: RunConfi
     } else {
         restored_body
     }
-    let target_path = match applied.move_to {
-        .Some(value) => value,
-        .None => path.clone(),
+    let target: str = if applied.move_to.is_some() { destination_path } else { path.clone() }
+    .Ok(PreparedEditPatch {
+        path,
+        target,
+        existed: source_exists,
+        content: .Some(persisted),
+        op: applied.op,
+        warnings,
+    })
+}
+
+/// Persists one prepared patch: deletes only when the source existed, writes
+/// the prepared content atomically, removes the old file only after a
+/// successful move, and returns the user-facing summary line.
+priv fn persist_edit_patch(patch: PreparedEditPatch) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if patch.op is .Delete {
+        if patch.existed {
+            std.sys.Fs.remove(patch.path.clone())?
+        }
+        return "Deleted ${patch.path}.${patch.warnings}"
     }
-    std.sys.Fs.write_atomic(target_path.clone(), persisted)?
-    if target_path != path && source_exists {
-        std.sys.Fs.remove(path.clone())?
+    match patch.content {
+        .Some(text) => {
+            if patch.op is .Create {
+                bloodpi_ensure_parent_dir(patch.target.clone())?
+            }
+            std.sys.Fs.write_atomic(patch.target.clone(), text)?
+            if patch.target != patch.path && patch.existed {
+                std.sys.Fs.remove(patch.path.clone())?
+            }
+            let verb = if patch.op is .Create { "Created" } else if patch.target != patch.path { "Moved" } else { "Updated" }
+            "${verb} ${patch.target}.${patch.warnings}"
+        }
+        .None => "patch produced no file content",
     }
-    let verb = if applied.op is .Create { "Created" } else if target_path != path { "Moved" } else { "Updated" }
-    make_result(call_id.clone(), true, "${verb} ${target_path}.${warnings}", "")
+}
+
+/// Structured `patch` edit mode entry point: parse arguments, prepare the
+/// plan in memory, then persist the result. No partial write occurs when
+/// parsing or applying fails.
+priv fn edit_patch_run(call_id: str, args: view std.json.Value, home: Option<str>) -> ToolResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let plan = match parse_edit_patch_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return failure(call_id.clone(), message),
+    }
+    let patch = match prepare_edit_patch(plan, home)? {
+        .Ok(value) => value,
+        .Err(message) => return failure(call_id.clone(), message),
+    }
+    make_result(call_id.clone(), true, persist_edit_patch(patch)?, "")
+}
+
+/// Multi-file `apply_patch` mode: parse the script into plans, stage and
+/// validate every plan in memory before any write, rejecting repeated or
+/// overlapping paths, then persist the staged sequence.
+priv fn edit_apply_patch_run(call_id: str, input: str, home: Option<str>) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let plans = match parse_apply_patch_input(input) {
+        .Ok(value) => value,
+        .Err(message) => return failure(call_id.clone(), message),
+    }
+    let seen: Set<str> = Set.new()
+    let staged = Vec.new<PreparedEditPatch>()
+    for plan in plans {
+        if std.tasks.scope_cancelled() {
+            return failure(call_id.clone(), "edit cancelled")
+        }
+        let patch = match prepare_edit_patch(plan, home)? {
+            .Ok(value) => value,
+            .Err(message) => return failure(call_id.clone(), message),
+        }
+        let source_key = std.sys.Fs.resolve(patch.path.clone())?
+        if !seen.insert(source_key) {
+            return failure(call_id.clone(), "repeated or overlapping file in apply_patch: ${patch.path}")
+        }
+        if patch.target != patch.path {
+            let target_key = std.sys.Fs.resolve(patch.target.clone())?
+            if !seen.insert(target_key) {
+                return failure(call_id.clone(), "repeated or overlapping file in apply_patch: ${patch.target}")
+            }
+        }
+        staged.push(patch)
+    }
+    let summaries = std.text.with_capacity(256u64)
+    for patch in staged {
+        if std.tasks.scope_cancelled() {
+            return failure(call_id.clone(), "edit cancelled")
+        }
+        if summaries.len() > 0u64 {
+            summaries.push("\n")
+        }
+        summaries.push(persist_edit_patch(patch)?)
+    }
+    make_result(call_id.clone(), true, summaries, "")
 }
 
 /// Applies a validated edit to `path`. Arguments arrive already parsed and
 /// schema-checked by the dispatcher or by {@link execute_edit}.
 priv fn edit_run(call_id: str, args: view std.json.Value, config: RunConfig, home: Option<str>) -> ToolResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    if args.get_view("edits") is .Some(_) || config.edit_patch {
-        return edit_patch_run(call_id, args, config, home)?
+    if config.edit_apply_patch {
+        if args.get_view("input") is .None {
+            return failure(call_id.clone(), "apply_patch requires input")
+        }
+        return edit_apply_patch_run(call_id, arg_str(args, "input"), home)?
     }
-    if args.get_view("input") is .Some(_) {
+    if args.get_view("edits") is .Some(_) || config.edit_patch {
+        return edit_patch_run(call_id, args, home)?
+    }
+    if args.get_view("input") is .Some(input) {
+        let script = input.as_str() ?? ""
+        if !config.edit_hashline && patch_input_dialect(script) is .Some(.ApplyPatch) {
+            return edit_apply_patch_run(call_id, script, home)?
+        }
         if config.edit_hashline {
             return execute_hashline(call_id, arg_str(args, "input"), config)
         }

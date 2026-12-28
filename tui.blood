@@ -5,6 +5,8 @@ pub enum TuiMsg {
     Reasoning { delta: str },
     TranscriptReset { text: str },
     SessionChanged { path: str, title: str, resumed: bool },
+    SessionSwitchFailed { message: str },
+    SessionDeletion { path: str, note: str, deleted: bool },
     ConfigUpdated { config: Config },
     // Ephemeral models from automatic local-provider polling; merged into the
     // effective picker config without rewriting the config file.
@@ -23,6 +25,10 @@ pub enum TuiMsg {
     ToolCallStarted { call_id: str, name: str },
     ToolCallEnded { call_id: str, name: str, ok: bool, duration_ms: u64 },
     Status { text: str },
+    PromptInjected { text: str },
+    PromptRejected { reason: str },
+    PromptProcessing,
+    TurnCancelled,
     Error { message: str },
     // A pending interactive prompt from the broker watcher: an ask question or
     // a tool approval awaiting the composer's answer. `kind` is the wire string
@@ -46,6 +52,7 @@ pub enum TuiInput {
     ClearContext,
     NewSession { path: str, title: str },
     ResumeSession { path: str },
+    DeleteSession { path: str },
     CancelTask { id: str },
     DiscoverProviders,
     DiscoverLocalProviders,
@@ -102,6 +109,7 @@ pub struct OverlayState {
     /// Profile name staged by the /profile surface: while the ProfileModel
     /// picker is open, the selected model is assigned to this task profile.
     pub pending_profile: str,
+    pub confirm_delete: Option<str>,
     /// Visible top line of the Help overlay body. The Help body is long
     /// (built-in commands plus the discovered custom-command section), so it
     /// scrolls line-by-line instead of clipping; see `help_scroll_window`.
@@ -134,6 +142,7 @@ pub fn OverlayState.new() -> OverlayState {
         help_text: "".clone(),
         note: "".clone(),
         pending_profile: "".clone(),
+        confirm_delete: .None,
         help_scroll: 0u64,
         settings_menu: SettingsMenuState.new(),
     }
@@ -391,10 +400,12 @@ priv fn update(mut state: RenderFrame, move msg: TuiMsg) -> tui.Action {
             reset_render_frame_from_text(mut state, text)
             .Redraw
         },
-        .SessionChanged { .. } => .None,
+        .SessionChanged { .. } | .SessionSwitchFailed { .. } => .None,
+        .SessionDeletion { .. } => .None,
         .ConfigUpdated { .. } => .None,
         .AutoModels { .. } => .None,
         .ModelRoster { .. } => .None,
+        .PromptInjected { .. } | .PromptRejected { .. } | .PromptProcessing | .TurnCancelled => .None,
         .ToolCall { name, arguments, .. } => {
             let summary = tool_call_summary(name.clone(), arguments)
             let label = sanitize_text(name)
@@ -578,6 +589,9 @@ priv struct ComposerState {
     pub frame: RenderFrame,
     pub composer: tui.TextInputState,
     pub busy: bool,
+    pub switching_session: bool,
+    pub queued_prompts: u64,
+    pub injected_prompts: u64,
     pub metrics: TuiMetrics,
     /// Cumulative per-model provider usage for the current session, shown by
     /// /usage. In-session only: the journal does not persist usage, so a new
@@ -694,6 +708,9 @@ priv fn ComposerState.new() -> ComposerState {
         frame: RenderFrame.new(),
         composer: tui.TextInputState.multiline(),
         busy: false,
+        switching_session: false,
+        queued_prompts: 0u64,
+        injected_prompts: 0u64,
         metrics: TuiMetrics.new("", "", 0u64),
         usage_ledger: UsageLedger.new(),
         selection: TextSelection.new(),
@@ -930,8 +947,8 @@ priv fn reconcile_prefix_identity(
 /// `.Prompt` passes the UserPromptSubmit hook gate and is appended to the
 /// live conversation (with magic-keyword notices and hook context notes) so
 /// the next provider request includes it; non-prompt inputs are parked in
-/// `deferred_ch` for the producer recv loop to process after the turn. The
-/// UI already echoed each submitted draft, so nothing is re-published here.
+/// `deferred_ch` for the producer recv loop to process after the turn. A
+/// parked control keeps later drafts from crossing into the old turn.
 priv fn tui_drain_follow_up(
     mut conv: Conversation,
     prompt_ch: std.sync.Channel<TuiInput>,
@@ -941,21 +958,24 @@ priv fn tui_drain_follow_up(
     producer_sink: std.sync.Sink<TuiMsg>,
     waker: terminal.Waker
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
-    loop {
+    if deferred_ch.len() > 0u64 { return }
+    while !std.tasks.scope_cancelled() {
         match prompt_ch.try_recv() {
             .Ok(TuiInput.Prompt { text }) => {
                 let prompt_hooks = hooks_user_prompt_submit(text, hook_env)
                 if prompt_hooks.block is .Some(reason) {
-                    let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
+                    let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptRejected { reason })
                 } else {
-                    append_user_with_magic_notices(mut conv, text.clone(), magic_tools.clone())
+                    append_user_with_magic_notices(mut conv, text.clone(), magic_tools)
                     hooks_append_context_notice(mut conv, "UserPromptSubmit", prompt_hooks.notes)
+                    let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptInjected { text })
                 }
             },
             .Ok(other) => {
-                if deferred_ch.try_send(other) is .Err(_) {
-                    let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "deferred input dropped: queue full" })
-                }
+                // A control input fences subsequent prompts: process it
+                // before injecting any later prompt under the old state.
+                let _ = deferred_ch.try_send(other)
+                break()
             },
             .Err(_) => break(),
         }
@@ -1011,20 +1031,25 @@ priv fn producer_turn(
             if observation is .Some(value) && value.drift is .Some(drift) {
                 let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: prefix_drift_status_text(drift.kind.clone()) })
             }
+            if !std.tasks.scope_cancelled() && cancel_flag.load(.SeqCst) != TUI_TURN_CANCELLED {
+                let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptProcessing)
+            }
             stream_completion_batch_observed(c, config, specs.view_of(), api_key, { (stream_event: view StreamEvent) -> std.Result<(), AgentError> =>
-                if cancel_flag.load(.SeqCst) != 0u64 {
+                if cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED {
                     return .Err(AgentError.Cancelled)
                 }
                 match stream_event {
                     .Text { delta } => publish_event(producer_sink, waker, Event.Text { delta: delta.clone() }),
                     .Reasoning { delta } => publish_ui(producer_sink, waker, TuiMsg.Reasoning { delta: delta.clone() }),
                     .Usage { usage } => publish_ui(producer_sink, waker, TuiMsg.Usage { usage: usage.clone(), model: config.model.clone() }),
-                    .Error { message } => publish_event(producer_sink, waker, Event.Error { message: message.clone() }),
+                    .Error { message } => if provider_context_overflow(message) { .Ok(()) } else {
+                        publish_event(producer_sink, waker, Event.Error { message: message.clone() })
+                    },
                     _ => .Ok(())
                 }
-            }, || -> bool { cancel_flag.load(.SeqCst) != 0u64 })
+            }, || -> bool { cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED })
         }, { (c: view Conversation) -> StreamBatch =>
-            stream_completion_batch(c, compaction_config.clone(), specs.view_of(), compaction_api_key.clone())
+            stream_completion_batch(c, compaction_config, [], compaction_api_key)
         }, advisor_facts, { (c: view Conversation) -> StreamBatch =>
             stream_completion_batch(c, advisor_config.clone(), [], advisor_api_key.clone())
         }, { (move event: Event) -> std.Result<(), AgentError> =>
@@ -1040,7 +1065,7 @@ priv fn producer_turn(
             // Mid-turn follow-up injection: prompts submitted while this
             // turn was running join the live conversation after the current
             // tool batch, so the next provider request includes them. The
-            // UI already echoed each draft; nothing is re-published here.
+            // UI echoes each accepted draft on the injection event.
             tui_drain_follow_up(mut conv, prompt_ch, deferred_ch, hook_env, magic_tools.clone(), producer_sink, waker)
         })?
     } catch {
@@ -1051,11 +1076,11 @@ priv fn producer_turn(
         },
         AgentError.Cancelled => false,
     }
-    let cancelled = cancel_flag.load(.SeqCst) != 0u64
+    let cancelled = cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED
     if producer_turn_limit_notice(completed, turn_failed, cancelled, run.max_turns) is .Some(notice) {
         let _ = publish_event(producer_sink, waker, Event.Error { message: notice })
     }
-    if completed {
+    if completed && !cancelled {
         // Stop hooks run only after a cleanly completed final turn. A block
         // surfaces as an honest error instead of a completion (the caller's
         // Done still clears busy; turn_errored suppresses the completion
@@ -1480,6 +1505,9 @@ priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
     let status_text = if state.busy { "● working..." } else { "● ready" }
     v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), gap: 1, background: th.raised, align: .Center }) { mut v =>
         v.text(status_text, foreground: status_pen.foreground, attributes: status_pen.attributes, bold: true)
+        if state.queued_prompts > 0u64 {
+            v.text("${state.queued_prompts} queued", foreground: th.warn.foreground)
+        }
         v.text("tools ${state.metrics.tools_done}/${state.metrics.tools_started}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
         if !state.todo_status.is_empty() {
             v.text(state.todo_status.clone(), foreground: th.accent.foreground, attributes: th.accent.attributes)
@@ -1693,13 +1721,14 @@ priv fn tui_delete_session(path: str) -> str needs { std.sys.Fs } {
         let deleted = delete_session(path)?
         if deleted { "deleted session".clone() } else { "cannot delete: session not found".clone() }
     } catch {
+        SessionDeletionBlocked { reason } => reason,
         SessionOpsError.InvalidNamePart => "cannot delete: invalid name".clone(),
         SessionOpsError.InvalidTitle => "cannot delete: invalid title".clone(),
         SessionOpsError.SessionNotFound => "cannot delete: session not found".clone(),
         SessionOpsError.NotAJournal => "cannot delete: not a journal".clone(),
         SessionOpsError.AlreadyExists => "cannot delete: already exists".clone(),
         SessionOpsError.PathExhausted => "cannot delete: no free path".clone(),
-        std.sys.IoError { .. } => "cannot delete: I/O error".clone(),
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { "cannot delete: session is open in another process" } else { "cannot delete: I/O error" },
         std.Malformed { .. } => "cannot delete: malformed session".clone(),
     }
 }
@@ -2287,6 +2316,7 @@ priv fn overlay_open_sessions(mut state: ComposerState) needs { std.sys.Fs, std.
         })
     }
     overlay_open_items(mut state, PickerTarget.Session, "Saved sessions".clone(), items)
+    state.overlay.note = "Enter to resume · Delete to remove a saved session"
 }
 
 /// Sidebar width in cells for a terminal `total_cols` wide. Narrow terminals
@@ -2570,17 +2600,14 @@ priv fn start_new_session(
     prompt_sink: std.sync.Sink<TuiInput>
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
     let path = fresh_session_path(state)
-    let updated = apply_setting(state.file_config.clone(), "session_path", path.clone()) ?? state.file_config.clone()
     overlay_close(mut state)
-    reset_render_frame_from_text(mut state.frame, "".clone())
-    thinking_clear_indicator(mut state)
-    state.busy = false
-    state.reasoning_live = false
-    state.last_prompt = ""
-    state.plan_mode = false
-    state.session_title = "New session".clone()
-    let _ = apply_composer_config(mut state, updated, "new session: ${path}".clone(), prompt_sink)
-    let _ = prompt_sink.try_send(TuiInput.NewSession { path: path.clone(), title: "New session".clone() })
+    match prompt_sink.try_send(TuiInput.NewSession { path, title: "New session" }) {
+        .Ok(()) => {
+            state.switching_session = true
+            state.status_note = "opening new session…"
+        },
+        .Err(_) => { state.status_note = "could not queue new session" },
+    }
 }
 
 priv fn resume_session_path(
@@ -2588,9 +2615,17 @@ priv fn resume_session_path(
     move path: str,
     prompt_sink: std.sync.Sink<TuiInput>
 ) {
+    if state.busy || state.switching_session {
+        state.overlay.note = "cannot switch sessions while instructions are running, queued, or a switch is pending"
+        state.status_note = state.overlay.note.clone()
+        return
+    }
     overlay_close(mut state)
     state.status_note = match prompt_sink.try_send(TuiInput.ResumeSession { path }) {
-        .Ok(()) => "opening session…",
+        .Ok(()) => {
+            state.switching_session = true
+            "opening session…"
+        },
         .Err(_) => "could not queue session switch",
     }
 }
@@ -2841,6 +2876,27 @@ priv fn overlay_on_event(
                 }
                 return .None
             }
+            if state.overlay.target is .Session && kind == terminal.KEY_PRESS {
+                if std.mem.replace(mut state.overlay.confirm_delete, .None) is .Some(path) {
+                    state.overlay.note = if mods == 0u8 && code == 'y' {
+                        match prompt_sink.try_send(TuiInput.DeleteSession { path }) {
+                            .Ok(()) => "checking session before deletion…",
+                            .Err(_) => "could not queue session deletion",
+                        }
+                    } else { "deletion cancelled" }
+                    return .Redraw
+                }
+                if mods == 0u8 && code == terminal.KEY_DELETE && state.overlay.selected < state.overlay.items.len() {
+                    let item = state.overlay.items[state.overlay.selected]
+                    if item.value == state.session_path {
+                        state.overlay.note = "cannot delete the active session; switch to another session first"
+                    } else {
+                        state.overlay.confirm_delete = .Some(item.value.clone())
+                        state.overlay.note = "Delete ${clip_one_line(item.label.clone(), 32u64)}? Press y to confirm; any other key cancels"
+                    }
+                    return .Redraw
+                }
+            }
             if mods == 0u8 && code == terminal.KEY_UP {
                 let sel = state.overlay.selected
                 if sel > 0u64 {
@@ -2959,7 +3015,8 @@ priv fn process_slash_command(
                     state.status_note = ""
                     state.metrics.note_user_input(expanded.len())
                     finalize_turn_output(mut state)
-                    push_line(mut state.frame, "> ${sanitize_text(expanded)}\n")
+                    state.queued_prompts += 1u64
+                    push_ui_status(mut state, "queued: ${clip_one_line(expanded, 90u64)}")
                 },
                 .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
             }
@@ -3150,17 +3207,8 @@ priv fn process_slash_command(
                 }
                 .Some(.Redraw)
             } else if lower_args == "delete" || lower_args == "delete confirm" {
-                if lower_args != "delete confirm" {
-                    push_ui_status(mut state, "confirm deletion with: /sessions delete confirm".clone())
-                } else if state.session_path.is_empty() {
-                    push_ui_status(mut state, "no current session to delete".clone())
-                } else {
-                    let result = tui_delete_session(state.session_path.clone())
-                    push_ui_status(mut state, result.clone())
-                    if result == "deleted session" {
-                        start_new_session(mut state, prompt_sink)
-                    }
-                }
+                overlay_open_sessions(mut state)
+                state.overlay.note = "Select an inactive session and press Delete"
                 .Some(.Redraw)
             } else if raw_args.is_empty() {
                 overlay_open_sessions(mut state)
@@ -3198,9 +3246,13 @@ priv fn process_slash_command(
             .Some(.Redraw)
         },
         .Compact => {
-            state.busy = true
-            state.status_note = "compacting…".clone()
-            let _ = prompt_sink.try_send(TuiInput.Compact { focus: args.trim().clone() })
+            match prompt_sink.try_send(TuiInput.Compact { focus: args.trim().clone() }) {
+                .Ok(()) => {
+                    state.busy = true
+                    state.status_note = "compacting…"
+                },
+                .Err(_) => { state.status_note = "could not queue compaction" },
+            }
             .Some(.Redraw)
         },
         .Status => {
@@ -3498,7 +3550,8 @@ priv fn process_slash_command(
                     state.status_note = ""
                     state.metrics.note_user_input(prompt_text.len())
                     finalize_turn_output(mut state)
-                    push_line(mut state.frame, "> ${sanitize_text(prompt_text)}\n")
+                    state.queued_prompts += 1u64
+                    push_ui_status(mut state, "queued: ${clip_one_line(prompt_text, 90u64)}")
                 },
                 .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
             }
@@ -3539,7 +3592,8 @@ priv fn process_slash_command(
                         state.status_note = ""
                         state.metrics.note_user_input(prompt_text.len())
                         finalize_turn_output(mut state)
-                        push_line(mut state.frame, "> ${sanitize_text(prompt_text)}\n")
+                        state.queued_prompts += 1u64
+                        push_ui_status(mut state, "queued: ${clip_one_line(prompt_text, 90u64)}")
                     },
                     .Err(_) => push_ui_status(mut state, "prompt queue is full; try again".clone()),
                 }
@@ -3590,6 +3644,8 @@ priv fn process_slash_command(
             let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
             if !exists {
                 push_ui_status(mut state, "MCP: no config at ${path}".clone())
+            } else if (env.get(MCP_CONFIG_PATH_ENV) ?? "").trim().is_empty() {
+                push_ui_status(mut state, "MCP: project config ignored; set ${MCP_CONFIG_PATH_ENV} to opt in: ${path}")
             } else {
                 let bytes_opt: Option<std.bytes.Bytes> = try {
                     .Some(std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MCP_CONFIG_MAX_BYTES)?)
@@ -4163,8 +4219,41 @@ priv fn composer_update(
         state.usage_ledger = UsageLedger.record(state.usage_ledger.clone(), model, usage)
         return .Redraw
     }
+    if msg is .PromptInjected { text } {
+        if state.queued_prompts > 0u64 { state.queued_prompts -= 1u64 }
+        state.injected_prompts += 1u64
+        state.busy = true
+        state.status_note = "injected · waiting for model"
+        finalize_turn_output(mut state)
+        push_line(mut state.frame, "> ${sanitize_text(text.clone())}\n")
+        push_ui_status(mut state, "instruction injected")
+        return .Redraw
+    }
+    if msg is .PromptRejected { reason } {
+        if state.queued_prompts > 0u64 { state.queued_prompts -= 1u64 }
+        push_ui_status(mut state, "instruction not injected: ${reason}")
+        return .Redraw
+    }
+    if msg is .PromptProcessing {
+        state.busy = true
+        state.status_note = "processing"
+        if state.injected_prompts > 0u64 {
+            push_ui_status(mut state, "processing ${state.injected_prompts} injected instruction(s)")
+            state.injected_prompts = 0u64
+        }
+        return .Redraw
+    }
+    if msg is .TurnCancelled {
+        state.turn_errored = true
+        finalize_turn_output(mut state)
+        push_ui_status(mut state, "turn cancelled")
+        return .Redraw
+    }
     if msg is .Done {
-        state.busy = false
+        state.busy = state.queued_prompts > 0u64
+        state.injected_prompts = 0u64
+        state.pending_prompt = .None
+        state.turn_errored = false
         state.status_note = ""
     }
     if msg is .ToolCallStarted { .. } { state.metrics.note_tool_started() }
@@ -4231,11 +4320,20 @@ priv fn composer_update(
         update(mut state.frame, .TranscriptReset { text: text.clone() })
         return .Redraw
     }
+    if msg is .SessionSwitchFailed { message } {
+        state.switching_session = false
+        state.status_note = ""
+        push_ui_status(mut state, message.clone())
+        return .Redraw
+    }
     if msg is .SessionChanged { path, title, resumed } {
         state.session_path = path.clone()
         state.config.session_path = path.clone()
         state.session_title = title.clone()
         if resumed {
+            state.switching_session = false
+            state.status_note = ""
+            state.last_prompt = ""
             state.plan_mode = false
             state.file_config.session_path = path.clone()
         }
@@ -4654,7 +4752,7 @@ priv fn destructive_slash_command(parsed: view ParsedSlash) -> bool {
     }
     if command.action is .Sessions {
         let lower = std.text.ascii_lower_str(parsed.args.clone().trim())
-        return lower == "new" || lower == "delete confirm"
+        return lower == "new" || lower == "delete confirm" || lower == "rename" || lower.starts_with("rename ")
     }
     false
 }
@@ -4784,7 +4882,7 @@ priv fn composer_on_key(
             return interactive_cancel_pending(mut state)
         }
     }
-    if tui.matches_chord(tui.chord('q', 0), ev) && state.composer.is_empty() {
+    if tui.matches_chord(tui.chord('q', 0), ev) && state.composer.is_empty() && !state.busy {
         return tui.Action.Quit
     }
     let suggestions = slash_suggestions_for_draft(state.composer.text(), state.custom_commands.view_of())
@@ -4930,6 +5028,10 @@ priv fn composer_on_key(
             if raw.is_empty() {
                 return tui.Action.Redraw
             }
+            if state.switching_session {
+                state.status_note = "wait for the session switch before submitting"
+                return .Redraw
+            }
             // Expand any collapsed-paste chips so the full pasted text is sent.
             let text = paste_expand_chips(raw.clone(), state.pastes.clone())
             let known_parsed: Option<ParsedSlash> = match parse_slash(text.clone()) {
@@ -4983,7 +5085,8 @@ priv fn composer_on_key(
                     state.status_note = ""
                     state.metrics.note_user_input(text.len())
                     finalize_turn_output(mut state)
-                    push_line(mut state.frame, "> ${sanitize_text(text)}\n")
+                    state.queued_prompts += 1u64
+                    push_ui_status(mut state, "queued: ${clip_one_line(text, 90u64)}")
                 },
                 .Err(_) => {
                     push_line(mut state.frame, "error: prompt queue is full")
@@ -5641,6 +5744,9 @@ pub fn run_tui() -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWake
 /// Poll interval for the per-turn cancel watchdog: short enough that an Esc
 /// press aborts a blocked stream read or tool batch within ~250ms.
 priv const TUI_CANCEL_WATCHDOG_MS: i64 = 10
+priv const TUI_TURN_IDLE: u64 = 0
+priv const TUI_TURN_CANCELLED: u64 = 1
+priv const TUI_TURN_ACTIVE: u64 = 2
 
 /// Runs one producer turn inside a lexical scope with a cancel watchdog.
 /// The watchdog polls the shared Esc `cancel_flag`; when set it cancels the
@@ -5665,13 +5771,13 @@ priv fn producer_turn_scoped(
     deferred_ch: std.sync.Channel<TuiInput>,
     hook_env: std.sys.EnvMap
 ) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
-    let _ = cancel_flag.store(0u64, .SeqCst)
+    let _ = cancel_flag.store(TUI_TURN_ACTIVE, .SeqCst)
     let _ = scope {
         let tok = std.tasks.scope_token()
         let done = std.sync.Atomic.new<u64>(0)
         let watchdog = fork {
             while done.load(.SeqCst) == 0u64 {
-                if cancel_flag.load(.SeqCst) != 0u64 {
+                if cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED {
                     tok.cancel()
                     break()
                 }
@@ -5693,6 +5799,9 @@ priv fn producer_turn_scoped(
         let _ = std.tasks.Task.join(move watchdog)
         result
     }
+    if cancel_flag.swap(TUI_TURN_IDLE, .SeqCst) == TUI_TURN_CANCELLED {
+        let _ = publish_required_ui(producer_sink, waker, TuiMsg.TurnCancelled)
+    }
 }
 
 pub fn run_agent_tui(
@@ -5703,6 +5812,10 @@ pub fn run_agent_tui(
     overrides: LaunchOverrides = LaunchOverrides.empty()
 ) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let env = std.sys.Env.snapshot()
+    if !config.session_path.is_empty() && session_workspace_mismatch(config.session_path) is .Some(workspace) {
+        std.sys.Stdio.eprintln("session belongs to ${workspace}; launch with --cwd there")
+        return 1u8
+    }
     // Default TUI launches always start a fresh timestamped session under
     // ~/.bloodpi/sessions/<timestamp>/session.jsonl when no explicit
     // session_path was configured. The allocation happens once here, so the
@@ -5792,6 +5905,8 @@ pub fn run_agent_tui(
                 let run = config.run_config()
                 let system_prompt = agent_system_prompt(config.clone(), config_path.clone())
                 let active_session_path = config.session_path.clone()
+                let lease = acquire_session_lease(active_session_path)?
+                defer release_session_lease(move lease)
                 let _ = interactive_dir_sink.try_send(interactive_dir_for_session(active_session_path.clone(), interactive_fallback.clone()))
                 let conversation = if active_session_path.is_empty() {
                     Conversation.new(system_prompt.clone(), run.max_turns)
@@ -5912,7 +6027,8 @@ pub fn run_agent_tui(
                                 // Fail closed: the prompt is not appended and
                                 // no turn starts; the error clears busy and
                                 // suppresses the completion notification.
-                                let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
+                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptRejected { reason })
+                                let _ = publish_event(producer_sink, waker, Event.Error { message: "user instruction blocked by hook" })
                                 let _ = publish_event(producer_sink, waker, Event.Done)
                             } else {
                                 append_user_with_magic_notices(mut conversation, text.clone(), magic_keyword_tools_from_specs(specs.view_of()))
@@ -5922,6 +6038,7 @@ pub fn run_agent_tui(
                                 }
                                 hooks_append_context_notice(mut conversation, "UserPromptSubmit", prompt_hooks.notes)
                                 last_prompt = text.clone()
+                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptInjected { text })
                                 let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
                                 producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                                 let _ = publish_event(producer_sink, waker, Event.Done)
@@ -5961,9 +6078,13 @@ pub fn run_agent_tui(
                             let facts = config.compaction_loop_facts()
                             let compaction_config = config.compaction_request_config()
                             let compaction_key = runtime_api_key(compaction_config.clone())
+                            let _ = cancel_flag.store(TUI_TURN_ACTIVE, .SeqCst)
                             let outcome = compact_conversation_now(conversation.clone(), facts, { (c: view Conversation) -> StreamBatch =>
-                                stream_completion_batch(c, compaction_config.clone(), specs.view_of(), compaction_key.clone())
+                                stream_completion_batch_observed(c, compaction_config, [], compaction_key, { (_: view StreamEvent) -> std.Result<(), AgentError> =>
+                                    if cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED { .Err(AgentError.Cancelled) } else { .Ok(()) }
+                                }, || -> bool { cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED })
                             }, active_session_path.clone())
+                            let cancelled = cancel_flag.swap(TUI_TURN_IDLE, .SeqCst) == TUI_TURN_CANCELLED
                             match outcome {
                                 .Compacted { conversation: rewritten, entry_id } => {
                                     conversation = rewritten
@@ -5976,7 +6097,11 @@ pub fn run_agent_tui(
                                     let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "compacted: ${entry_id}".clone() })
                                 },
                                 .Blocked { reason } => {
-                                    let _ = publish_ui(producer_sink, waker, TuiMsg.Error { message: reason })
+                                    if cancelled {
+                                        let _ = publish_required_ui(producer_sink, waker, TuiMsg.TurnCancelled)
+                                    } else {
+                                        let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
+                                    }
                                 },
                                 .Declined => {
                                     let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "nothing to compact yet".clone() })
@@ -6010,6 +6135,13 @@ pub fn run_agent_tui(
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .NewSession { path, title } => {
+                            let next = try { acquire_session_lease(path)? } catch {
+                                std.sys.IoError { .. } => {
+                                    let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionSwitchFailed { message: "cannot lock the new session journal" })
+                                    continue()
+                                },
+                            }
+                            release_session_lease(std.mem.replace(mut lease, move next))
                             active_session_path = path.clone()
                             // Keep the config session path (which feeds both the
                             // context-notes prompt injection and the gated
@@ -6026,21 +6158,38 @@ pub fn run_agent_tui(
                             plan_mode = false
                             run.plan_mode = false
                             last_prompt = "".clone()
-                            let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: "".clone() })
-                            let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title, resumed: false })
+                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: "" })
+                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title, resumed: true })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "new session ready".clone() })
                             let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                         .ResumeSession { path } => {
+                            if session_workspace_mismatch(path) is .Some(workspace) {
+                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionSwitchFailed { message: "session belongs to ${workspace}; launch with --cwd there" })
+                                continue()
+                            }
+                            let same_path = (std.sys.Fs.resolve(path) ?? path) == (std.sys.Fs.resolve(active_session_path) ?? active_session_path)
+                            let next: Option<std.sys.Fs.Lock> = if same_path { .None } else {
+                                try { acquire_session_lease(path)? } catch {
+                                    std.sys.IoError { kind, .. } => {
+                                        let message = if kind is .WouldBlock { "session is already open for writing" } else { "cannot lock the session journal" }
+                                        let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionSwitchFailed { message })
+                                        continue()
+                                    },
+                                }
+                            }
                             let loaded: Option<Conversation> = try { .Some(load_conversation(path.clone())?) } catch {
                                 std.sys.IoError { .. } => .None,
                                 std.Malformed { .. } => .None,
                                 std.json.Bad { .. } => .None,
                             }
                             let .Some(replacement) = loaded else {
-                                let _ = publish_event(producer_sink, waker, Event.Error { message: "cannot resume ${path}: session is unavailable or invalid" })
-                                let _ = publish_event(producer_sink, waker, Event.Done)
+                                release_session_lease(move next)
+                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionSwitchFailed { message: "cannot resume ${path}: session is unavailable or invalid" })
                                 continue()
+                            }
+                            if same_path { release_session_lease(move next) } else {
+                                release_session_lease(std.mem.replace(mut lease, move next))
                             }
                             active_session_path = path.clone()
                             // The prompt and context tools must use the same journal.
@@ -6061,6 +6210,17 @@ pub fn run_agent_tui(
                             let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title: conversation_display_title(conversation.clone()), resumed: true })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: render_resume_recap(conversation.clone()) })
                             let _ = publish_event(producer_sink, waker, Event.Done)
+                        },
+                        .DeleteSession { path } => {
+                            let active = try { std.sys.Fs.resolve(active_session_path)? } catch { std.sys.IoError { .. } => std.path.normalize(active_session_path) }
+                            let target = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => std.path.normalize(path) }
+                            let note = if target == active {
+                                "cannot delete the active session; switch to another session first"
+                            } else {
+                                tui_delete_session(path)
+                            }
+                            let deleted = note == "deleted session"
+                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionDeletion { path, note, deleted })
                         },
                         .CancelTask { id } => {
                             let artifact_dir = if active_session_path.is_empty() {
@@ -6238,8 +6398,9 @@ pub fn run_agent_tui(
                 }
                 true
             } catch {
-                std.sys.IoError { .. } => {
-                    let _ = publish_event(producer_sink, waker, Event.Error { message: "session I/O error" })
+                std.sys.IoError { kind, .. } => {
+                    let message = if kind is .WouldBlock { "session is already open for writing" } else { "session I/O error" }
+                    let _ = publish_event(producer_sink, waker, Event.Error { message })
                     false
                 },
                 std.Malformed { .. } => {
@@ -6253,6 +6414,7 @@ pub fn run_agent_tui(
             }
           }
         };
+        std.sync.Channel.close(prompt_ch)
         let _ = publish_event(producer_sink, waker, Event.Done)
     }
         let watcher = fork {
@@ -6314,10 +6476,20 @@ pub fn run_agent_tui(
                 .ToolCallEnded { name, ok, .. } => ok && resolve_tool_name(name) == "todo",
                 _ => false,
             }
+            if msg is .SessionDeletion { path, note, deleted } {
+                if s.overlay.kind is .Picker && s.overlay.target is .Session {
+                    if deleted { overlay_open_sessions(mut s) }
+                    s.overlay.note = note.clone()
+                } else {
+                    push_ui_status(mut s, note.clone())
+                }
+                if deleted && s.sidebar.open { sidebar_reload(mut s) }
+                return .Redraw
+            }
             let action = composer_update(mut s, move msg, quit_requested)
             if refresh_todos { refresh_todo_status(mut s) }
             if resumed && !persist_composer_config(mut s) {
-                push_ui_status(mut s, "session resumed, but could not save the selected path")
+                push_ui_status(mut s, "session opened, but could not save the selected path")
             }
             // Gate the spinner ticker on the live indicator: ticks only while
             // a minimal-mode thinking block is streaming on screen.
@@ -6334,9 +6506,11 @@ pub fn run_agent_tui(
             // Esc while a prompt is pending answers the prompt (deny/cancel),
             // not the running turn; only an unpending Esc cancels the turn.
             if is_busy_cancel_escape(s, ev) && !s.pending_prompt.is_some() {
-                let _ = cancel_flag.store(1u64, .SeqCst)
-                s.status_note = "cancelling turn…".clone()
-                return .Redraw
+                let (previous, accepted) = cancel_flag.compare_exchange(TUI_TURN_ACTIVE, TUI_TURN_CANCELLED, .SeqCst, .Acquire)
+                if accepted || previous == TUI_TURN_CANCELLED {
+                    s.status_note = "cancelling turn…"
+                    return .Redraw
+                }
             }
             let action = composer_on_event(mut s, ev, rx, prompt_sink)
             // Key-driven session/model changes also refresh the window title.
@@ -8102,7 +8276,7 @@ test "slash popup lists suggestions and Tab completes the first match" {
     }
 }
 
-test "session slash actions rename, fork, and confirm-delete" {
+test "session slash actions rename and fork; deletion requires browser confirmation" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
         std.sys.Env.Test.set("HOME", "/home/u")
         let made = try { std.sys.Fs.make_dir_all("/sessions".clone())?; true } catch { std.sys.IoError { .. } => false }
@@ -8135,10 +8309,9 @@ test "session slash actions rename, fork, and confirm-delete" {
 
         state.composer.set_text("/sessions delete confirm".clone())
         let _ = composer_on_key(mut state, enter, sink)
-        assert state.session_path != "/sessions/forked.jsonl"
-        assert state.session_path.starts_with("/home/u/.bloodpi/sessions/")
-        assert state.session_path.ends_with("/session.jsonl")
-        assert !(std.sys.Fs.exists("/sessions/forked.jsonl") ?? true)
+        assert state.overlay.target is .Session
+        assert state.session_path == "/sessions/forked.jsonl"
+        assert std.sys.Fs.exists("/sessions/forked.jsonl") ?? false
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -9307,6 +9480,7 @@ test "follow-up drain appends gated prompts and parks control inputs" {
         let sink = prompt_ch.sink()
         let _ = sink.try_send(TuiInput.Prompt { text: "follow one" })
         let _ = sink.try_send(TuiInput.ReloadConfig)
+        let _ = sink.try_send(TuiInput.Prompt { text: "after control" })
         let wake = terminal.WakeChannel.open()
         let waker = wake.waker()
         let conversation = Conversation.new("system", 4)
@@ -9318,12 +9492,13 @@ test "follow-up drain appends gated prompts and parks control inputs" {
         let appended = conversation.messages.len() == 2u64
             && conversation.messages[1].role == "user"
             && conversation.messages[1].content == "follow one"
+        tui_drain_follow_up(mut conversation, prompt_ch, deferred_ch, hook_env, [], msg_sink, waker)
         let parked_reload = match deferred_ch.try_recv() {
             .Ok(TuiInput.ReloadConfig) => true,
             _ => false,
         }
-        let prompt_empty = match prompt_ch.try_recv() {
-            .Err(_) => true,
+        let second_preserved = match prompt_ch.try_recv() {
+            .Ok(TuiInput.Prompt { text }) => text == "after control",
             _ => false,
         }
         std.sync.Channel.close(prompt_ch)
@@ -9337,7 +9512,7 @@ test "follow-up drain appends gated prompts and parks control inputs" {
         terminal.WakeChannel.close(move wake)
         assert appended
         assert parked_reload
-        assert prompt_empty
+        assert second_preserved
     }
 }
 

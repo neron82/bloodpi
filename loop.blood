@@ -206,6 +206,12 @@ priv fn run_agent_core(
     let run_turns: u64 = 0
     let truncated_tool_attempts = 0u64
     let run_turn_limit: u64 = conversation.max_turns
+    // Do not summarize the in-flight instructions and settled tool batches.
+    // They are still execution state, not just historical context.
+    let live_from = overflow_keep_from(conversation.messages.view_of())
+    // Record the accepted input even when the first request is rejected or
+    // the process is interrupted before any assistant message arrives.
+    if !session_path.is_empty() { turn_emit(conversation)? }
     while run_turn_limit == 0u64 || run_turns < run_turn_limit {
         if std.tasks.scope_cancelled() {
             abort_empty(mut conversation, turn_emit)
@@ -223,7 +229,7 @@ priv fn run_agent_core(
                     let _ = emit(Event.Status { text: "new_context requested, but compaction is disabled; context unchanged" })
                 },
                 .Some(facts) => {
-                    let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, true)
+                    let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, true, .Some(live_from))
                     match outcome {
                         .Declined => {
                             let _ = emit(Event.Status { text: "new_context: context already fresh" })
@@ -233,6 +239,7 @@ priv fn run_agent_core(
                             let _ = emit(Event.Status { text: "new_context: compaction blocked; context unchanged" })
                         },
                         .Compacted { conversation: rewritten, entry_id, cut_key, headroom } => {
+                            live_from = live_boundary_after_compaction(live_from, conversation.messages.len(), rewritten.messages.len())
                             conversation = rewritten
                             let _ = on_compacted(entry_id)
                             compaction_seq += 1
@@ -250,13 +257,14 @@ priv fn run_agent_core(
         match compaction_facts {
             .None => {},
             .Some(facts) => {
-                let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, false)
+                let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, false, .Some(live_from))
                 match outcome {
                     .Declined => {},
                     .Blocked { cut_key } => {
                         dead_end = .Some(CompactionDeadEnd { first_kept_id: .Some(cut_key) })
                     },
                     .Compacted { conversation: rewritten, entry_id, cut_key, headroom } => {
+                        live_from = live_boundary_after_compaction(live_from, conversation.messages.len(), rewritten.messages.len())
                         conversation = rewritten
                         let _ = on_compacted(entry_id)
                         compaction_seq += 1
@@ -268,6 +276,40 @@ priv fn run_agent_core(
             },
         }
         let batch = stream(conversation, config)
+        if batch_context_overflow(batch) {
+            if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
+            let .Some(facts) = compaction_facts else {
+                fail AgentError.Provider { message: "provider context overflow; enable compaction to recover" }
+            }
+            if !facts.policy.enabled {
+                fail AgentError.Provider { message: "provider context overflow; enable compaction to recover" }
+            }
+            let _ = emit(Event.Status { text: "provider context overflow; compacting before retry" })
+            match run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, 0u64, .None, compaction_seq, true, .Some(live_from)) {
+                .Compacted { conversation: rewritten, entry_id, .. } => {
+                    live_from = live_boundary_after_compaction(live_from, conversation.messages.len(), rewritten.messages.len())
+                    conversation = rewritten
+                    let _ = on_compacted(entry_id)
+                    compaction_seq += 1u64
+                    last_prompt_tokens = 0u64
+                    dead_end = .None
+                    if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
+                    // Retry the rejected provider request, not the turn or the
+                    // tool executor. Previously settled results stay settled.
+                    batch = stream(conversation, config)
+                    if batch_context_overflow(batch) {
+                        fail AgentError.Provider { message: "provider context still overflows after compaction; no tool calls were replayed" }
+                    }
+                },
+                .Declined => {
+                    fail AgentError.Provider { message: "provider context overflow; no older context can be compacted within the configured budget" }
+                },
+                .Blocked { .. } => {
+                    if std.tasks.scope_cancelled() { fail AgentError.Cancelled }
+                    fail AgentError.Provider { message: "provider context overflow; the summary request or journal write failed; no tool calls were replayed" }
+                },
+            }
+        }
         // Track the provider-reported context tokens for the compaction trigger.
         let reported_tokens: Option<u64> = compaction_batch_prompt_tokens(batch.events.view_of())
         if reported_tokens is .Some(tokens) {
@@ -341,10 +383,8 @@ priv fn run_agent_core(
         let turn_batch = execute_turn_batch_observed_with_artifacts(message, config, emit, mut artifacts)
         let AgentTurnBatch { turn, error: turn_error } = turn_batch
         if turn_error is .Some(error) {
-            if std.tasks.scope_cancelled() || error is .Cancelled {
-                abort_settled(mut conversation, turn, turn_emit)
-                fail AgentError.Cancelled
-            }
+            abort_settled(mut conversation, turn, turn_emit)
+            if std.tasks.scope_cancelled() || error is .Cancelled { fail AgentError.Cancelled }
             fail error
         }
         // Checkpoint/rewind/new_context control tools settle in the loop:
@@ -407,10 +447,8 @@ priv fn run_agent_core(
             match emit(Event.ToolResult { result }) {
                 .Ok(()) => {},
                 .Err(error) => {
-                    if std.tasks.scope_cancelled() || error is .Cancelled {
-                        abort_settled(mut conversation, turn, turn_emit)
-                        fail AgentError.Cancelled
-                    }
+                    abort_settled(mut conversation, turn, turn_emit)
+                    if std.tasks.scope_cancelled() || error is .Cancelled { fail AgentError.Cancelled }
                     fail error
                 },
             }
@@ -434,6 +472,7 @@ priv fn run_agent_core(
             match active_checkpoint.clone() {
                 .Some(active) => {
                     conversation.truncate_to(active.checkpoint_message_count)
+                    live_from = std.num.min(live_from, conversation.messages.len())
                     conversation.append_user(rewind_report_message_content(report.clone()))
                     let rewound_at = journal_timestamp()
                     if !session_path.is_empty() {
@@ -488,8 +527,12 @@ priv fn run_agent_core(
         // persistence inside the closure. When the batch had no tool calls
         // the loop exits below and the producer's recv loop handles the
         // queue as a fresh turn instead.
-        if has_tools {
+        if has_tools && (run_turn_limit == 0u64 || run_turns < run_turn_limit) {
+            let previous_messages = conversation.messages.len()
             drain_follow_up(mut conversation)
+            if conversation.messages.len() != previous_messages {
+                turn_emit(conversation)?
+            }
         }
         if !has_tools {
             // Advisor review hook: the turn is already persisted, so the review
@@ -562,8 +605,7 @@ pub fn run_agent_observed(
 // or the clock, with these documented deviations:
 // - session id: the normalized session path — stable across resumes of the
 //   same file, distinct across files; the store layer never validates it.
-// - cwd: the session file's directory, `"."` when the path has no parent
-//   (the harness has no access to the process working directory).
+// - cwd: the selected process workspace, captured in new journal headers.
 // - timestamp: one wall-clock reading per persist call, stamped on every
 //   entry that call appends (the reference stamps entries individually).
 
@@ -572,15 +614,8 @@ priv fn journal_session_id(session_path: str) -> str {
     std.path.normalize(session_path)
 }
 
-/// The journal cwd: the session file's directory, or `"."` when it has none.
-priv fn journal_cwd(session_path: str) -> str {
-    match std.path.parent_view(session_path) {
-        .Some(parent) => {
-            let dir: str = parent.to_owned()
-            if dir.is_empty() { "." } else { dir }
-        },
-        .None => ".",
-    }
+priv fn journal_cwd(_session_path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
 }
 
 /// The journal timestamp: the current wall-clock time as one RFC 3339 instant.
@@ -712,6 +747,47 @@ priv fn compaction_first_kept_journal_id(loaded: Option<JournalLoadResult>, safe
     "${state.entry.id}-msg-${safe - state.tail_entry_ids.len() - 1}"
 }
 
+priv fn batch_context_overflow(batch: StreamBatch) -> bool {
+    if batch.error is .Some(AgentError.Provider { message }) && provider_context_overflow(message) {
+        return true
+    }
+    for event in batch.events {
+        match event {
+            .Error { message } => { if provider_context_overflow(message) { return true } },
+            .Finish { error_message: .Some(message), .. } => { if provider_context_overflow(message) { return true } },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// If there is no new prompt, start at the last unfinished instruction or
+/// tool group (including its initiating user message).
+priv fn overflow_keep_from(messages: [Message]) -> u64 {
+    let index = messages.len()
+    if index > 0u64 && messages[index - 1u64].role == "user" { return index - 1u64 }
+    let keep = index
+    let has_group = false
+    while index > 0u64 {
+        index -= 1u64
+        let msg = messages[index]
+        if msg.role == "assistant" {
+            if msg.tool_calls.is_empty() || has_group { break }
+            has_group = true
+            keep = index
+        } else if msg.role == "user" {
+            keep = index
+            if has_group { break }
+        }
+    }
+    keep
+}
+
+/// A rewrite keeps a suffix and prefixes it with one new summary.
+priv fn live_boundary_after_compaction(boundary: u64, old_count: u64, new_count: u64) -> u64 {
+    1u64 + boundary.saturating_sub(old_count - (new_count - 1u64))
+}
+
 /// One compaction pass over the live conversation: estimate the stored
 /// conversation, pick the kept-recent cut, run the trigger, send the summary
 /// request through the caller's compaction stream path, rewrite the
@@ -730,6 +806,7 @@ priv fn run_compaction_pass(
     dead_end: Option<CompactionDeadEnd>,
     run_seq: u64,
     force: bool,
+    preserve_from: Option<u64> = .None,
 ) -> CompactionPassOutcome needs { std.sys.Fs, std.sys.Clock } {
     let messages = conversation.messages
     let total: u64 = messages.len()
@@ -748,7 +825,11 @@ priv fn run_compaction_pass(
     // Desired cut: keep the most recent tail within the kept-tail budget,
     // repaired to a tool-pair boundary.
     let tail_budget: u64 = compaction_kept_tail_budget(facts.context_window, facts.policy, facts.keep_recent_tokens)
-    let desired: u64 = compaction_recent_tail_boundary(messages, tail_budget)
+    let desired = if force && preserve_from is .Some(boundary) {
+        boundary
+    } else {
+        std.num.min(compaction_recent_tail_boundary(messages, tail_budget), preserve_from ?? total)
+    }
     let safe: u64 = compaction_safe_boundary(messages, desired)
     if safe == 0 || safe >= total {
         // The whole conversation already fits the kept tail: nothing to summarize.
@@ -2164,15 +2245,18 @@ test "compaction keeps a tool-call group intact across the cut" {
             { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
         )?
         assert completed
-        // The cut was repaired: the kept tail starts with the assistant call
-        // and its result together, so no tool message is orphaned.
+        // The cut was repaired: the kept tail starts with the user message
+        // that initiated the call, then the assistant call and its result
+        // together, so no tool message is orphaned.
         let resumed = load_conversation(session_path)?
         assert resumed.messages[0].content.contains("[compaction summary]")
-        assert resumed.messages[1].role == "assistant"
-        assert resumed.messages[1].tool_calls.len() == 1
-        assert resumed.messages[1].tool_calls[0].id == "c1"
-        assert resumed.messages[2].role == "tool"
-        assert resumed.messages[2].tool_call_id == .Some("c1".clone())
+        assert resumed.messages[1].role == "user"
+        assert resumed.messages[1].content == big
+        assert resumed.messages[2].role == "assistant"
+        assert resumed.messages[2].tool_calls.len() == 1
+        assert resumed.messages[2].tool_calls[0].id == "c1"
+        assert resumed.messages[3].role == "tool"
+        assert resumed.messages[3].tool_call_id == .Some("c1".clone())
     }
 }
 test "advisor disabled facts issue zero advisor requests" {

@@ -922,13 +922,36 @@ pub fn lsp_run(
     if extension.len() == 0u64 {
         return lsp_failure(call_id, "cannot detect a language for '${path}': the file has no usable extension")
     }
-    let spec = match lsp_spec_for_extension(extension) {
-        .Some(found) => found,
-        .None => {
-            return lsp_failure(call_id, "no LSP language server is registered for '.${extension}' files")
-        },
+    let override_server = match lsp_server_override(extension, env) {
+        .Ok(value) => value,
+        .Err(message) => return lsp_failure(call_id, message),
     }
-    let program = match find_binary(spec.binary, env) {
+    let configured_root = if override_server is .Some(server) && !server.root.is_empty() {
+        server.root.clone()
+    } else {
+        workspace_root.clone()
+    }
+    let spec = if override_server is .Some(server) {
+        LspServerSpec {
+            language: server.language.clone(),
+            extensions: [],
+            binary: server.command.clone(),
+            args: server.args.clone(),
+        }
+    } else {
+        match lsp_spec_for_extension(extension) {
+            .Some(found) => found,
+            .None => {
+                return lsp_failure(call_id, "no LSP language server is registered for '.${extension}' files")
+            },
+        }
+    }
+    let binary: Option<str> = if spec.binary.starts_with("/") {
+        .Some(spec.binary.clone())
+    } else {
+        find_binary(spec.binary, env)
+    }
+    let program = match binary {
         .Some(found) => found,
         .None => {
             let binary = spec.binary
@@ -987,9 +1010,9 @@ pub fn lsp_run(
     }
     // Server working directory and rootUri: the workspace root when it is a
     // real directory, otherwise the file's parent.
-    let root_is_dir = if workspace_root.len() > 0u64 {
+    let root_is_dir = if configured_root.len() > 0u64 {
         let inspected_root: Option<std.sys.Stat> = try {
-            .Some(std.sys.Fs.stat(workspace_root)?)
+            .Some(std.sys.Fs.stat(configured_root)?)
         } catch {
             std.sys.IoError { .. } => .None,
         }
@@ -1000,7 +1023,10 @@ pub fn lsp_run(
     } else {
         false
     }
-    let cwd = if root_is_dir { workspace_root } else { lsp_parent_dir(path) }
+    if override_server is .Some(server) && !server.root.is_empty() && !root_is_dir {
+        return lsp_failure(call_id, "configured LSP root is not a directory: ${configured_root}")
+    }
+    let cwd = if root_is_dir { configured_root } else { lsp_parent_dir(path) }
     let root_uri = lsp_path_to_uri(cwd)
     let effective_timeout = if timeout_ms == 0u64 { LSP_DEFAULT_TIMEOUT_MS } else { timeout_ms }
     let cap = if max_output_bytes == 0u64 { LSP_DEFAULT_OUTPUT_BYTES } else { max_output_bytes }

@@ -65,15 +65,14 @@ priv fn conversation_line_is_session_header(line: str) -> bool {
 /// last well-formed `conversation-init` metadata. Anything else is decoded as
 /// the legacy pretty-JSON `Conversation`. A file that is neither (invalid
 /// JSON, missing fields, a header-less journal) fails instead of silently
-/// becoming an empty conversation; malformed entry lines inside a valid
-/// journal are skipped leniently, exactly as `load_conversation_journal`
-/// documents.
+/// becoming an empty conversation; malformed entry lines inside a journal
+/// fail closed rather than being skipped.
 pub fn load_conversation(path: str) -> Conversation needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024u64)?
+    let bytes = std.sys.Fs.read_regular_bounded(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
     let text = bytes.to_str()?
     if conversation_text_is_journal(text) {
         let parsed: JournalLoadResult = journal_parse_lenient(text)
-        if parsed.invalid_header {
+        if parsed.header.is_none() || parsed.invalid_header || parsed.malformed_lines > 0u64 {
             fail std.Malformed { at: 0 }
         }
         return conversation_from_journal(parsed.entries)
@@ -130,19 +129,24 @@ pub fn append_conversation_clear(path: str) needs { std.sys.Fs, std.sys.Clock } 
 ///
 /// Returns the id of the last entry on disk after the append (`.None` for an
 /// empty journal), so orchestration can chain a compaction entry after it.
-/// Historical entries are never rewritten or deleted: every path only appends
-/// (or, for a missing, header-less, or unparsable file, repairs with a full
-/// atomic write, matching `append_conversation_journal`).
+/// Existing journal lines are never rewritten or deleted: every path only
+/// appends. A missing file is created, and an existing file that is valid
+/// legacy `Conversation` JSON with no journal header is converted with a full
+/// atomic write, matching `append_conversation_journal`. Unreadable, corrupt,
+/// or damaged journals fail with `std.sys.io(.Invalid, path)` instead of being
+/// replaced.
 pub fn append_conversation_journal_auto(path: str, conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
-    // Invalid UTF-8 cannot be parsed or appended to: repair with a full write,
-    // the same way a missing or header-less file is repaired.
+    // A malformed journal is corrupt history, not something to repair away: fail.
     let existing: Option<JournalLoadResult> = try {
         load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
     } catch {
-        std.Malformed { .. } => .None,
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
         _ => ?,
     }
     if existing is .Some(loaded) && !loaded.invalid_header {
+        if loaded.header.is_none() || loaded.malformed_lines > 0u64 {
+            fail std.sys.io(.Invalid, path)
+        }
         if conversation_journal_latest_compaction(loaded.entries) is .Some(state) {
             return append_journal_segment(path, loaded, state.entry.id, state.tail_entry_ids.len() + 1u64, conversation, timestamp)?
         }
@@ -152,6 +156,22 @@ pub fn append_conversation_journal_auto(path: str, conversation: view Conversati
         }
         let (_, entries) = conversation_journal(conversation, session_id, timestamp, cwd)
         return append_journal_positional(path, loaded, entries, conversation, timestamp)?
+    }
+    // An existing file without a usable journal header must be valid legacy
+    // `Conversation` JSON before it is replaced by a full write; anything else
+    // is corrupt and fails.
+    if existing.is_some() {
+        let legacy_bytes = std.sys.Fs.read_regular_bounded(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+        let legacy_text: str = try {
+            legacy_bytes.to_str()?
+        } catch {
+            _ => fail std.sys.io(.Invalid, path),
+        }
+        try {
+            let _ = std.json.decode<Conversation>(legacy_text)?
+        } catch {
+            _ => fail std.sys.io(.Invalid, path),
+        }
     }
     let (header, entries) = conversation_journal(conversation, session_id, timestamp, cwd)
     write_journal_file_atomic(path, header, entries)?

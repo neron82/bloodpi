@@ -2,14 +2,23 @@ namespace bloodpi
 
 // mcp_bridge — project `.mcp.json` MCP tools wired into the harness.
 //
-// Loading `.mcp.json` from `<PWD>/.mcp.json` (or `HARNESS_MCP_CONFIG_PATH`)
-// spawns each enabled server once per catalog refresh to list its tools; each
-// tool appears as `mcp__<server>_<tool>` with the server's inputSchema (or an
-// empty object schema). Dispatch parses the `mcp__` name back to its server
-// and tool, calls `tools/call` through mcp_client.blood, and maps `isError`
-// to an honest failed ToolResult. Configuration/discovery errors are returned
-// as warnings in McpBridgeLoad and never fabricate tools; a missing config
-// file is inert.
+// Trust gate: an automatic project `.mcp.json` never spawns a program or
+// contacts an endpoint. The user opts in by setting `HARNESS_MCP_CONFIG_PATH`
+// to the config file (which may be the project file itself). Without that
+// explicit opt-in, an existing project `.mcp.json` is ignored with one
+// actionable warning — it is never read, parsed, spawned, or contacted — and
+// a project without one stays silent. Load and dispatch resolve through the
+// same {@link mcp_bridge_resolve} gate, so the two can never disagree.
+//
+// The opted-in config spawns each enabled server once per catalog refresh to
+// list its tools; each tool appears as `mcp__<server>_<tool>` with the
+// server's inputSchema (or an empty object schema). Dispatch parses the
+// `mcp__` name back to its server and tool, calls `tools/call` through
+// mcp_client.blood, and maps `isError` to an honest failed ToolResult.
+// Configuration/discovery errors are returned as warnings in McpBridgeLoad
+// and never fabricate tools; a missing config file is inert. Config reads
+// stay bounded and nofollow, and both the stdio and Streamable HTTP
+// transports are preserved.
 //
 // Each catalog refresh or tool call initializes an isolated stdio process or
 // Streamable HTTP session and closes it after the operation.
@@ -39,29 +48,76 @@ pub fn mcp_bridge_path(env: view std.sys.EnvMap) -> str {
     }
 }
 
-priv fn mcp_bridge_read_config(env: view std.sys.EnvMap) -> std.Result<Vec<McpServerConfig>, str> needs { std.sys.Fs } {
-    let path: str = mcp_bridge_path(env)
-    if !memory_path_is_safe(path.clone()) {
-        return .Err { error: "MCP config path is not safe: ${path}" }
+/// Outcome of resolving the MCP config through the shared trust gate:
+/// `.Load` the servers to use (possibly empty), `.Ignore` a project config
+/// that exists but was not opted into (warn; never read, spawned, or
+/// contacted), or `.Fail` an opted-in config that could not be checked,
+/// read, or parsed.
+priv enum McpBridgeResolved {
+    Load { servers: Vec<McpServerConfig> }
+    Ignore { path: str }
+    Fail { message: str }
+}
+
+/// The actionable note surfaced when a project `.mcp.json` exists but the
+/// user has not opted in. It names the file and the exact opt-in knob and
+/// never implies the file was read or any server touched.
+priv fn mcp_project_ignored_note(path: view str) -> str {
+    "ignoring project MCP config ${path}: set ${MCP_CONFIG_PATH_ENV}=${path} to opt in (no server was started or contacted)"
+}
+
+/// Resolve the MCP config through the one trust gate shared by load and
+/// dispatch. An explicit nonblank `HARNESS_MCP_CONFIG_PATH` is the opt-in:
+/// its file is read (bounded, nofollow) and parsed, and a missing file stays
+/// inert. Without opt-in the project `.mcp.json` is never read or parsed:
+/// when it exists it resolves to `.Ignore`; when absent the load is empty
+/// and silent.
+priv fn mcp_bridge_resolve(env: view std.sys.EnvMap) -> McpBridgeResolved needs { std.sys.Fs } {
+    let explicit: str = match env.get(MCP_CONFIG_PATH_ENV) {
+        .Some(value) => std.text.trim(value),
+        .None => "",
+    }
+    if explicit.len() > 0u64 {
+        return mcp_bridge_read_opt_in(explicit)
+    }
+    let path: str = mcp_default_config_path(memory_project_dir(env.get("PWD")))
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => return .Fail { message: "MCP config could not be checked: ${path}" },
+    }
+    if exists {
+        return .Ignore { path }
+    }
+    let empty: Vec<McpServerConfig> = []
+    .Load { servers: empty }
+}
+
+/// Read and parse the explicitly opted-in config path. Reads stay bounded
+/// and nofollow; a missing file is inert; unsafe paths, unreadable files,
+/// and invalid JSON fail with actionable messages.
+priv fn mcp_bridge_read_opt_in(path: str) -> McpBridgeResolved needs { std.sys.Fs } {
+    if !memory_path_is_safe(path) {
+        return .Fail { message: "MCP config path is not safe: ${path}" }
     }
     let exists: bool = try {
         std.sys.Fs.exists(path.clone())?
     } catch {
-        std.sys.IoError { .. } => return .Err { error: "MCP config could not be checked: ${path}" },
+        std.sys.IoError { .. } => return .Fail { message: "MCP config could not be checked: ${path}" },
     }
     if !exists {
         let empty: Vec<McpServerConfig> = []
-        return .Ok { value: empty }
+        return .Load { servers: empty }
     }
     let bytes = try {
         std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MCP_CONFIG_MAX_BYTES)?
     } catch {
-        std.sys.IoError { .. } => return .Err { error: "MCP config could not be read: ${path}" },
+        std.sys.IoError { .. } => return .Fail { message: "MCP config could not be read: ${path}" },
     }
     let text: str = bytes.into_str_lossy()
     match mcp_parse_server_config(text) {
-        .Ok { value: servers } => .Ok { value: servers },
-        .Err { error } => .Err { error: "MCP config invalid (${path}): ${std.text.join(error, "; ")}" },
+        .Ok { value: servers } => .Load { servers },
+        .Err { error } => .Fail { message: "MCP config invalid (${path}): ${std.text.join(error, "; ")}" },
     }
 }
 
@@ -69,16 +125,23 @@ priv fn mcp_empty_schema() -> std.json.Value {
     std.json.Value.parse(r#"{"type":"object","properties":{}}"#) ?? .Null
 }
 
-/// Build the tool specs from `.mcp.json` (each enabled server queried with
-/// tools/list). Missing config yields empty specs + no warnings; per-server
-/// spawn/list failures are returned as warnings so one bad server isolates.
+/// Build the tool specs from the trusted MCP config (each enabled server
+/// queried with tools/list). An opted-in missing config yields empty specs +
+/// no warnings; an unopted project `.mcp.json` yields one actionable warning
+/// and no specs; per-server spawn/list failures are returned as warnings so
+/// one bad server isolates.
 pub fn mcp_bridge_load(env: view std.sys.EnvMap) -> McpBridgeLoad needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let specs: Vec<ToolSpec> = []
     let warnings: Vec<str> = []
-    let servers = match mcp_bridge_read_config(env) {
-        .Ok { value } => value,
-        .Err { error } => {
-            warnings.push(error)
+    let servers: Vec<McpServerConfig> = match mcp_bridge_resolve(env) {
+        .Load { servers: resolved } => resolved,
+        .Ignore { path } => {
+            warnings.push(mcp_project_ignored_note(path))
+            let empty: Vec<McpServerConfig> = []
+            empty
+        },
+        .Fail { message } => {
+            warnings.push(message)
             let empty: Vec<McpServerConfig> = []
             empty
         },
@@ -126,9 +189,11 @@ priv fn mcp_bridge_failure(call_id: str, message: str) -> ToolResult {
     ToolResult { call_id: call_id.clone(), ok: false, output: "", error: message.clone() }
 }
 
-/// Dispatch one `mcp__<server>_<tool>` call. Arguments must be a JSON object;
-/// the server's `tools/call` result text becomes output (or error when the
-/// server marks isError).
+/// Dispatch one `mcp__<server>_<tool>` call through the same trust gate as
+/// load. Arguments must be a JSON object; the server's `tools/call` result
+/// text becomes output (or error when the server marks isError). A config
+/// the gate ignored or failed yields an honest failure with no server side
+/// effects.
 pub fn mcp_bridge_dispatch(call: view ToolCall, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     if !call.name.starts_with("mcp__") {
         return mcp_bridge_failure(call.id.clone(), "not an MCP tool name: ${call.name}")
@@ -140,10 +205,26 @@ pub fn mcp_bridge_dispatch(call: view ToolCall, config: RunConfig, env: view std
     if !arguments.is_object() {
         return mcp_bridge_failure(call.id.clone(), "MCP tool arguments must be a JSON object")
     }
-    let servers = match mcp_bridge_read_config(env) {
-        .Ok { value } => value,
-        .Err { error } => return mcp_bridge_failure(call.id.clone(), error),
+    match mcp_bridge_resolve(env) {
+        .Load { servers } => mcp_bridge_call_server(call, config, env, servers, arguments),
+        .Ignore { path } => mcp_bridge_failure(
+            call.id.clone(),
+            "MCP server for '${call.name}' is not configured: project config ${path} was ignored (set ${MCP_CONFIG_PATH_ENV}=${path} to opt in)",
+        ),
+        .Fail { message } => mcp_bridge_failure(call.id.clone(), message),
     }
+}
+
+/// The server lookup + `tools/call` half of dispatch, used once the trust
+/// gate has handed over the opted-in servers. `arguments` is the already
+/// validated JSON object from {@link mcp_bridge_dispatch}.
+priv fn mcp_bridge_call_server(
+    call: view ToolCall,
+    config: RunConfig,
+    env: view std.sys.EnvMap,
+    servers: Vec<McpServerConfig>,
+    arguments: std.json.Value,
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let best_index: Option<u64> = .None
     let best_prefix_len: u64 = 0
     let i = 0u64
@@ -193,6 +274,8 @@ test "mcp bridge path honors env override and PWD fallback" {
     assert mcp_bridge_path(pwd) == "/work/.mcp.json"
     let fallback = std.sys.EnvMap.empty()
     assert mcp_bridge_path(fallback) == "./.mcp.json"
+    let blank = std.sys.EnvMap.from([("HARNESS_MCP_CONFIG_PATH", "   "), ("PWD", "/work")])?
+    assert mcp_bridge_path(blank) == "/work/.mcp.json"
 }
 
 test "mcp bridge lists and dispatches tools against a real stdio server" {
@@ -290,7 +373,7 @@ test "mcp bridge excludes disabled servers from specs and dispatch" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
         std.sys.Fs.make_dir_all("/work-mcp-off")?
         std.sys.Fs.write_atomic("/work-mcp-off/.mcp.json", r#"{"mcpServers":{"off":{"command":"definitely-not-spawned","enabled":false}}}"#)?
-        let env = std.sys.EnvMap.from([("PWD", "/work-mcp-off")])?
+        let env = std.sys.EnvMap.from([("PWD", "/work-mcp-off"), ("HARNESS_MCP_CONFIG_PATH", "/work-mcp-off/.mcp.json")])?
         let loaded = mcp_bridge_load(env)
         assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 0u64
         let call = ToolCall { id: "mcp-off-1", name: "mcp__off_echo", arguments: "{}" }
@@ -299,16 +382,51 @@ test "mcp bridge excludes disabled servers from specs and dispatch" {
     }
 }
 
-test "mcp bridge missing config is inert and malformed config warns" {
+test "mcp bridge missing config is inert and opted-in malformed config warns" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
         let empty_env = std.sys.EnvMap.from([("PWD", "/no-such-project")])?
         let loaded = mcp_bridge_load(empty_env)
         assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 0u64
+        let missing_opt_in = std.sys.EnvMap.from([("HARNESS_MCP_CONFIG_PATH", "/no-such-project/user.json")])?
+        let missing = mcp_bridge_load(missing_opt_in)
+        assert missing.specs.len() == 0u64 && missing.warnings.len() == 0u64
         std.sys.Fs.make_dir_all("/work-mcp")?
         std.sys.Fs.write_atomic("/work-mcp/.mcp.json", "{bad")?
-        let bad_env = std.sys.EnvMap.from([("PWD", "/work-mcp")])?
+        let bad_env = std.sys.EnvMap.from([("PWD", "/work-mcp"), ("HARNESS_MCP_CONFIG_PATH", "/work-mcp/.mcp.json")])?
         let bad = mcp_bridge_load(bad_env)
         assert bad.specs.len() == 0u64 && bad.warnings.len() == 1u64
         assert bad.warnings[0u64].contains("MCP config invalid")
+    }
+}
+
+test "mcp bridge denies an unopted project config with an actionable warning and no side effects" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/work-mcp-deny")?
+        let config_path = "/work-mcp-deny/.mcp.json"
+        std.sys.Fs.write_atomic(config_path, r#"{"mcpServers":{"stdio":{"command":"definitely-not-spawned","timeout":200},"remote":{"url":"http://127.0.0.1:9/mcp","timeout":200}}}"#)?
+        let env = std.sys.EnvMap.from([("PWD", "/work-mcp-deny")])?
+        let loaded = mcp_bridge_load(env)
+        assert loaded.specs.len() == 0u64
+        assert loaded.warnings.len() == 1u64
+        assert loaded.warnings[0u64].contains(config_path) && loaded.warnings[0u64].contains("HARNESS_MCP_CONFIG_PATH")
+        let blank_env = std.sys.EnvMap.from([("PWD", "/work-mcp-deny"), ("HARNESS_MCP_CONFIG_PATH", "   ")])?
+        let blank = mcp_bridge_load(blank_env)
+        assert blank.specs.len() == 0u64 && blank.warnings.len() == 1u64
+        let still_there: bool = try { std.sys.Fs.exists(config_path.clone())? } catch { std.sys.IoError { .. } => false }
+        assert still_there
+        let call = ToolCall { id: "mcp-deny-1", name: "mcp__stdio_anything", arguments: "{}" }
+        let result = mcp_bridge_dispatch(call, RunConfig {}, env)
+        assert !result.ok && result.error.contains("ignored") && result.error.contains("HARNESS_MCP_CONFIG_PATH")
+    }
+}
+
+test "mcp bridge env opt-in replaces the project file without warning" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/work-mcp-opt")?
+        std.sys.Fs.write_atomic("/work-mcp-opt/.mcp.json", r#"{"mcpServers":{"project":{"command":"definitely-not-spawned"}}}"#)?
+        std.sys.Fs.write_atomic("/work-mcp-opt/user.json", r#"{"mcpServers":{"user":{"command":"definitely-not-spawned","enabled":false}}}"#)?
+        let env = std.sys.EnvMap.from([("PWD", "/work-mcp-opt"), ("HARNESS_MCP_CONFIG_PATH", "/work-mcp-opt/user.json")])?
+        let loaded = mcp_bridge_load(env)
+        assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 0u64
     }
 }

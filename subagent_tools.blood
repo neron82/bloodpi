@@ -661,6 +661,28 @@ pub fn load_subagent_records(path: str) -> Vec<SubagentRecord> needs { std.sys.F
     records
 }
 
+/// Deleting a journal must not orphan tracked agents. An unreadable tracker
+/// is not evidence that there are no running tasks.
+pub fn session_task_deletion_blocker(session_path: str) -> Option<str> needs { std.sys.Fs } {
+    let artifacts = ArtifactContext.for_session(session_path)
+    let tracker = subagent_tracker_path(artifacts.dir)
+    try {
+        if !std.sys.Fs.exists(tracker)? { return .None }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(tracker, SUBAGENT_TRACKER_MAX_BYTES)?
+        let records = std.json.decode<Vec<SubagentRecord>>(bytes.to_str()?)?
+        for record in records {
+            if record.status is .Running && subagent_completion(record).is_none() {
+                return .Some("cannot delete: session has unsettled background tasks")
+            }
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("cannot delete: background task tracker is unreadable"),
+        std.Malformed { .. } => .Some("cannot delete: background task tracker is malformed"),
+        std.json.Bad { .. } => .Some("cannot delete: background task tracker is malformed"),
+    }
+}
+
 /// Saves the tracker file, creating `artifact_dir` when set. Returns false
 /// when the directory cannot be created or the file cannot be written.
 pub fn save_subagent_records(path: str, artifact_dir: view str, records: Vec<SubagentRecord>) -> bool needs { std.sys.Fs } {

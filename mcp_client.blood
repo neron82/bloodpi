@@ -381,20 +381,16 @@ priv fn mcp_client_initialize(
         .Some(json) => json,
         .None => return .Some("the MCP server did not answer initialize"),
     }
-    let init_parsed: std.json.Value = try {
-        std.json.Value.parse(init_message)?
-    } catch {
-        std.json.Bad { .. } => return .Some("the MCP server sent a malformed initialize response"),
+    let initialized = match mcp_client_response_result(init_message) {
+        .Ok(result) => result,
+        .Err(reason) => return .Some("initialize failed: ${reason}"),
     }
-    let init_error: str = match init_parsed.get_view("error") {
-        .Some(err) => match err.get_view("message") {
-            .Some(v) => v.as_str() ?? "server error",
-            .None => "server error",
-        },
+    let version = match initialized.get_view("protocolVersion") {
+        .Some(field) => field.as_str() ?? "",
         .None => "",
     }
-    if init_error.len() > 0u64 {
-        return .Some("initialize failed: ${init_error}")
+    if !mcp_version_supported(version) {
+        return .Some("MCP stdio server selected an unsupported protocol version")
     }
     if mcp_client_send_notification(mut child, "notifications/initialized", .None) is .Some(message) {
         return .Some("could not write to the MCP server: ${message}")

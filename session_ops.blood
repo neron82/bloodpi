@@ -321,15 +321,41 @@ pub fn rename_session_title(path: str, title: str, timestamp: str) -> () needs {
     append_journal_entry_file(path, conversation_journal_title_entry(entry_id, parent, timestamp, trimmed))?
 }
 
+/// Cooperating TUI and headless writers hold the same exclusive lease until
+/// they finish or switch sessions. The sibling sentinel survives replacement.
+pub fn acquire_session_lease(path: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return .None }
+    let canonical = std.sys.Fs.resolve(path)?
+    bloodpi_ensure_parent_dir(canonical)?
+    let .Some(lock) = std.sys.Fs.try_lock_path(canonical)? else { fail std.sys.io(.WouldBlock, canonical) }
+    .Some(move lock)
+}
+
+pub fn release_session_lease(move lease: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lease {
+        .Some(lock) => std.sys.Fs.Lock.release(move lock),
+        .None => (),
+    }
+}
+
+pub struct SessionDeletionBlocked { pub reason: str }
+
 /// Deletes the session journal at `path`, safely: the file must exist and
 /// carry a valid session header (anything else is refused with `NotAJournal`
 /// rather than deleted), and the removal itself is a plain `Fs.remove`.
 /// Returns false when the file is already gone. `std.sys.IoError` and
 /// `std.Malformed` propagate honestly. Legacy pretty-JSON sessions are out of
 /// scope: a session here is a journal file.
-pub fn delete_session(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError } {
+pub fn delete_session(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionDeletionBlocked } {
     if !std.sys.Fs.exists(path)? {
         return false
+    }
+    let canonical = std.sys.Fs.resolve(path)?
+    let lease = acquire_session_lease(canonical)?
+    defer release_session_lease(move lease)
+    if session_task_deletion_blocker(path) is .Some(reason) { fail SessionDeletionBlocked { reason } }
+    if canonical != path && session_task_deletion_blocker(canonical) is .Some(reason) {
+        fail SessionDeletionBlocked { reason }
     }
     let loaded_opt: Option<JournalLoadResult> = load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
     let .Some(loaded) = loaded_opt else {
@@ -397,6 +423,7 @@ pub fn export_session_markdown(path: str, max_bytes: u64) -> Option<str> needs {
     let .Some(header) = loaded.header else {
         return .None
     }
+    if loaded.malformed_lines > 0u64 { fail std.Malformed { at: 0u64 } }
     let title: str = conversation_journal_display_title(header.title, loaded.entries, header.id.clone(), SESSION_TITLE_MAX_BYTES)
     let entry_count: u64 = loaded.entries.len()
     let compacted: Option<JournalCompactionState> = conversation_journal_latest_compaction(loaded.entries)
@@ -589,7 +616,10 @@ pub fn unpack_session_bundle(bundle_path: str, dest_dir: str, timestamp: str) ->
     while ri < copies.len() {
         let copy_path: str = copies[ri].clone()
         if copy_path != canonical {
-            let _removed: bool = delete_session(copy_path)?
+            let _removed: bool = delete_session(copy_path) catch {
+                SessionDeletionBlocked { .. } => fail std.sys.io(.WouldBlock, copy_path),
+                _ => ?,
+            }
         }
         ri += 1
     }

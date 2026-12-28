@@ -216,6 +216,13 @@ priv fn buffered_error_message(response: view http.ClientResponse) -> str {
 /// Read at most 64 KiB of an error response for retry classification, then
 /// always close the linear body handle. Cancellation is propagated; other read
 /// failures produce an explicit diagnostic without becoming a transport failure.
+pub fn provider_context_overflow(message: str) -> bool {
+    let lower = std.text.ascii_lower_str(message)
+    lower.contains("context_length_exceeded") || lower.contains("context_window_exceeded")
+        || lower.contains("maximum context length") || lower.contains("context window is too small")
+        || lower.contains("prompt is too long") || lower.contains("input is too long")
+}
+
 priv fn opened_error_message(move body: http.BodyHandle) -> std.Result<str, ExecuteFailure> needs { http.Client } {
     defer { body.close_quiet() }
     let message = ""
@@ -854,6 +861,9 @@ priv fn open_with_retry(req: http.ClientRequest, run: RunConfig) -> std.Result<h
         if opened.status < 200 || opened.status >= 300 {
             let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
             let message = opened_error_message(body)?
+            if (status == 400u16 || status == 413u16 || status == 422u16) && provider_context_overflow(message) {
+                return .Err(.RequestDetail { message: "provider rejected the request: context_length_exceeded" })
+            }
             let plan = provider_plan_retry(status, message, headers, attempt + 1u64, run)
             match plan {
                 .Stop => return .Err(.Status { status, headers }),

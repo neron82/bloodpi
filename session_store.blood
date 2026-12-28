@@ -29,16 +29,15 @@ namespace bloodpi
 // - The existing file is read, bounded by `SESSION_STORE_JOURNAL_MAX_BYTES`.
 //   Its well-formed entry ids are collected; only `message` entries whose id
 //   is not already present are appended, each as one `line + "\n"` record via
-//   `append_journal_entry_file` (O_APPEND). Existing lines are never rewritten
+//   `append_journal_entry_file`. Existing lines are never rewritten
 //   or removed, so the saved bytes stay a prefix of the appended file.
 // - Because ids are positional, appending is correct when the conversation
 //   grows by adding messages at the end (the session-store case). Inserting or
 //   editing a message in the middle would shift positional ids onto existing
 //   ones; this function does not detect that, so callers should use
 //   `save_conversation_journal` instead in that case.
-// - A missing file, or a file whose first record is not a valid session header
-//   (`invalid_header`), cannot be appended to safely, so the whole journal is
-//   written atomically instead (creation/repair, not a rewrite of valid data).
+// - A missing file is created; a valid legacy Conversation JSON can be converted.
+//   Invalid UTF-8 and corrupt journals are refused, not overwritten.
 // - An oversize existing file propagates `std.sys.IoError` (kind `Invalid`)
 //   honestly, the same way `load_conversation_journal` does.
 // - The caller owns the path-to-session pairing; this function does not check
@@ -54,8 +53,6 @@ namespace bloodpi
 //   `conv-init-<k>` counting the init entries already on disk, well-formed or
 //   not). Reconstruction is order-insensitive — the last well-formed init wins
 //   — so the entry may sit after message entries.
-// - A file that is not valid UTF-8 cannot be parsed or appended to, so it is
-//   repaired with a full atomic write, like a missing or header-less file.
 //
 // Boundedness: `load_conversation_journal` caps the read at the caller's
 // `max_bytes` before any allocation; `append_conversation_message_journal`
@@ -96,8 +93,10 @@ pub fn load_conversation_journal(path: str, max_bytes: u64) -> Option<Conversati
 
 /// Appends only the message entries the journal at `path` does not hold yet,
 /// leaving every existing line untouched (see the module header for the full
-/// contract). A missing or header-less file is created/repaired with a full
-/// atomic write instead of an append. On a journal that already carries a
+/// contract). A missing file, or a file holding valid legacy JSON, is converted
+/// with a full atomic write instead of an append; a corrupt journal (an invalid
+/// or absent session header, or any malformed line) is refused rather than
+/// overwritten. On a journal that already carries a
 /// compaction entry the append delegates to `append_conversation_journal_auto`
 /// instead: the positional `msg-<i>` ids on disk describe the pre-compaction
 /// history, not the live messages, so the new message must chain after the
@@ -110,9 +109,8 @@ pub fn append_conversation_message_journal(path: str, conversation: Conversation
         write_journal_file_atomic(path, header, entries)?
         return
     }
-    if loaded.invalid_header {
-        // Not a journal we can append to: repair with a full atomic write.
-        write_journal_file_atomic(path, header, entries)?
+    if loaded.invalid_header || loaded.header.is_none() || loaded.malformed_lines > 0u64 {
+        let _ = append_conversation_journal_auto(path, conversation, session_id, timestamp, cwd)?
         return
     }
     // After a clear or compaction, the original positional ids do not
@@ -134,8 +132,8 @@ pub fn append_conversation_message_journal(path: str, conversation: Conversation
 /// conversation's `(system_prompt, turns, max_turns)` differ from the last
 /// well-formed init on disk (see the module header for the full contract), so
 /// a reload restores exact conversation state. Existing lines are never
-/// rewritten. A missing file, a header-less file, or a file that is not valid
-/// UTF-8 is replaced with a full atomic write instead of an append.
+/// rewritten. A missing file is created atomically, and valid legacy JSON is
+/// converted. Invalid UTF-8 and malformed journals are refused.
 pub fn append_conversation_journal(path: str, conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> () needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
     let _ = append_conversation_journal_auto(path, conversation, session_id, timestamp, cwd)?
 }
@@ -310,19 +308,20 @@ test "conversation journal append refreshes stale metadata without rewriting exi
     }
 }
 
-test "conversation journal append repairs a header-less file with a full write" {
+test "conversation journal append refuses to overwrite a header-less file" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write_atomic("/journal.jsonl", "not a journal\n")?
         let conversation = Conversation.new("sys", 3)
         conversation.append_user("hi")
-        append_conversation_journal("/journal.jsonl", conversation, "s1", "t0", "/w")?
-        let text: str = std.sys.Fs.read_text("/journal.jsonl")?
-        assert text.starts_with("{\"type\":\"session\"")
-        let loaded_opt: Option<Conversation> = load_conversation_journal("/journal.jsonl", 65_536)?
-        let .Some(loaded) = loaded_opt else { assert false; return }
-        assert loaded.system_prompt == "sys"
-        assert loaded.messages.len() == 1
-        assert loaded.messages[0].content == "hi"
+        let refused = try {
+            append_conversation_journal("/journal.jsonl", conversation, "s1", "t0", "/w")?
+            false
+        } catch {
+            std.sys.IoError { kind: .Invalid, .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert std.sys.Fs.read_text("/journal.jsonl")? == "not a journal\n"
     }
 }
 

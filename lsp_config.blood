@@ -1,0 +1,51 @@
+namespace bloodpi
+
+@derive(std.Json)
+pub struct LspServerOverride {
+    pub language: str,
+    pub extensions: Vec<str>,
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub root: str = "",
+}
+
+@derive(std.Json)
+priv struct LspOverrideConfig { pub servers: Vec<LspServerOverride> }
+
+/// Overrides execute code, so project files are never discovered implicitly.
+pub fn lsp_server_override(extension: str, env: view std.sys.EnvMap) -> Result<Option<LspServerOverride>, str> needs { std.sys.Fs } {
+    let configured = env.get("HARNESS_LSP_CONFIG_PATH") ?? ""
+    let path = configured.trim()
+    if path.is_empty() { return .Ok(.None) }
+    let config = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 131_072u64)?
+        std.json.decode<LspOverrideConfig>(bytes.to_str()?)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read LSP config ${path}"),
+        std.Malformed { .. } => return .Err("LSP config is not UTF-8: ${path}"),
+        std.json.Bad { .. } => return .Err("invalid LSP config ${path}: expected a servers array"),
+    }
+    let result: Option<LspServerOverride> = .None
+    for server in move config.servers {
+        let matches = false
+        for ext in server.extensions {
+            let key = if ext.starts_with(".") { ext[1u64..ext.len()].clone() } else { ext.clone() }
+            if std.text.eq_ignore_ascii_case(key, extension) { matches = true; break }
+        }
+        if !matches { continue }
+        if result.is_some() { return .Err("multiple LSP servers configured for '.${extension}' in ${path}") }
+        if server.language.trim().is_empty() || server.command.trim().is_empty() {
+            return .Err("LSP server for '.${extension}' must specify language and command in ${path}")
+        }
+        let absolute = try { std.sys.Fs.resolve(path)? } catch {
+            std.sys.IoError { .. } => return .Err("could not resolve LSP config path ${path}"),
+        }
+        let dir = std.path.parent(absolute) ?? "."
+        if server.command.contains("/") && !server.command.starts_with("/") {
+            server.command = std.path.join(dir, server.command)
+        }
+        if !server.root.is_empty() && !server.root.starts_with("/") { server.root = std.path.join(dir, server.root) }
+        result = .Some(server)
+    }
+    .Ok(result)
+}

@@ -37,6 +37,12 @@
 
 pub const MCP_PROTOCOL_VERSION: str = "2026-07-28"
 pub const MCP_LEGACY_PROTOCOL_VERSION: str = "2025-11-25"
+
+pub fn mcp_version_supported(version: str) -> bool {
+    version == MCP_PROTOCOL_VERSION || version == MCP_LEGACY_PROTOCOL_VERSION ||
+        version == "2025-06-18" || version == "2025-03-26" || version == "2024-11-05"
+}
+
 pub const MCP_MAX_LINE_BYTES: u64 = 4_194_304
 pub const MCP_MAX_TOOLS: u64 = 256
 pub const MCP_MAX_RESOURCES: u64 = 256
@@ -390,11 +396,11 @@ pub fn mcp_parse_tool_result(result: view std.json.Value) -> std.Result<McpToolR
     let is_error: bool = false
     let err_field: Option<view std.json.Value> = result.get_view("isError")
     if err_field is .Some(ev) {
-        if ev.as_bool() is .Some(b) {
-            is_error = b
-        }
+        let .Some(b) = ev.as_bool() else { return .Err("tool result isError must be a boolean") }
+        is_error = b
     }
     let text_acc: str = ""
+    let nontext = 0u64
     let content_field: Option<view std.json.Value> = result.get_view("content")
     if content_field is .Some(cv) {
         match cv {
@@ -414,20 +420,26 @@ pub fn mcp_parse_tool_result(result: view std.json.Value) -> std.Result<McpToolR
                             let text_field: Option<view std.json.Value> = item.get_view("text")
                             if text_field is .Some(tfv) {
                                 if tfv.as_str() is .Some(t) {
-                                    if text_acc.len() > 0u64 {
-                                        text_acc = "${text_acc}\n${t}"
-                                    } else {
-                                        text_acc = t
-                                    }
+                                    if !text_acc.is_empty() { text_acc.push("\n") }
+                                    text_acc.push(t)
                                 }
                             }
+                        } else {
+                            nontext += 1u64
                         }
                     }
                     i += 1u64
                 }
             }
-            _ => (),
+            _ => return .Err("tool result content must be an array"),
         }
+    }
+    if text_acc.is_empty() && result.get_view("structuredContent") is .Some(structured) {
+        text_acc = std.json.Value.encode(structured)
+    }
+    if nontext > 0u64 {
+        if !text_acc.is_empty() { text_acc.push("\n") }
+        text_acc.push("[${nontext} non-text MCP content block(s) not rendered]")
     }
     let bounded: str = bloodpi.memory_bound_chars(text_acc, MCP_RESULT_TEXT_MAX_CHARS)
     let final_text: str = if bounded.len() == text_acc.len() {
@@ -952,6 +964,16 @@ test "mcp parses tool call result text and isError" {
         }
         .Err { .. } => assert false,
     }
+}
+
+test "mcp tool results surface structured data and omitted media" {
+    let source = std.json.Value.parse(r#"{"content":[{"type":"image","data":"fixture"}],"structuredContent":{"count":7}}"#)?
+    let .Ok(result) = mcp_parse_tool_result(source) else { assert false; return }
+    assert result.text.contains(r#"{"count":7}"#)
+    assert result.text.contains("1 non-text MCP content block")
+    assert !result.text.contains("fixture")
+    let invalid = std.json.Value.parse(r#"{"isError":"true","content":[]}"#)?
+    assert mcp_parse_tool_result(invalid) is .Err(_)
 }
 
 test "mcp tool result text is truncated with a marker" {

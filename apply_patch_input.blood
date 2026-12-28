@@ -1,0 +1,64 @@
+namespace bloodpi
+
+/// Parse a Codex patch envelope into the same per-file plans used by structured patch.
+pub fn parse_apply_patch_input(input: str) -> Result<Vec<EditPatchPlan>, str> {
+    let normalized = std.text.replace(input, "\r\n", "\n")
+    let text = normalized.trim_end()
+    let lines = std.text.split_views(text, "\n")
+    if lines.len() < 3u64 || lines[0].trim() != "*** Begin Patch" || lines[lines.len() - 1u64].trim() != "*** End Patch" {
+        return .Err("apply_patch requires *** Begin Patch and *** End Patch around file sections")
+    }
+    let end = lines.len() - 1u64
+    let plans: Vec<EditPatchPlan> = []
+    let at = 1u64
+    while at < end {
+        let header = lines[at]
+        let op = EditPatchOp.Update
+        let offset = 0u64
+        if header.starts_with("*** Update File:") {
+            offset = 16u64
+        } else if header.starts_with("*** Add File:") {
+            op = .Create
+            offset = 13u64
+        } else if header.starts_with("*** Delete File:") {
+            op = .Delete
+            offset = 16u64
+        } else {
+            return .Err("expected an apply_patch file header at line ${at + 1u64}")
+        }
+        let path = header[offset..header.len()].trim()
+        if path.is_empty() || path.contains("\u{0}") { return .Err("invalid apply_patch file path") }
+        at += 1u64
+        let rename: Option<str> = .None
+        if op is .Update && at < end && lines[at].starts_with("*** Move to:") {
+            let dest = lines[at]
+            let name = dest[12u64..dest.len()].trim()
+            if name.is_empty() || name.contains("\u{0}") { return .Err("invalid apply_patch move destination") }
+            rename = .Some(name.clone())
+            at += 1u64
+        }
+        let body = ""
+        while at < end {
+            let line = lines[at]
+            if line.starts_with("*** Update File:") || line.starts_with("*** Add File:") || line.starts_with("*** Delete File:") { break }
+            if op is .Delete { return .Err("delete section for ${path} must not contain a patch body") }
+            if op is .Create {
+                if !line.starts_with("+") { return .Err("add section for ${path} requires + lines") }
+                // The shared create engine strips a single space after +; add
+                // one here so the exact indentation from the envelope survives.
+                body.push("+ ")
+                body.push(line[1u64..line.len()])
+            } else {
+                if !line.starts_with("@@") && !line.starts_with(" ") && !line.starts_with("+") && !line.starts_with("-") && line != "*** End of File" {
+                    return .Err("invalid apply_patch update line ${at + 1u64}")
+                }
+                body.push(line)
+            }
+            body.push("\n")
+            at += 1u64
+        }
+        let diff: Option<str> = if op is .Delete || (rename is .Some(_) && body.is_empty()) { .None } else { .Some(body) }
+        plans.push(EditPatchPlan { path: path.clone(), entries: [EditPatchEntry { op, rename, diff }] })
+    }
+    .Ok(plans)
+}
