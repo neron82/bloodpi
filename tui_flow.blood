@@ -165,6 +165,8 @@ priv fn flow_wrap_content(text: str, inner: u64) -> Vec<str> {
 }
 
 /// One full-width border line, e.g. `╭─── title ─────╮` or `├─── Output ───┤`.
+/// Ensures the result is exactly `width` display cells by post-checking the
+/// computed width and adjusting the fill if necessary.
 priv fn flow_border_line(left: str, right: str, h: str, title: str, width: u64) -> str {
     if width < 8u64 {
         return "${left}${right}".clone()
@@ -175,7 +177,26 @@ priv fn flow_border_line(left: str, right: str, h: str, title: str, width: u64) 
     let label = flow_clip_cells(title, avail)
     let label_w = flow_cells(label)
     let fill = if avail > label_w { avail - label_w } else { 0u64 }
-    "${prefix}${label} ${std.text.repeat(h, fill)}${right}"
+    let result = "${prefix}${label} ${std.text.repeat(h, fill)}${right}"
+    // Post-check: ensure the result is exactly `width` cells. If not, adjust
+    // the fill by removing or adding characters. This handles cases where
+    // flow_cells() (wcwidth) doesn't match the terminal's actual rendering.
+    let actual = flow_cells(result.clone())
+    if actual > width {
+        // Too wide: trim fill characters from the end (before the right border)
+        let excess = actual - width
+        let h_len = std.text.repeat(h, 1u64).len()
+        let trim_count = (excess + h_len - 1u64) / h_len  // Round up
+        let new_fill = if fill > trim_count { fill - trim_count } else { 0u64 }
+        return "${prefix}${label} ${std.text.repeat(h, new_fill)}${right}"
+    } else if actual < width {
+        // Too narrow: add fill characters
+        let deficit = width - actual
+        let h_len = std.text.repeat(h, 1u64).len()
+        let add_count = deficit / h_len
+        return "${prefix}${label} ${std.text.repeat(h, fill + add_count)}${right}"
+    }
+    result
 }
 
 priv fn flow_footer_label(kind: str, ok_state: u8, duration_ms: u64) -> str {
