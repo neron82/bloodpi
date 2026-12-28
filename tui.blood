@@ -4133,6 +4133,11 @@ priv fn thinking_full(state: ComposerState) -> bool {
     }
 }
 
+/// True when tool calls should render in minimal (compact) mode.
+priv fn tool_display_minimal(state: ComposerState) -> bool {
+    state.config.resolved_tool_display() == "minimal"
+}
+
 /// Spinner glyph for a tick index, cycling TUI_SPINNER_FRAMES.
 priv fn spinner_glyph_at(frame: u64) -> str {
     let count = TUI_SPINNER_FRAMES.len()
@@ -4394,6 +4399,16 @@ priv fn pending_tool_take(mut state: ComposerState, call_id: str) -> Option<Pend
 }
 
 priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolView, ok: bool, output: str, error: str) needs { std.sys.Fs } {
+    // Minimal mode: single compact line instead of full bordered card
+    if tool_display_minimal(state) {
+        let status = if ok { "✓" } else { "✗" }
+        let summary = tool_call_summary(pending.name.clone(), pending.arguments.clone())
+        let line = "${status} ${pending.name}: ${summary}"
+        let trimmed = line.trim()
+        let result_text = if !trimmed.is_empty() { trimmed } else { pending.name.clone() }
+        push_line(mut state.frame, "${result_text}\n")
+        return
+    }
     let kind = flow_tool_kind(pending.name.clone())
     let title = flow_tool_title(pending.name.clone(), pending.arguments.clone())
     // A todo result renders as the OMP-style static checklist card
@@ -4461,7 +4476,9 @@ priv fn composer_update(
         state.busy = true
         state.status_note = "injected · waiting for model"
         finalize_turn_output(mut state)
+        push_line(mut state.frame, "\n")
         push_line(mut state.frame, "> ${sanitize_text(text.clone())}\n")
+        push_line(mut state.frame, "\n")
         push_ui_status(mut state, "instruction injected")
         return .Redraw
     }
@@ -5849,7 +5866,7 @@ pub fn render_resume_recap(conversation: Conversation) -> str {
 /// Renders persisted conversation messages into the TUI transcript form used
 /// on startup/resume, including optional reasoning, tool calls, and bounded
 /// tool-result previews. Copy/selection works over these rendered raw rows.
-pub fn render_conversation_history(conversation: Conversation, thinking_full: bool) -> str {
+pub fn render_conversation_history(conversation: Conversation, thinking_full: bool, tool_minimal: bool) -> str {
     let out = std.text.with_capacity(1024u64)
     // Pair each assistant tool call with its role=tool result so resumed
     // transcripts show the same combined call+output boxes as live turns.
@@ -5867,7 +5884,11 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
     for message in conversation.messages {
         if message.role == "user" {
             if !message.content.is_empty() {
+                if !out.is_empty() {
+                    out.push("\n")
+                }
                 out.push("> ${sanitize_text(message.content.clone())}\n")
+                out.push("\n")
             }
         } else if message.role == "assistant" {
             if message.reasoning is .Some(reasoning) && !reasoning.is_empty() {
@@ -5911,15 +5932,22 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
                         error = "cancelled before result"
                     },
                 }
-                let kind = flow_tool_kind(call.name.clone())
-                let title = flow_tool_title(call.name.clone(), call.arguments.clone())
-                let body = flow_tool_body(call.name.clone(), call.arguments.clone())
-                let encoded = encode_flow_box(kind, title, body, ok, output, error, duration_ms)
-                if !out.is_empty() && !out.ends_with("\n\n") {
+                if tool_minimal {
+                    // Minimal mode: single compact line
+                    let status = if ok { "✓" } else { "✗" }
+                    let summary = tool_call_summary(call.name.clone(), call.arguments.clone())
+                    out.push("${status} ${call.name}: ${summary}\n")
+                } else {
+                    let kind = flow_tool_kind(call.name.clone())
+                    let title = flow_tool_title(call.name.clone(), call.arguments.clone())
+                    let body = flow_tool_body(call.name.clone(), call.arguments.clone())
+                    let encoded = encode_flow_box(kind, title, body, ok, output, error, duration_ms)
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push("\n")
+                    }
+                    out.push(encoded)
                     out.push("\n")
                 }
-                out.push(encoded)
-                out.push("\n")
             }
         } else if message.role == "tool" {
             // Paired through the assistant call above. A bare orphan tool
@@ -6223,7 +6251,7 @@ pub fn run_agent_tui(
                         initial_prompt_ready = true
                     }
                 }
-                let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
+                let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full"), config.resolved_tool_display() == "minimal") })
                 let _ = publish_ui(producer_sink, waker, TuiMsg.SessionChanged { path: active_session_path.clone(), title: conversation_display_title(conversation.clone()), resumed: false })
                 if startup_error is .Some(reason) {
                     let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
@@ -6355,7 +6383,7 @@ pub fn run_agent_tui(
                                     // the rewritten body re-anchors instead of
                                     // reporting the compaction as drift.
                                     let _ = prefix_monitor.invalidate_for_compaction(entry_id.clone())
-                                    let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
+                                    let _ = publish_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full"), config.resolved_tool_display() == "minimal") })
                                     let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "compacted: ${entry_id}".clone() })
                                 },
                                 .Blocked { reason } => {
@@ -6468,7 +6496,7 @@ pub fn run_agent_tui(
                             plan_mode = false
                             run.plan_mode = false
                             last_prompt = ""
-                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full")) })
+                            let _ = publish_required_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: render_conversation_history(conversation.clone(), thinking_override ?? (config.resolved_thinking_display() == "full"), config.resolved_tool_display() == "minimal") })
                             let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title: conversation_display_title(conversation.clone()), resumed: true })
                             let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: render_resume_recap(conversation.clone()) })
                             let _ = publish_event(producer_sink, waker, Event.Done)
@@ -8687,7 +8715,7 @@ test "history renderer includes user assistant reasoning and tools" {
     let call = ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo hi\"}" }
     conversation.messages.push(Message { role: "assistant", content: "done", tool_calls: [call], tool_call_id: .None, stop_reason: .None, error_message: .None, reasoning: .Some("step by step") })
     conversation.messages.push(Message { role: "tool", content: "hi", tool_calls: [], tool_call_id: .Some("c1"), stop_reason: .None, error_message: .None })
-    let rendered = render_conversation_history(conversation, true)
+    let rendered = render_conversation_history(conversation, true, false)
     assert rendered.contains("> hello")
     assert rendered.contains("  ∴ step by step")
     assert rendered.contains("done")
@@ -8779,7 +8807,7 @@ test "history replay preserves failed tool status duration and errors" {
     let call = ToolCall { id: "c1", name: "bash", arguments: "{\"command\":\"echo hi\"}" }
     conversation.messages.push(Message { role: "assistant", content: "", tool_calls: [call], tool_call_id: .None, stop_reason: .None, error_message: .None, reasoning: .None })
     conversation.messages.push(Message { role: "tool", content: "partial\ntimed out", tool_calls: [], tool_call_id: .Some("c1"), stop_reason: .None, error_message: .Some("timed out"), duration_ms: .Some(1500u64) })
-    let rendered = render_conversation_history(conversation, false)
+    let rendered = render_conversation_history(conversation, false, false)
     assert rendered.contains("|foot|0|1500")
     assert rendered.contains("|out|timed out")
     assert !rendered.contains("|out|partial")
@@ -8790,7 +8818,7 @@ test "history replay renders full thinking like live streaming and failed assist
     conversation.append_user("run")
     conversation.messages.push(Message { role: "assistant", content: "answer", tool_calls: [], tool_call_id: .None, stop_reason: .None, error_message: .None, reasoning: .Some("line1\nline2\n\nline3") })
     conversation.messages.push(Message { role: "assistant", content: "", tool_calls: [], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("HTTP 429"), reasoning: .None })
-    let rendered = render_conversation_history(conversation, true)
+    let rendered = render_conversation_history(conversation, true, false)
     assert rendered.contains("  ∴ line1\nline2\n\nline3\nanswer\n")
     assert !rendered.contains("  ∴ line2")
     assert rendered.contains("✘ Error: HTTP 429")
