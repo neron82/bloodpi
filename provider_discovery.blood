@@ -445,23 +445,30 @@ pub fn merge_discovered_models(move config: Config, discovered: Vec<ModelProfile
         if validate_model_profile(model.clone()) is .Ok(()) {
             let identity = model_identity_key(model.clone())
             let exact = false
+            let exact_at: Option<u64> = .None
             let alias_hit = false
+            let alias_at: Option<u64> = .None
             let unbound_at: Option<u64> = .None
             let j = 0u64
             while j < config.models.len() {
                 let existing = config.models[j].clone()
                 if model_identity_key(existing.clone()) == identity.clone() {
                     exact = true
+                    exact_at = .Some(j)
                     break()
                 }
                 if model.provider is .None && existing.id == model.id {
                     // An unbound implicit-roster row never duplicates a scoped or
                     // unbound entry with the same bare id.
                     exact = true
+                    exact_at = .Some(j)
                     break()
                 }
                 if existing.id != model.id && model_matches_id(existing.clone(), model.id.clone()) {
                     alias_hit = true
+                    if alias_at is .None {
+                        alias_at = .Some(j)
+                    }
                 }
                 if existing.id == model.id && existing.provider is .None && model.provider is .Some(_) && unbound_at is .None {
                     unbound_at = .Some(j)
@@ -469,7 +476,18 @@ pub fn merge_discovered_models(move config: Config, discovered: Vec<ModelProfile
                 j += 1u64
             }
             if exact || alias_hit {
-                // Configured/earlier row wins.
+                // Configured/earlier row wins for identity and bindings, but the
+                // live server's reported context window changes when a local
+                // endpoint restarts with different settings. Refresh it on the
+                // matched row so the KV gauge and compaction budget follow the
+                // server instead of a stale roster row. The discovery fallback
+                // default means the server reported no window, so it must not
+                // clobber a real configured value; and the refresh keeps the row
+                // internally valid (output cap at or under the context window).
+                let refresh_at = if exact { exact_at } else { alias_at }
+                if refresh_at is .Some(idx) && model.context_window != DISCOVERY_DEFAULT_CONTEXT_WINDOW && model.context_window > 0u64 && config.models[idx].max_output_tokens <= model.context_window {
+                    config.models[idx].context_window = model.context_window
+                }
             } else if unbound_at is .Some(at) {
                 config.models[at].provider = model.provider.clone()
             } else {
@@ -845,6 +863,60 @@ test "merge keeps configured rows, appends new ids, and is idempotent" {
     // An empty roster is a no-op.
     let untouched = merge_discovered_models(move again, [])
     assert untouched.models.len() == 2
+}
+
+test "merge refreshes a matched row's context window from the live server" {
+    // A configured roster row goes stale when a local endpoint restarts with
+    // a different --max-model-len; the live probe reports the new window. The
+    // picker already shows the live value, so the merge must carry it too or
+    // the model switch keeps measuring against the stale window.
+    let stale = ModelProfile { id: "qwen4-35b-a3b", context_window: 262144, max_output_tokens: 32768, local: true, provider: .Some("local-80"), reasoning_effort: .Some("xhigh") }
+    let live = ModelProfile { id: "qwen4-35b-a3b", context_window: 1048576, max_output_tokens: 32768, local: true, provider: .Some("local-80") }
+    let base = Config { models: [stale] }
+    let merged = merge_discovered_models(move base, [live])
+    assert merged.models.len() == 1u64
+    // The server-reported window wins over the stale configured one...
+    assert merged.models[0].context_window == 1048576
+    // ...but the configured binding fields are preserved.
+    assert merged.models[0].reasoning_effort is .Some("xhigh")
+    assert merged.models[0].provider is .Some("local-80")
+    assert merged.models[0].max_output_tokens == 32768
+}
+
+test "merge keeps a configured window when discovery only has the fallback default" {
+    // The discovery fallback default means the server reported no window; it
+    // must not clobber a real configured value.
+    let configured = ModelProfile { id: "m", context_window: 262144, max_output_tokens: 32768, local: true }
+    let live = ModelProfile { id: "m", context_window: DISCOVERY_DEFAULT_CONTEXT_WINDOW, max_output_tokens: DISCOVERY_DEFAULT_MAX_TOKENS, local: true }
+    let base = Config { models: [configured] }
+    let merged = merge_discovered_models(move base, [live])
+    assert merged.models[0].context_window == 262144
+}
+
+test "live roster refresh flows through the model pick into the KV gauge window" {
+    // The reported bug end to end: a local endpoint restarts with a larger
+    // --max-model-len, the configured roster row is stale (262144), and the
+    // live probe reports 1048576. The picker shows the live value, so the
+    // roster fold and the model pick must both land on it — otherwise the KV
+    // gauge keeps measuring against the stale window after a re-select.
+    let stale = ModelProfile { id: "qwen4-35b-a3b", context_window: 262144, max_output_tokens: 32768, local: true, provider: .Some("local-80") }
+    let live: Vec<ModelProfile> = [ModelProfile { id: "qwen4-35b-a3b", context_window: 1048576, max_output_tokens: 32768, local: true, provider: .Some("local-80") }]
+    let base = Config {
+        model: "local-80/qwen4-35b-a3b"
+        context_window: 262144
+        max_tokens: 32768
+        models: [stale]
+        ..Config.default()
+    }
+    // The picker's roster fold (.ModelRoster handler) refreshes the row.
+    let folded = merge_discovered_models(move base, live)
+    assert folded.models[0].context_window == 1048576
+    // The model pick carries the refreshed window into the top-level limit
+    // that resolved_context_window (and thus the KV gauge) reads first.
+    let picked = Config.select_model(folded, "local-80/qwen4-35b-a3b")
+    assert picked.model == "local-80/qwen4-35b-a3b"
+    assert picked.context_window == 1048576
+    assert picked.resolved_context_window() == 1048576
 }
 
 test "configured local provider probe sends key file bearer and headers" {
