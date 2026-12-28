@@ -1912,7 +1912,7 @@ test "cancellation after tool settlement persists real results without a turn in
     }
 }
 
-test "reasoning deltas persist to the journal and never reach the wire" {
+test "reasoning deltas persist to the journal and replay on the wire" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let conversation = Conversation.new("system", 4)
         conversation.append_user("ponder this")
@@ -1933,12 +1933,13 @@ test "reasoning deltas persist to the journal and never reach the wire" {
         assert saved.messages.len() == 2
         assert saved.messages[1].content == "answer"
         assert saved.messages[1].reasoning is .Some(r) && r == "thinking hard"
-        // The wire request never replays reasoning to the provider.
+        // The wire request replays assistant reasoning so the model keeps
+        // its thinking chain across tool-call rounds (interleaved thinking).
         let config: Config = Config { model: "m", ..Config.default() }
         let specs: [ToolSpec] = []
         let request = build_request(saved, config, specs, true)?
         let body: str = std.json.encode(request)
-        assert !body.contains("reasoning")
+        assert body.contains(r#""reasoning":"thinking hard""#)
     }
 }
 

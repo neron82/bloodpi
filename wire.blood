@@ -26,6 +26,11 @@ pub struct ProviderMessage {
     pub content: str
     pub tool_calls: Vec<ProviderToolCall> = []
     pub tool_call_id: Option<str> = .None
+    /// Reasoning of a previous assistant turn, replayed so the model keeps
+    /// its thinking chain across tool-call rounds (interleaved thinking).
+    /// Omitted when empty; providers that do not accept the field ignore it.
+    @std.Json(omit_empty: true)
+    pub reasoning: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -157,11 +162,22 @@ priv fn convert_message(message: view Message) -> ProviderMessage fails { std.js
     for call in message.tool_calls {
         calls.push(convert_call(call)?)
     }
+    // Reasoning replays only for assistant turns that carry it; other roles
+    // and empty reasoning stay `.None` so the field is omitted on the wire.
+    let reasoning: Option<str> = if message.role == "assistant" {
+        match message.reasoning {
+            .Some(text) if !text.is_empty() => .Some(text.clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
     ProviderMessage {
         role: message.role.clone(),
         content: message.content.clone(),
         tool_calls: calls,
         tool_call_id: message.tool_call_id.clone(),
+        reasoning,
     }
 }
 
@@ -234,6 +250,7 @@ pub fn build_request(conversation: view Conversation, config: Config, specs: [To
             content: conversation.system_prompt.clone(),
             tool_calls: [],
             tool_call_id: .None,
+            reasoning: .None,
         })
     }
     for message in conversation.messages {
@@ -2315,6 +2332,21 @@ test "configured reasoning effort reaches the wire and off maps to none" {
     assert model_override.reasoning_effort is .Some("low")
     assert reasoning_effort_wire_value("off") == "none"
     assert reasoning_effort_wire_value("xhigh") == "xhigh"
+}
+
+test "assistant reasoning replays on the wire and empty reasoning stays absent" {
+    let conversation = Conversation.new("sys", 2)
+    conversation.append_assistant(Message { role: "assistant", content: "a", tool_calls: [], tool_call_id: .None, reasoning: .Some("chain"), duration_ms: .None })
+    conversation.append_assistant(Message { role: "assistant", content: "b", tool_calls: [], tool_call_id: .None, reasoning: .None, duration_ms: .None })
+    conversation.append_user("again")
+    let request = build_request(conversation, Config { model: "m", ..Config.default() }, [], false)?
+    assert request.messages.len() == 4
+    let encoded = std.json.encode(request)
+    // The reasoning turn carries it; the empty turn omits the field entirely.
+    assert encoded.contains(r#""reasoning":"chain""#)
+    assert std.text.find_sub_in(encoded, 0u64, encoded.len(), r#""reasoning":"chain""#).is_some()
+    // Non-assistant roles never carry reasoning.
+    assert request.messages[3].reasoning.is_none()
 }
 
 test "codex body maps an off effort to none and keeps explicit levels" {
