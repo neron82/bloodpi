@@ -1202,6 +1202,10 @@ priv fn row_style_with(raw: str, th: tui.Theme, pal: OutputPalette) -> tui.Style
     if raw.starts_with("  ✘ ") || raw.starts_with("tool failed:") || raw.starts_with("✘") || raw.starts_with("error:") {
         return tui.Style { foreground: role_color(pal, OutputRole.ToolError), background: th.base, attributes: th.danger.attributes }
     }
+    // Minimal mode tool result lines: muted gray for visual separation
+    if raw.starts_with("✓ ") || raw.starts_with("✗ ") {
+        return tui.Style { foreground: role_color(pal, OutputRole.Rule), background: th.base, attributes: th.faint.attributes }
+    }
     if raw.starts_with("[…") && raw.ends_with("]") {
         return tui.Style { foreground: role_color(pal, OutputRole.Quote), background: th.base, attributes: th.faint.attributes, dim: true }
     }
@@ -4406,7 +4410,13 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
         let line = "${status} ${pending.name}: ${summary}"
         let trimmed = line.trim()
         let result_text = if !trimmed.is_empty() { trimmed } else { pending.name.clone() }
+        // Blank line before tool output for visual separation
+        if !state.frame.text.is_empty() && !state.frame.text.ends_with("\n\n") {
+            push_line(mut state.frame, "\n")
+        }
         push_line(mut state.frame, "${result_text}\n")
+        // Blank line after tool output
+        push_line(mut state.frame, "\n")
         return
     }
     let kind = flow_tool_kind(pending.name.clone())
@@ -5942,10 +5952,14 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
                     },
                 }
                 if tool_minimal {
-                    // Minimal mode: single compact line
+                    // Minimal mode: single compact line with separation
                     let status = if ok { "✓" } else { "✗" }
                     let summary = tool_call_summary(call.name.clone(), call.arguments.clone())
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push("\n")
+                    }
                     out.push("${status} ${call.name}: ${summary}\n")
+                    out.push("\n")
                 } else {
                     let kind = flow_tool_kind(call.name.clone())
                     let title = flow_tool_title(call.name.clone(), call.arguments.clone())
