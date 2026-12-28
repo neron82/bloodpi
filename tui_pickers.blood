@@ -342,22 +342,25 @@ pub fn provider_picker_items(config: Config) -> Vec<PickerItem> {
 }
 
 pub fn apply_model_picker_choice(move config: Config, model_id: str) -> Config {
-    config.model = model_id.clone()
+    // `Config.select_model` is the single model-switch entry point: it binds
+    // the active provider, carries the model's context window and output cap
+    // (so the compaction threshold and KV gauge follow the switch), and
+    // resolves the provider binding the same way the picker always did.
+    let selected = Config.select_model(config.clone(), model_id.clone())
     let provider: Option<str> = match config.model_profile(model_id.clone()) {
-        .Some(model) => {
-            config.context_window = model.context_window
-            config.max_tokens = model.max_output_tokens
-            model.provider.clone()
+        .Some(model) => match model.provider {
+            .Some(id) => if id.is_empty() { .None } else { .Some(id) },
+            .None => .None,
         },
-        .None => parse_model_ref(model_id.clone()).provider.clone(),
+        .None => match parse_model_ref(model_id.clone()).provider {
+            .Some(id) => if id.is_empty() { .None } else { .Some(id) },
+            .None => .None,
+        },
     }
-    if provider is .Some(provider_id) && !provider_id.is_empty() {
-        let bound = apply_provider_picker_choice(config.clone(), provider_id)
-        config = bound
-    } else if provider is .Some(_) {
-        // Empty provider string is not a binding.
+    if provider is .Some(provider_id) {
+        return apply_provider_picker_choice(selected, provider_id)
     }
-    config
+    selected
 }
 
 /// Apply a picker choice onto the file config while preserving a model that
@@ -374,7 +377,13 @@ pub fn apply_effective_model_choice(move file_config: Config, effective: Config,
 
 pub fn apply_provider_picker_choice(move config: Config, provider_id: str) -> Config {
     if provider_id.is_empty() {
+        // Clearing the active profile must also drop the endpoint fields it
+        // contributed, or "default endpoint" keeps resolving to that profile.
+        let defaults = Config.default()
         config.active_provider = "".clone()
+        config.provider = defaults.provider.clone()
+        config.provider_url = defaults.provider_url.clone()
+        config.api_key_env = defaults.api_key_env.clone()
         return config
     }
     let i = 0u64
@@ -489,6 +498,25 @@ test "provider picker exposes local endpoints and switch updates active fields" 
     assert switched.active_provider == "local-llama"
     assert switched.provider == "llama_cpp"
     assert switched.provider_url == "http://127.0.0.1:8081/v1"
+}
+
+test "provider picker default clears the profile endpoint fields" {
+    let config = Config {
+        provider_url: "http://127.0.0.1:9000/v1".clone(),
+        provider: "llama_cpp".clone(),
+        api_key_env: "LOCAL_KEY".clone(),
+        active_provider: "x".clone(),
+        providers: [
+            ProviderProfile { id: "x".clone(), kind: ProviderKind.LlamaCpp, base_url: "http://127.0.0.1:9000/v1".clone(), api_key_env: .Some("LOCAL_KEY".clone()) },
+        ],
+        ..Config.default()
+    }
+    let cleared = apply_provider_picker_choice(config, "")
+    assert cleared.active_provider == ""
+    let defaults = Config.default()
+    assert cleared.provider == defaults.provider
+    assert cleared.provider_url == defaults.provider_url
+    assert cleared.api_key_env == defaults.api_key_env
 }
 
 test "picker filtering and agent rows are deterministic" {

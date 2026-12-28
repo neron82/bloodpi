@@ -19,6 +19,7 @@ pub struct Config {
     pub retry_attempts: u64 = 5
     pub retry_max_delay_ms: u64 = 60000
     pub session_path: str = ""
+    @std.Json(omit_empty: true) pub session_id: str = ""
     pub grep_context_before: u64 = 0
     pub grep_context_after: u64 = 0
     pub read_line_numbers: bool = false
@@ -506,6 +507,136 @@ pub fn Config.resolved_provider_profile(config: Config) -> Option<ProviderProfil
     .None
 }
 
+/// Reconcile the active provider with a model reference: a qualified route
+/// (`provider/model`) or a model record bound to a configured, enabled
+/// provider pulls `active_provider` along so credentials and endpoints follow
+/// the selected model. References that name no known provider leave the
+/// configured active provider untouched.
+pub fn Config.reconcile_active_provider(move config: Config, reference: str) -> Config {
+    let trimmed = reference.trim().clone()
+    if trimmed.is_empty() { return config }
+    if Config.qualified_model_provider(config.clone(), trimmed.clone()) is .Some(route) {
+        // A disabled route's profile never supplies credentials; adopting its
+        // id would only make `resolved_provider_profile` skip it and fall
+        // through, so leave the configured active provider untouched.
+        if !route.disabled {
+            config.active_provider = route.id.clone()
+        }
+        return config
+    }
+    let bound: Option<str> = if config.clone().model_profile(trimmed.clone()) is .Some(model) {
+        model.provider
+    } else {
+        let parsed = parse_model_ref(trimmed.clone())
+        parsed.provider
+    }
+    let provider_id = match bound {
+        .Some(id) => id,
+        .None => return config,
+    }
+    if provider_id.is_empty() { return config }
+    let enabled = false
+    for profile in config.providers {
+        if profile.id == provider_id && !profile.disabled {
+            enabled = true
+        }
+    }
+    if enabled {
+        config.active_provider = provider_id.clone()
+    }
+    config
+}
+
+/// Reconcile a model selection with the rest of the config: bind the active
+/// provider from the model's route/provider record AND carry the selected
+/// model's context window and output cap into the top-level limits. The
+/// explicit `context_window`/`max_tokens` fields are what every budget
+/// (compaction threshold, KV gauge, request max_tokens) reads first, so a
+/// model switch that leaves them behind keeps measuring against the previous
+/// model's window. A model with no profile record leaves the configured
+/// limits untouched (there is nothing to carry), and an explicit zero
+/// context_window still falls back to the profile's window through
+/// `resolved_context_window`.
+pub fn Config.reconcile_active_model(move config: Config, reference: str) -> Config {
+    let trimmed = reference.trim().clone()
+    if trimmed.is_empty() { return config }
+    config = Config.reconcile_active_provider(config.clone(), trimmed.clone())
+    match config.model_profile(trimmed.clone()) {
+        .Some(model) => {
+            config.context_window = model.context_window
+            config.max_tokens = model.max_output_tokens
+        },
+        .None => {
+            // A qualified route (`provider/model`) whose id is not in the
+            // roster still parses an effort/route; keep the limits as-is.
+        },
+    }
+    config
+}
+
+/// Apply a new active model to a config: set `model`, then reconcile the
+/// active provider and the effective context/output limits so every budget
+/// (compaction, KV gauge, request caps) follows the model that is actually
+/// going to be sent. This is the single model-switch entry point; the
+/// picker, settings CLI/menu, environment overlay and migration all funnel
+/// through it.
+pub fn Config.select_model(move config: Config, model_id: str) -> Config {
+    let wanted = model_id.trim().clone()
+    config.model = wanted.clone()
+    Config.reconcile_active_model(config, wanted)
+}
+
+/// Carry a model switch's limits through a raw JSON patch merge (profiles and
+/// settings patches). A patch that sets `model` without also setting
+/// `context_window` / `max_tokens` leaves the base merge's explicit values in
+/// place, keeping the *previous* model's window as the trigger for compaction
+/// and the KV gauge. When the patched config names a model in the roster this
+/// re-derives both limits from that model. `patch_sets_limits` is true when
+/// the patch named either key itself: then the patch wins (the merge already
+/// applied its values) and nothing is re-derived.
+pub fn Config.reconcile_patch_model_limits(move config: Config, base: Config, patch_sets_limits: bool) -> Config {
+    if patch_sets_limits || base.model == config.model {
+        return config
+    }
+    match config.model_profile(config.model.clone()) {
+        .Some(model) => {
+            config.context_window = model.context_window
+            config.max_tokens = model.max_output_tokens
+        },
+        .None => {},
+    }
+    config
+}
+
+/// Deterministic UUID-shaped cache/session identity derived from a journal
+/// path. Stable across turns and processes for the same normalized path.
+pub fn session_id_from_path(path: str) -> str {
+    if path.is_empty() { return "".clone() }
+    let normalized = std.path.normalize(path)
+    let digest = std.hash.blake3(std.bytes.of_str(normalized).view_of())
+    let hex = std.enc.hex_32(digest)
+    "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+}
+
+/// Effective provider cache/session identity: an explicit propagated id wins,
+/// otherwise a stable id derived from the configured session journal path.
+/// Empty when neither exists (ephemeral headless runs).
+pub fn Config.session_transport_id(config: Config) -> str {
+    let explicit = config.session_id.trim()
+    if !explicit.is_empty() { return explicit.clone() }
+    session_id_from_path(config.session_path.clone())
+}
+
+/// Prompt-cache key for providers that key on an explicit cache identity.
+/// OpenAI-family limits are 64 characters; longer ids hash to a `pc_` key.
+pub fn Config.prompt_cache_key(config: Config) -> str {
+    let id = Config.session_transport_id(config)
+    if id.is_empty() { return "".clone() }
+    if id.len() <= 64u64 { return id }
+    let digest = std.hash.blake3(std.bytes.of_str(id).view_of())
+    "pc_${std.enc.hex_32(digest)[0..32]}"
+}
+
 /// Resolve the provider API key with provenance: `api_key_file` first (read
 /// bounded, whitespace-trimmed), then the resolved environment variable
 /// (active-provider profile override, else `api_key_env`). An empty or
@@ -703,7 +834,9 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     }
     let model = std.sys.Env.var("HARNESS_MODEL")
     if model is .Some(value) {
-        config.model = value
+        // An env model override switches the model with its provider binding
+        // and its context/output limits, exactly like a picker pick.
+        config = Config.select_model(move config, value.clone())
     }
     let api_key_env = std.sys.Env.var("HARNESS_API_KEY_ENV")
     if api_key_env is .Some(value) {
@@ -730,6 +863,10 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     let session_path = std.sys.Env.var("HARNESS_SESSION_PATH")
     if session_path is .Some(value) {
         config.session_path = value
+    }
+    let session_id = std.sys.Env.var("HARNESS_SESSION_ID")
+    if session_id is .Some(value) {
+        config.session_id = value.trim()
     }
     let edit_mode = std.sys.Env.var("HARNESS_EDIT_MODE")
     if edit_mode is .Some(value) {
@@ -2511,5 +2648,118 @@ test "layered config merges same model id separately per provider" {
         assert layered.effective.models.len() == 2u64
         assert layered.effective.models[0].provider == .Some("opencode-go".clone())
         assert layered.effective.models[1].provider == .Some("openai-codex".clone())
+    }
+}
+
+test "session transport id is stable UUID-shaped and prompt cache key bounded" {
+    let config = Config { session_path: "/tmp/a/session.jsonl".clone(), ..Config.default() }
+    let id = config.session_transport_id()
+    assert id.len() == 36u64 && id.contains("-")
+    assert config.session_transport_id() == id
+    let same = Config { session_path: "/tmp/a/session.jsonl".clone(), ..Config.default() }
+    assert same.session_transport_id() == id
+    let other = Config { session_path: "/tmp/b/session.jsonl".clone(), ..Config.default() }
+    assert other.session_transport_id() != id
+    let explicit = Config { session_path: "/tmp/a/session.jsonl".clone(), session_id: "explicit-id".clone(), ..Config.default() }
+    assert explicit.session_transport_id() == "explicit-id"
+    let long_id = std.text.repeat("x", 100u64)
+    let long = Config { session_id: long_id.clone(), ..Config.default() }
+    assert long.prompt_cache_key().len() <= 64u64
+    assert long.prompt_cache_key().starts_with("pc_")
+    assert Config.default().session_transport_id() == ""
+}
+
+test "reconcile active provider follows bare bound model and qualified route" {
+    let config = Config {
+        active_provider: "a".clone(),
+        providers: [
+            ProviderProfile { id: "a".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1".clone() },
+            ProviderProfile { id: "b".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1".clone() },
+        ],
+        models: [ModelProfile { id: "m".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true, provider: .Some("b".clone()) }],
+        ..Config.default()
+    }
+    let reconciled = Config.reconcile_active_provider(config.clone(), "m".clone())
+    assert reconciled.active_provider == "b"
+    let qualified = Config.reconcile_active_provider(config.clone(), "b/other".clone())
+    assert qualified.active_provider == "b"
+    let unknown = Config.reconcile_active_provider(config, "unbound".clone())
+    assert unknown.active_provider == "a"
+}
+
+test "reconcile active provider ignores a disabled qualified route" {
+    let config = Config {
+        active_provider: "a".clone(),
+        providers: [
+            ProviderProfile { id: "a".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://a.example/v1".clone() },
+            ProviderProfile { id: "b".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://b.example/v1".clone(), disabled: true },
+            ProviderProfile { id: "c".clone(), kind: ProviderKind.OpenAiCompatible, base_url: "https://c.example/v1".clone() },
+        ],
+        ..Config.default()
+    }
+    // A qualified route naming a disabled provider must not hijack
+    // active_provider: the profile is skipped by resolved_provider_profile, so
+    // adopting its id would silently lose the user's configured provider.
+    let disabled_route = Config.reconcile_active_provider(config.clone(), "b/other".clone())
+    assert disabled_route.active_provider == "a"
+    assert disabled_route.resolved_provider_profile() is .Some(_)
+    assert disabled_route.resolved_provider_url() == "https://a.example/v1"
+    let enabled_route = Config.reconcile_active_provider(config.clone(), "c/other".clone())
+    assert enabled_route.active_provider == "c"
+    assert enabled_route.resolved_provider_url() == "https://c.example/v1"
+    // A qualified route naming no configured profile leaves active_provider
+    // untouched (qualified_model_provider only matches configured ids).
+    let unknown_route = Config.reconcile_active_provider(config, "ghost/other".clone())
+    assert unknown_route.active_provider == "a"
+}
+
+test "select_model carries the model's context window and output cap" {
+    let config = Config {
+        model: "small".clone(),
+        context_window: 8192u64,
+        max_tokens: 1024u64,
+        models: [
+            ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ModelProfile { id: "big".clone(), context_window: 1_048_576u64, max_output_tokens: 65536u64, local: true },
+        ],
+        ..Config.default()
+    }
+    // Switching models must move the budgets every caller reads: a stale
+    // window makes compaction trigger at 80% of the old model's window.
+    let switched = Config.select_model(config.clone(), "big".clone())
+    assert switched.model == "big"
+    assert switched.context_window == 1_048_576u64
+    assert switched.max_tokens == 65536u64
+    assert switched.resolved_context_window() == 1_048_576u64
+    // And back down again.
+    let back = Config.select_model(switched, "small".clone())
+    assert back.context_window == 8192u64
+    assert back.max_tokens == 1024u64
+    // An unknown model leaves the explicit limits untouched (nothing to
+    // carry; the operator's configured caps still apply).
+    let unknown = Config.select_model(config, "absent-model".clone())
+    assert unknown.model == "absent-model"
+    assert unknown.context_window == 8192u64
+    assert unknown.max_tokens == 1024u64
+}
+
+test "HARNESS_MODEL overlay applies the env model's window and provider binding" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HARNESS_MODEL", "env-big")
+        let config = Config {
+            model: "small".clone(),
+            context_window: 8192u64,
+            max_tokens: 1024u64,
+            models: [
+                ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+                ModelProfile { id: "env-big".clone(), context_window: 262144u64, max_output_tokens: 32768u64, local: true },
+            ],
+            ..Config.default()
+        }
+        let applied = config.with_env()
+        assert applied.model == "env-big"
+        assert applied.context_window == 262144u64
+        assert applied.max_tokens == 32768u64
+        assert applied.resolved_context_window() == 262144u64
     }
 }

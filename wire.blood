@@ -385,6 +385,10 @@ pub fn codex_provider_request_body(config: Config, request: ProviderRequest) -> 
     }
     let root = std.json.object()
     root.push("model", .Str { value: request.model.clone() })
+    let cache_key = Config.prompt_cache_key(config.clone())
+    if !cache_key.is_empty() {
+        root.push("prompt_cache_key", .Str { value: cache_key })
+    }
     let instructions = std.text.join(instructions_parts, "\n\n")
     if !instructions.is_empty() {
         root.push("instructions", .Str { value: instructions })
@@ -2277,6 +2281,16 @@ test "codex request body maps system prompt, messages, tools, and tool results" 
     assert body.contains("\"reasoning\":{\"effort\":\"high\"}")
     assert !body.contains("max_tokens")
     assert !body.contains("\"messages\"")
+}
+
+test "codex request body carries the session prompt cache key" {
+    let conversation = Conversation.new("You are Codex.", 8u64)
+    let config = Config { model: "gpt-6-luna".clone(), session_path: "/sessions/a.jsonl".clone(), ..Config.default() }
+    let request = build_request(conversation, config.clone(), [], true)?
+    let body = codex_provider_request_body(config.clone(), request)
+    let expected = config.prompt_cache_key()
+    assert expected.len() == 36u64
+    assert body.contains("\"prompt_cache_key\":\"${expected}\"")
 }
 
 test "configured reasoning effort reaches the wire and off maps to none" {

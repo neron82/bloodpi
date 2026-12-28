@@ -124,6 +124,14 @@ pub struct OverlayState {
     /// model's group when the model picker opens, re-targeted as the
     /// selection moves (empty = no probe pending).
     pub roster_provider: str,
+    /// Model staged by a pending switch: the effort picker that follows a
+    /// model pick commits both together, so the new model is not persisted
+    /// until an effort level is chosen (empty = no switch staged).
+    pub pending_model: str,
+    /// The committed file config for the staged model switch (the picked
+    /// model applied, before the effort choice). Held so the effort picker
+    /// can rebuild its rows for the target model and commit from it.
+    pub pending_model_config: Config,
 }
 
 pub fn OverlayState.new() -> OverlayState {
@@ -137,6 +145,8 @@ pub fn OverlayState.new() -> OverlayState {
         collapsed_groups: [],
         group_expanded: "",
         roster_provider: "",
+        pending_model: "".clone(),
+        pending_model_config: Config.default(),
         filter: tui.TextInputState.single_line(),
         filter_query: "".clone(),
         help_text: "".clone(),
@@ -199,7 +209,9 @@ priv const TUI_TEXT_RETENTION_FLOOR: u64 = 131072u64
 priv const TUI_PROMPT_CAPACITY: u64 = 8
 
 /// Spinner frames for the live thinking indicator, cycled by TuiMsg.SpinnerTick.
-priv const TUI_SPINNER_FRAMES: [str; 4] = ["-", "/", "|", "\\"]
+/// The resting frame is a true em-dash (U+2014) rather than a hyphen, so the
+/// live indicator reads as an animation step instead of punctuation.
+priv const TUI_SPINNER_FRAMES: [str; 4] = ["—", "/", "|", "\\"]
 
 /// Spinner tick interval: quick enough that a viewer sees the glyph move, slow
 /// enough that a long thinking pause costs no meaningful CPU.
@@ -701,6 +713,8 @@ priv struct PendingToolView {
     pub arguments: str,
     pub ok: bool,
     pub duration_ms: u64,
+    pub entry_id: Option<u64> = .None,
+    pub rendered: str = "",
 }
 
 priv fn ComposerState.new() -> ComposerState {
@@ -1760,6 +1774,16 @@ priv fn sync_composer_config_view(mut state: ComposerState) {
     state.session_path = state.config.session_path.clone()
 }
 
+/// Clears the per-session token/turn accounting and re-syncs the config-derived
+/// model/window binding. Used when the conversation underneath the composer
+/// changes (/new, /clear, session switch): the header, KV gauge, and cache
+/// readout must describe the conversation about to be run, not the one that
+/// just ended.
+priv fn reset_turn_metrics(mut state: ComposerState) {
+    state.metrics.reset_session()
+    sync_composer_config_view(mut state)
+}
+
 priv fn persist_composer_config(mut state: ComposerState) -> bool needs { std.sys.Fs } {
     if state.config_path.is_empty() {
         return true
@@ -2054,7 +2078,14 @@ priv fn refresh_overlay_for_config(mut state: ComposerState) {
     } else if target is .Provider {
         .Some(provider_picker_items(state.config.clone()))
     } else if target is .Effort {
-        .Some(effort_picker_items(state.config.clone()))
+        // A staged model switch shows the rows for the *target* model, not
+        // the one still active: the picked model is not committed yet.
+        let staged = state.overlay.pending_model_config.clone()
+        if state.overlay.pending_model.is_empty() {
+            .Some(effort_picker_items(state.config.clone()))
+        } else {
+            .Some(effort_picker_items(staged))
+        }
     } else {
         .None
     }
@@ -2117,6 +2148,62 @@ priv fn custom_commands_help_section(commands: [CustomCommand]) -> str {
 
 priv fn overlay_open_effort_picker(mut state: ComposerState) {
     overlay_open_items(mut state, PickerTarget.Effort, "Reasoning effort".clone(), effort_picker_items(state.config.clone()))
+}
+
+/// Preview of the effective config for a picked model: the file config with
+/// the model applied (provider binding, window, output cap) merged over the
+/// current effective view, so the follow-up effort picker can list the
+/// target model's rows before the switch is committed.
+priv fn model_switch_preview(state: ComposerState, move model_id: str) -> Config needs { std.sys.Env } {
+    let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), model_id)
+    let preview = match resolve_effective_config(updated.clone()) {
+        .Ok(value) => value,
+        .Err(_) => updated.clone(),
+    }
+    preview.with_env()
+}
+
+/// Begin a model switch: pick the model, then ask for the reasoning effort
+/// before the switch is committed. The model is not persisted until an effort
+/// level is chosen (the effort picker writes both together); Esc cancels the
+/// whole switch. A pick that the active profile will mask never reaches the
+/// wire, so it is not staged -- it commits immediately with the warning note
+/// instead of asking for an effort for a model that will not run.
+priv fn begin_model_switch(
+    mut state: ComposerState,
+    move model_id: str,
+    prompt_sink: std.sync.Sink<TuiInput>
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if model_id.is_empty() {
+        return
+    }
+    let staged = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), model_id.clone())
+    let preview = model_switch_preview(state, model_id.clone())
+    // A profile that overrides the model wins on the wire: the pick is
+    // recorded but flagged, exactly as it was before the effort step. The
+    // preview shows what the profile chain resolves to, which is what the
+    // next request would actually send.
+    let profile = state.config.active_profile.trim()
+    let masked = if profile.is_empty() || preview.model == model_id {
+        "".clone()
+    } else {
+        "model set, but profile '${profile}' overrides it (effective: ${preview.model})".clone()
+    }
+    if !masked.is_empty() {
+        overlay_close(mut state)
+        let _ = apply_composer_config(mut state, staged, "model: ${model_id}".clone(), prompt_sink)
+        state.status_note = masked
+        return
+    }
+    state.overlay = OverlayState.new()
+    state.overlay.kind = OverlayKind.Picker
+    state.overlay.target = PickerTarget.Effort
+    state.overlay.title = "Reasoning effort for ${model_id}".clone()
+    state.overlay.source_items = effort_picker_items(preview)
+    state.overlay.pending_model = model_id.clone()
+    state.overlay.pending_model_config = staged
+    overlay_refresh_filter(mut state)
+    state.overlay.note = "↑/↓ level · Enter switch · Esc cancel".clone()
 }
 
 priv fn overlay_open_model_picker(mut state: ComposerState) {
@@ -2662,15 +2749,7 @@ priv fn overlay_activate_item(
             }
             return
         }
-        let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), item.value.clone())
-        let saved = apply_composer_config(mut state, updated, "model: ${item.value}".clone(), prompt_sink)
-        if saved {
-            let masked = model_profile_override_note(state, item.value.clone())
-            if !masked.is_empty() {
-                state.status_note = masked
-            }
-        }
-        overlay_close(mut state)
+        begin_model_switch(mut state, item.value.clone(), prompt_sink)
     } else if target is PickerTarget.Provider {
         let updated = apply_provider_picker_choice(state.file_config.clone(), item.value.clone())
         let _ = apply_composer_config(mut state, updated, "provider: ${item.label}".clone(), prompt_sink)
@@ -2688,18 +2767,38 @@ priv fn overlay_activate_item(
         overlay_close(mut state)
     } else if target is PickerTarget.Effort {
         let level = item.value.clone()
-        let updated = apply_effort_choice(state.file_config.clone(), level.clone())
         let label = if level.is_empty() { "default" } else { level.clone() }
-        let saved = apply_composer_config(mut state, updated, "effort: ${label}".clone(), prompt_sink)
+        let pending = state.overlay.pending_model.clone()
+        let staged_config = state.overlay.pending_model_config.clone()
+        // A model switch staged this picker: the effort choice commits the
+        // model and the level together, so the model is persisted only once
+        // the effort is settled. Otherwise this is a plain /effort change.
+        let updated = if pending.is_empty() {
+            apply_effort_choice(state.file_config.clone(), level.clone())
+        } else {
+            apply_effort_choice(staged_config, level.clone())
+        }
+        let note = if pending.is_empty() {
+            "effort: ${label}".clone()
+        } else {
+            "model: ${pending}".clone()
+        }
+        let saved = apply_composer_config(mut state, updated, note, prompt_sink)
+        overlay_close(mut state)
         if saved {
             let effective = state.config.resolved_reasoning_effort()
+            if !pending.is_empty() {
+                // The switch folded the effort in with the model: one line
+                // records both, like OMP's "Switched to <model> (thinking: …)".
+                let shown_effort = if effective.is_empty() { "default".clone() } else { effective.clone() }
+                push_ui_status(mut state, "switched to ${state.config.model} (${shown_effort})")
+            }
             state.status_note = if effective.is_empty() {
                 "reasoning effort: model default".clone()
             } else {
                 "reasoning effort: ${effective}".clone()
             }
         }
-        overlay_close(mut state)
     } else if target is PickerTarget.ProfileModel {
         let profile_name = state.overlay.pending_profile.clone()
         if profile_name.is_empty() {
@@ -2948,7 +3047,14 @@ priv fn overlay_on_event(
                 return .Redraw
             }
             if code == terminal.KEY_ESCAPE {
+                // Cancelling the effort picker of a staged model switch cancels
+                // the whole switch: nothing was persisted yet, so the previous
+                // model stays active and the transcript says so.
+                let cancelled = state.overlay.pending_model.clone()
                 overlay_close(mut state)
+                if !cancelled.is_empty() {
+                    push_ui_status(mut state, "model switch cancelled — still on ${state.config.model}".clone())
+                }
                 return .Redraw
             }
             if mods == 0u8 && code == terminal.KEY_ENTER {
@@ -3068,14 +3174,7 @@ priv fn process_slash_command(
             } else if query == "next" || query == "prev" {
                 match cycle_model_choice(state.config.clone(), query == "next") {
                     .Some(model_id) => {
-                        let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), model_id.clone())
-                        let saved = apply_composer_config(mut state, updated, "model: ${model_id}".clone(), prompt_sink)
-                        if saved {
-                            let masked = model_profile_override_note(state, model_id.clone())
-                            if !masked.is_empty() {
-                                state.status_note = masked
-                            }
-                        }
+                        begin_model_switch(mut state, model_id.clone(), prompt_sink)
                         .Some(.Redraw)
                     },
                     .None => { push_ui_status(mut state, "no model profiles configured".clone()); .Some(.Redraw) },
@@ -3087,14 +3186,7 @@ priv fn process_slash_command(
                     push_ui_status(mut state, "unknown model '${wanted}'; use /model to pick".clone())
                     return .Some(.Redraw)
                 }
-                let updated = apply_effective_model_choice(state.file_config.clone(), state.config.clone(), wanted.clone())
-                let saved = apply_composer_config(mut state, updated, "model: ${wanted}".clone(), prompt_sink)
-                if saved {
-                    let masked = model_profile_override_note(state, wanted.clone())
-                    if !masked.is_empty() {
-                        state.status_note = masked
-                    }
-                }
+                begin_model_switch(mut state, wanted.clone(), prompt_sink)
                 .Some(.Redraw)
             }
         },
@@ -4136,16 +4228,29 @@ priv fn reset_render_frame_from_text(mut state: RenderFrame, move text: str) {
     state.tools_completed = 0u64
     state.errors = 0u64
     state.done = false
-    let clean = sanitize_text(text)
-    if clean.is_empty() {
+    // Sanitize line by line so encoded flow-box rows (which carry a leading
+    // control marker) survive intact instead of being stripped.
+    let raw_lines = std.text.split(text, "\n")
+    let pieces: Vec<str> = []
+    let any_content = false
+    let i = 0u64
+    while i < raw_lines.len() {
+        let raw_line = raw_lines[i].clone()
+        let clean = if raw_line.starts_with(FLOW_MARKER) { raw_line.clone() } else { sanitize_text(raw_line.clone()) }
+        let piece = if i + 1u64 < raw_lines.len() { "${clean}\n" } else { clean }
+        if !piece.is_empty() {
+            any_content = true
+        }
+        pieces.push(piece)
+        i = i + 1u64
+    }
+    if !any_content {
         return
     }
-    let lines = std.text.split(clean, "\n")
-    let i = 0u64
-    while i < lines.len() {
-        let piece = if i + 1u64 < lines.len() { "${lines[i]}\n" } else { lines[i].clone() }
-        push_line(mut state, piece)
-        i = i + 1u64
+    let j = 0u64
+    while j < pieces.len() {
+        push_line(mut state, pieces[j].clone())
+        j = j + 1u64
     }
 }
 
@@ -4160,6 +4265,46 @@ priv fn append_flow_box(mut state: ComposerState, move encoded: str) {
     }
     append_state(mut state.frame, encoded)
     append_state(mut state.frame, "\n".clone())
+}
+
+/// Appends a flow box as one logical transcript entry and returns its entry id.
+/// The same blank-line separation as append_flow_box is kept, but the marker
+/// rows share one entry so a later result can replace them in place.
+priv fn append_flow_box_entry(mut state: ComposerState, move encoded: str) -> u64 {
+    if !state.frame.text.is_empty() {
+        if !state.frame.text.ends_with("\n") {
+            append_state(mut state.frame, "\n".clone())
+        }
+        if !state.frame.text.ends_with("\n\n") {
+            append_state(mut state.frame, "\n".clone())
+        }
+    }
+    let entry_id = transcript_append_block(mut state.frame.window, encoded.clone())
+    state.frame.text.push(encoded)
+    trim_state_text(mut state.frame)
+    append_state(mut state.frame, "\n".clone())
+    entry_id
+}
+
+/// Replaces a previously appended flow-box entry with a completed result box.
+/// Falls back to appending the completed box when the entry was trimmed out of
+/// the retained window.
+priv fn replace_flow_box_entry(mut state: ComposerState, entry_id: u64, old_rendered: str, new_encoded: str) {
+    let replaced = transcript_replace_entry(mut state.frame.window, entry_id, new_encoded.clone())
+    if replaced == entry_id {
+        let text = state.frame.text.clone()
+        match std.text.find_sub_in(text.clone(), 0u64, text.len(), old_rendered.clone()) {
+            .Some(at) => {
+                let end = at + old_rendered.len()
+                state.frame.text = "${text[0..at]}${new_encoded}${text[end..]}"
+            },
+            .None => {
+                state.frame.text.push(new_encoded)
+            },
+        }
+        return
+    }
+    append_flow_box(mut state, new_encoded.clone())
 }
 
 priv fn pending_tool_index(state: ComposerState, call_id: str) -> Option<u64> {
@@ -4192,6 +4337,17 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
     let title = flow_tool_title(pending.name.clone(), pending.arguments.clone())
     let body = flow_tool_body(pending.name.clone(), pending.arguments.clone())
     let encoded = encode_flow_box(kind, title, body, ok, output, error, pending.duration_ms)
+    match pending.entry_id {
+        .Some(id) => {
+            if !pending.rendered.is_empty() {
+                // The running box was already placed in the transcript; swap it
+                // for the completed result box in place.
+                replace_flow_box_entry(mut state, id, pending.rendered.clone(), encoded)
+                return
+            }
+        },
+        .None => {},
+    }
     append_flow_box(mut state, encoded)
 }
 
@@ -4260,14 +4416,18 @@ priv fn composer_update(
     if msg is .ToolCallEnded { .. } { state.metrics.note_tool_done() }
     if msg is .ToolCall { call_id, name, arguments } {
         finalize_turn_output(mut state)
-        state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone(), ok: true, duration_ms: 0u64 })
+        let encoded = encode_pending_flow_box(flow_tool_kind(name.clone()), flow_tool_title(name.clone(), arguments.clone()), flow_tool_body(name.clone(), arguments.clone()))
+        let entry_id = append_flow_box_entry(mut state, encoded.clone())
+        state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone(), ok: true, duration_ms: 0u64, entry_id: .Some(entry_id), rendered: encoded })
         state.status_note = "⚙ running ${name}"
         return .Redraw
     }
     if msg is .ToolCallStarted { call_id, name } {
         finalize_turn_output(mut state)
         if pending_tool_index(state, call_id.clone()) is .None {
-            state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: "", ok: true, duration_ms: 0u64 })
+            let encoded = encode_pending_flow_box(flow_tool_kind(name.clone()), flow_tool_title(name.clone(), "".clone()), [])
+            let entry_id = append_flow_box_entry(mut state, encoded.clone())
+            state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: "", ok: true, duration_ms: 0u64, entry_id: .Some(entry_id), rendered: encoded })
         }
         return .Redraw
     }
@@ -4316,6 +4476,9 @@ priv fn composer_update(
             // session ledger resets with it. Compaction resets to a rewritten
             // transcript, which is never this empty signal.
             state.usage_ledger = UsageLedger.new()
+            // The KV gauge and header read the last prompt's token counts;
+            // they belong to the discarded conversation, not the fresh one.
+            reset_turn_metrics(mut state)
         }
         update(mut state.frame, .TranscriptReset { text: text.clone() })
         return .Redraw
@@ -4340,6 +4503,12 @@ priv fn composer_update(
         // A new or resumed session starts with a clean ledger: the journal
         // does not persist usage, so there is nothing to restore.
         state.usage_ledger = UsageLedger.new()
+        // A session switch resets the per-turn accounting the header and KV
+        // gauge read: the previous session's prompt/cache counts and window
+        // must not carry into a conversation that has not sent a request yet.
+        // The config-derived view is re-synced first so the window size stays
+        // the active model's, not whatever the old session last reported.
+        reset_turn_metrics(mut state)
         // The sidebar's listing is reloaded when it opens (and on Ctrl+B), so
         // here only the current-row marker/selection are re-pointed without I/O.
         sidebar_mark_current(mut state)
@@ -5624,11 +5793,9 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
             if message.reasoning is .Some(reasoning) && !reasoning.is_empty() {
                 if thinking_full {
                     let clean = sanitize_text(reasoning.clone())
-                    let lines = std.text.split(clean, "\n")
-                    for line in lines {
-                        if !line.is_empty() {
-                            out.push("  ∴ ${line}\n")
-                        }
+                    out.push("  ∴ ${clean}")
+                    if !clean.ends_with("\n") {
+                        out.push("\n")
                     }
                 } else {
                     // Minimal display: persisted reasoning never re-enters the
@@ -5639,16 +5806,21 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
             if !message.content.is_empty() {
                 out.push("${sanitize_text(message.content.clone())}\n")
             }
+            if message.error_message is .Some(err_msg) {
+                out.push("✘ Error: ${sanitize_text(err_msg.clone())}\n")
+            }
             for call in message.tool_calls {
                 let result_opt: Option<Message> = results.lookup(call.id.clone())
                 let ok = false
                 let output = ""
                 let error = ""
+                let duration_ms = 0u64
                 match result_opt {
                     .Some(result_message) => {
                         let failed = result_message.error_message is .Some(_)
                         ok = !failed
                         output = result_message.content.clone()
+                        duration_ms = result_message.duration_ms ?? 0u64
                         error = match result_message.error_message {
                             .Some(value) => value.clone(),
                             .None => "".clone(),
@@ -5656,13 +5828,13 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
                     },
                     .None => {
                         ok = false
-                        error = "no result recorded"
+                        error = "cancelled before result"
                     },
                 }
                 let kind = flow_tool_kind(call.name.clone())
                 let title = flow_tool_title(call.name.clone(), call.arguments.clone())
                 let body = flow_tool_body(call.name.clone(), call.arguments.clone())
-                let encoded = encode_flow_box(kind, title, body, ok, output, error, 0u64)
+                let encoded = encode_flow_box(kind, title, body, ok, output, error, duration_ms)
                 if !out.is_empty() && !out.ends_with("\n\n") {
                     out.push("\n")
                 }
@@ -5831,6 +6003,9 @@ pub fn run_agent_tui(
                 std.sys.IoError { .. } => false,
             }
         }
+        if config.session_path.is_empty() && config.session_id.is_empty() {
+            config.session_id = session_id_from_path("${config_path}:${std.sys.Process.pid()}:${std.sys.Clock.now()}")
+        }
     }
     // Interactive broker wiring: the TUI is the interactive producer. It marks
     // its fork with HARNESS_INTERACTIVE and points tool workers at the broker
@@ -5891,8 +6066,15 @@ pub fn run_agent_tui(
         let task = fork {
         let config_path = task_path.clone()
         let task_patch = try {
-            std.sys.EnvPatch.new()
+            let patch = std.sys.EnvPatch.new()
                 .set("HARNESS_CONFIG_PATH", config_path.clone())?
+            // A blank session id must not be exported: the child would inherit
+            // an empty HARNESS_SESSION_ID and then append its own, leaving two
+            // entries that getenv and EnvMap resolve differently.
+            if !config.session_id.trim().is_empty() {
+                patch = patch.set("HARNESS_SESSION_ID", config.session_id.clone())?
+            }
+            patch
                 .set(INTERACTIVE_FLAG_ENV, "1")?
                 .set(INTERACTIVE_DIR_ENV, interactive_fallback.clone())?
         } catch {
@@ -6775,7 +6957,15 @@ test "composer types printable text and Enter submits it" {
         assert !state.frame.done
         let sent = match prompt_ch.try_recv() { .Ok(TuiInput.Prompt { text }) => text, .Ok(_) => "", .Err(_) => "" }
         assert sent == "hi"
+        // The submit is echoed as a queued instruction; the transcript line
+        // proper is written when the producer confirms injection, so the
+        // "> hi" echo matches what actually reached the conversation.
+        assert state.queued_prompts == 1u64
+        assert state.frame.text.contains("queued: hi")
+        let quit = std.sync.Atomic.new<u64>(0)
+        let _ = composer_update(mut state, TuiMsg.PromptInjected { text: "hi".clone() }, quit)
         assert state.frame.text.contains("> hi")
+        assert state.queued_prompts == 0u64
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
@@ -7880,13 +8070,25 @@ test "slash help and model picker switch active model" {
         let _ = composer_on_key(mut state, enter3, sink)
         assert state.overlay.kind is .Picker && state.overlay.target is .Model
         assert state.overlay.items[state.overlay.selected].value == "m1"
-        // A second Enter on the model row picks it.
+        // A second Enter on the model row stages the pick and asks for the
+        // reasoning effort before the switch is committed.
         let enter4 = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         let _ = composer_on_key(mut state, enter4, sink)
+        assert state.overlay.kind is .Picker && state.overlay.target is .Effort
+        assert state.overlay.title == "Reasoning effort for m1"
+        assert state.overlay.pending_model == "m1"
+        // Nothing is committed while the effort picker is open.
+        assert state.config.model == "m2"
+        assert state.config.context_window == 32768u64
+        // Choosing an effort commits model and effort together.
+        let enter5 = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, enter5, sink)
         assert state.config.model == "m1"
         assert state.config.context_window == 8192u64
         assert state.metrics.model == "m1"
         assert state.overlay.kind is .None
+        // The switch lands a transcript line naming the model and the effort.
+        assert state.frame.text.contains("switched to m1 (")
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -8029,27 +8231,26 @@ test "slash new starts a new session path and asks producer to switch" {
         let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         state.composer.set_text("/new".clone())
         let _ = composer_on_key(mut state, enter, sink)
-        assert state.config.session_path != "/sessions/current.jsonl"
-        assert state.config.session_path.starts_with("/home/u/.bloodpi/sessions/")
-        assert state.config.session_path.ends_with("/session.jsonl")
-        assert state.session_path == state.config.session_path
-        assert state.status_note.starts_with("new session:")
-        let received_new = false
-        let received_reload = false
-        let n = prompt_ch.len()
-        let i = 0u64
-        while i < n {
-            match prompt_ch.try_recv() {
-                .Ok(TuiInput.NewSession { path, .. }) => {
-                    assert path == state.config.session_path
-                    received_new = true
-                },
-                .Ok(TuiInput.ReloadConfig) => received_reload = true,
-                _ => {},
-            }
-            i = i + 1u64
-        }
-        assert received_new && received_reload
+        // The composer only allocates the path and queues the switch: the
+        // producer owns the journal (lease, header, workspace) and reports
+        // the confirmed path back with SessionChanged. Nothing about the live
+        // session changes until then.
+        assert state.config.session_path == "/sessions/current.jsonl"
+        assert state.switching_session
+        assert state.status_note == "opening new session…"
+        let requested = match prompt_ch.try_recv() { .Ok(TuiInput.NewSession { path, .. }) => path, _ => "".clone() }
+        assert requested.starts_with("/home/u/.bloodpi/sessions/")
+        assert requested.ends_with("/session.jsonl")
+
+        // The producer's confirmation applies the path and lands the note.
+        let quit = std.sync.Atomic.new<u64>(0)
+        let _ = composer_update(mut state, TuiMsg.TranscriptReset { text: "".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: requested.clone(), title: "New session".clone(), resumed: true }, quit)
+        let _ = composer_update(mut state, TuiMsg.Status { text: "new session ready".clone() }, quit)
+        assert !state.switching_session
+        assert state.config.session_path == requested
+        assert state.session_path == requested
+        assert state.frame.text.contains("new session ready")
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -8061,19 +8262,19 @@ test "minimal mode hides raw reasoning behind a live spinner indicator" {
     let quit = std.sync.Atomic.new<u64>(0)
     // Minimal is the default: raw reasoning never enters the transcript.
     let _ = composer_update(mut state, TuiMsg.Reasoning { delta: "thinking".clone() }, quit)
-    assert state.frame.text == "${TUI_THINKING_PREFIX} -"
+    assert state.frame.text == "${TUI_THINKING_PREFIX} —"
     assert state.thinking_indicator_live
     // Later deltas while live are ignored (no growth, no raw text).
     let action = composer_update(mut state, TuiMsg.Reasoning { delta: "more".clone() }, quit)
     assert action is .None
-    assert state.frame.text == "${TUI_THINKING_PREFIX} -"
+    assert state.frame.text == "${TUI_THINKING_PREFIX} —"
     // The spinner ticks cycle the glyph in place.
     let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
     assert state.frame.text == "${TUI_THINKING_PREFIX} /"
     let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
     let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
     let _ = composer_update(mut state, TuiMsg.SpinnerTick, quit)
-    assert state.frame.text == "${TUI_THINKING_PREFIX} -"
+    assert state.frame.text == "${TUI_THINKING_PREFIX} —"
     // Answer text settles the indicator to its static row; the short run
     // buffers until Done.
     let _ = composer_update(mut state, TuiMsg.Text { delta: "answer".clone() }, quit)
@@ -8084,7 +8285,7 @@ test "minimal mode hides raw reasoning behind a live spinner indicator" {
     assert state.frame.text == "${TUI_THINKING_PREFIX}\nanswer"
     // A fresh reasoning block starts a new live indicator.
     let _ = composer_update(mut state, TuiMsg.Reasoning { delta: "again".clone() }, quit)
-    assert state.frame.text == "${TUI_THINKING_PREFIX}\nanswer\n${TUI_THINKING_PREFIX} -"
+    assert state.frame.text == "${TUI_THINKING_PREFIX}\nanswer\n${TUI_THINKING_PREFIX} —"
     }
 }
 
@@ -8302,15 +8503,21 @@ test "session slash actions rename and fork; deletion requires browser confirmat
         let quit = std.sync.Atomic.new<u64>(0u64)
         let _ = composer_update(mut state, .SessionChanged { path: "/sessions/forked.jsonl", title: "Renamed session", resumed: true }, quit)
 
+        // Deletion now goes through the session browser: the command opens
+        // the picker, Delete arms a confirmation on the highlighted row, and
+        // only a following `y` queues the deletion (the active session is
+        // refused). Nothing is removed while the confirmation is pending.
         state.composer.set_text("/sessions delete".clone())
-        let _ = composer_on_key(mut state, enter, sink)
-        assert state.session_path == "/sessions/forked.jsonl"
-        assert std.sys.Fs.exists("/sessions/forked.jsonl") ?? false
-
-        state.composer.set_text("/sessions delete confirm".clone())
         let _ = composer_on_key(mut state, enter, sink)
         assert state.overlay.target is .Session
         assert state.session_path == "/sessions/forked.jsonl"
+        assert std.sys.Fs.exists("/sessions/forked.jsonl") ?? false
+
+        // The current session cannot be deleted; the note says so and no
+        // confirmation is armed.
+        let del = terminal.Event.Key { code: terminal.KEY_DELETE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{7f}', us_key: Option<u32>.None }
+        let _ = composer_on_key(mut state, del, sink)
+        assert state.overlay.confirm_delete is .None
         assert std.sys.Fs.exists("/sessions/forked.jsonl") ?? false
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
@@ -8402,6 +8609,68 @@ test "history renderer includes user assistant reasoning and tools" {
     assert rendered.contains("|body|$ echo hi")
     assert rendered.contains("|out|hi")
     assert rendered.contains("|foot|1|0")
+}
+
+test "tool call renders a pending box immediately and result replaces it in place" {
+    provide { std.sys.Env.Test } {
+        let quit = std.sync.Atomic.new<u64>(0u64)
+        let state = ComposerState.new()
+        let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "c1".clone(), name: "bash".clone(), arguments: "{\"command\":\"echo hi\"}".clone() }, quit)
+        let pending_app = tui.TestApp.new<TuiMsg>(80, 28)
+        pending_app.draw { mut v => composer_draw(mut state, mut v) }
+        assert pending_app.contains("Run shell command")
+        assert pending_app.contains("$ echo hi")
+        assert pending_app.contains("… running")
+        assert !pending_app.contains("Output")
+        let _ = composer_update(mut state, TuiMsg.ToolCallEnded { call_id: "c1".clone(), name: "bash".clone(), ok: true, duration_ms: 1500u64 }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolResult { call_id: "c1".clone(), ok: true, output: "hi".clone(), error: "".clone() }, quit)
+        let done_app = tui.TestApp.new<TuiMsg>(80, 28)
+        done_app.draw { mut v => composer_draw(mut state, mut v) }
+        assert done_app.contains("Output")
+        assert done_app.contains("hi")
+        assert done_app.contains("1.5s")
+        assert std.text.split(state.frame.text.clone(), "BPFLOW|open|").len() == 2u64
+    }
+}
+
+test "parallel pending tool boxes each replace their own entry" {
+    provide { std.sys.Env.Test } {
+        let quit = std.sync.Atomic.new<u64>(0u64)
+        let state = ComposerState.new()
+        let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "a".clone(), name: "bash".clone(), arguments: "{\"command\":\"printf a\"}".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "b".clone(), name: "read".clone(), arguments: "{\"path\":\"/b.txt\"}".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolResult { call_id: "a".clone(), ok: true, output: "A".clone(), error: "".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolResult { call_id: "b".clone(), ok: true, output: "B".clone(), error: "".clone() }, quit)
+        let app = tui.TestApp.new<TuiMsg>(80, 32)
+        app.draw { mut v => composer_draw(mut state, mut v) }
+        assert app.contains("$ printf a") && app.contains("A")
+        assert app.contains("Read /b.txt") && app.contains("B")
+        assert !app.contains("… running")
+        assert std.text.split(state.frame.text.clone(), "BPFLOW|open|").len() == 3u64
+    }
+}
+
+test "history replay preserves failed tool status duration and errors" {
+    let conversation = Conversation.new("sys", 4u64)
+    conversation.append_user("run")
+    let call = ToolCall { id: "c1".clone(), name: "bash".clone(), arguments: "{\"command\":\"echo hi\"}".clone() }
+    conversation.messages.push(Message { role: "assistant".clone(), content: "".clone(), tool_calls: [call], tool_call_id: .None, stop_reason: .None, error_message: .None, reasoning: .None })
+    conversation.messages.push(Message { role: "tool".clone(), content: "partial\ntimed out".clone(), tool_calls: [], tool_call_id: .Some("c1".clone()), stop_reason: .None, error_message: .Some("timed out".clone()), duration_ms: .Some(1500u64) })
+    let rendered = render_conversation_history(conversation, false)
+    assert rendered.contains("|foot|0|1500")
+    assert rendered.contains("|out|timed out")
+    assert !rendered.contains("|out|partial")
+}
+
+test "history replay renders full thinking like live streaming and failed assistant errors" {
+    let conversation = Conversation.new("sys", 4u64)
+    conversation.append_user("run")
+    conversation.messages.push(Message { role: "assistant".clone(), content: "answer".clone(), tool_calls: [], tool_call_id: .None, stop_reason: .None, error_message: .None, reasoning: .Some("line1\nline2\n\nline3".clone()) })
+    conversation.messages.push(Message { role: "assistant".clone(), content: "".clone(), tool_calls: [], tool_call_id: .None, stop_reason: .Some("error".clone()), error_message: .Some("HTTP 429".clone()), reasoning: .None })
+    let rendered = render_conversation_history(conversation, true)
+    assert rendered.contains("  ∴ line1\nline2\n\nline3\nanswer\n")
+    assert !rendered.contains("  ∴ line2")
+    assert rendered.contains("✘ Error: HTTP 429")
 }
 
 test "help overlay scrolls to long text and stays closable" {
@@ -8808,6 +9077,44 @@ test "session picker lists saved sessions and Enter resumes the selected one" {
         let quit = std.sync.Atomic.new<u64>(0u64)
         let _ = composer_update(mut state, .SessionChanged { path, title: "One", resumed: true }, quit)
         assert state.session_path == requested
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "session picker arms deletion on Delete and queues it only on y" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        let path = create_session("/sessions".clone(), "one".clone(), "t1".clone(), "id1".clone(), "/work".clone(), .Some("One".clone())) ?? ""
+        assert !path.is_empty()
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let state = ComposerState.with_config(Config { session_path: "/sessions/old.jsonl", ..Config.default() }, "".clone())
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let del = terminal.Event.Key { code: terminal.KEY_DELETE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{7f}', us_key: Option<u32>.None }
+        let y = terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS, key: 'y', us_key: Option<u32>.None }
+        let n = terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS, key: 'n', us_key: Option<u32>.None }
+
+        state.composer.set_text("/sessions".clone())
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.overlay.target is PickerTarget.Session
+
+        // Delete arms a confirmation; nothing is queued until `y`.
+        let _ = composer_on_key(mut state, del, sink)
+        let armed = match state.overlay.confirm_delete { .Some(target) => target, .None => "".clone() }
+        assert armed == path
+        assert prompt_ch.len() == 0u64
+        // Any other key cancels the pending confirmation.
+        let _ = composer_on_key(mut state, n, sink)
+        assert state.overlay.confirm_delete is .None
+        assert prompt_ch.len() == 0u64
+
+        // Delete then `y` queues the deletion for the highlighted row.
+        let _ = composer_on_key(mut state, del, sink)
+        let _ = composer_on_key(mut state, y, sink)
+        assert state.overlay.confirm_delete is .None
+        let queued = match prompt_ch.try_recv() { .Ok(TuiInput.DeleteSession { path: target }) => target, _ => "".clone() }
+        assert queued == path
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
     }
@@ -9589,5 +9896,167 @@ test "turn cancel watchdog ends the turn gracefully and the next turn runs clean
         std.sync.Sink.release(move producer_sink)
         std.sync.Sink.release(move compaction_sink)
         terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "a new session resets the KV gauge and header accounting" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let state = ComposerState.with_config(Config { model: "big".clone(), context_window: 128_000u64, ..Config.default() }, "".clone())
+        let quit = std.sync.Atomic.new<u64>(0)
+        // A finished turn: 90K of a 128K window, cached reads, a tool round.
+        let usage = StreamUsage { prompt_tokens: 90_000u64, completion_tokens: 400u64, total_tokens: .None, cached_tokens: 60_000u64 }
+        let _ = composer_update(mut state, TuiMsg.Usage { usage, model: "big".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "c1".clone(), name: "read".clone(), arguments: "{}" }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolCallEnded { call_id: "c1".clone(), name: "read".clone(), ok: true, duration_ms: 3u64 }, quit)
+        assert state.metrics.kv_percent() == 70u64
+        assert state.metrics.cache_hit_percent() == 66u64
+        assert state.metrics.turns == 1u64
+
+        // The session swaps to a fresh one: the old turn's numbers must not
+        // bleed into a conversation that has not sent a request yet.
+        let _ = composer_update(mut state, TuiMsg.TranscriptReset { text: "".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/sessions/new.jsonl".clone(), title: "New session".clone(), resumed: true }, quit)
+        assert state.metrics.kv_percent() == 0u64
+        assert state.metrics.prompt_tokens == 0u64
+        assert state.metrics.cached_tokens == 0u64
+        assert state.metrics.turns == 0u64
+        assert state.metrics.tools_started == 0u64
+        assert state.metrics.tools_done == 0u64
+        // The window still reflects the active model, not a stale session view.
+        assert state.metrics.context_window == 128_000u64
+        assert state.metrics.model == "big"
+    }
+}
+
+test "switching model via /model asks for effort and reports the switch" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let config = Config {
+            model: "m2".clone(),
+            context_window: 32768u64,
+            max_tokens: 2048u64,
+            models: [
+                ModelProfile { id: "m1".clone(), context_window: 131072u64, max_output_tokens: 8192u64, local: true },
+                ModelProfile { id: "m2".clone(), context_window: 32768u64, max_output_tokens: 2048u64, local: true },
+            ],
+            ..Config.default()
+        }
+        let state = ComposerState.with_config(config, "".clone())
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        state.composer.set_text("/model m1".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        // The pick asks for the effort before committing; the model is staged.
+        assert state.overlay.kind is .Picker && state.overlay.target is .Effort
+        assert state.overlay.pending_model == "m1"
+        assert state.config.model == "m2"
+        // Pick "high" (index 5 in EFFORT_LEVELS) and activate.
+        let high_index = 5u64
+        state.overlay.selected = high_index
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.config.model == "m1"
+        assert state.config.context_window == 131072u64
+        assert state.config.max_tokens == 8192u64
+        assert state.config.resolved_reasoning_effort() == "high"
+        assert state.metrics.model == "m1"
+        assert state.metrics.context_window == 131072u64
+        assert state.frame.text.contains("switched to m1 (high)")
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "cancelling the effort picker cancels the whole model switch" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let config = Config {
+            model: "m2".clone(),
+            context_window: 32768u64,
+            models: [
+                ModelProfile { id: "m1".clone(), context_window: 131072u64, max_output_tokens: 4096u64, local: true },
+                ModelProfile { id: "m2".clone(), context_window: 32768u64, max_output_tokens: 4096u64, local: true },
+            ],
+            ..Config.default()
+        }
+        let state = ComposerState.with_config(config, "".clone())
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\u{1b}', us_key: Option<u32>.None }
+        state.composer.set_text("/model m1".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.overlay.kind is .Picker && state.overlay.target is .Effort
+        assert state.config.model == "m2"
+        // Esc drops the staged switch: nothing was persisted, so the old
+        // model and its window stay active.
+        let _ = composer_on_key(mut state, esc, sink)
+        assert state.overlay.kind is .None
+        assert state.config.model == "m2"
+        assert state.config.context_window == 32768u64
+        assert state.metrics.model == "m2"
+        assert state.frame.text.contains("model switch cancelled")
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "a profile-masked model switch commits immediately with the override warning" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let sink = prompt_ch.sink()
+        let work = UserProfile { name: "work".clone(), settings: r#"{"model":"work-model"}"#.clone() }
+        let file = Config {
+            model: "base-model".clone(),
+            active_profile: "work".clone(),
+            profiles: [work],
+            models: [
+                ModelProfile { id: "base-model".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+                ModelProfile { id: "second-model".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ],
+            ..Config.default()
+        }
+        let state = ComposerState.new()
+        state.file_config = file.clone()
+        let resolved = match resolve_effective_config(file) { .Ok(value) => value, .Err(_) => Config.default() }
+        state.config = resolved.with_env()
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        state.composer.set_text("/model second-model".clone())
+        let _ = composer_on_key(mut state, enter, sink)
+        // No effort picker: a masked pick would never reach the wire, so the
+        // switch is recorded with the warning instead of asking for an effort.
+        assert state.overlay.kind is .None
+        assert state.file_config.model == "second-model"
+        assert state.status_note.contains("profile 'work'")
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "/model next cycles the model and asks for effort before committing" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let config = Config {
+            model: "m1".clone(),
+            context_window: 8192u64,
+            max_tokens: 1024u64,
+            models: [
+                ModelProfile { id: "m1".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+                ModelProfile { id: "m2".clone(), context_window: 65536u64, max_output_tokens: 4096u64, local: true },
+            ],
+            ..Config.default()
+        }
+        let state = ComposerState.with_config(config, "".clone())
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        state.composer.set_text("/model next".clone())
+        let _ = composer_on_key(mut state, enter.clone(), sink)
+        assert state.overlay.kind is .Picker && state.overlay.target is .Effort
+        assert state.overlay.pending_model == "m2"
+        assert state.config.model == "m1"
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.config.model == "m2"
+        assert state.config.context_window == 65536u64
+        assert state.frame.text.contains("switched to m2 (")
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
     }
 }

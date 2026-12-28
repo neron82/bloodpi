@@ -26,7 +26,8 @@ pub fn Conversation.append_assistant(mut conversation: Conversation, move messag
 }
 
 priv fn append_tool_result(mut conversation: Conversation, move result: ToolResult) {
-    let ToolResult { call_id, ok, output, error, .. } = result
+    let ToolResult { call_id, ok, output, error, duration_ms, .. } = result
+    let error_message: Option<str> = if ok { std.Option.None } else { std.Option.Some(error.clone()) }
     let content = if ok || error.is_empty() {
         output
     } else if output.is_empty() {
@@ -39,6 +40,8 @@ priv fn append_tool_result(mut conversation: Conversation, move result: ToolResu
         content,
         tool_calls: [],
         tool_call_id: .Some(call_id),
+        error_message,
+        duration_ms,
     })
 }
 
@@ -104,9 +107,11 @@ test "failed tool results retain output and error for provider feedback" {
         tool_calls: [ToolCall { id: "c1", name: "bash", arguments: "{}" }],
         tool_call_id: .None,
     }
-    let results: Vec<ToolResult> = [ToolResult { call_id: "c1", ok: false, output: "partial", error: "timed out" }]
+    let results: Vec<ToolResult> = [ToolResult { call_id: "c1", ok: false, output: "partial", error: "timed out", duration_ms: .Some(42u64) }]
     conversation.record_turn_result(AgentTurn { message, results, unresolved_tool_call_ids: [] })
     assert conversation.messages[1].content == "partial\ntimed out"
+    assert conversation.messages[1].error_message == .Some("timed out")
+    assert conversation.messages[1].duration_ms is .Some(42u64)
 }
 
 test "conversation enforces turn budget" {

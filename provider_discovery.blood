@@ -110,10 +110,26 @@ priv fn classify_request_error(url: str, kind: http.RequestError) -> DiscoveryEr
     }
 }
 
+/// True when a discovery request to `url` may carry `bearer`. Mirrors the
+/// transport layer's bearer policy (`provider_url_safe_for_bearer` with the
+/// key present only when a token is actually attached): a keyless request is
+/// always allowed to proceed, while a token is refused for cleartext `http://`
+/// non-loopback hosts and for non-http(s) schemes.
+priv fn discovery_bearer_allowed(url: str, bearer: str) -> bool {
+    if bearer.is_empty() {
+        return true
+    }
+    provider_url_safe_for_bearer(url, true)
+}
+
 /// GET `url` as a fully buffered body, bounded by DISCOVERY_MAX_RESPONSE_BYTES
 /// and timed by the Config timeout policy. Provider headers and an optional
-/// bearer token are applied before the request is sent. Non-2xx responses
-/// fail with `HttpStatus`; an over-cap body fails with `BodyTooLarge`.
+/// bearer token are applied before the request is sent; a token is only
+/// attached when `discovery_bearer_allowed` permits it, mirroring the
+/// transport layer's bearer policy, so a cleartext http URL for a non-loopback
+/// host never receives the token (such a refusal fails with `Transport`).
+/// Keyless requests proceed unchanged. Non-2xx responses fail with
+/// `HttpStatus`; an over-cap body fails with `BodyTooLarge`.
 priv fn discovery_get_bytes_with_auth(
     config: Config,
     url: str,
@@ -141,6 +157,13 @@ priv fn discovery_get_bytes_with_auth(
         }
         mut_req = .Some(value)
     }
+    if !discovery_bearer_allowed(url, bearer) {
+        fail DiscoveryError.Transport {
+            url: url.clone(),
+            detail: "refusing to send bearer token: credentials require https or a loopback http host; cleartext http to a non-loopback host is refused".clone()
+        }
+    }
+
     if !bearer.is_empty() {
         let .Some(current) = mut_req else {
             fail DiscoveryError.Transport { url: url.clone(), detail: "invalid provider credentials".clone() }
@@ -551,6 +574,17 @@ test "discovery timeout mirrors config timeout policy" {
     assert timeout.headers_ms == 2222
     assert timeout.idle_ms == 3333
     assert timeout.total_ms == 4444
+}
+
+test "discovery bearer gate mirrors the transport bearer policy" {
+    // Loopback http with a token is the configured local-engine shape.
+    assert discovery_bearer_allowed("http://127.0.0.1:8080/v1", "secret-token")
+    assert discovery_bearer_allowed("http://localhost:11434/v1", "secret-token")
+    // Cleartext http to a non-loopback host must never carry the token.
+    assert !discovery_bearer_allowed("http://api.example.com/v1", "secret-token")
+    // https is always allowed, and a keyless request always proceeds.
+    assert discovery_bearer_allowed("https://api.example.com/v1", "secret-token")
+    assert discovery_bearer_allowed("http://api.example.com/v1", "")
 }
 
 test "openai probe parses stubbed models roster and records bounded request" {

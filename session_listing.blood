@@ -240,6 +240,8 @@ priv fn decode_session_prefix(view: [u8]) -> Option<str> {
         while i > 0 {
             i = i - 1
             if view[i] == 10u8 {
+                // Cut at the newline so only complete lines are decoded.
+                cut = i
                 return try { .Some(std.text.from_utf8_slice(view[0..cut])?) } catch { std.Malformed { .. } => .None }
             }
         }
@@ -448,4 +450,14 @@ test "session listing resolves display titles from metadata or the first user me
         let empty = find_session_by_path("/sessions", "empty.jsonl")?
         assert empty is .Some(row) && row.display_title == "e-1"
     }
+}
+
+test "decode session prefix retries complete lines when the window cuts a scalar" {
+    // Newline at index 3, then a truncated 3-byte scalar: the direct decode
+    // fails and the fallback must decode the complete lines only.
+    assert decode_session_prefix([97u8, 98u8, 99u8, 10u8, 226u8]) == .Some("abc")
+    // A window that ends on a boundary decodes directly.
+    assert decode_session_prefix([97u8, 98u8, 99u8]) == .Some("abc")
+    // No newline to cut at: nothing complete to retry with.
+    assert decode_session_prefix([226u8, 130u8]) is .None
 }

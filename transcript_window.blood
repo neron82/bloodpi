@@ -353,6 +353,134 @@ pub fn transcript_append(mut w: TranscriptWindow, chunk: str) -> u64 {
     entry_id
 }
 
+/// Appends a complete multi-line block as one logical entry. Unlike the
+/// token-level stream path a block never coalesces into the open tail row:
+/// any open stream row is closed first, so the block starts on a fresh row.
+/// The text is split on "\n" and each line becomes one row with a cached
+/// wrapped height, so explicit blank lines are preserved verbatim; a trailing
+/// newline closes the last line instead of adding an empty row. Returns
+/// the entry's stable id. An empty chunk appends nothing and returns the id
+/// the next entry would take.
+pub fn transcript_append_block(mut w: TranscriptWindow, chunk: str) -> u64 {
+    if chunk.is_empty() {
+        return w.next_entry_id
+    }
+    w.stream_open = false
+    let entry_id = w.next_entry_id
+    w.next_entry_id = entry_id + 1u64
+    let wrapped: u64 = 0u64
+    let row_count: u64 = 0u64
+    let parts = std.text.split(chunk, "\n")
+    let part_count = parts.len()
+    let i = 0u64
+    while i < part_count {
+        let is_last = i + 1u64 == part_count
+        let line = parts[i].clone()
+        // A trailing newline closes the final line instead of adding a blank row.
+        if !(is_last && line.is_empty()) {
+            let h = transcript_push_line(mut w, line)
+            wrapped += h
+            row_count += 1u64
+        }
+        i = i + 1u64
+    }
+    w.entries.push(TranscriptEntryMeta { entry_id: entry_id, row_count: row_count, wrapped_lines: wrapped })
+    transcript_apply_retention(mut w)
+    entry_id
+}
+
+/// Replaces the content of the entry carrying `entry_id` (the editing case:
+/// a message rewritten in place). Rows before the entry are untouched; the
+/// replaced entry's rows are rebuilt with fresh row ids, while every later
+/// entry's rows are re-appended unchanged so their stable ids and heights
+/// survive. Only the replaced entry's cached metadata is recomputed, plus
+/// the cumulative prefix from its first row onward. Returns the affected
+/// entry's stable id. An empty chunk removes the entry entirely. When no
+/// entry carries `entry_id`, nothing happens and the next-entry id is
+/// returned.
+pub fn transcript_replace_entry(mut w: TranscriptWindow, entry_id: u64, chunk: str) -> u64 {
+    let n_entries = w.entries.len()
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < n_entries {
+        let meta = transcript_entry_meta_at(w.entries, i)
+        if meta.entry_id == entry_id {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let target = match found {
+        .Some(v) => v,
+        .None => return w.next_entry_id,
+    }
+    let old = transcript_entry_meta_at(w.entries, target)
+    let row_start: u64 = 0u64
+    let j = 0u64
+    while j < target {
+        row_start += transcript_entry_meta_at(w.entries, j).row_count
+        j = j + 1u64
+    }
+    let row_end = row_start + old.row_count
+    // Preserve the tail so its rows keep their stable ids and heights.
+    let tail_rows: Vec<TranscriptRow> = Vec.new<TranscriptRow>()
+    let r = row_end
+    while r < w.rows.len() {
+        match w.rows.get_cloned(r) {
+            .Some(row) => tail_rows.push(row),
+            .None => {},
+        }
+        r = r + 1u64
+    }
+    let tail_entries: Vec<TranscriptEntryMeta> = Vec.new<TranscriptEntryMeta>()
+    let e = target + 1u64
+    while e < n_entries {
+        tail_entries.push(transcript_entry_meta_at(w.entries, e))
+        e = e + 1u64
+    }
+    w.rows.truncate(row_start)
+    w.prefix.truncate(row_start + 1u64)
+    w.entries.truncate(target)
+    w.total_height = transcript_prefix_at(w.prefix, row_start)
+    if !chunk.is_empty() {
+        let wrapped: u64 = 0u64
+        let row_count: u64 = 0u64
+        let parts = std.text.split(chunk, "\n")
+        let part_count = parts.len()
+        let i = 0u64
+        while i < part_count {
+            let is_last = i + 1u64 == part_count
+            let line = parts[i].clone()
+            // A trailing newline closes the final line instead of adding a blank row.
+            if !(is_last && line.is_empty()) {
+                let h = transcript_push_line(mut w, line)
+                wrapped += h
+                row_count += 1u64
+            }
+            i = i + 1u64
+        }
+        w.entries.push(TranscriptEntryMeta { entry_id: entry_id, row_count: row_count, wrapped_lines: wrapped })
+    }
+    let t = 0u64
+    while t < tail_rows.len() {
+        match tail_rows.get_cloned(t) {
+            .Some(row) => {
+                let h = row.height
+                w.rows.push(row)
+                w.total_height += h
+                w.prefix.push(w.total_height)
+            },
+            .None => {},
+        }
+        t = t + 1u64
+    }
+    for meta in tail_entries {
+        w.entries.push(meta)
+    }
+    transcript_apply_retention(mut w)
+    entry_id
+}
+
 /// Appends pre-sanitized display rows as one logical entry: each slice
 /// element becomes one row verbatim (no newline splitting). Returns the
 /// entry's stable id. An empty slice appends nothing and returns the id the
@@ -710,4 +838,29 @@ test "transcript window keeps the visible window bounded over 10k rows" {
     // The pure selection path allocates nothing (budget-trapped helper).
     let range = budget_transcript_visible_range(w, 24u64, 8u64)
     assert range.first_row == 9968u64 && range.end_row == 10000u64
+}
+
+test "transcript block append and entry replacement preserve tail rows" {
+    let w = transcript_window_new(0u64, 80u64)
+    let head = transcript_append(mut w, "head")
+    assert head == 0u64
+    let block = transcript_append_block(mut w, "open\nbody\nfoot\n")
+    assert block == 1u64
+    assert transcript_row_count(w) == 4u64
+    assert transcript_entry_count(w) == 2u64
+    assert transcript_row_at(w, 1u64) is .Some(r) && r.text == "open"
+    assert transcript_row_at(w, 3u64) is .Some(r) && r.text == "foot"
+    let tail = transcript_append(mut w, "after")
+    assert tail == 2u64
+    let replaced = transcript_replace_entry(mut w, block, "open\nbody\nout\nfoot\n")
+    assert replaced == block
+    assert transcript_row_count(w) == 6u64
+    assert transcript_entry_count(w) == 3u64
+    assert transcript_row_at(w, 0u64) is .Some(r) && r.text == "head"
+    assert transcript_row_at(w, 1u64) is .Some(r) && r.text == "open"
+    assert transcript_row_at(w, 3u64) is .Some(r) && r.text == "out"
+    assert transcript_row_at(w, 4u64) is .Some(r) && r.text == "foot"
+    assert transcript_row_at(w, 5u64) is .Some(r) && r.text == "after"
+    assert transcript_total_height(w) == 6u64
+    assert w.prefix[w.prefix.len() - 1u64] == w.total_height
 }

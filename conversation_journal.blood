@@ -13,11 +13,13 @@ namespace bloodpi
 //   the reference `SessionMessageEntry`. The harness `Message` is flat; the
 //   fields map as role->role, content->content, tool_calls->toolCalls (each
 //   `{id,name,arguments}`), tool_call_id->toolCallId, stop_reason->stopReason,
-//   error_message->errorMessage, reasoning->reasoning. `toolCalls` is emitted
-//   only when non-empty; empty optional fields are omitted. `reasoning` is
-//   omitted when `None` or empty, and a non-string `reasoning` value marks the
-//   whole message entry malformed (journals without the key decode to `.None`,
-//   so pre-reasoning journals round-trip unchanged).
+//   error_message->errorMessage, reasoning->reasoning,
+//   duration_ms->durationMs. `toolCalls` is emitted only when non-empty; empty
+//   optional fields are omitted. `reasoning` is omitted when `None` or empty,
+//   and a non-string `reasoning` value marks the whole message entry malformed
+//   (journals without the key decode to `.None`, so pre-reasoning journals
+//   round-trip unchanged). `durationMs` is emitted only when positive, and a
+//   non-number `durationMs` value marks the whole message entry malformed.
 //   Deviations from the reference `AgentMessage`: `content` is a plain string
 //   (the reference allows content blocks), `toolCalls[].arguments` keeps the
 //   harness's raw string (the reference stores a JSON object), and the
@@ -809,6 +811,16 @@ priv fn conversation_journal_message_payload(message: Message) -> std.json.Value
         },
         .None => (),
     }
+    // `durationMs` rides the message payload only when a positive duration was
+    // recorded, so messages without one round-trip unchanged.
+    match message.duration_ms {
+        .Some(duration) => {
+            if duration > 0u64 {
+                inner.push("durationMs", .Number { value: std.json.Number { text: "${duration}" } })
+            }
+        },
+        .None => (),
+    }
     let payload: std.json.ObjectBuilder = std.json.object()
     payload.push("message", std.json.ObjectBuilder.finish(inner))
     std.json.ObjectBuilder.finish(payload)
@@ -902,7 +914,15 @@ priv fn conversation_journal_message_from_payload(payload: std.json.Value) -> Op
         .Some(.Some(text)) => reasoning = .Some(text),
         .None => (),
     }
-    .Some(Message { role, content, tool_calls, tool_call_id, stop_reason, error_message, reasoning })
+    // `durationMs`: absent decodes to `.None`, a non-number value marks the
+    // message malformed, and a number decodes as-is.
+    let duration_ms: Option<u64> = .None
+    match conversation_journal_optional_u64(message, "durationMs") {
+        .Some(.None) => return .None,
+        .Some(.Some(value)) => duration_ms = .Some(value),
+        .None => (),
+    }
+    .Some(Message { role, content, tool_calls, tool_call_id, stop_reason, error_message, reasoning, duration_ms })
 }
 
 /// Decodes one `toolCalls[]` element into a `ToolCall`, or `.None` when any of
@@ -940,6 +960,23 @@ priv fn conversation_journal_optional_str(message: std.json.Value, key: str) -> 
     }
 }
 
+/// Decodes one optional `u64` field of the wire message object, with the same
+/// three-way shape as `conversation_journal_optional_str`: `.None` when the key
+/// is absent, `.Some(.None)` when the key holds a non-number (or an
+/// out-of-range number), `.Some(.Some(value))` for the decoded number.
+priv fn conversation_journal_optional_u64(message: std.json.Value, key: str) -> Option<Option<u64>> {
+    let field: Option<std.json.Value> = conversation_journal_field(message, key)
+    match field {
+        .None => .None,
+        .Some(value) => {
+            match conversation_journal_value_u64(value) {
+                .Some(parsed) => .Some(.Some(parsed)),
+                .None => .Some(.None),
+            }
+        },
+    }
+}
+
 /// The value at `key`, or `.None` when the key is missing or `value` is not an
 /// object.
 priv fn conversation_journal_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -971,17 +1008,23 @@ priv fn conversation_journal_str_at(value: std.json.Value, key: str) -> Option<s
 priv fn conversation_journal_u64_at(value: std.json.Value, key: str) -> Option<u64> {
     let field: Option<std.json.Value> = conversation_journal_field(value, key)
     match field {
-        .Some(inner) => match inner {
-            .Number { value: number } => {
-                let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
-                    std.Malformed { .. } => .None,
-                    std.Overflow { .. } => .None,
-                }
-                parsed
-            },
-            _ => .None,
-        },
+        .Some(inner) => conversation_journal_value_u64(inner),
         .None => .None,
+    }
+}
+
+/// A JSON number value as `u64`, or `.None` for any other kind (or an
+/// out-of-range/integral-violating number).
+priv fn conversation_journal_value_u64(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number { value: number } => {
+            let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            parsed
+        },
+        _ => .None,
     }
 }
 
@@ -1478,4 +1521,25 @@ test "conversation journal round-trips multiline and quoted content through the 
     let rebuilt = conversation_from_journal(loaded.entries)
     assert rebuilt.messages.len() == 1
     assert rebuilt.messages[0].content == "first line\nsecond \"quoted\" line\tcafé"
+}
+
+test "conversation journal preserves tool error status and duration" {
+    let conversation = Conversation.new("sys", 2)
+    let message = Message {
+        role: "assistant",
+        content: "",
+        tool_calls: [ToolCall { id: "c1".clone(), name: "bash".clone(), arguments: "{}".clone() }],
+        tool_call_id: .None,
+    }
+    let results: Vec<ToolResult> = [ToolResult { call_id: "c1".clone(), ok: false, output: "partial".clone(), error: "timed out".clone(), duration_ms: .Some(1500u64) }]
+    conversation.record_turn_result(AgentTurn { message, results, unresolved_tool_call_ids: [] })
+    let (header, entries) = conversation_journal(conversation, "s1", "t0", "/w")
+    let text: str = journal_encode(header, entries)?
+    let loaded = journal_parse_lenient(text)
+    assert loaded.malformed_lines == 0
+    let rebuilt = conversation_from_journal(loaded.entries)
+    assert rebuilt.messages.len() == 2u64
+    assert rebuilt.messages[1u64].error_message is .Some("timed out")
+    assert rebuilt.messages[1u64].duration_ms is .Some(1500u64)
+    assert rebuilt.messages[1u64].content.contains("partial")
 }

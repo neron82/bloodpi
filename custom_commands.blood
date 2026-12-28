@@ -197,7 +197,9 @@ priv fn template_description(frontmatter_description: str, body: str) -> str {
             continue()
         }
         if line.len() > 60u64 {
-            let out: str = line[0..60u64].clone()
+            // 60 bytes may split a multi-byte scalar; back up to a boundary first.
+            let cut: u64 = std.text.floor_char_boundary(line, 60u64)
+            let out: str = line[0u64..cut].clone()
             out.push("...")
             return out
         }
@@ -571,6 +573,39 @@ test "command description falls back to the first non-empty body line" {
         let expected: str = long[0..60u64].clone()
         expected.push("...")
         assert cmds[1].description == expected
+    }
+}
+
+test "command description clips multi-byte body lines on a character boundary" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/.omp/commands")?
+        // 76 bytes: byte 60 falls inside the 20th "€" (1 + 3*19 = 58 is the last boundary).
+        let body: str = "a"
+        let i = 0u64
+        while i < 25u64 {
+            body.push("€")
+            i += 1u64
+        }
+        assert body.len() == 76u64 && !body.is_char_boundary(60u64)
+        std.sys.Fs.write_atomic("/proj/.omp/commands/wide.md", body.clone())?
+        let cmds = discover_custom_commands("/proj")
+        assert cmds.len() == 1u64
+        let expected: str = "a"
+        let j = 0u64
+        while j < 19u64 {
+            expected.push("€")
+            j += 1u64
+        }
+        expected.push("...")
+        assert cmds[0].description == expected
+        // A body that is multi-byte but fits in 60 bytes is returned untouched.
+        std.sys.Fs.write_atomic("/proj/.omp/commands/short.md", "€€€")?
+        let short = lookup_custom_command(discover_custom_commands("/proj"), "short")
+        if short is .Some(record) {
+            assert record.description == "€€€"
+        } else {
+            assert false
+        }
     }
 }
 

@@ -107,6 +107,8 @@ priv const GITHUB_WATCH_FAST_WINDOW_NS: u64 = 60_000_000_000
 priv const GITHUB_WATCH_MAX_POLL_FAILURES: u64 = 5
 priv const GITHUB_RUN_JOBS_PAGE_SIZE: u64 = 100
 
+priv const GITHUB_TOKEN_ENV_NAMES: [str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"]
+
 // ── op registry ────────────────────────────────────────────────────────────
 
 /// True when `op` names one of the twelve reference github operations.
@@ -231,6 +233,37 @@ pub fn github_default_host(env: view std.sys.EnvMap) -> str {
         .None => "github.com",
     }
     std.text.ascii_lower_str(host)
+}
+
+priv fn github_env_has_token(env: view std.sys.EnvMap) -> bool {
+    for name in GITHUB_TOKEN_ENV_NAMES {
+        match env.get(name) {
+            .Some(value) => {
+                if std.text.trim(value).len() > 0u64 {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+/// Refuses to send token env vars to untrusted hosts: trusts github.com and
+/// the configured GH_HOST instance only. An empty host means the default
+/// host (`gh` falls back to GH_HOST/github.com), so it is trusted.
+pub fn github_assert_host_trusted(host: view str, env: view std.sys.EnvMap) -> Option<str> {
+    if !github_env_has_token(env) {
+        return .None
+    }
+    if host.len() == 0u64 {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(host.to_owned())
+    if lower == "github.com" || lower == github_default_host(env) {
+        return .None
+    }
+    .Some("Refusing to send GitHub token environment variables to untrusted host '${host}': the host does not match github.com or the configured GH_HOST instance. Use a trusted host, or clear the token environment variables.")
 }
 
 // ── file_read path and line ranges ─────────────────────────────────────────
@@ -673,6 +706,9 @@ pub fn github_pr_create_argv(args: view std.json.Value) -> Result<Vec<str>, str>
 pub fn github_pr_update_argv(args: view std.json.Value) -> Result<Vec<str>, str> {
     let .Some(pr) = gh_pr_single_identifier(args) else {
         return Result.Err { error: "pr_update requires a single non-empty 'pr' identifier" }
+    }
+    if pr.starts_with("-") {
+        return Result.Err { error: "pr must not start with '-'" }
     }
     let title = gh_arg_text(args, "title")
     let body = gh_arg_text(args, "body")
@@ -2610,6 +2646,11 @@ priv fn github_try_current_repo(gh_path: view str, config: RunConfig, env: view 
 }
 
 priv fn github_fetch_contents(gh_path: view str, repo: view str, path: view str, branch: view str, config: RunConfig, env: view std.sys.EnvMap) -> Result<std.json.Value, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    // The ref may carry a model-supplied host; refuse before building argv.
+    match github_assert_host_trusted(github_parse_repo_ref(repo).0, env) {
+        .Some(message) => return .Err(message),
+        .None => {},
+    }
     let argv = github_file_read_argv(repo, path, branch)
     let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
     github_exec_json(argv, cmd, config, true)?
@@ -2833,6 +2874,11 @@ priv fn github_execute_search(call_id: view str, gh_path: view str, args: view s
         .Ok(value) => value,
         .Err(message) => return github_failure(call_id.to_owned(), message),
     }
+    // The scope host comes from a model-supplied repo ref; refuse first.
+    match github_assert_host_trusted(scope.host, env) {
+        .Some(message) => return github_failure(call_id.to_owned(), message),
+        .None => {},
+    }
     let argv = github_search_argv(endpoint, api_query, limit, scope.host, is_code)
     let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
     let response = match github_exec_json(argv, cmd, config, false)? {
@@ -2904,6 +2950,11 @@ priv fn github_execute_run_watch(call_id: view str, gh_path: view str, args: vie
                 },
             }
         }
+    }
+    // The resolved repo may carry a model-supplied host (GH_HOST below).
+    match github_assert_host_trusted(github_repo_host(repo), env) {
+        .Some(message) => return github_failure(call_id.to_owned(), message),
+        .None => {},
     }
     let run_id = reference.run_id
     if run_id == 0u64 {
@@ -3056,6 +3107,13 @@ pub fn github_run(call: view ToolCall, args: view std.json.Value, config: RunCon
     if std.tasks.scope_cancelled() {
         return github_failure(call_id, "cancelled")
     }
+    // pr_create/pr_update take a model-supplied repo that may name a host.
+    if op == "pr_create" || op == "pr_update" {
+        match github_assert_host_trusted(github_repo_host(gh_arg_text(args, "repo")), env) {
+            .Some(message) => return github_failure(call_id, message),
+            .None => {},
+        }
+    }
     if op == "pr_create" {
         let argv = match github_pr_create_argv(args) {
             Result.Ok { value } => value,
@@ -3089,6 +3147,13 @@ pub fn github_run(call: view ToolCall, args: view std.json.Value, config: RunCon
 priv fn github_execute_repo_view_with_id(call_id: view str, gh_path: view str, args: view std.json.Value, config: RunConfig, env: view std.sys.EnvMap) -> ToolResult needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let repo = gh_arg_text(args, "repo")
     let branch = gh_arg_text(args, "branch")
+    if repo.starts_with("-") {
+        return github_failure(call_id.to_owned(), "repo must not start with '-'")
+    }
+    match github_assert_host_trusted(github_repo_host(repo), env) {
+        .Some(message) => return github_failure(call_id.to_owned(), message),
+        .None => {},
+    }
     let argv = github_repo_view_argv(repo, branch)
     let cmd = github_build_command(gh_path, argv, github_timeout_ceiling_ms(config), .Some(github_child_env(env)))
     let value = match github_exec_json(argv, cmd, config, repo.len() > 0u64)? {
@@ -3165,6 +3230,30 @@ test "github repo refs split host and slug with a github.com default" {
     assert github_default_host(env) == "gh.enterprise.example"
     let empty = std.sys.EnvMap.empty()
     assert github_default_host(empty) == "github.com"
+}
+
+test "github host trust guard refuses untrusted hosts with a token env" {
+    let token_env = std.sys.EnvMap.from([("GH_TOKEN", "secret")])?
+    assert github_assert_host_trusted("evil.example.com", token_env) is .Some { .. }
+    let message = match github_assert_host_trusted("evil.example.com", token_env) {
+        .Some(text) => text,
+        .None => "",
+    }
+    assert message.contains("Refusing to send GitHub token environment variables to untrusted host 'evil.example.com'")
+    assert message.contains("github.com or the configured GH_HOST instance")
+    assert github_assert_host_trusted("github.com", token_env) is .None
+    assert github_assert_host_trusted("GitHub.COM", token_env) is .None
+    assert github_assert_host_trusted("", token_env) is .None
+    let ghe_env = std.sys.EnvMap.from([("GH_HOST", "ghe.example.com"), ("GH_TOKEN", "secret")])?
+    assert github_assert_host_trusted("ghe.example.com", ghe_env) is .None
+    assert github_assert_host_trusted("GHE.Example.COM", ghe_env) is .None
+    assert github_assert_host_trusted("evil.example.com", ghe_env) is .Some { .. }
+    let no_token = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?
+    assert github_assert_host_trusted("evil.example.com", no_token) is .None
+    let blank_token = std.sys.EnvMap.from([("GH_TOKEN", "   ")])?
+    assert github_assert_host_trusted("evil.example.com", blank_token) is .None
+    let github_token_env = std.sys.EnvMap.from([("GITHUB_TOKEN", "secret")])?
+    assert github_assert_host_trusted("evil.example.com", github_token_env) is .Some { .. }
 }
 
 test "github file_read paths split line-range suffixes exactly like the reference" {
@@ -3745,6 +3834,11 @@ test "pr create and update argv builders cover flags and validation" {
     assert github_pr_update_argv(no_change) is .Err { .. }
     let .Some(multi_pr) = parse_tool_arguments(r#"{"op":"pr_update","pr":["1","2"],"title":"x"}"#) else { fail std.Malformed { at: 0u64 } }
     assert github_pr_update_argv(multi_pr) is .Err { .. }
+    let .Some(dash_pr) = parse_tool_arguments(r#"{"op":"pr_update","pr":"-x","title":"T2"}"#) else { fail std.Malformed { at: 0u64 } }
+    match github_pr_update_argv(dash_pr) {
+        .Err { error } => assert error == "pr must not start with '-'",
+        .Ok { .. } => fail std.Malformed { at: 0u64 },
+    }
 }
 
 test "github run rejects deferred exec ops and missing gh honestly" {

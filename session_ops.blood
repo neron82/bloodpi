@@ -537,11 +537,21 @@ pub fn unpack_session_bundle(bundle_path: str, dest_dir: str, timestamp: str) ->
     if header.id != bundle.0 || !session_ops_name_part_ok(header.id) {
         fail SessionTransferError.BadBundle
     }
+    // The header timestamp becomes a path component of the landing name, so
+    // it is validated like the id before anything is built or written.
+    if !session_ops_name_part_ok(header.timestamp) {
+        fail SessionTransferError.BadBundle
+    }
     if !session_ops_path_is_dir(dest_dir) {
         fail SessionTransferError.DirectoryNotFound
     }
     let recorded_cwd: str = if header.cwd.is_empty() { bundle.1.clone() } else { header.cwd.clone() }
     let stamp: str = std.text.replace(header.timestamp, ":", "-")
+    // Belt-and-braces on the produced component: the substitution must not
+    // have introduced a separator or an empty/dot name.
+    if !session_ops_name_part_ok(stamp) {
+        fail SessionTransferError.BadBundle
+    }
     let stem: str = "${stamp}-${header.id}"
     let copies: Vec<str> = session_ops_local_copies(dest_dir, header.id)?
     // The canonical landing name is `<dest>/<stamp>-<id>.jsonl`. When a local
@@ -913,7 +923,7 @@ pub fn mark_session_moved(path: str, label: str, timestamp: str) -> () needs { s
 /// propagates honestly. The new journal is written by `save_conversation_journal`,
 /// so it is a standard journal readable by every session helper.
 pub fn import_claude_session(jsonl_path: str, dest_dir: str, cwd: str, session_id: str, timestamp: str, max_bytes: u64) -> ClaudeImportResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SessionOpsError, SessionTransferError, JournalWireError } {
-    if !session_ops_name_part_ok(session_id) {
+    if !session_ops_name_part_ok(session_id) || !session_ops_name_part_ok(timestamp) {
         fail SessionOpsError.InvalidNamePart
     }
     if !session_ops_path_is_dir(dest_dir) {
@@ -944,6 +954,11 @@ pub fn import_claude_session(jsonl_path: str, dest_dir: str, cwd: str, session_i
     let message_count: u64 = messages.len()
     let conversation: Conversation = Conversation { system_prompt: "".clone(), messages, turns: 0, max_turns: 0 }
     let stamp: str = std.text.replace(timestamp, ":", "-")
+    // Belt-and-braces on the produced component, like the check in
+    // `unpack_session_bundle`: the substitution must not yield a bad name.
+    if !session_ops_name_part_ok(stamp) {
+        fail SessionOpsError.InvalidNamePart
+    }
     let path: str = session_ops_unique_path(dest_dir, "${stamp}-${session_id}")?
     save_conversation_journal(path, conversation, session_id, timestamp, cwd)?
     ClaudeImportResult { path, messages: message_count, malformed_lines, skipped_records }
@@ -1791,5 +1806,63 @@ test "session ops imports a claude transcript into a session journal" {
             _ => ?
         }
         assert bad_dir
+    }
+}
+
+test "session ops refuse path separators in timestamps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dest")?
+        std.sys.Fs.make_dir_all("/sessions")?
+        // A crafted bundle whose envelope is well formed and whose journal
+        // header id agrees, but whose journal header timestamp is a traversal.
+        let header_line: str = journal_encode_header(JournalSessionHeader { r#type: "session", version: .Some(JOURNAL_CURRENT_VERSION), id: "sess-x", timestamp: "../../../evil", cwd: "/work", title: .None, parent_session: .None, generation: .None })
+        let envelope: fn(str) -> str = { (journal: str) -> str => {
+            let root: std.json.ObjectBuilder = std.json.object()
+            root.push("format", .Str { value: "blood-session-bundle" })
+            root.push("version", .Number { value: std.json.Number { text: "1" } })
+            root.push("session_id", .Str { value: "sess-x" })
+            root.push("cwd", .Str { value: "/work" })
+            root.push("timestamp", .Str { value: "t0" })
+            root.push("journal", .Str { value: journal.clone() })
+            std.json.Value.encode(std.json.ObjectBuilder.finish(root))
+        } }
+        std.sys.Fs.write_atomic("/evil-bundle.json", envelope("${header_line}\n"))?
+        let bad_stamp: bool = try {
+            let _ = unpack_session_bundle("/evil-bundle.json", "/dest", "t")?
+            false
+        } catch {
+            SessionTransferError.BadBundle => true,
+            _ => ?
+        }
+        assert bad_stamp
+        // Nothing was written: the destination is still empty and the file the
+        // traversal would have produced joined `/dest/../../../evil-sess-x`
+        // nowhere on the filesystem.
+        let dest_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dest")?
+        assert dest_entries.len() == 0
+        let root_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/")?
+        for entry in root_entries {
+            assert !entry.name.ends_with("evil-sess-x.jsonl")
+        }
+        // `import_claude_session` refuses a separator-bearing timestamp the
+        // same way it refuses a separator-bearing session id, and writes
+        // nothing; a clean timestamp still lands inside the destination.
+        std.sys.Fs.write_atomic("/claude.jsonl", "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n")?
+        let bad_import_stamp: bool = try {
+            let _ = import_claude_session("/claude.jsonl", "/dest", "/work", "sess-claude", "../../../evil", 65_536)?
+            false
+        } catch {
+            SessionOpsError.InvalidNamePart => true,
+            _ => ?
+        }
+        assert bad_import_stamp
+        let after_import: Vec<std.sys.DirEntry> = std.sys.Fs.list("/dest")?
+        assert after_import.len() == 0
+        let other_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/")?
+        for entry in other_entries {
+            assert !entry.name.ends_with("evil-sess-claude.jsonl")
+        }
+        let good_import = import_claude_session("/claude.jsonl", "/dest", "/work", "sess-claude", "2026-01-01T00:00:00.000Z", 65_536)?
+        assert good_import.path == "/dest/2026-01-01T00-00-00.000Z-sess-claude.jsonl"
     }
 }

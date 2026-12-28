@@ -945,9 +945,16 @@ pub fn path_common_prefix(query: str, candidates: Vec<str>) -> Option<str> {
     let i = 1u64
     while i < candidates.len() {
         let other = candidates[i].clone()
+        // Walk whole scalars so `j` always lands on a character boundary: the
+        // byte index where two siblings first differ may split a scalar.
         let j = 0u64
-        while j < prefix.len() && j < other.len() && prefix.byte(j) == other.byte(j) {
-            j += 1u64
+        while j < prefix.len() && j < other.len() {
+            let left: std.text.Decoded = prefix.decode_char(j)
+            let right: std.text.Decoded = other.decode_char(j)
+            if left.c != right.c {
+                break
+            }
+            j += left.len
         }
         if j < prefix.len() {
             prefix = prefix[0u64..j].clone()
@@ -1016,6 +1023,12 @@ test "path common prefix extends only when longer than the query" {
     assert path_common_prefix("src/".clone(), ["src/a".clone(), "src/b".clone()]) is .None
     assert path_common_prefix("x".clone(), []).is_none()
     assert path_common_prefix("ma".clone(), ["main.blood".clone()]) is .Some("main.blood")
+    // Differing first scalars of the same byte width truncate at a boundary, not
+    // inside the scalar: the shared prefix is empty, so nothing extends "".
+    assert path_common_prefix("".clone(), ["é.ts".clone(), "ê.ts".clone()]) is .None
+    // Shared multi-byte scalars survive: "é.ts" / "éx" share "é".
+    assert path_common_prefix("".clone(), ["é.ts".clone(), "éx".clone()]) is .Some("é")
+    assert path_common_prefix("é".clone(), ["é.ts".clone(), "éx".clone()]) is .None
     assert path_query_is_dir("src/".clone()) && !path_query_is_dir("src".clone())
     let summary = path_candidate_summary(["a".clone(), "b".clone(), "c".clone()], 2u64)
     assert summary == "a, b … +1"

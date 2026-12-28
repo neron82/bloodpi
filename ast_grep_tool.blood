@@ -270,6 +270,9 @@ pub fn ast_grep_rebase_path(file: str, base: str) -> str {
 /// Builds the ast-grep argv for one target: `run --pattern <pat>` with the
 /// optional `--lang` override, JSON output, and either the `--globs` include
 /// filter or the plain PATHS entry. Plain arguments, never a shell string.
+/// A dash-leading PATHS entry is preceded by `--` so the CLI (clap) reads it
+/// as a path instead of a flag; the `--globs` value follows a flag and needs
+/// no guard.
 pub fn ast_grep_build_argv(pat: view str, lang: view Option<str>, target: view AstGrepTarget) -> Vec<str> {
     let argv: Vec<str> = []
     argv.push("run".clone())
@@ -287,6 +290,9 @@ pub fn ast_grep_build_argv(pat: view str, lang: view Option<str>, target: view A
         argv.push("--globs".clone())
         argv.push(target.glob.clone())
     } else if target.base.len() > 0u64 {
+        if target.base.starts_with("-") {
+            argv.push("--".clone())
+        }
         argv.push(target.base.clone())
     }
     argv
@@ -988,6 +994,21 @@ test "ast_grep argv construction is plain and reference-shaped" {
     let root = AstGrepTarget { base: ".".clone(), glob: "".clone() }
     let root_argv = ast_grep_build_argv("foo", no_lang, root)
     assert std.text.join(root_argv, " ") == "run --pattern foo --json=compact ."
+    // A dash-leading path is guarded by a `--` end-of-options separator.
+    let dash_target = AstGrepTarget { base: "-weird".clone(), glob: "".clone() }
+    let dash_argv = ast_grep_build_argv("foo", no_lang, dash_target)
+    assert std.text.join(dash_argv, " ") == "run --pattern foo --json=compact -- -weird"
+    assert dash_argv[dash_argv.len() - 2u64] == "--"
+    assert dash_argv[dash_argv.len() - 1u64] == "-weird"
+    // The non-dash shapes above carry no separator.
+    assert std.text.join(argv, " ") == r#"run --pattern console.log($$$) --json=compact src"#
+    let plain_guard = false
+    for arg in argv.view_of() {
+        if arg == "--" {
+            plain_guard = true
+        }
+    }
+    assert !plain_guard
 }
 
 test "ast_grep path entries split semicolons, arrays, and default to the root" {

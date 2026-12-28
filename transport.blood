@@ -45,6 +45,53 @@ priv fn effective_provider_kind(config: Config) -> ProviderKind {
     }
 }
 
+/// True when the resolved provider id/base URL is an OpenCode gateway: its
+/// session header is the gateway's cache-affinity handle.
+priv fn is_opencode_provider(profile_id: str, base_url: str) -> bool {
+    let id = std.text.ascii_lower_str(profile_id.clone())
+    let url = std.text.ascii_lower_str(base_url.clone())
+    id.starts_with("opencode-go") || id.starts_with("opencode-zen") || url.contains("opencode.ai")
+}
+
+/// Dynamic session-identity headers for one request: OpenAI/Codex get the
+/// hyphenated codex-rs identity headers, OpenCode gets `x-opencode-session`
+/// (authoritative over any configured value), and other OpenAI-shaped hosts
+/// get generic `x-session-id` only when the resolved endpoint is loopback
+/// (the local session identity never leaks to remote providers) and no
+/// configured header already sets it.
+priv fn session_headers(config: Config, kind: ProviderKind) -> Vec<HeaderEntry> {
+    let session_id = config.session_transport_id()
+    if session_id.is_empty() { return [] }
+    let profile_id = match config.resolved_provider_profile() {
+        .Some(profile) => profile.id.clone(),
+        .None => "".clone(),
+    }
+    let base_url = config.resolved_provider_url()
+    let out: Vec<HeaderEntry> = []
+    if kind is .OpenAiCodex {
+        out.push(HeaderEntry { name: "session-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "thread-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "x-client-request-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "window-id".clone(), value: session_id.clone() })
+    } else if kind is .OpenAi {
+        out.push(HeaderEntry { name: "session-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "thread-id".clone(), value: session_id.clone() })
+        out.push(HeaderEntry { name: "x-client-request-id".clone(), value: session_id.clone() })
+    } else if is_opencode_provider(profile_id, base_url) {
+        out.push(HeaderEntry { name: "x-opencode-session".clone(), value: session_id.clone() })
+    } else {
+        let configured = config.resolved_request_headers()
+        let has_session = false
+        for header in configured {
+            if std.text.eq_ignore_ascii_case(header.name, "x-session-id") { has_session = true }
+        }
+        if !has_session && provider_url_is_loopback(base_url) {
+            out.push(HeaderEntry { name: "x-session-id".clone(), value: session_id.clone() })
+        }
+    }
+    out
+}
+
 /// Wire-shape gate for the transport: refuse provider kinds whose request
 /// shape this build does not implement (Anthropic's `/v1/messages` and Google's
 /// `generateContent`) before any request is built or sent. `.None` means the
@@ -64,7 +111,15 @@ priv fn wire_kind_gate(config: Config) -> Option<AgentError> {
 /// Protocol fields already present on the base request always win; provider
 /// params may add any provider-specific key (for example chat_template_kwargs).
 priv fn provider_request_body(config: Config, request: ProviderRequest) -> str {
-    merge_provider_params(std.json.encode(request), config.resolved_request_params())
+    let base = merge_provider_params(std.json.encode(request), config.resolved_request_params())
+    let kind = effective_provider_kind(config.clone())
+    let cache_key = config.prompt_cache_key()
+    if cache_key.is_empty() || !(kind is .OpenAi || kind is .OpenRouter || kind is .OpenAiCompatible) {
+        return base
+    }
+    let extra = std.json.object()
+    extra.push("prompt_cache_key", .Str { value: cache_key })
+    merge_provider_params(base, std.json.encode(extra.finish()))
 }
 
 /// Responses endpoint for a Codex provider base URL. A base ending at
@@ -111,6 +166,19 @@ priv fn http_request(config: Config, request: ProviderRequest, api_key: str, str
         .with_timeout(request_timeout(config.clone(), stream || codex))
     let mut_req: Option<http.ClientRequest> = .Some(req)
     for header in config.resolved_request_headers() {
+        let .Some(current) = mut_req else { return .None }
+        let authorized: Option<http.ClientRequest> = try {
+            .Some(current.with_header(header.name.clone(), header.value.clone())?)
+        } catch {
+            http.InvalidHeader.EmptyName => .None,
+            http.InvalidHeader.BadNameByte { .. } => .None,
+            http.InvalidHeader.BadValueByte { .. } => .None,
+            http.InvalidHeader.EmptyBearerToken => .None,
+        }
+        let .Some(value) = authorized else { return .None }
+        mut_req = .Some(value)
+    }
+    for header in session_headers(config.clone(), kind) {
         let .Some(current) = mut_req else { return .None }
         let authorized: Option<http.ClientRequest> = try {
             .Some(current.with_header(header.name.clone(), header.value.clone())?)
@@ -2534,6 +2602,27 @@ test "provider request body merges arbitrary params while protocol fields win" {
     assert !body.contains("evil-model")
 }
 
+test "provider request body carries a prompt cache key for the default kind" {
+    // The default provider kind is OpenAI-compatible, and local engines behind
+    // it key their KV cache on prompt_cache_key like the Codex path does.
+    let config = Config {
+        model: "protocol-model".clone(),
+        session_path: "/sessions/a.jsonl".clone(),
+        ..Config.default()
+    }
+    let conversation = Conversation.new("system".clone(), 4u64)
+    let request = build_request(conversation, config.clone(), [], true)?
+    let body = provider_request_body(config.clone(), request)
+    let expected = config.prompt_cache_key()
+    assert expected.len() == 36u64
+    assert body.contains("\"prompt_cache_key\":\"${expected}\"")
+    // Without a session identity there is no cache key to send.
+    let anonymous = Config { model: "protocol-model".clone(), ..Config.default() }
+    let anonymous_request = build_request(Conversation.new("system".clone(), 4u64), anonymous.clone(), [], true)?
+    let anonymous_body = provider_request_body(anonymous, anonymous_request)
+    assert !anonymous_body.contains("prompt_cache_key")
+}
+
 test "provider profile custom headers are attached to outbound requests" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
@@ -2552,6 +2641,70 @@ test "provider profile custom headers are attached to outbound requests" {
         assert sent[0u64].headers.get("x-local-engine") == .Some("vllm".clone())
     }
 }
+
+test "session identity headers override configured opencode session and stay stable" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
+        let provider = ProviderProfile {
+            id: "opencode-go".clone(),
+            kind: ProviderKind.OpenAiCompatible,
+            base_url: "http://127.0.0.1:8080/v1".clone(),
+            headers: [HeaderEntry { name: "x-opencode-session".clone(), value: "static-old".clone() }],
+        }
+        let config = Config {
+            active_provider: "opencode-go".clone(),
+            providers: [provider],
+            model: "test-model".clone(),
+            session_path: "/sessions/a.jsonl".clone(),
+            ..Config.default()
+        }
+        let expected = config.session_transport_id()
+        assert expected.len() == 36u64
+        let result = complete(Conversation.new("system".clone(), 4u64), config, [], "")
+        assert result is .Ok
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("x-opencode-session") == .Some(expected)
+    }
+}
+
+test "generic x-session-id header stays on loopback providers only" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"{"choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[]}}]}"#)
+        let local_provider = ProviderProfile {
+            id: "local".clone(),
+            kind: ProviderKind.OpenAiCompatible,
+            base_url: "http://127.0.0.1:8080/v1".clone(),
+        }
+        let local = Config {
+            active_provider: "local".clone(),
+            providers: [local_provider],
+            model: "test-model".clone(),
+            session_path: "/sessions/a.jsonl".clone(),
+            ..Config.default()
+        }
+        let expected = local.session_transport_id()
+        let local_result = complete(Conversation.new("system".clone(), 4u64), local, [], "")
+        assert local_result is .Ok
+        let remote_provider = ProviderProfile {
+            id: "remote".clone(),
+            kind: ProviderKind.OpenAiCompatible,
+            base_url: "https://api.example.com/v1".clone(),
+        }
+        let remote = Config {
+            active_provider: "remote".clone(),
+            providers: [remote_provider],
+            model: "test-model".clone(),
+            session_path: "/sessions/a.jsonl".clone(),
+            ..Config.default()
+        }
+        let remote_result = complete(Conversation.new("system".clone(), 4u64), remote, [], "")
+        assert remote_result is .Ok
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("x-session-id") == .Some(expected)
+        assert sent[1u64].headers.get("x-session-id") is .None
+    }
+}
+
 
 test "codex buffered completion posts responses body and decodes sse" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {

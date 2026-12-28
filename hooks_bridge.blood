@@ -1,10 +1,14 @@
 namespace bloodpi
 
-// hooks_bridge — wires the optional project hook configuration into ordinary
-// tool dispatch. A project opts in by placing `.blood/hooks.json` in its
-// working directory (or by setting `HARNESS_HOOKS_PATH`). No file means zero
-// overhead beyond one existence check and byte-for-byte unchanged tool
-// results.
+// hooks_bridge — wires the optional hook configuration into ordinary tool
+// dispatch. Project hooks are OPT-IN: a `.blood/hooks.json` found in the
+// working directory is never auto-loaded. The only way hooks run is by
+// setting `HARNESS_HOOKS_PATH` to an explicit hooks file, mirroring MCP's
+// `HARNESS_MCP_CONFIG_PATH` gate; a project-controlled file that would run
+// `sh -c` commands must not be picked up just because a repo was checked out.
+// Without `HARNESS_HOOKS_PATH` the loader returns an empty config without
+// touching disk (inert); an explicit path that is missing stays inert, while
+// an unreadable or malformed explicit file fails closed.
 //
 // Fail-closed rules:
 //   * unreadable, unsafe, oversized, or malformed hook config blocks the tool
@@ -41,7 +45,9 @@ namespace bloodpi
 pub const HOOKS_PATH_ENV: str = "HARNESS_HOOKS_PATH"
 
 /// Resolve the hooks file path: explicit `HARNESS_HOOKS_PATH` when non-blank,
-/// otherwise `<PWD or ".">/.blood/hooks.json`.
+/// otherwise `<PWD or ".">/.blood/hooks.json`. The default path is reported
+/// for diagnostics only: `hooks_bridge_load` never reads it without the
+/// explicit opt-in.
 pub fn hooks_bridge_path(env: view std.sys.EnvMap) -> str {
     match env.get(HOOKS_PATH_ENV) {
         .Some(value) => {
@@ -56,11 +62,22 @@ pub fn hooks_bridge_path(env: view std.sys.EnvMap) -> str {
     }
 }
 
-/// Load and validate the project hooks config. Missing file yields an empty
-/// config (inert); unreadable or invalid config yields a diagnostic for
-/// fail-closed dispatch.
+/// Load and validate the hooks config. Project-local `.blood/hooks.json` is
+/// never auto-loaded: when `HARNESS_HOOKS_PATH` is absent or blank this
+/// returns an empty config without touching disk (inert). With an explicit
+/// path, a missing file yields an empty config (inert) while an unreadable or
+/// invalid file yields a diagnostic for fail-closed dispatch.
 pub fn hooks_bridge_load(env: view std.sys.EnvMap) -> std.Result<HooksConfig, str> needs { std.sys.Fs } {
-    let path: str = hooks_bridge_path(env)
+    let explicit: Option<str> = match env.get(HOOKS_PATH_ENV) {
+        .Some(value) => {
+            let trimmed: str = std.text.trim(value)
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        .None => .None,
+    }
+    let .Some(path) = explicit else {
+        return .Ok { value: hooks_empty_config() }
+    }
     let loaded: std.Result<HooksConfig, Vec<str>> = try {
         hooks_load_config_file(path, HOOKS_CONFIG_MAX_BYTES)?
     } catch {
@@ -328,13 +345,30 @@ test "hooks bridge malformed config fails closed" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/work/.blood")?
         std.sys.Fs.write_atomic("/work/.blood/hooks.json", "{not json")?
-        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "/work/.blood/hooks.json"), ("PWD", "/work")])?
         let pre = hooks_pre_tool("read", "{}", env)
         assert pre is .Some(_)
         let message = match pre { .Some(text) => text, .None => "" }
         assert message.contains("hook configuration is invalid")
         let post = hooks_post_tool("read", "{}", env)
         assert post.block is .Some(_)
+    }
+}
+
+test "hooks bridge project default config is inert without explicit opt-in" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/work/.blood")?
+        std.sys.Fs.write_atomic("/work/.blood/hooks.json", "{not json")?
+        // PWD-only env: the project file exists and is malformed, but without
+        // HARNESS_HOOKS_PATH nothing is read and no hook can run.
+        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        assert hooks_pre_tool("read", "{}", env) is .None
+        let post = hooks_post_tool("read", "{}", env)
+        assert post.block is .None && post.notes.len() == 0u64
+        let blank = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "  "), ("PWD", "/work")])?
+        assert hooks_pre_tool("read", "{}", blank) is .None
+        let blank_post = hooks_post_tool("read", "{}", blank)
+        assert blank_post.block is .None && blank_post.notes.len() == 0u64
     }
 }
 
@@ -382,7 +416,7 @@ test "hooks lifecycle malformed config fails closed" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/work/.blood")?
         std.sys.Fs.write_atomic("/work/.blood/hooks.json", "{not json")?
-        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "/work/.blood/hooks.json"), ("PWD", "/work")])?
         let session = hooks_session_start(env)
         assert session.block is .Some(_)
         let message = match session.block { .Some(text) => text, .None => "" }
@@ -398,7 +432,7 @@ test "hooks lifecycle unmatched events are inert" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/work/.blood")?
         std.sys.Fs.write_atomic("/work/.blood/hooks.json", r#"{"hooks":{"PreToolUse":[{"matcher":"read","hooks":[{"command":"true","timeout":5}]}]}}"#)?
-        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "/work/.blood/hooks.json"), ("PWD", "/work")])?
         let session = hooks_session_start(env)
         assert session.block is .None && session.notes.len() == 0u64
         let prompt = hooks_user_prompt_submit("hello", env)
@@ -412,7 +446,7 @@ test "hooks lifecycle spawn failure fails closed" {
     provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/work/.blood")?
         std.sys.Fs.write_atomic("/work/.blood/hooks.json", r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"true","timeout":5}]}]}}"#)?
-        let env = std.sys.EnvMap.from([("PWD", "/work")])?
+        let env = std.sys.EnvMap.from([("HARNESS_HOOKS_PATH", "/work/.blood/hooks.json"), ("PWD", "/work")])?
         let prompt = hooks_user_prompt_submit("hello", env)
         assert prompt.block is .Some(_)
         let message = match prompt.block { .Some(text) => text, .None => "" }

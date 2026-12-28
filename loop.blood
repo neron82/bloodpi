@@ -823,12 +823,34 @@ priv fn run_compaction_pass(
         index += 1
     }
     // Desired cut: keep the most recent tail within the kept-tail budget,
-    // repaired to a tool-pair boundary.
+    // repaired to a tool-pair boundary. The in-flight turn -- the prompt that
+    // opened this run plus its settled tool batches -- is kept verbatim while
+    // keeping it still lands the post-compaction context inside the recovery
+    // band. A turn that outgrows the band is split at the kept-tail boundary
+    // instead: clamping the cut to the turn start unconditionally kept a long
+    // single-turn run verbatim, so the pass summarized only the history before
+    // the prompt, shrank nothing, and left the next pass with no cut at all
+    // ("nothing to compact").
     let tail_budget: u64 = compaction_kept_tail_budget(facts.context_window, facts.policy, facts.keep_recent_tokens)
-    let desired = if force && preserve_from is .Some(boundary) {
-        boundary
-    } else {
-        std.num.min(compaction_recent_tail_boundary(messages, tail_budget), preserve_from ?? total)
+    let tail_boundary: u64 = compaction_recent_tail_boundary(messages, tail_budget)
+    let desired: u64 = match preserve_from {
+        .Some(live_from) => {
+            let turn_start: u64 = std.num.min(live_from, total)
+            let turn_tokens: u64 = 0
+            let turn_index: u64 = turn_start
+            while turn_index < total {
+                let .Some(turn_message) = messages.get_cloned(turn_index) else { break }
+                turn_tokens += compaction_message_estimate_tokens(turn_message)
+                turn_index += 1u64
+            }
+            if compaction_created_headroom(turn_tokens, 0, facts.context_window, facts.policy) {
+                // Keeping the live turn lands inside the recovery band.
+                if force { turn_start } else { std.num.min(tail_boundary, turn_start) }
+            } else {
+                tail_boundary
+            }
+        },
+        .None => tail_boundary,
     }
     let safe: u64 = compaction_safe_boundary(messages, desired)
     if safe == 0 || safe >= total {
@@ -2087,6 +2109,57 @@ priv fn compaction_test_facts() -> CompactionLoopFacts {
     }
 }
 
+test "a long single-turn run still compacts on the threshold path" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // One prompt opens the run; a stream of settled read rounds then grows
+        // the conversation past the threshold. The turn's opening index was
+        // pinned as the cut point for every pass, so a compaction could only
+        // summarize the history *before* that prompt -- for a first prompt,
+        // nothing at all -- and the rewrite shrank nothing. The next pass then
+        // found no usable cut and declined ("nothing to compact") while the
+        // context kept growing.
+        let big = std.text.repeat("a", 800)
+        std.sys.Fs.write_atomic("/big.txt", big.clone())?
+        let conversation = Conversation.new("system", 0u64)
+        conversation.append_user("audit the repo")
+        let round: u64 = 0
+        let session_path = "/long-turn.json"
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig { workers: 1 },
+            { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                // Six settled read rounds, then the final answer.
+                if round < 6u64 {
+                    round += 1u64
+                    StreamBatch {
+                        events: [
+                            StreamEvent.ToolCallDelta { index: 0, id: "c${round}".clone(), name: "read".clone(), arguments: "{\"path\":\"/big.txt\"}" },
+                            StreamEvent.Done,
+                        ],
+                        error: .None,
+                    }
+                } else {
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            session_path,
+            compaction_test_facts(),
+            { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }
+        )?
+        assert completed
+        let journal = std.sys.Fs.read_text(session_path)?
+        assert journal.contains("compaction")
+        // The compaction actually reclaimed context: the run ends with the
+        // summary head plus a bounded tail, not the whole transcript.
+        let resumed = load_conversation(session_path)?
+        assert resumed.messages[0u64].content.contains("[compaction summary]")
+        assert resumed.messages.len() < 14u64
+    }
+}
+
 test "compaction rewrites the conversation, journals the entry, and resumes" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
         let session_path = "/e2e.json"
@@ -2506,5 +2579,71 @@ test "follow-up drain injects queued prompts after a tool batch and before the n
         assert saved.messages.len() == 5u64
         assert saved.messages[3].role == "user"
         assert saved.messages[3].content == "follow-up one"
+    }
+}
+
+test "a long single-turn run compacts at real world scale" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        // Mirror the logged 11-11-19 session: one prompt then ~110 read rounds
+        // of ~1.5K tokens each, under a 200K window with a 160K threshold and
+        // a 40K kept-tail budget.
+        let big = std.text.repeat("a", 6000)
+        std.sys.Fs.write_atomic("/big.txt", big.clone())?
+        let conversation = Conversation.new("system", 0u64)
+        conversation.append_user("audit every file in the repo and report")
+        let round: u64 = 0
+        let compactions: u64 = 0
+        let session_path = "/scale.json"
+        let facts = CompactionLoopFacts {
+            context_window: 200_000u64,
+            compaction_context_window: 200_000u64,
+            output_reserve: 0,
+            template_overhead: 0,
+            policy: CompactionPolicy { enabled: true, reserve_tokens: .None, threshold_tokens: .Some(160_000), threshold_percent: .None },
+            keep_recent_tokens: 40_000u64,
+        }
+        let completed = run_agent_persistent_batch_compaction(
+            mut conversation,
+            RunConfig { workers: 1 },
+            { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+                if round < 110u64 {
+                    round += 1u64
+                    StreamBatch {
+                        events: [
+                            StreamEvent.ToolCallDelta { index: 0, id: "c${round}".clone(), name: "read".clone(), arguments: "{\"path\":\"/big.txt\"}" },
+                            StreamEvent.Done,
+                        ],
+                        error: .None,
+                    }
+                } else {
+                    StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+                }
+            },
+            { (_: view Conversation) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "SUMMARY" }, StreamEvent.Done], error: .None }
+            },
+            session_path,
+            facts,
+            { (move id: str) -> std.Result<(), AgentError> => compactions += 1u64; .Ok(()) }
+        )?
+        assert completed
+        assert compactions >= 1u64
+        let resumed = load_conversation(session_path)?
+        assert resumed.messages[0u64].content.contains("[compaction summary]")
+        // The run produced 221 messages; the compaction must have folded the
+        // bulk into the summary and kept only a bounded tail, not the whole
+        // transcript (the old cut kept the live turn verbatim and shrank
+        // nothing, so the next pass declined with "nothing to compact").
+        assert resumed.messages.len() < 100u64
+        // The journal records a real reduction: the logged failure had
+        // tokensBefore 187886 and tokensAfter 187957 (the pass kept the live
+        // turn verbatim and summarized nothing). The rewritten conversation is
+        // pinned to the kept-tail budget rather than the whole 221-message run.
+        let journal = std.sys.Fs.read_text(session_path)?
+        assert journal.contains("\"tokensBefore\"")
+        // 110 read rounds produce 222 messages; the compaction keeps only the
+        // tail that fits the 40K kept-tail budget (~62 messages), so the live
+        // conversation is far smaller than the run.
+        assert resumed.messages.len() < 100u64
     }
 }

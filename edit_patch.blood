@@ -361,7 +361,11 @@ priv fn ep_space(s: str) -> Option<str> {
 }
 
 priv fn ep_keyword(s: str, word: str) -> Option<str> {
-    if s.len() >= word.len() && std.text.eq_ignore_ascii_case(s[0..word.len()].clone(), word) {
+    // `word.len()` bytes may split a scalar of `s`; refuse to slice then.
+    if s.len() < word.len() || !std.text.is_char_boundary(s, word.len()) {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(s[0..word.len()].clone(), word) {
         return .Some(s[word.len()..].clone())
     }
     .None
@@ -4064,6 +4068,19 @@ test "patch utf8 content round trip" {
         .Ok(applied) => assert (applied.content ?? "") == "HÉLLO\nWÖRLD\n"
         .Err(message) => assert false,
     }
+}
+
+test "patch keyword and line hint never slice inside a multi-byte scalar" {
+    // `word.len()` bytes falls inside the "€" of `s`, so no slice is taken.
+    assert ep_keyword("a€…".clone(), "€".clone()) is .None
+    assert ep_parse_line_hint("€€".clone()) is .None
+    // ASCII keywords still match, case-insensitively, and return the remainder.
+    assert ep_keyword("Lines 12".clone(), "line".clone()) is .Some("s 12")
+    assert ep_parse_line_hint("lines 12-15".clone()) is .Some(12u64)
+    assert ep_parse_line_hint("line 7".clone()) is .Some(7u64)
+    // A hunk header carrying multi-byte text reaches ep_keyword through the parser.
+    let plan = ep_plan("a.txt", ep_one(.Update, .Some("@@ €€\n-alpha\n+ALPHA\n"), .None))
+    assert apply_edit_patch(plan, "alpha\n", true, false, edit_patch_default_options()) is .Err(_)
 }
 
 test "patch insertion hint out of range" {

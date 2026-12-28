@@ -31,6 +31,12 @@ pub const HARNESS_MODEL_ENV: str = "HARNESS_MODEL"
 /// parent's session file.
 pub const HARNESS_SESSION_PATH_ENV: str = "HARNESS_SESSION_PATH"
 
+/// Environment variable naming the parent session id inherited by a subagent.
+pub const HARNESS_SESSION_ID_ENV: str = "HARNESS_SESSION_ID"
+
+/// Environment variable naming the session context directory inherited by a subagent.
+pub const HARNESS_CONTEXT_DIR_ENV: str = "HARNESS_CONTEXT_DIR"
+
 /// Largest prompt accepted by the task tool, in bytes.
 pub const MAX_SUBAGENT_PROMPT_BYTES: u64 = 32u64 * 1024u64
 
@@ -488,6 +494,31 @@ pub fn build_subagent_child_env(env: view std.sys.EnvMap, child_depth: u64, mode
     out
 }
 
+/// Sets `name=value` in a `KEY=VALUE` list in place of any existing entry for
+/// `name`: the first matching entry is rewritten and later duplicates are
+/// dropped, so the child never receives two spellings of the same variable
+/// (the child's `getenv` is last-wins while `EnvMap` is first-wins). Appends
+/// when the name is absent.
+priv fn subagent_env_set(move entries: Vec<str>, name: str, value: str) -> Vec<str> {
+    let prefix = "${name}="
+    let out: Vec<str> = []
+    let written = false
+    for entry in entries {
+        if entry.starts_with(prefix) {
+            if !written {
+                out.push("${prefix}${value}")
+                written = true
+            }
+            continue()
+        }
+        out.push(entry.clone())
+    }
+    if !written {
+        out.push("${prefix}${value}")
+    }
+    out
+}
+
 /// Loads and decodes the harness config at `path`, bounded at 1 MiB. Only
 /// `std.sys.Fs` is needed, unlike `load_config` which also reads env.
 pub fn load_subagent_child_config(path: str) -> std.Result<Config, str> needs { std.sys.Fs } {
@@ -531,7 +562,7 @@ pub fn resolve_subagent_model(config: view Config, env: view std.sys.EnvMap, req
         std.Option.Some(value) => value,
         std.Option.None => config.default_profile.clone(),
     }
-    let profile = resolve_profile(config.task_profiles.clone(), requested_profile, default_profile)
+    let profile = resolve_profile_with_roles(config.task_profiles.clone(), requested_profile, default_profile)
     let agent_override = trimmed_env_value(env, HARNESS_SUBAGENT_MODEL_ENV)
     let config_default = match trimmed_env_value(env, HARNESS_MODEL_ENV) {
         std.Option.Some(value) => value,
@@ -1005,7 +1036,33 @@ priv fn task_exec(
     // would load, and the file value is the fallback.
     let parent_session = match trimmed_env_value(env, HARNESS_SESSION_PATH_ENV) {
         std.Option.Some(value) => value,
-        std.Option.None => parent_config.session_path.clone(),
+        std.Option.None => if !config.session_path.is_empty() { config.session_path.clone() } else { parent_config.session_path.clone() },
+    }
+    let parent_session_id = match trimmed_env_value(env, HARNESS_SESSION_ID_ENV) {
+        std.Option.Some(value) => value,
+        std.Option.None => {
+            if !parent_config.session_id.is_empty() { parent_config.session_id.clone() }
+            else if !config.session_path.is_empty() { session_id_from_path(config.session_path.clone()) }
+            else { session_id_from_path(parent_config.session_path.clone()) }
+        },
+    }
+    child_config.session_id = parent_session_id.clone()
+    let child_env = build_subagent_child_env(env, depth + 1u64, resolved.model)
+    // The inherited env may carry a blank or stale HARNESS_SESSION_ID (the
+    // child env copies it verbatim); replace it rather than appending a
+    // duplicate. A blank parent id sets nothing.
+    let child_env = if !parent_session_id.is_empty() {
+        subagent_env_set(child_env, HARNESS_SESSION_ID_ENV, parent_session_id.clone())
+    } else {
+        child_env
+    }
+    if trimmed_env_value(env, HARNESS_CONTEXT_DIR_ENV).is_none() {
+        let parent_path = trimmed_env_value(env, HARNESS_CONFIG_PATH_ENV) ?? ""
+        let dir = match std.path.parent_view(parent_path) {
+            .Some(parent) => if parent.is_empty() { "." } else { parent.to_owned() },
+            .None => ".",
+        }
+        child_env.push("${HARNESS_CONTEXT_DIR_ENV}=${dir}")
     }
     let parent_pid = std.sys.Process.pid().to_u64()
     let child_config_path = match write_isolated_child_config(mut child_config, artifact_dir, call_id) {
@@ -1013,7 +1070,6 @@ priv fn task_exec(
         std.Result.Ok(value) => value,
     }
     let cmd = build_subagent_command(binary, child_config_path.clone(), request.prompt)
-    let child_env = build_subagent_child_env(env, depth + 1u64, resolved.model)
     cmd.timeout_ns = subagent_budget_ns(config)
     if request.background {
         // The record carries the profile the task actually resolved to, not
@@ -1798,6 +1854,28 @@ test "subagent binary and config path come from env only when non-blank" {
     assert subagent_config_path(env) is std.Option.None
 }
 
+test "subagent env set replaces blank and duplicate session ids" {
+    let blank: Vec<str> = ["HARNESS_SESSION_ID=".clone(), "OTHER=1".clone()]
+    let filled = subagent_env_set(blank.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    assert filled.len() == 2u64
+    assert filled[0u64] == "HARNESS_SESSION_ID=abc"
+    assert filled[1u64] == "OTHER=1"
+    let dup: Vec<str> = ["HARNESS_SESSION_ID=first".clone(), "HARNESS_SESSION_ID=second".clone()]
+    let deduped = subagent_env_set(dup.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    assert deduped.len() == 1u64
+    assert deduped[0u64] == "HARNESS_SESSION_ID=abc"
+    let absent: Vec<str> = ["OTHER=1".clone()]
+    let appended = subagent_env_set(absent.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    assert appended.len() == 2u64
+    assert appended[0u64] == "OTHER=1"
+    assert appended[1u64] == "HARNESS_SESSION_ID=abc"
+    // A name that merely shares a prefix is not a match.
+    let prefixed: Vec<str> = ["HARNESS_SESSION_ID_EXTRA=1".clone()]
+    let untouched = subagent_env_set(prefixed.clone(), "HARNESS_SESSION_ID", "abc".clone())
+    assert untouched.len() == 2u64
+    assert untouched[0u64] == "HARNESS_SESSION_ID_EXTRA=1"
+    assert untouched[1u64] == "HARNESS_SESSION_ID=abc"
+}
 test "child env strips git pins and stale subagent vars, keeps secrets" {
     let env = std.sys.EnvMap.from([
         ("API_KEY", "secret-value"),
@@ -2388,4 +2466,29 @@ test "subagent_status_lines clips an oversized task summary" {
         assert lines[0].contains("xxxxxxxx")
         assert !lines[0].contains(long_prompt)
     }
+}
+
+test "subagent model resolution inherits role profile chains" {
+    let config = Config {
+        model: "main-model".clone(),
+        task_profiles: [TaskProfile { name: "default".clone(), model: .Some("profile-model".clone()) }],
+        ..Config.default()
+    }
+    let env = std.sys.EnvMap.empty()
+    let tiny = resolve_subagent_model(config.clone(), env, SubagentRequest { prompt: "p", description: "", model: "", profile: "tiny", background: false })
+    assert tiny.model == "profile-model"
+    assert tiny.origin is .Profile
+    assert tiny.profile is .Some("default")
+    let memory = resolve_subagent_model(config.clone(), env, SubagentRequest { prompt: "p", description: "", model: "", profile: "memory", background: false })
+    assert memory.model == "profile-model" && memory.origin is .Profile
+    let explicit = Config {
+        model: "main-model".clone(),
+        task_profiles: [
+            TaskProfile { name: "default".clone(), model: .Some("profile-model".clone()) },
+            TaskProfile { name: "tiny".clone(), model: .Some("tiny-model".clone()) },
+        ],
+        ..Config.default()
+    }
+    let exact = resolve_subagent_model(explicit, env, SubagentRequest { prompt: "p", description: "", model: "", profile: "tiny", background: false })
+    assert exact.model == "tiny-model" && exact.profile is .Some("tiny")
 }

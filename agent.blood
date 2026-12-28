@@ -510,7 +510,30 @@ pub fn execute_turn_batch_observed_with_artifacts(
     let message = repair_tool_call_ids(message, [], std.sys.Clock.now())
     let unresolved = unresolved_tool_call_ids(message.tool_calls.view_of())
     let batch = match truncated_tool_results(mut message) {
-        .Some(results) => ToolBatch { results, error: .None },
+        .Some(results) => {
+            let failure: Option<AgentError> = .None
+            for call in message.tool_calls.view_of() {
+                if failure is .None {
+                    match emit(Event.ToolCall { call: call.clone() }) {
+                        .Ok(()) => {},
+                        .Err(error) => { failure = .Some(error) },
+                    }
+                }
+                if failure is .None {
+                    match emit(Event.ToolCallStarted { call_id: call.id.clone(), name: call.name.clone() }) {
+                        .Ok(()) => {},
+                        .Err(error) => { failure = .Some(error) },
+                    }
+                }
+                if failure is .None {
+                    match emit(Event.ToolCallEnded { call_id: call.id.clone(), name: call.name.clone(), ok: false, duration_ms: 0u64 }) {
+                        .Ok(()) => {},
+                        .Err(error) => { failure = .Some(error) },
+                    }
+                }
+            }
+            ToolBatch { results, error: failure }
+        },
         .None => execute_tools_batch_observed_with_artifacts(message.tool_calls, config, emit, mut artifacts),
     }
     let ToolBatch { results, error } = batch

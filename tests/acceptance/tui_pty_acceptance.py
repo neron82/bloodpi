@@ -817,7 +817,7 @@ def start_stub() -> tuple[http.server.ThreadingHTTPServer, StubState, int]:
     return server, state, server.server_address[1]
 
 
-def launch(config: Path, cwd: Path, extra: list[str] | None = None, *, home: Path | None = None) -> PtySession:
+def launch(config: Path, cwd: Path, extra: list[str] | None = None, *, home: Path | None = None, hooks_path: Path | None = None) -> PtySession:
     argv = [str(BIN)]
     if extra is not None:
         argv.extend(extra)
@@ -829,6 +829,9 @@ def launch(config: Path, cwd: Path, extra: list[str] | None = None, *, home: Pat
     env["PWD"] = str(cwd)
     if home is not None:
         env["HOME"] = str(home)
+    if hooks_path is not None:
+        # Hooks are opt-in: a project .blood/hooks.json is not auto-loaded.
+        env["HARNESS_HOOKS_PATH"] = str(hooks_path)
     env.setdefault("HARNESS_BIN", str(BIN))
     try:
         provider_url = json.loads(config.read_text(encoding="utf-8")).get("provider_url", "")
@@ -1428,7 +1431,7 @@ def main() -> int:
         hook_cfg["session_path"] = str(tmp / "sessions" / "hook-session.jsonl")
         hook_path = tmp / "hook-prompt-config.json"
         hook_path.write_text(json.dumps(hook_cfg, indent=2), encoding="utf-8")
-        s = launch(hook_path, hook_cwd)
+        s = launch(hook_path, hook_cwd, hooks_path=hook_cwd / ".blood" / "hooks.json")
         s.wait_for("BLOOD", 8.0)
         before_hook = state.count()
         s.send_text("hello hooked")
@@ -1639,13 +1642,13 @@ def main() -> int:
             frag = bytes(s.raw[prev_raw:]).decode("utf-8", "replace")
             prev_raw = len(s.raw)
             stripped = ANSI_RE.sub("", frag).strip()
-            if len(stripped) == 1 and stripped in {"-", "/", "|", "\\"}:
+            if len(stripped) == 1 and stripped in {"—", "/", "|", "\\"}:
                 glyphs.add(stripped)
             if "reasoning demo complete" in s.normalized():
                 answer_seen = True
         # Whole-line redraws leave one "Thinking... X" fragment per spinner
         # tick; also accept char-level in-place updates (the tiny deltas above).
-        glyphs |= set(re.findall(r"Thinking\.\.\.[^\n]{0,4}?([-/|\\])", s.text()))
+        glyphs |= set(re.findall(r"Thinking\.\.\.[^\n]{0,4}?([—/|\\])", s.text()))
         ok_ind = "Thinking..." in s.text()
         ok_hidden = not any(marker in s.text() for marker in ("ZEBRA", "QUANTUM", "WAFFLE"))
         checks.append(

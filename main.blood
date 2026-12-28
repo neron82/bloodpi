@@ -584,7 +584,11 @@ pub fn apply_setting(move config: Config, id: str, text: str) -> Option<Config> 
         return .Some(config)
     }
     if id == "model" {
-        config.model = text.clone()
+        // Selecting a model carries its provider binding and its context /
+        // output limits into the config, so every budget (compaction, KV
+        // gauge, request caps) follows the newly active model instead of the
+        // previous one.
+        config = Config.select_model(move config, text.clone())
         return .Some(config)
     }
     if id == "active_provider" {
@@ -1024,8 +1028,16 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
         },
     }
     apply_launch_overrides(mut config, overrides)
+    // Ephemeral session identity: a headless run that is not backed by a
+    // session journal still needs a stable id for the life of the process.
+    if config.session_path.is_empty() && config.session_id.is_empty() {
+        config.session_id = session_id_from_path("${config_path}:${std.sys.Process.pid()}:${std.sys.Clock.now()}")
+    }
     if model_override is .Some(value) {
-        config.model = value.clone()
+        // The override switches the model AND its provider/context/output
+        // limits, so compaction and the request caps measure the model that
+        // actually serves the run.
+        config = Config.select_model(move config, value.clone())
     }
     if provider_override is .Some(value) {
         if config.qualified_model_provider(config.model) is .Some(selected) && selected.id != value {
@@ -1093,7 +1105,11 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     hooks_append_context_notice(mut conversation, "SessionStart", session_hooks.notes)
     hooks_append_context_notice(mut conversation, "UserPromptSubmit", prompt_hooks.notes)
     let patch = try {
-        std.sys.EnvPatch.new().set("HARNESS_CONFIG_PATH", config_path.clone())?
+        let patch = std.sys.EnvPatch.new().set("HARNESS_CONFIG_PATH", config_path.clone())?
+        if !config.session_id.is_empty() {
+            patch = patch.set("HARNESS_SESSION_ID", config.session_id.clone())?
+        }
+        patch
     } catch {
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("harness: invalid config path")
@@ -3267,6 +3283,31 @@ test "settings CLI updates local providers, context limits, and reports env orig
     }
 }
 
+test "settings set model carries the model's context window and output cap" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let base = Config {
+            model: "small".clone(),
+            context_window: 8192u64,
+            max_tokens: 1024u64,
+            models: [
+                ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+                ModelProfile { id: "big".clone(), context_window: 262144u64, max_output_tokens: 32768u64, local: true },
+            ],
+            ..Config.default()
+        }
+        save_config("/switch.json", base)?
+        let set_model: Vec<str> = ["settings", "/switch.json", "set", "model", "big"]
+        assert run_settings_cli(set_model)? == 0
+        let switched = load_config_file("/switch.json")?
+        assert switched.model == "big"
+        // The explicit window/max_tokens must follow the model; a stale value
+        // keeps compaction and the KV gauge pinned to the old window.
+        assert switched.context_window == 262144u64
+        assert switched.max_tokens == 32768u64
+        assert switched.resolved_context_window() == 262144u64
+    }
+}
+
 test "settings list reports global and project origins" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/u")
@@ -3906,6 +3947,9 @@ test "headless agent fails closed on malformed hooks config" {
         std.sys.Fs.make_dir_all("/work/.blood")?
         std.sys.Fs.write_atomic("/work/.blood/hooks.json", "{not json")?
         std.sys.Env.Test.set("PWD", "/work")
+        // Project hooks are opt-in: point HARNESS_HOOKS_PATH at the malformed
+        // file so the fail-closed startup path is exercised.
+        std.sys.Env.Test.set("HARNESS_HOOKS_PATH", "/work/.blood/hooks.json")
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200, r#"data: {"choices":[{"delta":{"content":"done"}}]}
 
 data: [DONE]

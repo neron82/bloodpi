@@ -284,6 +284,9 @@ priv fn ast_edit_plurals(count: u64, noun: str) -> str {
 /// shell string. The flags follow the ast-grep CLI reference; they are not
 /// verified against an installed binary (none on this host), so an unknown
 /// flag surfaces as the CLI's stderr, not a silent fallback.
+/// A dash-leading PATHS entry is preceded by `--` so the CLI (clap) reads it
+/// as a path instead of a flag; the `--globs` value follows a flag and needs
+/// no guard.
 pub fn ast_edit_build_apply_argv(pat: view str, out: view str, lang: view Option<str>, target: view AstGrepTarget) -> Vec<str> {
     let argv: Vec<str> = []
     argv.push("run".clone())
@@ -304,6 +307,9 @@ pub fn ast_edit_build_apply_argv(pat: view str, out: view str, lang: view Option
         argv.push("--globs".clone())
         argv.push(target.glob.clone())
     } else if target.base.len() > 0u64 {
+        if target.base.starts_with("-") {
+            argv.push("--".clone())
+        }
         argv.push(target.base.clone())
     }
     argv
@@ -742,9 +748,25 @@ test "ast_edit rewrite argv is plain and carries the update-all flag" {
     let glob_target = AstGrepTarget { base: "".clone(), glob: "src/*.ts".clone() }
     let glob_argv = ast_edit_build_apply_argv("foo", "bar", no_lang, glob_target)
     assert std.text.join(glob_argv, " ") == "run --pattern foo --rewrite bar --update-all --silent --globs src/*.ts"
+    // A dash-leading path is guarded by a `--` end-of-options separator.
+    let dash_target = AstGrepTarget { base: "-weird".clone(), glob: "".clone() }
+    let dash_argv = ast_edit_build_apply_argv("foo", "bar", no_lang, dash_target)
+    assert std.text.join(dash_argv, " ") == "run --pattern foo --rewrite bar --update-all --silent -- -weird"
+    assert dash_argv[dash_argv.len() - 2u64] == "--"
+    assert dash_argv[dash_argv.len() - 1u64] == "-weird"
+    // The non-dash apply argv above carries no separator.
+    let plain_guard = false
+    for arg in argv.view_of() {
+        if arg == "--" {
+            plain_guard = true
+        }
+    }
+    assert !plain_guard
     // The dry-run pass reuses the ast_grep tool's search argv shape.
     let dry = ast_grep_build_argv("foo", no_lang, plain)
     assert std.text.join(dry, " ") == "run --pattern foo --json=compact src"
+    let dry_dash = ast_grep_build_argv("foo", no_lang, dash_target)
+    assert std.text.join(dry_dash, " ") == "run --pattern foo --json=compact -- -weird"
 }
 
 test "ast_edit file cap refuses beyond the reference limit" {

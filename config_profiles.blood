@@ -337,6 +337,21 @@ pub fn merge_json_values_inner(base: std.json.Value, patch: std.json.Value, merg
 
 /// Apply one profile's settings JSON over a Config. Profiles may override any
 /// canonical Config key except profile/agent definitions themselves; unknown
+/// Whether a JSON patch object names either budget limit key itself. When it
+/// does, the patch owns the model's limits and the merge result is used as-is.
+priv fn patch_sets_model_limits(patch: std.json.Value) -> bool {
+    let .Object { keys: pk, values: _ } = patch else { return false }
+    let i = 0u64
+    while i < pk.len() {
+        let key = pk.get(i).clone()
+        if key == "context_window" || key == "max_tokens" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// keys and invalid values fail closed.
 pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: str) -> Result<Config, ProfileError> {
     let trimmed = settings_json.trim()
@@ -373,7 +388,7 @@ pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: st
     let .Some(base_json) = base_value else {
         return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "could not encode base config".clone() } }
     }
-    let merged = merge_json_values_inner(base_json, patch_value, true, 0u64)
+    let merged = merge_json_values_inner(base_json, patch_value.clone(), true, 0u64)
     let merged_text = std.json.encode(merged)
     let decoded: Option<Config> = try {
         .Some(std.json.decode<Config>(merged_text.clone())?)
@@ -383,6 +398,10 @@ pub fn apply_profile_settings(base: Config, profile_name: str, settings_json: st
     let .Some(config) = decoded else {
         return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings contain an unknown key or wrong value type".clone() } }
     }
+    // A profile that selects a model without naming its limits inherits the
+    // base's explicit window/output cap; carry the selected model's own limits
+    // so the compaction trigger and KV gauge follow the profile's model.
+    let config = config.reconcile_patch_model_limits(base.clone(), patch_sets_model_limits(patch_value.clone()))
     if config_validation_errors(config.clone()) {
         return Result.Err { error: ProfileError.InvalidConfig { name: profile_name.clone(), message: "settings violate configuration validation rules".clone() } }
     }
@@ -406,12 +425,14 @@ pub fn apply_config_json_patch(base: Config, patch_json: str) -> Result<Config, 
     let .Some(base_json) = base_value else {
         return Result.Err { error: "could not encode base config".clone() }
     }
+    let sets_limits = patch_sets_model_limits(patch_value.clone())
     let merged = merge_json_values_inner(base_json, patch_value, true, 0u64)
     let merged_text = std.json.encode(merged)
     let decoded: Option<Config> = try { .Some(std.json.decode<Config>(merged_text.clone())?) } catch { std.json.Bad { .. } => .None }
     let .Some(config) = decoded else {
         return Result.Err { error: "patch contains an unknown key or wrong value type".clone() }
     }
+    let config = config.reconcile_patch_model_limits(base.clone(), sets_limits)
     if config_validation_errors(config.clone()) {
         return Result.Err { error: "patch violates configuration validation rules".clone() }
     }
@@ -729,4 +750,50 @@ test "disabled profile tombstones skip validation but references fail closed" {
         .Some(message) => assert message.contains("disabled"),
         .None => assert false,
     }
+}
+test "a profile that switches model carries the new model's window" {
+    let work = UserProfile { name: "work".clone(), settings: r#"{"model":"big"}"#.clone() }
+    let base = Config {
+        model: "small".clone(),
+        context_window: 8192u64,
+        max_tokens: 1024u64,
+        active_profile: "work".clone(),
+        profiles: [work],
+        models: [
+            ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ModelProfile { id: "big".clone(), context_window: 262144u64, max_output_tokens: 32768u64, local: true },
+        ],
+        ..Config.default()
+    }
+    let resolved = match resolve_effective_config(base.clone()) { .Ok(v) => v, .Err(_) => Config.default() }
+    assert resolved.model == "big"
+    assert resolved.context_window == 262144u64
+    assert resolved.max_tokens == 32768u64
+    assert resolved.resolved_context_window() == 262144u64
+    // A profile that names the limits itself keeps them.
+    let pinned = UserProfile { name: "pinned".clone(), settings: r#"{"model":"big","context_window":4096}"#.clone() }
+    let pinned_base = Config { profiles: [pinned], active_profile: "pinned".clone(), ..base }
+    let kept = match resolve_effective_config(pinned_base) { .Ok(v) => v, .Err(_) => Config.default() }
+    assert kept.model == "big"
+    assert kept.context_window == 4096u64
+}
+
+test "a settings JSON patch that switches model carries the new model's window" {
+    let base = Config {
+        model: "small".clone(),
+        context_window: 8192u64,
+        max_tokens: 1024u64,
+        models: [
+            ModelProfile { id: "small".clone(), context_window: 8192u64, max_output_tokens: 1024u64, local: true },
+            ModelProfile { id: "big".clone(), context_window: 262144u64, max_output_tokens: 32768u64, local: true },
+        ],
+        ..Config.default()
+    }
+    let patched = match apply_config_json_patch(base.clone(), r#"{"model":"big"}"#.clone()) { .Ok(v) => v, .Err(_) => Config.default() }
+    assert patched.model == "big"
+    assert patched.context_window == 262144u64
+    assert patched.max_tokens == 32768u64
+    // An explicit limit in the patch still wins.
+    let explicit = match apply_config_json_patch(base, r#"{"model":"big","context_window":2048}"#.clone()) { .Ok(v) => v, .Err(_) => Config.default() }
+    assert explicit.context_window == 2048u64
 }

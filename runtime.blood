@@ -55,6 +55,7 @@ priv fn execute_staged_tool(call: view ToolCall, config: RunConfig, artifact_dir
     })
     let finished_ns = std.sys.Clock.now()
     let duration_ms = if finished_ns >= started_ns { (finished_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+    result.duration_ms = if duration_ms > 0u64 { .Some(duration_ms) } else { .None }
     let _ = sink.send(Event.ToolCallEnded { call_id: result.call_id.clone(), name: call.name.clone(), ok: result.ok, duration_ms })
     result
 }
@@ -278,7 +279,9 @@ test "pre-cancelled scopes still settle bounded tool results" {
         }
         assert results.len() == 1
         assert results[0].call_id == "cancelled"
-        assert !results[0].ok && results[0].error == "cancelled"
+        // A pre-cancelled scope settles the batch with an explicit marker
+        // instead of dropping the call or running it.
+        assert !results[0].ok && results[0].error == "cancelled before start"
     }
 }
 

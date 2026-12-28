@@ -84,6 +84,24 @@ pub fn encode_flow_box(
     out
 }
 
+/// Encodes a tool/edit call that has started but has no result yet. Same shape
+/// as `encode_flow_box` minus the output section: the footer carries the
+/// pending ok-code `2` with no duration, so the block always terminates and the
+/// caller can swap these markers for a completed block once the call returns.
+pub fn encode_pending_flow_box(
+    kind: str,
+    title: str,
+    body_lines: Vec<str>
+) -> str {
+    let out = std.text.with_capacity(128u64)
+    out.push(flow_marker_row("open", "${flow_clean_field(kind)}|${flow_clean_field(title)}"))
+    for line in body_lines {
+        out.push(flow_marker_row("body", flow_clean_field(line)))
+    }
+    out.push(flow_marker_row("foot", "2|0"))
+    out
+}
+
 priv fn flow_kind_is_edit(kind: str) -> bool {
     kind == "edit" || kind == "write" || kind == "patch"
 }
@@ -160,9 +178,13 @@ priv fn flow_border_line(left: str, right: str, h: str, title: str, width: u64) 
     "${prefix}${label} ${std.text.repeat(h, fill)}${right}"
 }
 
-priv fn flow_footer_label(kind: str, ok: bool, duration_ms: u64) -> str {
+priv fn flow_footer_label(kind: str, ok_state: u8, duration_ms: u64) -> str {
     let what = if flow_kind_is_edit(kind) { "edit" } else { "execute" }
-    let state = if ok { "✓ done" } else { "✘ failed" }
+    if ok_state == 2u8 {
+        // Pending blocks have no result and no duration yet.
+        return "${what} · … running".clone()
+    }
+    let state = if ok_state == 1u8 { "✓ done" } else { "✘ failed" }
     if duration_ms > 0u64 {
         "${what} · ${state} · ⏱ ${format_duration(duration_ms)}"
     } else {
@@ -205,15 +227,18 @@ priv fn flow_render_block(
     title: str,
     body: Vec<str>,
     output: Vec<str>,
-    ok: bool,
+    ok_state: u8,
     duration_ms: u64,
     width: u64
 ) -> Vec<RawRow> {
     let out: Vec<RawRow> = []
     let line_no = 0u64
     let edit = flow_kind_is_edit(kind.clone())
+    let pending = ok_state == 2u8
+    let ok = ok_state != 0u8
     // Card tone: edit boxes keep their own (raised) language via the glyphs,
-    // while the surface tone records success/error for the palette.
+    // while the surface tone records success/error for the palette. Pending
+    // blocks take the success surface because they carry no error yet.
     let tone: u8 = if edit {
         if ok { 3u8 } else { 4u8 }
     } else {
@@ -228,9 +253,11 @@ priv fn flow_render_block(
             flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
             line_no += 1u64
         }
-        for line in output {
-            flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
-            line_no += 1u64
+        if !pending {
+            for line in output {
+                flow_push_toned_row(mut out, row_id, line_no, "  │ ${line}", tone)
+                line_no += 1u64
+            }
         }
         return out
     }
@@ -252,15 +279,17 @@ priv fn flow_render_block(
             line_no += 1u64
         }
     }
-    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(hsep_l.clone(), hsep_r.clone(), hsep.clone(), "Output".clone(), box_w), tone)
-    line_no += 1u64
-    for line in output {
-        for piece in flow_wrap_content(line, inner) {
-            flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
-            line_no += 1u64
+    if !pending {
+        flow_push_toned_row(mut out, row_id, line_no, flow_border_line(hsep_l.clone(), hsep_r.clone(), hsep.clone(), "Output".clone(), box_w), tone)
+        line_no += 1u64
+        for line in output {
+            for piece in flow_wrap_content(line, inner) {
+                flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
+                line_no += 1u64
+            }
         }
     }
-    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(bl.clone(), br.clone(), htop.clone(), flow_footer_label(kind, ok, duration_ms), box_w), tone)
+    flow_push_toned_row(mut out, row_id, line_no, flow_border_line(bl.clone(), br.clone(), htop.clone(), flow_footer_label(kind, ok_state, duration_ms), box_w), tone)
     out
 }
 
@@ -283,7 +312,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
     let title: str = "".clone()
     let body: Vec<str> = []
     let outputs: Vec<str> = []
-    let ok: bool = true
+    let ok_state: u8 = 1u8
     let duration_ms: u64 = 0u64
     for row in rows {
         let text = row.text.clone()
@@ -296,7 +325,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
                 // A previous unterminated block still renders before the next
                 // block starts instead of being silently dropped.
                 if in_block {
-                    flow_extend_rows(mut out, flow_render_block(row_id, kind.clone(), title.clone(), body, outputs, ok, duration_ms, width))
+                    flow_extend_rows(mut out, flow_render_block(row_id, kind.clone(), title.clone(), body, outputs, ok_state, duration_ms, width))
                 }
                 in_block = true
                 row_id = row.row_id
@@ -304,7 +333,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
                 title = "".clone()
                 body = []
                 outputs = []
-                ok = true
+                ok_state = 1u8
                 duration_ms = 0u64
                 let split = flow_find_pipe(value.clone()) ?? value.len()
                 if split > 0u64 {
@@ -323,7 +352,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
                 } else if part == "foot" {
                     let split = flow_find_pipe(value.clone()) ?? value.len()
                     let ok_part = value[0u64..split].clone()
-                    ok = ok_part == "1"
+                    ok_state = if ok_part == "1" { 1u8 } else if ok_part == "2" { 2u8 } else { 0u8 }
                     if split < value.len() {
                         let parsed: Option<u64> = try {
                             .Some(std.text.parse_u64(value[split + 1u64..value.len()].clone())?)
@@ -337,7 +366,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
             continue
         }
         if in_block {
-            flow_extend_rows(mut out, flow_render_block(row_id, kind.clone(), title.clone(), body, outputs, ok, duration_ms, width))
+            flow_extend_rows(mut out, flow_render_block(row_id, kind.clone(), title.clone(), body, outputs, ok_state, duration_ms, width))
             in_block = false
             body = []
             outputs = []
@@ -345,7 +374,7 @@ pub fn expand_flow_boxes(rows: Vec<RawRow>, width: u64) -> Vec<RawRow> {
         out.push(RawRow { row_id: row.row_id, text, tone: row.tone })
     }
     if in_block {
-        flow_extend_rows(mut out, flow_render_block(row_id, kind, title, body, outputs, ok, duration_ms, width))
+        flow_extend_rows(mut out, flow_render_block(row_id, kind, title, body, outputs, ok_state, duration_ms, width))
     }
     out
 }
