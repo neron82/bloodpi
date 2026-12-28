@@ -1,0 +1,521 @@
+namespace bloodpi
+
+// HUD row builders for the interactive TUI, mirroring OMP's docked
+// `omp.hud.todo` and `omp.hud.subagents` panels (oh-my-pi
+// packages/coding-agent/src/ui/dock/todo.tsx and subagents.tsx).
+//
+// Both panels dock above the composer, above the status bar: a blank row,
+// a bold accent header, then a dim tree. The todo window shows the active
+// phase (a walking window of its open tasks, preceded by the last closed
+// task) plus up to four following phases as titles; expanded it shows
+// every phase and task. Overall progress fills the closing spine tail.
+// The subagents panel lists running agents, at most three, with an
+// expander row. Below 18 terminal rows the todo band folds away and the
+// status bar carries the compact `todo closed/total` line instead (the
+// drawer's decision, mirroring OMP's TODO_COMPACT_ROWS).
+//
+// Rows are theme-free: each carries a palette index the drawer maps to an
+// InkPen (0=text, 1=accent, 2=dim, 3=muted, 4=success, 5=error,
+// 6=warning). Text is clipped to `width` bytes on a UTF-8 boundary.
+
+/// One HUD display row: visible text plus a palette index (see module docs).
+@derive(std.Eq, std.Show)
+pub struct HudRow {
+    pub text: str
+    pub pen: u8
+}
+
+/// True when `status` closes a todo (completed or abandoned).
+priv fn hud_is_closed(status: TodoStatus) -> bool {
+    status is .Completed || status is .Abandoned
+}
+
+/// True when `status` is open work (pending or in progress).
+priv fn hud_is_open(status: TodoStatus) -> bool {
+    status is .Pending || status is .InProgress
+}
+
+/// Clips `text` to at most `width` bytes, backing up to a character
+/// boundary so the result is always valid UTF-8.
+priv fn hud_clip(text: str, width: u64) -> str {
+    if text.len() <= width {
+        return text.clone()
+    }
+    let cut = std.text.floor_char_boundary(text, width)
+    text[0..cut].clone()
+}
+
+/// Roman numeral for `n` (1..=3999); decimal fallback outside the range.
+pub fn hud_roman(n: u64) -> str {
+    if n == 0u64 || n > 3999u64 {
+        return "${n}"
+    }
+    let table: [(u64, str); 13] = [
+        (1000u64, "M"), (900u64, "CM"), (500u64, "D"),
+        (400u64, "CD"), (100u64, "C"), (90u64, "XC"),
+        (50u64, "L"), (40u64, "XL"), (10u64, "X"),
+        (9u64, "IX"), (5u64, "V"), (4u64, "IV"),
+        (1u64, "I"),
+    ]
+    let out = std.text.with_capacity(16u64)
+    let remaining = n
+    let idx = 0u64
+    while idx < table.len() {
+        let (value, numeral) = table[idx]
+        while remaining >= value {
+            out.push(numeral.clone())
+            remaining -= value
+        }
+        idx += 1u64
+    }
+    out
+}
+
+/// ` ⁺²`: a dim italic superscript count of a task's notes.
+priv fn hud_note_marker(task: view TodoItem) -> str {
+    let .Some(notes) = task.notes else {
+        return ""
+    }
+    if notes.len() == 0u64 {
+        return ""
+    }
+    let digits: [str; 10] = ["⁰".clone(), "¹".clone(), "²".clone(), "³".clone(), "⁴".clone(), "⁵".clone(), "⁶".clone(), "⁷".clone(), "⁸".clone(), "⁹".clone()]
+    let out = std.text.with_capacity(8u64)
+    out.push(" ⁺")
+    let count = notes.len()
+    let power = 1u64
+    while power * 10u64 <= count {
+        power *= 10u64
+    }
+    while power > 0u64 {
+        let digit = (count / power) % 10u64
+        out.push(digits[digit].clone())
+        power /= 10u64
+    }
+    out
+}
+
+/// The box glyph and palette pen for a todo task's status.
+priv fn hud_task_glyph(status: TodoStatus) -> (str, u8) {
+    match status {
+        .Completed => ("☑".clone(), 4u8),
+        .Abandoned => ("☐".clone(), 5u8),
+        .InProgress => ("☐".clone(), 1u8),
+        .Pending => ("☐".clone(), 2u8),
+    }
+}
+
+
+/// Prepends the optional closed lead to `shown`.
+priv fn hud_prepend_lead(lead: Option<TodoItem>, shown: Vec<TodoItem>) -> Vec<TodoItem> {
+    let out: Vec<TodoItem> = []
+    match lead {
+        .Some(task) => out.push(task.clone()),
+        .None => {},
+    }
+    for task in shown {
+        out.push(task.clone())
+    }
+    out
+}
+
+/// Walking-window selection for a phase's collapsed preview, mirroring
+/// OMP's selectCollapsedTodos: the last closed task leads, then active
+/// (in-progress) tasks, then open tasks following the first active one,
+/// up to `cap`; the summary counts the hidden open tasks.
+priv fn hud_collapsed_window(tasks: [TodoItem], cap: u64) -> (Vec<TodoItem>, str) {
+    let open: Vec<TodoItem> = []
+    let last_closed: Option<TodoItem> = .None
+    for task in tasks {
+        if hud_is_closed(task.status) {
+            last_closed = .Some(task.clone())
+        } else {
+            open.push(task.clone())
+        }
+    }
+    if open.len() <= cap + 1u64 {
+        return (hud_prepend_lead(last_closed, open), "".clone())
+    }
+    let active: Vec<TodoItem> = []
+    for task in open {
+        if task.status is .InProgress {
+            active.push(task.clone())
+        }
+    }
+    if active.len() > cap {
+        let hidden = active.len() - cap
+        return (hud_prepend_lead(last_closed, active.slice(0u64, cap)), "… ${hidden} more ${if hidden == 1u64 { "todo" } else { "todos" }}".clone())
+    }
+    let first_active = 0u64
+    let found = false
+    let scan = 0u64
+    while scan < open.len() {
+        if !found && open[scan].status is .InProgress {
+            first_active = scan
+            found = true
+        }
+        scan += 1u64
+    }
+    let fill: Vec<TodoItem> = []
+    let i = first_active
+    while i < open.len() && active.len() + fill.len() < cap {
+        if open[i].status is .Pending {
+            fill.push(open[i].clone())
+        }
+        i += 1u64
+    }
+    let shown: Vec<TodoItem> = []
+    for task in active {
+        shown.push(task.clone())
+    }
+    for task in fill {
+        shown.push(task.clone())
+    }
+    let hidden = open.len() - shown.len()
+    return (hud_prepend_lead(last_closed, shown), if hidden > 0u64 { "… ${hidden} more ${if hidden == 1u64 { "todo" } else { "todos" }}" } else { "".clone() })
+}
+
+/// True when any task in `phase` is open work.
+priv fn hud_phase_has_open(phase: view TodoPhase) -> bool {
+    for task in phase.tasks {
+        if hud_is_open(task.status) {
+            return true
+        }
+    }
+    false
+}
+
+/// Index of the active phase: the first with open work, else the last.
+/// Caller guarantees `phases` is non-empty.
+priv fn hud_active_index(phases: [TodoPhase]) -> u64 {
+    let index = 0u64
+    while index < phases.len() {
+        if hud_phase_has_open(phases[index]) {
+            return index
+        }
+        index += 1u64
+    }
+    phases.len() - 1u64
+}
+
+/// HUD rows for the todo window, or an empty vector when there are no
+/// tasks. `expanded` shows every phase and task; collapsed shows the
+/// active phase's walking window plus up to four following phases as
+/// titles.
+pub fn todo_hud_rows(phases: Vec<TodoPhase>, expanded: bool, width: u64) -> Vec<HudRow> {
+    let non_empty: Vec<TodoPhase> = []
+    for phase in phases {
+        if phase.tasks.len() > 0u64 {
+            non_empty.push(phase.clone())
+        }
+    }
+    if non_empty.len() == 0u64 || width == 0u64 {
+        return []
+    }
+    let total = 0u64
+    let closed = 0u64
+    for phase in non_empty {
+        total += phase.tasks.len()
+        for task in phase.tasks {
+            if hud_is_closed(task.status) {
+                closed += 1u64
+            }
+        }
+    }
+    let active = hud_active_index(non_empty.view_of())
+    let start = if expanded { 0u64 } else { active }
+    let end = if expanded { non_empty.len() } else { std.num.min(non_empty.len(), active + 5u64) }
+    let multi = non_empty.len() > 1u64
+    let rows: Vec<HudRow> = []
+    rows.push(HudRow { text: "".clone(), pen: 0u8 })
+    rows.push(HudRow { text: hud_clip("TODO", width), pen: 1u8 })
+    let index = start
+    while index < end {
+        let phase = non_empty[index]
+        let is_active = index == active
+        let phase_closed = 0u64
+        for task in phase.tasks {
+            if hud_is_closed(task.status) {
+                phase_closed += 1u64
+            }
+        }
+        let title = if multi { "${hud_roman(index + 1u64)}. ${phase.name}" } else { phase.name.clone() }
+        rows.push(HudRow { text: hud_clip(" ├─ ${title} · ${phase_closed}/${phase.tasks.len()}", width), pen: if is_active { 1u8 } else { 3u8 } })
+        if expanded || is_active {
+            let (shown, summary) = if expanded {
+                (phase.tasks.clone(), "".clone())
+            } else {
+                hud_collapsed_window(phase.tasks.view_of(), 5u64)
+            }
+            let task_index = 0u64
+            while task_index < shown.len() {
+                let task = shown[task_index]
+                let last = task_index + 1u64 == shown.len()
+                let (glyph, pen) = hud_task_glyph(task.status)
+                rows.push(HudRow { text: hud_clip(" │ ${if last { "└─" } else { "├─" }} ${glyph} ${task.content}${hud_note_marker(task)}", width), pen })
+                task_index += 1u64
+            }
+            if !summary.is_empty() {
+                rows.push(HudRow { text: hud_clip(" │ ${summary}", width), pen: 3u8 })
+            }
+        }
+        index += 1u64
+    }
+    let tail_filled = if closed == 0u64 {
+        0u64
+    } else if closed >= total {
+        6u64
+    } else {
+        std.num.min(5u64, 1u64 + (closed * 6u64) / total)
+    }
+    let hook_filled = tail_filled >= 1u64
+    let horizontals = std.text.repeat("─", tail_filled.saturating_sub(1u64))
+    let tail = " ${if hook_filled { "└" } else { "└" }}${horizontals}"
+    rows.push(HudRow { text: hud_clip(tail, width), pen: if tail_filled > 0u64 { 1u8 } else { 2u8 } })
+    rows
+}
+
+/// HUD rows for the running subagents, or an empty vector when none are
+/// running. At most three agents are listed, followed by an expander
+/// row when more remain.
+pub fn subagent_hud_rows(records: Vec<SubagentRecord>, width: u64) -> Vec<HudRow> {
+    let running: Vec<SubagentRecord> = []
+    for record in records {
+        if record.status is .Running {
+            running.push(record.clone())
+        }
+    }
+    if running.len() == 0u64 || width == 0u64 {
+        return []
+    }
+    let rows: Vec<HudRow> = []
+    rows.push(HudRow { text: "".clone(), pen: 0u8 })
+    rows.push(HudRow { text: hud_clip("Subagents · ${running.len()} running", width), pen: 1u8 })
+    let shown = std.num.min(running.len(), 3u64)
+    let i = 0u64
+    while i < shown {
+        let record = running[i]
+        let last = i + 1u64 == shown
+        let line = if !record.description.is_empty() {
+            " │ ${if last { "└─" } else { "├─" }} ⟳ ${record.id}: ${record.description}"
+        } else if !record.prompt.is_empty() {
+            " │ ${if last { "└─" } else { "├─" }} ⟳ ${record.id} ${record.prompt}"
+        } else {
+            " │ ${if last { "└─" } else { "├─" }} ⟳ ${record.id}"
+        }
+        rows.push(HudRow { text: hud_clip(line, width), pen: if record.description.is_empty() { 3u8 } else { 1u8 } })
+        i += 1u64
+    }
+    if running.len() > shown {
+        rows.push(HudRow { text: hud_clip(" │ … ${running.len() - shown} more", width), pen: 2u8 })
+    }
+    rows
+}
+
+/// Parses a todo tool call's arguments and returns the phases it touched
+/// (by name), or `.None` when every phase should be shown: an `init` op,
+/// a `view` op, or arguments that name no phase or task.
+pub fn todo_touched_phases(arguments: str, phases: Vec<TodoPhase>) -> Option<Vec<str>> {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(arguments.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(value) = parsed else {
+        return .None
+    }
+    let op = std.text.ascii_lower_str((value.get_view("op").map({ move field => field.as_str() ?? "" }) ?? "").clone())
+    if op == "init" || op == "view" || op.is_empty() {
+        return .None
+    }
+    let named: Vec<str> = []
+    let phase_arg = value.get_view("phase").map({ move field => field.as_str() ?? "" }) ?? ""
+    if !phase_arg.is_empty() {
+        named.push(phase_arg.clone())
+    }
+    for phase in phases {
+        for task in phase.tasks {
+            let hit = value.get_view("task").map({ move field =>
+                if field.is_str() {
+                    (field.as_str() ?? "") == task.content
+                } else if field.is_array() {
+                    let hit = false
+                    let at = 0u64
+                    while at < field.len() {
+                        if field.at_view(at) is .Some(item) && item.is_str() && (item.as_str() ?? "") == task.content {
+                            hit = true
+                        }
+                        at += 1u64
+                    }
+                    hit
+                } else {
+                    false
+                }
+            }) ?? false
+            if hit {
+                named.push(phase.name.clone())
+            }
+        }
+    }
+    if named.is_empty() {
+        return .None
+    }
+    let out: Vec<str> = []
+    for phase in phases {
+        for name in named {
+            if name == phase.name && !out.contains(phase.name.clone()) {
+                out.push(phase.name.clone())
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Walking-window card lines for one phase: the last closed task leads,
+/// then in-progress tasks, then open tasks following the first active one,
+/// up to `cap`, with a summary counting the hidden open tasks.
+priv fn hud_card_window(tasks: [TodoItem], cap: u64) -> (Vec<TodoItem>, str) {
+    hud_collapsed_window(tasks, cap)
+}
+
+/// Checklist card lines for a todo result, mirroring OMP's todo tool
+/// card: header `☑ Todo N tasks`, phases with branch rows; untouched
+/// phases show their title only, touched phases a walking window.
+pub fn todo_card_lines(phases: Vec<TodoPhase>, touched: Option<Vec<str>>) -> Vec<str> {
+    let total = 0u64
+    for phase in phases {
+        total += phase.tasks.len()
+    }
+    if total == 0u64 {
+        return ["Todo: no tasks".clone()]
+    }
+    let lines: Vec<str> = []
+    lines.push("☑ Todo ${total} ${if total == 1u64 { "task" } else { "tasks" }}")
+    let multi = phases.len() > 1u64
+    let phase_index = 0u64
+    while phase_index < phases.len() {
+        let index = phase_index
+        let phase = phases[phase_index]
+        let title = if multi { "${hud_roman(index + 1u64)}. ${phase.name}" } else { phase.name.clone() }
+        let shown: Option<TodoPhase> = match touched {
+            .Some(names) => if names.contains(phase.name.clone()) { Option.Some(phase.clone()) } else { Option.None },
+            .None => Option.Some(phase.clone()),
+        }
+        match shown {
+            .Some(phase_view) => {
+                lines.push(title)
+                let (items, summary) = hud_card_window(phase_view.tasks.view_of(), 8u64)
+                let item_index = 0u64
+                while item_index < items.len() {
+                    let item = items[item_index]
+                    let last = item_index + 1u64 == items.len()
+                    let (glyph, _) = hud_task_glyph(item.status)
+                    lines.push("${if last { "└─" } else { "├─" }} ${glyph} ${hud_clip(item.content, 200u64)}")
+                    item_index += 1u64
+                }
+                if !summary.is_empty() {
+                    lines.push(summary)
+                }
+            },
+            .None => lines.push(title),
+        }
+        phase_index += 1u64
+    }
+    lines
+}
+
+test "hud roman numerals" {
+    assert hud_roman(1u64) == "I"
+    assert hud_roman(4u64) == "IV"
+    assert hud_roman(9u64) == "IX"
+    assert hud_roman(14u64) == "XIV"
+    assert hud_roman(2026u64) == "MMXXVI"
+}
+
+test "todo hud single phase shows walking window with closed lead" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase { name: "Build".clone(), tasks: [
+            TodoItem { content: "done one".clone(), status: .Completed, details: .None, notes: .None },
+            TodoItem { content: "doing".clone(), status: .InProgress, details: .None, notes: .None },
+            TodoItem { content: "next".clone(), status: .Pending, details: .None, notes: .None },
+        ] },
+    ]
+    let rows = todo_hud_rows(phases, false, 80u64)
+    assert rows.len() == 7u64
+    assert rows[0].text == ""
+    assert rows[1].text == "TODO"
+    assert rows[2].text == " ├─ Build · 1/3"
+    assert rows[2].pen == 1u8
+    assert rows[3].text == " │ ├─ ☑ done one"
+    assert rows[3].pen == 4u8
+    assert rows[4].text == " │ ├─ ☐ doing"
+    assert rows[4].pen == 1u8
+    assert rows[5].text == " │ └─ ☐ next"
+    assert rows[6].text == " └──"
+}
+
+test "todo hud two phases marks the active phase and hides closed ones" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase { name: "Prep".clone(), tasks: [TodoItem { content: "closed".clone(), status: .Completed, details: .None, notes: .None }] },
+        TodoPhase { name: "Work".clone(), tasks: [TodoItem { content: "open".clone(), status: .Pending, details: .None, notes: .None }] },
+    ]
+    let rows = todo_hud_rows(phases, false, 80u64)
+    // Collapsed window starts at the active phase; the settled phase is
+    // out of view, so the single visible stage is the active one.
+    assert rows[2].text == " ├─ II. Work · 0/1"
+    assert rows[2].pen == 1u8
+    assert rows[3].text == " │ └─ ☐ open"
+}
+
+test "todo hud caps the active phase at five open tasks with a summary" {
+    let tasks: Vec<TodoItem> = []
+    let i = 0u64
+    while i < 8u64 {
+        tasks.push(TodoItem { content: "task ${i}".clone(), status: .Pending, details: .None, notes: .None })
+        i += 1u64
+    }
+    let phases: Vec<TodoPhase> = [TodoPhase { name: "Big".clone(), tasks }]
+    let rows = todo_hud_rows(phases, false, 80u64)
+    let texts: Vec<str> = rows.map({ row => row.text.clone() })
+    assert texts.contains(" │ … 3 more todos")
+    assert !texts.contains(" │ └─ ☐ task 7")
+    let expanded = todo_hud_rows(phases, true, 80u64)
+    assert expanded.len() == 12u64
+}
+
+test "todo hud clips multi-byte content on a character boundary" {
+    let phases: Vec<TodoPhase> = [TodoPhase { name: "€€".clone(), tasks: [TodoItem { content: "€€€€€".clone(), status: .Pending, details: .None, notes: .None }] }]
+    let rows = todo_hud_rows(phases, false, 10u64)
+    assert rows.len() > 0u64
+    for row in rows {
+        assert row.text.len() <= 10u64
+    }
+}
+
+test "subagent hud lists running records capped at three" {
+    let records: Vec<SubagentRecord> = [
+        SubagentRecord { id: "a".clone(), prompt: "do a".clone(), description: "Alpha".clone(), model: "m".clone(), profile: "".clone(), pid: 1u64, output_path: "".clone(), status: .Running, exit_code: -1 },
+        SubagentRecord { id: "b".clone(), prompt: "do b".clone(), description: "".clone(), model: "m".clone(), profile: "".clone(), pid: 2u64, output_path: "".clone(), status: .Running, exit_code: -1 },
+        SubagentRecord { id: "c".clone(), prompt: "done".clone(), description: "".clone(), model: "m".clone(), profile: "".clone(), pid: 3u64, output_path: "".clone(), status: .Completed, exit_code: 0 },
+        SubagentRecord { id: "d".clone(), prompt: "do d".clone(), description: "".clone(), model: "m".clone(), profile: "".clone(), pid: 4u64, output_path: "".clone(), status: .Running, exit_code: -1 },
+        SubagentRecord { id: "e".clone(), prompt: "do e".clone(), description: "".clone(), model: "m".clone(), profile: "".clone(), pid: 5u64, output_path: "".clone(), status: .Running, exit_code: -1 },
+    ]
+    let rows = subagent_hud_rows(records, 80u64)
+    assert rows[1].text == "Subagents · 4 running"
+    assert rows[2].text == " │ ├─ ⟳ a: Alpha"
+    assert rows[5].text == " │ … 1 more"
+    assert subagent_hud_rows([records[2].clone()], 80u64).is_empty()
+}
+
+test "todo card lines show touched phases in full and untouched as titles" {
+    let phases: Vec<TodoPhase> = [
+        TodoPhase { name: "One".clone(), tasks: [TodoItem { content: "a".clone(), status: .Completed, details: .None, notes: .None }] },
+        TodoPhase { name: "Two".clone(), tasks: [
+            TodoItem { content: "b".clone(), status: .Pending, details: .None, notes: .None },
+            TodoItem { content: "c".clone(), status: .InProgress, details: .None, notes: .None },
+        ] },
+    ]
+    let lines = todo_card_lines(phases, .Some(["Two".clone()]))
+    assert lines == ["☑ Todo 3 tasks", "I. One", "II. Two", "├─ ☐ b", "└─ ☐ c"]
+    assert todo_card_lines([], .None) == ["Todo: no tasks".clone()]
+}

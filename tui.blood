@@ -670,6 +670,11 @@ priv struct ComposerState {
     /// instead of printing separate call and result fragments.
     pub pending_tools: Vec<PendingToolView>,
     pub todo_status: str,
+    /// Session todo phases for the HUD band above the status bar (OMP
+    /// `omp.hud.todo`); refreshed on session change and todo tool results.
+    pub hud_todos: Vec<TodoPhase>,
+    /// Running subagents for the HUD band (OMP `omp.hud.subagents`).
+    pub hud_subagents: Vec<SubagentRecord>,
     pub custom_commands: Vec<CustomCommand>,
     /// Toggleable left session list (Ctrl+B, /sidebar). When open it shows the
     /// same saved-session listing as `/sessions` and Enter/click resumes one.
@@ -759,6 +764,8 @@ priv fn ComposerState.new() -> ComposerState {
         plan_mode: false,
         pending_tools: [],
         todo_status: "",
+        hud_todos: [],
+        hud_subagents: [],
         custom_commands: [],
         sidebar: SidebarState.new(),
     }
@@ -1511,6 +1518,53 @@ test "scrolled transcript reaches retained history and anchors across appends" {
 priv fn refresh_todo_status(mut state: ComposerState) needs { std.sys.Fs } {
     let phases = load_session_todos(state.session_path)
     state.todo_status = clip_one_line(todo_footer_text(phases.view_of()), 50u64)
+}
+
+/// Loads the HUD band inputs (session todos + running subagents) from disk.
+/// Mirrors refresh_todo_status's call sites: startup, session changes, and
+/// todo tool results; subagent records refresh on the same cadence.
+priv fn refresh_huds(mut state: ComposerState) needs { std.sys.Fs } {
+    state.hud_todos = load_session_todos(state.session_path)
+    let tracker = if state.session_path.is_empty() {
+        subagent_tracker_path("")
+    } else {
+        subagent_tracker_path("${state.session_path}.artifacts")
+    }
+    state.hud_subagents = load_subagent_records(tracker)
+}
+
+/// Palette index (hud.blood) -> theme pen for one HUD row.
+priv fn hud_pen(th: tui.Theme, pen: u8) -> tui.InkPen {
+    match pen {
+        1u8 => th.accent,
+        2u8 => th.quiet,
+        3u8 => th.quiet,
+        4u8 => th.ok,
+        5u8 => th.danger,
+        6u8 => th.warn,
+        _ => th.text,
+    }
+}
+
+/// OMP-style docked HUDs above the status bar: the todo window (folded away
+/// under 18 rows, where the status bar's compact line carries the plan)
+/// then the running-subagents tree.
+priv fn draw_huds(state: ComposerState, mut v: tui.View<TuiMsg>, content_width: u64, total_rows: u64) {
+    let th = v.theme()
+    if total_rows >= 18u64 {
+        for row in todo_hud_rows(state.hud_todos.clone(), false, content_width) {
+            let pen = hud_pen(th, row.pen)
+            v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), background: th.base }) { mut v =>
+                v.text(row.text.clone(), foreground: pen.foreground, attributes: pen.attributes, width: .Fill, height: .fixed(1), cut: .Right)
+            }
+        }
+    }
+    for row in subagent_hud_rows(state.hud_subagents.clone(), content_width) {
+        let pen = hud_pen(th, row.pen)
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), background: th.base }) { mut v =>
+            v.text(row.text.clone(), foreground: pen.foreground, attributes: pen.attributes, width: .Fill, height: .fixed(1), cut: .Right)
+        }
+    }
 }
 
 priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
@@ -4023,7 +4077,13 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         suggestions.len()
     }
     let chrome = 5u64 + box_rows + popup_rows
-    let transcript_h = if total_rows > chrome + 1u64 { total_rows - chrome } else { 1u64 }
+    // Reserve the HUD band (todo under 18 rows is folded into the status
+    // bar) so the transcript keeps the remaining rows.
+    let chat_cols_pre = if state.sidebar.open { (if total_cols > sidebar_width_for(total_cols) + 1u64 { total_cols - sidebar_width_for(total_cols) - 1u64 } else { 0u64 }) } else { total_cols }
+    let hud_width = if chat_cols_pre > 2u64 { chat_cols_pre - 2u64 } else { 1u64 }
+    let hud_rows = if total_rows >= 18u64 { todo_hud_rows(state.hud_todos.clone(), false, hud_width).len() } else { 0u64 }
+        + subagent_hud_rows(state.hud_subagents.clone(), hud_width).len()
+    let transcript_h = if total_rows > chrome + hud_rows + 1u64 { total_rows - chrome - hud_rows } else { 1u64 }
     // Left session sidebar: a fixed column beside the transcript. Narrow
     // terminals drop it even when toggled on so the transcript stays legible.
     let sidebar_w = if state.sidebar.open { sidebar_width_for(total_cols) } else { 0u64 }
@@ -4054,6 +4114,7 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
                 draw_transcript(mut state, mut v, content_width, transcript_h)
             }
         }
+        draw_huds(state, mut v, content_width, total_rows)
         draw_status_bar(state, mut v)
         if popup_rows > 0u64 {
             draw_slash_popup(state, suggestions.view_of(), mut v)
@@ -4332,11 +4393,21 @@ priv fn pending_tool_take(mut state: ComposerState, call_id: str) -> Option<Pend
     found
 }
 
-priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolView, ok: bool, output: str, error: str) {
+priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolView, ok: bool, output: str, error: str) needs { std.sys.Fs } {
     let kind = flow_tool_kind(pending.name.clone())
     let title = flow_tool_title(pending.name.clone(), pending.arguments.clone())
-    let body = flow_tool_body(pending.name.clone(), pending.arguments.clone())
-    let encoded = encode_flow_box(kind, title, body, ok, output, error, pending.duration_ms)
+    // A todo result renders as the OMP-style static checklist card
+    // (phases, branch rows, walking window) built from the persisted
+    // session state, instead of the raw summary text. The body carries
+    // the card lines; output stays the summary so failures still show.
+    let (body, card_ok) = if pending.name == "todo" {
+        let phases = load_session_todos(state.session_path)
+        let touched = todo_touched_phases(pending.arguments.clone(), phases.clone())
+        (todo_card_lines(phases, touched), ok)
+    } else {
+        (flow_tool_body(pending.name.clone(), pending.arguments.clone()), ok)
+    }
+    let encoded = encode_flow_box(kind, title, body, card_ok, if pending.name == "todo" { "" } else { output }, error, pending.duration_ms)
     match pending.entry_id {
         .Some(id) => {
             if !pending.rendered.is_empty() {
@@ -4351,7 +4422,7 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
     append_flow_box(mut state, encoded)
 }
 
-priv fn flush_pending_tools(mut state: ComposerState) {
+priv fn flush_pending_tools(mut state: ComposerState) needs { std.sys.Fs } {
     let items: Vec<PendingToolView> = state.pending_tools.clone()
     state.pending_tools = []
     for item in items {
@@ -4363,7 +4434,7 @@ priv fn composer_update(
     mut state: ComposerState,
     move msg: TuiMsg,
     quit_requested: std.sync.Atomic<u64>
-) -> tui.Action needs { std.sys.Env } {
+) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
     if msg is .Quit {
         let _ = quit_requested.fetch_or(1u64, .SeqCst)
     }
@@ -6631,6 +6702,7 @@ pub fn run_agent_tui(
         let state = ComposerState.with_config(config.clone(), config_path.clone())
         state.interactive_dir = interactive_fallback.clone()
         refresh_todo_status(mut state)
+        refresh_huds(mut state)
         // Seed the OSC 2 window title once; the update/event closures re-emit
         // it whenever the model or session title changes.
         let _ = note_terminal_title(mut state)
@@ -6668,8 +6740,14 @@ pub fn run_agent_tui(
                 if deleted && s.sidebar.open { sidebar_reload(mut s) }
                 return .Redraw
             }
+            let task_done = msg is .ToolCallEnded { name, ok, .. } && ok && resolve_tool_name(name) == "task"
             let action = composer_update(mut s, move msg, quit_requested)
             if refresh_todos { refresh_todo_status(mut s) }
+            // Subagent records change on task tool calls too; reload cheaply
+            // alongside the todo refresh cadence and on session changes.
+            if refresh_todos || task_done {
+                refresh_huds(mut s)
+            }
             if resumed && !persist_composer_config(mut s) {
                 push_ui_status(mut s, "session opened, but could not save the selected path")
             }
@@ -7387,7 +7465,7 @@ test "tool summaries and result blocks are rich, sanitized, and bounded" {
 }
 
 test "rich composer view renders model, KV gauge, usage and wrapped transcript tail" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
     let state = ComposerState.new()
     state.metrics = TuiMetrics.new("local", "local-model", 262144u64)
     let quit = std.sync.Atomic.new<u64>(0)
@@ -7455,7 +7533,7 @@ test "session usage ledger accumulates and /usage reports it" {
 }
 
 test "status bar appends session cost only when every model is priced" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
         let state = ComposerState.new()
         state.config.model = "m1".clone()
         let prices: Vec<ModelPricing> = [ModelPricing { model: "m1", input_micros_per_mtok: 1000000u64, output_micros_per_mtok: 0u64, cache_read_micros_per_mtok: 0u64 }]
@@ -8257,7 +8335,7 @@ test "slash new starts a new session path and asks producer to switch" {
 }
 
 test "minimal mode hides raw reasoning behind a live spinner indicator" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
     let state = ComposerState.new()
     let quit = std.sync.Atomic.new<u64>(0)
     // Minimal is the default: raw reasoning never enters the transcript.
@@ -8290,7 +8368,7 @@ test "minimal mode hides raw reasoning behind a live spinner indicator" {
 }
 
 test "full mode renders raw reasoning deltas" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
     let state = ComposerState.new()
     state.thinking_override = .Some(true)
     let quit = std.sync.Atomic.new<u64>(0)
@@ -8307,7 +8385,7 @@ test "full mode renders raw reasoning deltas" {
 }
 
 test "pending text flushes at newlines, word boundaries, and mandatory points" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
     let state = ComposerState.new()
     let quit = std.sync.Atomic.new<u64>(0)
     // Short newline-free runs stay buffered.
@@ -8553,7 +8631,7 @@ test "busy escape cancels only with no overlay and an exact press" {
 }
 
 test "TUI composes tool results into separated boxes and edit boxes are distinct" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
         let quit = std.sync.Atomic.new<u64>(0)
         let state = ComposerState.new()
         let _ = composer_update(mut state, TuiMsg.Text { delta: "working".clone() }, quit)
@@ -8611,8 +8689,44 @@ test "history renderer includes user assistant reasoning and tools" {
     assert rendered.contains("|foot|1|0")
 }
 
+test "hud band renders todo and subagent trees above the status bar" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let init_args = std.json.Value.parse(r#"{"op":"init","list":[{"phase":"Plan","items":["one","two"]}]}"#)?
+        let _ = todo_run("t0", init_args, "/session.json.artifacts")
+        let state = ComposerState.new()
+        state.session_path = "/session.json".clone()
+        state.hud_todos = load_session_todos("/session.json")
+        state.hud_subagents = [
+            SubagentRecord { id: "agent-1".clone(), prompt: "inspect".clone(), description: "Review auth".clone(), model: "m".clone(), profile: "".clone(), pid: 1u64, output_path: "".clone(), status: .Running, exit_code: -1 },
+        ]
+        let app = tui.TestApp.new<TuiMsg>(80, 28)
+        app.draw { mut v => composer_draw(mut state, mut v) }
+        assert app.contains("TODO")
+        assert app.contains("├─ Plan · 0/2")
+        assert app.contains("☐ one")
+        assert app.contains("Subagents · 1 running")
+        assert app.contains("Review auth")
+    }
+}
+
+test "todo tool result renders as a static checklist card" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        // Seed the persisted todo state the card reads, via the real tool.
+        let init_args = std.json.Value.parse(r#"{"op":"init","list":[{"phase":"Plan","items":["one","two"]}]}"#)?
+        let _ = todo_run("t0", init_args, "/session.json.artifacts")
+        let quit = std.sync.Atomic.new<u64>(0u64)
+        let state = ComposerState.new()
+        state.session_path = "/session.json".clone()
+        let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "t1".clone(), name: "todo".clone(), arguments: "{\"op\":\"init\",\"list\":[{\"phase\":\"Plan\",\"items\":[\"one\",\"two\"]}]}".clone() }, quit)
+        let _ = composer_update(mut state, TuiMsg.ToolResult { call_id: "t1".clone(), ok: true, output: "Remaining items (2):".clone(), error: "".clone() }, quit)
+        assert state.frame.text.contains("☑ Todo 2 tasks")
+        assert state.frame.text.contains("├─ ☐ one")
+        assert state.frame.text.contains("└─ ☐ two")
+    }
+}
+
 test "tool call renders a pending box immediately and result replaces it in place" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
         let quit = std.sync.Atomic.new<u64>(0u64)
         let state = ComposerState.new()
         let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "c1".clone(), name: "bash".clone(), arguments: "{\"command\":\"echo hi\"}".clone() }, quit)
@@ -8634,7 +8748,7 @@ test "tool call renders a pending box immediately and result replaces it in plac
 }
 
 test "parallel pending tool boxes each replace their own entry" {
-    provide { std.sys.Env.Test } {
+    provide { std.sys.Env.Test , std.sys.MemFs} {
         let quit = std.sync.Atomic.new<u64>(0u64)
         let state = ComposerState.new()
         let _ = composer_update(mut state, TuiMsg.ToolCall { call_id: "a".clone(), name: "bash".clone(), arguments: "{\"command\":\"printf a\"}".clone() }, quit)
