@@ -4513,6 +4513,11 @@ priv fn composer_update(
     if msg is .ToolCallEnded { .. } { state.metrics.note_tool_done() }
     if msg is .ToolCall { call_id, name, arguments } {
         finalize_turn_output(mut state)
+        if tool_display_minimal(state) {
+            state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone(), ok: true, duration_ms: 0u64, entry_id: .None, rendered: "" })
+            state.status_note = "⚙ running ${name}"
+            return .Redraw
+        }
         let encoded = encode_pending_flow_box(flow_tool_kind(name.clone()), flow_tool_title(name.clone(), arguments.clone()), flow_tool_body(name.clone(), arguments.clone()))
         let entry_id = append_flow_box_entry(mut state, encoded.clone())
         state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone(), ok: true, duration_ms: 0u64, entry_id: .Some(entry_id), rendered: encoded })
@@ -4522,9 +4527,13 @@ priv fn composer_update(
     if msg is .ToolCallStarted { call_id, name } {
         finalize_turn_output(mut state)
         if pending_tool_index(state, call_id.clone()) is .None {
-            let encoded = encode_pending_flow_box(flow_tool_kind(name.clone()), flow_tool_title(name.clone(), ""), [])
-            let entry_id = append_flow_box_entry(mut state, encoded.clone())
-            state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: "", ok: true, duration_ms: 0u64, entry_id: .Some(entry_id), rendered: encoded })
+            if tool_display_minimal(state) {
+                state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: "", ok: true, duration_ms: 0u64, entry_id: .None, rendered: "" })
+            } else {
+                let encoded = encode_pending_flow_box(flow_tool_kind(name.clone()), flow_tool_title(name.clone(), ""), [])
+                let entry_id = append_flow_box_entry(mut state, encoded.clone())
+                state.pending_tools.push(PendingToolView { call_id: call_id.clone(), name: name.clone(), arguments: "", ok: true, duration_ms: 0u64, entry_id: .Some(entry_id), rendered: encoded })
+            }
         }
         return .Redraw
     }
