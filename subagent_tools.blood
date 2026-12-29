@@ -2291,6 +2291,27 @@ test "subagent_records_for loads the bounded tracker and reads corruption as emp
     }
 }
 
+test "display loader settles a finished background agent from its completion file" {
+    provide { std.sys.MemFs } {
+        // The TUI surfaces read through subagent_records_for; a background
+        // agent that already exited and recorded its completion must show as
+        // Completed, or the HUD/chat keep a stale "1 running" forever.
+        let records: Vec<SubagentRecord> = [
+            SubagentRecord { id: "t1", prompt: "p", description: "", model: "", profile: "", pid: 4242u64, output_path: "out", status: SubagentStatus.Running, exit_code: -1 },
+        ]
+        assert save_subagent_records(subagent_tracker_path(""), "", records)
+        // The child exited 0 and recorded its completion before the TUI reads.
+        record_subagent_completion("out", 4242u64, 0u8)?
+        let settled = subagent_records_for("")
+        assert settled.len() == 1u64
+        assert settled[0].status is SubagentStatus.Completed
+        assert settled[0].exit_code == 0
+        // Settling for display is read-only: the raw tracker still says Running.
+        let raw = load_subagent_records(subagent_tracker_path(""))
+        assert raw[0].status is SubagentStatus.Running
+    }
+}
+
 test "cancel removes exactly the cancelled running record when the injected kill succeeds" {
     provide { std.sys.MemFs } {
         let records: Vec<SubagentRecord> = [

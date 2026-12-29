@@ -1529,12 +1529,10 @@ priv fn refresh_todo_status(mut state: ComposerState) needs { std.sys.Fs } {
 /// todo tool results; subagent records refresh on the same cadence.
 priv fn refresh_huds(mut state: ComposerState) needs { std.sys.Fs } {
     state.hud_todos = load_session_todos(state.session_path)
-    let tracker = if state.session_path.is_empty() {
-        subagent_tracker_path("")
-    } else {
-        subagent_tracker_path("${state.session_path}.artifacts")
-    }
-    state.hud_subagents = load_subagent_records(tracker)
+    let artifact_dir = if state.session_path.is_empty() { "" } else { "${state.session_path}.artifacts" }
+    // Settle against the completion files so finished agents stop counting as
+    // running; the raw loader would keep showing a stale "N running" forever.
+    state.hud_subagents = subagent_records_for(artifact_dir)
 }
 
 /// Palette index (hud.blood) -> theme pen for one HUD row.
@@ -2637,13 +2635,9 @@ pub fn draw_sidebar(mut state: ComposerState, mut v: tui.View<TuiMsg>, width: u6
 }
 
 priv fn overlay_open_tasks(mut state: ComposerState) needs { std.sys.Fs } {
-    let tracker = if state.session_path.is_empty() {
-        subagent_tracker_path("")
-    } else {
-        subagent_tracker_path("${state.session_path}.artifacts")
-    }
+    let artifact_dir = if state.session_path.is_empty() { "" } else { "${state.session_path}.artifacts" }
     let items: Vec<PickerItem> = []
-    for record in load_subagent_records(tracker) {
+    for record in subagent_records_for(artifact_dir) {
         let status = match record.status {
             .Running => "running",
             .Completed => "completed",
@@ -4431,11 +4425,21 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
         let touched = todo_touched_phases(pending.arguments.clone(), phases.clone())
         (todo_card_lines(phases, touched), ok)
     } else if pending.name == "task" {
-        // Load subagent records and show status cards
-        let tracker = subagent_tracker_path(state.session_path)
-        let records = load_subagent_records(tracker)
-        let content_width = 80u64  // Default width for card
-        (subagent_card_lines(records, content_width), ok)
+        // Settle tracked background subagents against their completion files
+        // so finished agents render as finished (✓/✗ glyph, correct running
+        // count), reading the session artifact dir where the tracker actually
+        // lives. A foreground batch carries no tracker records, so fall back
+        // to the tool's own output instead of an empty "No subagents" card.
+        let artifact_dir = if state.session_path.is_empty() { "" } else { "${state.session_path}.artifacts" }
+        let records = subagent_records_for(artifact_dir)
+        // A foreground batch carries no tracker records: show the tool's own
+        // output instead of an empty "No subagents" card.
+        let body_lines: Vec<str> = if records.len() == 0u64 {
+            if output.is_empty() { ["No subagents active"] } else { output.split("\n") }
+        } else {
+            subagent_card_lines(records, 80u64)
+        }
+        (body_lines, ok)
     } else {
         (flow_tool_body(pending.name.clone(), pending.arguments.clone()), ok)
     }
