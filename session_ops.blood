@@ -613,11 +613,15 @@ pub fn unpack_session_bundle(bundle_path: str, dest_dir: str, timestamp: str) ->
         for line in copied {
             out_lines.push(line.clone())
         }
+        let lease = acquire_session_lease(fork_path.clone())?
+        defer release_session_lease(move lease)
         std.sys.Fs.write_atomic(fork_path, std.text.join(out_lines, "\n"))?
         session_ops_append_arrived_marker(fork_path, parsed.entries, timestamp, recorded_cwd, dest_dir)?
         return SessionUnpackResult { path: fork_path, id: fork_id, mode: SessionUnpackMode.Forked }
     }
     let mode: SessionUnpackMode = if copies.len() > 0 { .Replaced } else { .Created }
+    let lease = acquire_session_lease(canonical.clone())?
+    defer release_session_lease(move lease)
     std.sys.Fs.write_atomic(canonical, journal_text)?
     // Extra prefix copies are stale by definition (the incoming transcript
     // extends them); remove them so the session lives under one name. The copy
@@ -960,6 +964,8 @@ pub fn import_claude_session(jsonl_path: str, dest_dir: str, cwd: str, session_i
         fail SessionOpsError.InvalidNamePart
     }
     let path: str = session_ops_unique_path(dest_dir, "${stamp}-${session_id}")?
+    let lease = acquire_session_lease(path.clone())?
+    defer release_session_lease(move lease)
     save_conversation_journal(path, conversation, session_id, timestamp, cwd)?
     ClaudeImportResult { path, messages: message_count, malformed_lines, skipped_records }
 }
@@ -1482,6 +1488,33 @@ test "session ops pack and unpack round-trip a session bundle" {
         assert fork_parsed.header is .Some(fork_header) && fork_header.id == "sess-x-fork" && fork_header.parent_session is .Some(parent) && parent == "sess-x"
         // The first copy is untouched by the fork placement.
         assert std.sys.Fs.read_text(placed.path)? == placed_text
+    }
+}
+
+test "session ops unpack refuses a leased local copy" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions")?
+        std.sys.Fs.make_dir_all("/dest")?
+        let conversation = Conversation.new("sys", 5)
+        conversation.append_user("hello")
+        save_conversation_journal("/sessions/s.jsonl", conversation, "sess-x", "2026-01-01T00:00:00.000Z", "/work")?
+        let text: str = std.sys.Fs.read_text("/sessions/s.jsonl")?
+        let lease_path = "/dest/2026-01-01T00-00-00.000Z-sess-x.jsonl"
+        std.sys.Fs.write_atomic(lease_path, text)?
+        pack_session_bundle("/sessions/s.jsonl", "/bundle.json")?
+        let lease = acquire_session_lease(lease_path)?
+        let refused = try {
+            let _ = unpack_session_bundle("/bundle.json", "/dest", "2026-01-03T00:00:00.000Z")?
+            false
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true,
+            _ => false,
+        }
+        release_session_lease(move lease)
+        assert refused
+        let placed = unpack_session_bundle("/bundle.json", "/dest", "2026-01-03T00:00:00.000Z")?
+        assert placed.path == lease_path
+        assert placed.mode is .Replaced
     }
 }
 

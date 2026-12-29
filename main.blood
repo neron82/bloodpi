@@ -234,12 +234,22 @@ priv fn prompt_push_section(mut sections: Vec<PromptSection>, name: str, text: s
     }
 }
 
-/// Assemble the system prompt with section diagnostics. Assembly order:
-/// base (inline override > prompt file > built-in), inline/file appends, then
-/// the optional context block (discovered files filtered by `context_disabled`
-/// plus `context_files`), skills catalog (default root + `skills_dirs` with
-/// enabled/disabled filters), and memory recall block.
-pub fn assemble_agent_prompt(config: Config, config_path: str) -> PromptAssembly needs { std.sys.Env, std.sys.Fs } {
+/// Stable instructions (base + append) kept separate from the dynamic project
+/// context block, so the request head can stay pinned while context changes
+/// ride as appended notices.
+@derive(std.Eq, std.Show)
+pub struct AgentPromptBlocks {
+    pub stable: str,
+    pub context: str,
+    pub full: str,
+}
+
+/// Assemble prompt parts: base (inline override > prompt file > built-in),
+/// inline/file appends, then the optional context block (discovered files
+/// filtered by `context_disabled` plus `context_files`), skills catalog
+/// (default root + `skills_dirs` with enabled/disabled filters), memory recall
+/// block, and context-notes section.
+priv fn assemble_agent_prompt_parts(config: Config, config_path: str) -> (str, str, str, Vec<PromptSection>) needs { std.sys.Env, std.sys.Fs } {
     let sections: Vec<PromptSection> = []
     let base = if !config.system_prompt_override.is_empty() {
         config.system_prompt_override.clone()
@@ -331,9 +341,23 @@ pub fn assemble_agent_prompt(config: Config, config_path: str) -> PromptAssembly
             combined_block.push(context_notes_block.clone())
         }
     }
+    (base, append, combined_block, sections)
+}
+
+/// Assemble the system prompt with section diagnostics (the full live prompt,
+/// unchanged by the prompt-head split).
+pub fn assemble_agent_prompt(config: Config, config_path: str) -> PromptAssembly needs { std.sys.Env, std.sys.Fs } {
+    let (base, append, combined_block, sections) = assemble_agent_prompt_parts(config, config_path)
     let prompt = assemble_system_prompt(base, append, combined_block)
     prompt_push_section(mut sections, "total", prompt.clone())
     PromptAssembly { prompt, sections }
+}
+
+pub fn assemble_agent_prompt_blocks(config: Config, config_path: str) -> AgentPromptBlocks needs { std.sys.Env, std.sys.Fs } {
+    let (base, append, context, _) = assemble_agent_prompt_parts(config, config_path)
+    let stable = assemble_system_prompt(base.clone(), append.clone(), "")
+    let full = assemble_system_prompt(base, append, context.clone())
+    AgentPromptBlocks { stable, context, full }
 }
 
 pub fn agent_system_prompt(config: Config, config_path: str) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -1085,12 +1109,16 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     if prompt_hooks.block is .Some(reason) {
         return report_headless_error(format, reason)?
     }
-    let system_prompt = agent_system_prompt(config, config_path.clone())
     let conversation = if config.session_path.is_empty() {
-        Conversation.new(system_prompt.clone(), config.max_turns)
+        Conversation.new("", config.max_turns)
+    } else if std.sys.Fs.exists(config.session_path)? {
+        let loaded = load_conversation(config.session_path)?
+        loaded.max_turns = config.max_turns
+        loaded
     } else {
-        load_or_new_conversation(config.session_path, system_prompt, config.max_turns)?
+        Conversation.new("", config.max_turns)
     }
+    let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
     let specs = default_tool_specs_for(config)?
     let mcp_loaded = mcp_bridge_load(hook_env)
     for warning in mcp_loaded.warnings.view_of() {
@@ -2184,6 +2212,8 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
                 return 2
             }
             let relocated: Option<str> = try {
+                let lease = acquire_session_lease(args[2])?
+                defer release_session_lease(move lease)
                 .Some(move_session(args[2].clone(), args[3].clone())?)
             } catch {
                 SessionOpsError.InvalidNamePart => { std.sys.Stdio.eprintln("session: invalid name"); .None },
@@ -2211,6 +2241,8 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
             }
             let raw_stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
             let done: bool = try {
+                let lease = acquire_session_lease(args[2])?
+                defer release_session_lease(move lease)
                 mark_session_moved(args[2].clone(), args[3].clone(), raw_stamp)?
                 true
             } catch {

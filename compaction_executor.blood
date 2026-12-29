@@ -397,7 +397,10 @@ pub fn compaction_summary_message(summary: CompactionSummary) -> Message {
 }
 
 /// Rewrites one conversation into system prompt + one summary message + the
-/// conservative recent tail. The cut is repaired first (compaction_safe_boundary),
+/// conservative recent tail. A current context-update notice is kept after
+/// the summary even when the cut would summarize it away, so the model does
+/// not lose the latest appended project context. The cut is repaired first
+/// (compaction_safe_boundary),
 /// so the tail never starts with an orphan tool result; the summarized head
 /// and the kept tail are disjoint by construction, so no message is duplicated.
 /// A stale leading summary message at the head of the tail (an earlier
@@ -416,8 +419,13 @@ pub fn compaction_rewrite_conversation(conversation: Conversation, boundary: u64
         return CompactionRewriteResult.NothingToSummarize
     }
     let total = conversation.messages.len()
-    let messages: Vec<Message> = []
-    messages.push(compaction_summary_message(summary))
+    let latest_update: Option<Message> = .None
+    for message in conversation.messages {
+        if message.role == "system" && message.content.starts_with(CONTEXT_UPDATE_PREFIX) {
+            latest_update = .Some(message.clone())
+        }
+    }
+    let tail: Vec<Message> = []
     let dropped: u64 = 0
     let index: u64 = safe
     while index < total {
@@ -427,10 +435,28 @@ pub fn compaction_rewrite_conversation(conversation: Conversation, boundary: u64
             index += 1
             continue()
         }
-        messages.push(message)
+        tail.push(message)
         index += 1
     }
-    let kept_count: u64 = messages.len() - 1
+    let messages: Vec<Message> = []
+    let kept_count: u64 = tail.len()
+    messages.push(compaction_summary_message(summary))
+    for message in tail {
+        messages.push(message.clone())
+    }
+    if latest_update is .Some(update) {
+        let present = false
+        for message in messages {
+            if message.role == "system" && message.content == update.content {
+                present = true
+            }
+        }
+        // Keep it at the live tail: the next journal segment append then
+        // records it in the same order replay reconstructs.
+        if !present {
+            messages.push(update)
+        }
+    }
     CompactionRewriteResult.Rewritten {
         conversation: Conversation {
             system_prompt: conversation.system_prompt.clone(),
@@ -701,6 +727,31 @@ test "rewrite preserves the system prompt and keeps tool pairs intact" {
     }
     let expected = CompactionRewriteResult.Rewritten { conversation: expected_conversation, summarized_count: 1, kept_count: 4, dropped_summaries: 0 }
     assert result == expected
+}
+
+test "rewrite keeps the latest context update notice under the summary" {
+    let update = "[context-update]\ncontext v2"
+    let conversation = executor_test_conversation([
+        executor_test_message("user", "q1"),
+        executor_test_message("system", update.clone()),
+        executor_test_message("user", "q2"),
+        executor_test_message("assistant", "a2"),
+    ])
+    let summary = CompactionSummary { summary: "fresh", short_summary: .None }
+    let result = compaction_rewrite_conversation(conversation, 2, summary)
+    let expected = Conversation {
+        system_prompt: "sys",
+        messages: [
+            executor_test_summary_message("fresh"),
+            executor_test_message("user", "q2"),
+            executor_test_message("assistant", "a2"),
+            executor_test_message("system", update.clone()),
+        ],
+        turns: 2,
+        max_turns: 8,
+    }
+    let expected_result = CompactionRewriteResult.Rewritten { conversation: expected, summarized_count: 2, kept_count: 2, dropped_summaries: 0 }
+    assert result == expected_result
 }
 
 test "rewrite refuses empty summaries and empty heads" {

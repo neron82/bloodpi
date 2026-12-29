@@ -1,0 +1,144 @@
+namespace bloodpi
+
+// Request-side prompt stability. The conversation's `system_prompt` is the
+// committed instruction head; dynamic project context is delivered as an
+// append-only system notice when it changes, so the provider's cached prefix
+// survives context notes, memory, skill, and context-file updates. A changed
+// base/append prompt still folds the head (a deliberate prompt change). The
+// injected-prompt identity is carried in the notice text itself, which is
+// preserved by compaction and replayed through the journal like any message.
+
+pub const CONTEXT_UPDATE_PREFIX: str = "[context-update]"
+
+pub fn prompt_context_update_text(context: str) -> str {
+    "${CONTEXT_UPDATE_PREFIX}\nThe following context supersedes the project context, skills, memory, and context notes of the earlier system prompt:\n\n${context}"
+}
+
+/// Whether the conversation's latest context-update notice already carries
+/// exactly this context.
+pub fn conversation_context_update_current(conversation: view Conversation, context: str) -> bool {
+    if context.is_empty() {
+        return true
+    }
+    let wanted = prompt_context_update_text(context)
+    let i = conversation.messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        let message = conversation.messages[i]
+        if message.role == "system" && message.content.starts_with(CONTEXT_UPDATE_PREFIX) {
+            return message.content == wanted
+        }
+    }
+    false
+}
+
+/// Reconciles the committed head with the live prompt. Returns true when the
+/// head or an appended context notice changed the conversation.
+///
+/// Folding replaces `system_prompt` with the full live prompt when the
+/// stable instruction head changed, the head is empty, or the context was
+/// removed. Otherwise the stable head stays byte-identical and only a new
+/// context update notice is appended when the live context differs.
+pub fn sync_conversation_prompt(mut conversation: Conversation, config: Config, config_path: str, fold: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let blocks = assemble_agent_prompt_blocks(config, config_path)
+    let must_fold = fold || conversation.system_prompt.is_empty() ||
+        !conversation.system_prompt.starts_with(blocks.stable) ||
+        (blocks.context.is_empty() && conversation.system_prompt != blocks.full)
+    if must_fold {
+        if conversation.system_prompt == blocks.full {
+            return false
+        }
+        conversation.system_prompt = blocks.full
+        return true
+    }
+    if blocks.context.is_empty() || conversation.system_prompt == blocks.full {
+        return false
+    }
+    if conversation_context_update_current(conversation, blocks.context.clone()) {
+        return false
+    }
+    conversation.messages.push(Message {
+        role: "system",
+        content: prompt_context_update_text(blocks.context),
+        tool_calls: [],
+        tool_call_id: .None,
+    })
+    true
+}
+
+priv fn head_test_config() -> Config {
+    Config { prompt_context_enabled: true, context_files: ["/ctx.md"], ..Config.default() }
+}
+
+test "prompt head folds once then appends context updates without rewriting the head" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/ctx.md", "first context")?
+        let config = head_test_config()
+        let conversation = Conversation.new("", 4u64)
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        let head = conversation.system_prompt.clone()
+        assert head.contains("first context")
+        assert conversation.messages.len() == 0u64
+        // Unchanged context is a no-op.
+        assert !sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        assert conversation.messages.len() == 0u64
+        // Updated context keeps the committed head and appends one notice.
+        std.sys.Fs.write_atomic("/ctx.md", "second context")?
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        assert conversation.system_prompt == head
+        assert conversation.messages.len() == 1u64
+        assert conversation.messages[0].role == "system"
+        assert conversation.messages[0].content.starts_with(CONTEXT_UPDATE_PREFIX)
+        assert conversation.messages[0].content.contains("second context")
+        // Repeating the same reconciliation does not duplicate the notice.
+        assert !sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        assert conversation.messages.len() == 1u64
+        // A real base-instruction change folds the head.
+        let base = Config { system_prompt_override: "new base", ..config.clone() }
+        let blocks = assemble_agent_prompt_blocks(base.clone(), "/config.json")
+        assert sync_conversation_prompt(mut conversation, base, "/config.json", false)
+        assert conversation.system_prompt == blocks.full
+        assert conversation.system_prompt.starts_with("new base")
+    }
+}
+
+test "context change appends without rewriting the prior request prefix" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/ctx.md", "context one")?
+        let config = head_test_config()
+        let conversation = Conversation.new("", 4u64)
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        conversation.append_user("turn one")
+        let first = build_request(conversation.clone(), config.clone(), [], true)?
+        conversation.append_assistant(Message { role: "assistant", content: "reply", tool_calls: [], tool_call_id: .None })
+        std.sys.Fs.write_atomic("/ctx.md", "context two")?
+        assert sync_conversation_prompt(mut conversation, config.clone(), "/config.json", false)
+        conversation.append_user("turn two")
+        let second = build_request(conversation.clone(), config.clone(), [], true)?
+        assert second.messages[0].content == first.messages[0].content
+        assert second.messages[1].role == "user" && second.messages[1].content == "turn one"
+        assert second.messages[2].role == "assistant" && second.messages[2].content == "reply"
+        assert second.messages[3].role == "system" && second.messages[3].content.contains("context two")
+        assert second.messages[4].role == "user" && second.messages[4].content == "turn two"
+    }
+}
+
+test "prompt head resume keeps the persisted head and delivers changed context as a notice" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/ctx.md", "resume context")?
+        let config = head_test_config()
+        let blocks = assemble_agent_prompt_blocks(config.clone(), "/config.json")
+        let resumed = Conversation.new(blocks.full.clone(), 4u64)
+        assert !sync_conversation_prompt(mut resumed, config, "/config.json", false)
+        let head = resumed.system_prompt.clone()
+        std.sys.Fs.write_atomic("/ctx.md", "changed after resume")?
+        assert sync_conversation_prompt(mut resumed, config.clone(), "/config.json", false)
+        assert resumed.system_prompt == head
+        assert resumed.messages.len() == 1u64
+        assert resumed.messages[0].content.contains("changed after resume")
+        // Forced fold adopts the live prompt and clears the need for a notice
+        // from an older head.
+        assert sync_conversation_prompt(mut resumed, config, "/config.json", true)
+        assert resumed.system_prompt == assemble_agent_prompt_blocks(head_test_config(), "/config.json").full
+    }
+}

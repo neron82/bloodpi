@@ -349,12 +349,29 @@ pub fn merge_provider_params(base_text: str, extra_text: str) -> str {
 /// output-cap parameters are intentionally omitted because that backend
 /// rejects them.
 pub fn codex_provider_request_body(config: Config, request: ProviderRequest) -> str {
-    let instructions_parts: Vec<str> = []
+    let instructions = ""
+    let message_index = 0u64
     let input: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for message in request.messages {
         if message.role == "system" {
             if !message.content.is_empty() {
-                instructions_parts.push(message.content.clone())
+                if message_index == 0u64 {
+                    instructions = message.content.clone()
+                } else {
+                    // Later system notices are appended context, never a rewrite
+                    // of the instruction head: send them as ordered developer
+                    // input so the cached prefix stays intact.
+                    let item = std.json.object()
+                    item.push("type", .Str { value: "message" })
+                    item.push("role", .Str { value: "developer" })
+                    let part = std.json.object()
+                    part.push("type", .Str { value: "input_text" })
+                    part.push("text", .Str { value: message.content.clone() })
+                    let parts: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    parts.push(part.finish())
+                    item.push("content", .List { items: parts })
+                    input.push(item.finish())
+                }
             }
         } else if message.role == "tool" {
             let item = std.json.object()
@@ -399,6 +416,7 @@ pub fn codex_provider_request_body(config: Config, request: ProviderRequest) -> 
             item.push("content", .List { items: parts })
             input.push(item.finish())
         }
+        message_index += 1u64
     }
     let root = std.json.object()
     root.push("model", .Str { value: request.model.clone() })
@@ -406,7 +424,6 @@ pub fn codex_provider_request_body(config: Config, request: ProviderRequest) -> 
     if !cache_key.is_empty() {
         root.push("prompt_cache_key", .Str { value: cache_key })
     }
-    let instructions = std.text.join(instructions_parts, "\n\n")
     if !instructions.is_empty() {
         root.push("instructions", .Str { value: instructions })
     }
@@ -2298,6 +2315,39 @@ test "codex request body maps system prompt, messages, tools, and tool results" 
     assert body.contains("\"reasoning\":{\"effort\":\"high\"}")
     assert !body.contains("max_tokens")
     assert !body.contains("\"messages\"")
+}
+
+test "codex keeps appended system notices as ordered developer input, not instructions" {
+    let conversation = Conversation.new("stable head", 8u64)
+    conversation.append_user("first question")
+    let notes: Vec<str> = ["remember the build flag"]
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", notes)
+    conversation.append_user("second question")
+    let config = Config { model: "gpt-6-luna", ..Config.default() }
+    let request = build_request(conversation, config.clone(), [], true)?
+    let body = codex_provider_request_body(config, request)
+    assert body.contains("\"instructions\":\"stable head\"")
+    assert !body.contains("\"instructions\":\"stable head\\n")
+    assert body.contains("\"role\":\"developer\"")
+    assert body.contains("remember the build flag")
+    let .Some(first_pos) = std.text.find_sub_in(body, 0u64, body.len(), "first question") else { assert false; return }
+    let .Some(note_pos) = std.text.find_sub_in(body, 0u64, body.len(), "remember the build flag") else { assert false; return }
+    let .Some(second_pos) = std.text.find_sub_in(body, 0u64, body.len(), "second question") else { assert false; return }
+    assert first_pos < note_pos && note_pos < second_pos
+}
+
+test "chat keeps a system notice at its appended position without changing the head" {
+    let conversation = Conversation.new("stable head", 8u64)
+    conversation.append_user("first question")
+    let notes: Vec<str> = ["remember the build flag"]
+    hooks_append_context_notice(mut conversation, "UserPromptSubmit", notes)
+    conversation.append_user("second question")
+    let request = build_request(conversation, Config { model: "m", ..Config.default() }, [], true)?
+    assert request.messages.len() == 4u64
+    assert request.messages[0].role == "system" && request.messages[0].content == "stable head"
+    assert request.messages[1].role == "user" && request.messages[1].content == "first question"
+    assert request.messages[2].role == "system" && request.messages[2].content.contains("remember the build flag")
+    assert request.messages[3].role == "user" && request.messages[3].content == "second question"
 }
 
 test "codex request body carries the session prompt cache key" {

@@ -252,47 +252,65 @@ pub struct JournalCompactionState {
 
 pub fn conversation_journal_latest_compaction(entries: Vec<JournalEntry>) -> Option<JournalCompactionState> {
     let start = conversation_journal_active_start(entries.view_of())
-    let index: u64 = entries.len()
-    while index > start {
-        index -= 1
-        if entries[index].r#type != COMPACTION_ENTRY_TYPE {
-            continue()
-        }
-        let .Some(compaction) = conversation_journal_compaction_from_entry(entries[index]) else {
-            continue()
-        }
-        // The first-kept id must resolve to a well-formed message entry at or
-        // before the compaction entry; anything else is not a boundary this
-        // reader can replay.
-        let kept_index: Option<u64> = .None
-        let scan: u64 = start
-        while scan < index {
-            if entries[scan].id == compaction.first_kept_entry_id {
-                if entries[scan].r#type == MESSAGE_ENTRY_TYPE {
-                    if conversation_journal_message_from_payload(entries[scan].payload) is .Some(_) {
-                        kept_index = .Some(scan)
-                        break
+    // Walk compactions in journal order, resolving each first-kept id only
+    // against messages still live after earlier applied compactions. This
+    // mirrors replay: a compaction whose first-kept entry an earlier compaction
+    // already discarded is ignored, not selected as the newest boundary.
+    let live_from: u64 = start
+    let has_applied = false
+    let applied_index: u64 = 0u64
+    let applied_kept: u64 = 0u64
+    let applied_entry: Option<CompactionEntry> = .None
+    let index: u64 = start
+    while index < entries.len() {
+        let entry = entries[index]
+        if entry.r#type == COMPACTION_ENTRY_TYPE {
+            match conversation_journal_compaction_from_entry(entry) {
+                .Some(compaction) => {
+                    let kept_index: Option<u64> = .None
+                    let scan: u64 = live_from
+                    while scan < index {
+                        if entries[scan].id == compaction.first_kept_entry_id {
+                            if entries[scan].r#type == MESSAGE_ENTRY_TYPE {
+                                if conversation_journal_message_from_payload(entries[scan].payload) is .Some(_) {
+                                    kept_index = .Some(scan)
+                                    break()
+                                }
+                            }
+                        }
+                        scan += 1
                     }
-                }
+                    if kept_index is .Some(kept) {
+                        live_from = kept
+                        has_applied = true
+                        applied_index = index
+                        applied_kept = kept
+                        applied_entry = .Some(compaction)
+                    }
+                },
+                .None => {},
             }
-            scan += 1
         }
-        let .Some(kept) = kept_index else {
-            continue()
-        }
-        let tail_entry_ids: Vec<str> = []
-        let tail: u64 = kept
-        while tail < index {
-            if entries[tail].r#type == MESSAGE_ENTRY_TYPE {
-                if conversation_journal_message_from_payload(entries[tail].payload) is .Some(_) {
-                    tail_entry_ids.push(entries[tail].id.clone())
-                }
-            }
-            tail += 1
-        }
-        return .Some(JournalCompactionState { entry: compaction, tail_entry_ids })
+        index += 1u64
     }
-    .None
+    if !has_applied {
+        return .None
+    }
+    let .Some(compaction) = applied_entry else {
+        return .None
+    }
+    let tail_entry_ids: Vec<str> = []
+    let tail: u64 = applied_kept
+    while tail < applied_index {
+        let entry = entries[tail]
+        if entry.r#type == MESSAGE_ENTRY_TYPE {
+            if conversation_journal_message_from_payload(entry.payload) is .Some(_) {
+                tail_entry_ids.push(entry.id.clone())
+            }
+        }
+        tail += 1
+    }
+    .Some(JournalCompactionState { entry: compaction, tail_entry_ids })
 }
 
 /// Builds the journal entry for one compaction record: the entry's id and
@@ -1407,6 +1425,37 @@ test "latest compaction derives the kept-tail entry ids" {
     broken_tail[1] = JournalEntry { r#type: "message", id: "msg-1", parent_id: .None, timestamp: "2026-01-01T00:00:00Z", payload: std.json.decode<std.json.Value>("{\"message\": 42}")? }
     broken_tail.push(conversation_journal_compaction_entry(compaction, .None)?)
     assert conversation_journal_latest_compaction(broken_tail) == .None
+}
+
+test "latest compaction ignores a boundary an earlier compaction discarded" {
+    let entries: Vec<JournalEntry> = [
+        conversation_journal_message_entry(journal_test_message("user", "m0"), "msg-0", .None, "t0"),
+        conversation_journal_message_entry(journal_test_message("user", "m1"), "msg-1", .Some("msg-0"), "t0"),
+        conversation_journal_message_entry(journal_test_message("user", "m2"), "msg-2", .Some("msg-1"), "t0"),
+        conversation_journal_message_entry(journal_test_message("user", "m3"), "msg-3", .Some("msg-2"), "t0"),
+    ]
+    let c0 = compaction_entry_from_summary(CompactionSummary { summary: "summary-0", short_summary: .None }, "compaction-0", .Some("msg-3"), "t0", "msg-2", 10u64, .None, .None)
+    entries.push(conversation_journal_compaction_entry(c0, .Some("msg-3"))?)
+    entries.push(conversation_journal_message_entry(journal_test_message("user", "m4"), "msg-4", .Some("compaction-0"), "t0"))
+    let c1 = compaction_entry_from_summary(CompactionSummary { summary: "summary-1", short_summary: .None }, "compaction-1", .Some("msg-4"), "t1", "msg-0", 10u64, .None, .None)
+    entries.push(conversation_journal_compaction_entry(c1, .Some("msg-4"))?)
+    entries.push(conversation_journal_message_entry(journal_test_message("user", "m5"), "msg-5", .Some("compaction-1"), "t1"))
+    let state: Option<JournalCompactionState> = conversation_journal_latest_compaction(entries.slice(0, entries.len()))
+    let .Some(derived) = state else { assert false; return }
+    // compaction-1 pointed at msg-0, which compaction-0 already dropped.
+    assert derived.entry.id == "compaction-0"
+    assert derived.tail_entry_ids == ["msg-2", "msg-3"]
+    let replayed = conversation_from_journal(entries.slice(0, entries.len()))
+    assert replayed.messages.len() == 5u64
+    assert replayed.messages[0].content.contains("summary-0")
+    assert replayed.messages[4].content == "m5"
+    // A later compaction that points at a still-live message is selected.
+    let c2 = compaction_entry_from_summary(CompactionSummary { summary: "summary-2", short_summary: .None }, "compaction-2", .Some("msg-5"), "t2", "msg-4", 10u64, .None, .None)
+    entries.push(conversation_journal_compaction_entry(c2, .Some("msg-5"))?)
+    let state2: Option<JournalCompactionState> = conversation_journal_latest_compaction(entries.slice(0, entries.len()))
+    let .Some(derived2) = state2 else { assert false; return }
+    assert derived2.entry.id == "compaction-2"
+    assert derived2.tail_entry_ids == ["msg-4", "msg-5"]
 }
 
 test "conversation journal persists optional reasoning round-trip" {

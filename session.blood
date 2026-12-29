@@ -358,6 +358,31 @@ test "load_conversation resumes a journal-written conversation" {
     }
 }
 
+test "compaction keeps a context update notice across journal append and reload" {
+    provide { std.sys.MemFs } {
+        let path = "/ctx-compact.jsonl"
+        let c = Conversation.new("head", 8u64)
+        c.append_user("q1")
+        c.append_assistant(Message { role: "system", content: "[context-update]\nctx two", tool_calls: [], tool_call_id: .None })
+        c.append_user("q2")
+        c.append_assistant(Message { role: "assistant", content: "a2", tool_calls: [], tool_call_id: .None })
+        c.turns = 1u64
+        let parent = append_conversation_journal_auto(path, c, "s", "t0", ".")?
+        assert parent == .Some("msg-3")
+        let summary = CompactionSummary { summary: "fresh", short_summary: .None }
+        let rewritten: Conversation = match compaction_rewrite_conversation(c.clone(), 2u64, summary) {
+            CompactionRewriteResult.Rewritten { conversation, .. } => conversation,
+            _ => { assert false; return },
+        }
+        let entry = compaction_entry_from_summary(summary, "compaction-0", parent.clone(), "t1", "msg-2", 10u64, .None, .Some(CompactionMethod.Remote))
+        append_journal_entry_file(path, conversation_journal_compaction_entry(entry, parent)?)?
+        let last = append_conversation_journal_auto(path, rewritten, "s", "t2", ".")?
+        assert last == .Some("compaction-0-msg-0")
+        let reloaded = load_conversation(path)?
+        assert reloaded == rewritten
+    }
+}
+
 test "load_conversation rejects malformed files instead of empty conversations" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write_atomic("/garbage.json", "this is not json")?

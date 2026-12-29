@@ -6222,16 +6222,20 @@ pub fn run_agent_tui(
             try {
                 let config = task_config.clone()
                 let run = config.run_config()
-                let system_prompt = agent_system_prompt(config.clone(), config_path.clone())
                 let active_session_path = config.session_path.clone()
                 let lease = acquire_session_lease(active_session_path)?
                 defer release_session_lease(move lease)
                 let _ = interactive_dir_sink.try_send(interactive_dir_for_session(active_session_path.clone(), interactive_fallback.clone()))
                 let conversation = if active_session_path.is_empty() {
-                    Conversation.new(system_prompt.clone(), run.max_turns)
+                    Conversation.new("", run.max_turns)
+                } else if std.sys.Fs.exists(active_session_path.clone())? {
+                    let loaded = load_conversation(active_session_path.clone())?
+                    loaded.max_turns = run.max_turns
+                    loaded
                 } else {
-                    load_or_new_conversation(active_session_path.clone(), system_prompt.clone(), run.max_turns)?
+                    Conversation.new("", run.max_turns)
                 }
+                let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
                 let specs = tui_agent_specs(config, std.sys.Env.snapshot(), producer_sink, waker)?
                 let plan_mode = false
                 // Session thinking-display override from `/thinking on|off`;
@@ -6338,10 +6342,7 @@ pub fn run_agent_tui(
                             conversation.max_turns = run.max_turns
                             specs = tui_agent_specs(config, hook_env, producer_sink, waker)?
                             key = runtime_api_key(config.clone())
-                            let updated_prompt = agent_system_prompt(config.clone(), config_path.clone())
-                            if conversation.system_prompt != updated_prompt {
-                                conversation.system_prompt = updated_prompt
-                            }
+                            let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
                             let prompt_hooks = hooks_user_prompt_submit(text, hook_env)
                             if prompt_hooks.block is .Some(reason) {
                                 // Fail closed: the prompt is not appended and
@@ -6376,10 +6377,7 @@ pub fn run_agent_tui(
                             conversation.max_turns = run.max_turns
                             specs = tui_agent_specs(config, hook_env, producer_sink, waker)?
                             key = runtime_api_key(config.clone())
-                            let updated_prompt = agent_system_prompt(config.clone(), config_path.clone())
-                            if conversation.system_prompt != updated_prompt {
-                                conversation.system_prompt = updated_prompt
-                            }
+                            let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
                         },
                         .ThinkingOverride { full } => {
                             thinking_override = .Some(full)
@@ -6516,8 +6514,8 @@ pub fn run_agent_tui(
                             config.session_path = path.clone()
                             run.session_path = path.clone()
                             let _ = interactive_dir_sink.try_send(interactive_dir_for_session(active_session_path.clone(), interactive_fallback.clone()))
-                            replacement.system_prompt = agent_system_prompt(config.clone(), config_path.clone())
                             replacement.max_turns = run.max_turns
+                            let _ = sync_conversation_prompt(mut replacement, config.clone(), config_path.clone(), false)
                             conversation = replacement
                             // The resumed session replaces the guarded message
                             // list (and resets plan mode): sanction the next
