@@ -1023,7 +1023,7 @@ priv fn tui_drain_follow_up(
 
 priv fn producer_turn(
     mut conversation: Conversation,
-    run: RunConfig,
+    mut run: RunConfig,
     config: Config,
     specs: Vec<ToolSpec>,
     api_key: str,
@@ -1039,6 +1039,7 @@ priv fn producer_turn(
     deferred_ch: std.sync.Channel<TuiInput>,
     hook_env: std.sys.EnvMap
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
+    run.tool_specs_json = std.json.encode(specs)
     let compaction_facts = config.compaction_loop_facts()
     let compaction_config = config.compaction_request_config()
     let compaction_api_key = runtime_api_key(compaction_config.clone())
@@ -1055,7 +1056,7 @@ priv fn producer_turn(
     let magic_tools = magic_keyword_tools_from_specs(specs.view_of())
     let turn_failed = false
     let completed: bool = try {
-        run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(mut conversation, run, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
+        run_agent_persistent_batch_compaction_advisor_observed_with_follow_up_aligned(mut conversation, run, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
             // Prefix guard: drain the compaction entries the loop reported
             // since the previous observation and sanction the next one as a
             // re-anchor, then observe the effective request body sent for this
@@ -1064,7 +1065,7 @@ priv fn producer_turn(
             // touched.
             let _ = sanction_compacted_observation(mut prefix_monitor, compaction_entries)
             let observation: Option<PrefixObservation> = try {
-                .Some(observe_conversation(mut prefix_monitor, c, config, specs.view_of(), true)?)
+                .Some(observe_turn(mut prefix_monitor, c, config, specs.view_of(), .None)?)
             } catch {
                 std.json.Bad { .. } => .None,
             }
@@ -1107,7 +1108,9 @@ priv fn producer_turn(
             // tool batch, so the next provider request includes them. The
             // UI echoes each accepted draft on the injection event.
             tui_drain_follow_up(mut conv, prompt_ch, deferred_ch, hook_env, magic_tools.clone(), producer_sink, waker)
-        }, mut journal_cursor)?
+        }, mut journal_cursor, { (request: view CompactionSummaryRequest) -> StreamBatch =>
+            stream_completion_batch(request.conversation, compaction_config, request.specs.view_of(), compaction_api_key)
+        })?
     } catch {
         AgentError.Provider { message } => {
             turn_failed = true
@@ -6323,7 +6326,7 @@ priv fn producer_turn_scoped(
                 }
             }
         }
-        let result = producer_turn(mut conversation, run, config, specs, api_key, session_path, mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        let result = producer_turn(mut conversation, mut run.clone(), config, specs, api_key, session_path, mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
         // Stop the watchdog before the scope exits so its join is bounded
         // and no fork outlives the turn.
         let _ = done.store(1u64, .SeqCst)
@@ -6618,7 +6621,11 @@ pub fn run_agent_tui(
                                 stream_completion_batch_observed(c, compaction_config, [], compaction_key, { (_: view StreamEvent) -> std.Result<(), AgentError> =>
                                     if cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED { .Err(AgentError.Cancelled) } else { .Ok(()) }
                                 }, || -> bool { cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED })
-                            }, active_session_path.clone())
+                            }, active_session_path.clone(), specs.view_of(), { (request: view CompactionSummaryRequest) -> StreamBatch =>
+                                stream_completion_batch_observed(request.conversation, compaction_config, request.specs.view_of(), compaction_key, { (_: view StreamEvent) -> std.Result<(), AgentError> =>
+                                    if cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED { .Err(AgentError.Cancelled) } else { .Ok(()) }
+                                }, || -> bool { cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED })
+                            })
                             let cancelled = cancel_flag.swap(TUI_TURN_IDLE, .SeqCst) == TUI_TURN_CANCELLED
                             match outcome {
                                 .Compacted { conversation: rewritten, entry_id } => {
@@ -9647,7 +9654,7 @@ test "manual compaction pass compacts, blocks on a stream failure, and declines 
         // A successful forced pass rewrites the conversation and journals it.
         let outcome = compact_conversation_now(conversation.clone(), facts, { (_: view Conversation) -> StreamBatch =>
             StreamBatch { events: [StreamEvent.Text { delta: "summary of earlier work" }, StreamEvent.Done], error: .None }
-        }, "/s/session.jsonl")
+        }, "/s/session.jsonl", [], empty_compaction_request_stream)
         let rewritten_conv = match outcome {
             .Compacted { conversation: rewritten, .. } => rewritten,
             _ => Conversation.new("", 0u64),
@@ -9660,7 +9667,7 @@ test "manual compaction pass compacts, blocks on a stream failure, and declines 
         // A stream failure blocks the pass and leaves the journal untouched.
         let blocked = compact_conversation_now(conversation.clone(), facts, { (_: view Conversation) -> StreamBatch =>
             StreamBatch { events: [], error: .Some(AgentError.Provider { message: "provider down" }) }
-        }, "/s/session2.jsonl")
+        }, "/s/session2.jsonl", [], empty_compaction_request_stream)
         let blocked_reason = match blocked { .Blocked { reason } => reason, _ => "" }
         assert blocked_reason.contains("compaction could not run")
         assert !(std.sys.Fs.exists("/s/session2.jsonl") ?? false)
@@ -9668,7 +9675,7 @@ test "manual compaction pass compacts, blocks on a stream failure, and declines 
         // An empty conversation is declined without touching anything.
         let declined = compact_conversation_now(Conversation.new("sys", 8u64), facts, { (_: view Conversation) -> StreamBatch =>
             StreamBatch { events: [StreamEvent.Done], error: .None }
-        }, "")
+        }, "", [], empty_compaction_request_stream)
         assert declined is .Declined
     }
 }

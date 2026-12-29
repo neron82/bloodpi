@@ -420,6 +420,26 @@ priv fn scan_service_log_notify(
     complete
 }
 
+priv fn service_job_record(record: view ServiceRecord, env: view std.sys.EnvMap, status: JobStatus) -> JobRecord {
+    let owner = job_owner_from_env(env)
+    JobRecord {
+        id: record.name.clone(),
+        owner: owner.clone(),
+        kind: .Service,
+        status: status.clone(),
+        pid: record.pid,
+        output_path: record.log.clone(),
+        status_file: record.status_file.clone(),
+        result_delivered: false,
+        label: record.name.clone(),
+        parent_session: owner,
+    }
+}
+
+priv fn sync_service_job(env: view std.sys.EnvMap, record: view ServiceRecord, status: JobStatus) -> bool needs { std.sys.Fs } {
+    upsert_job(service_root(env), service_job_record(record, env, status))
+}
+
 /// Starts one named service. The caller has already validated the name, the
 /// timeout interaction, and the readiness shape; this function still guards
 /// filesystem/spawn failures and returns an honest ToolResult.
@@ -583,6 +603,9 @@ pub fn bash_service_start(
     let saved_error = save_services(env, upsert_service(existing.records, record.clone()))
     if !saved_error.is_empty() {
         return service_failure(call_id, saved_error)
+    }
+    if !sync_service_job(env, record, .Running) {
+        return service_failure(call_id, "service started but the shared job registry could not be updated")
     }
     let notices: Vec<str> = []
     if pty_fallback {
@@ -762,6 +785,7 @@ exit 0"#
             _ => false,
         }
     }
+    let _ = job_set_status(service_root(env), job_owner_from_env(env), record.name, .Cancelled)
     "stopped"
 }
 

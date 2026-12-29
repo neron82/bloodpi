@@ -46,6 +46,11 @@ pub struct PrefixObservation {
     pub common_prefix_messages: u64,
     pub common_prefix_chars: u64,
     pub epoch: u64,
+    /// Byte-level cache-reuse measurements for the serialized request.
+    pub stable_prefix_bytes: u64,
+    pub total_bytes: u64,
+    pub first_divergence: str,
+    pub cause: str,
 }
 
 /// Aggregate counters for the runtime; see the file header for the counting
@@ -60,6 +65,10 @@ pub struct PrefixRuntimeReport {
     pub invalidations_fired: u64,
     pub epoch: u64,
     pub root_messages: u64,
+    pub last_stable_prefix_bytes: u64,
+    pub last_total_bytes: u64,
+    pub last_first_divergence: str,
+    pub last_cause: str,
 }
 
 /// Per-turn observation state over a `PrefixGuard`: counters, the pending
@@ -74,6 +83,12 @@ pub struct PrefixRuntime {
     pub invalidations_fired: u64,
     pub pending: Option<PrefixInvalidation>,
     pub last_invalidation: Option<PrefixInvalidation>,
+    /// Last accepted serialized body, retained for byte-level measurements.
+    pub previous_body: Option<str>,
+    pub last_stable_prefix_bytes: u64,
+    pub last_total_bytes: u64,
+    pub last_first_divergence: str,
+    pub last_cause: str,
 }
 
 pub fn PrefixRuntime.new() -> PrefixRuntime {
@@ -87,6 +102,11 @@ pub fn PrefixRuntime.new() -> PrefixRuntime {
         invalidations_fired: 0,
         pending: .None,
         last_invalidation: .None,
+        previous_body: .None,
+        last_stable_prefix_bytes: 0,
+        last_total_bytes: 0,
+        last_first_divergence: "",
+        last_cause: "",
     }
 }
 
@@ -104,6 +124,55 @@ pub fn prefix_common_content_chars(prev: view PrefixView, next: view PrefixView)
     total
 }
 
+/// Longest common byte prefix of two serialized request bodies. The count is
+/// intentionally a byte count, not a character count: cache reuse is governed
+/// by the serialized bytes, and no UTF-8 slicing is needed for the measurement.
+pub fn prefix_common_bytes(prev: view str, next: view str) -> u64 {
+    let a = std.bytes.of_str(prev.to_owned())
+    let b = std.bytes.of_str(next.to_owned())
+    let n = std.num.min(a.len(), b.len())
+    let i = 0u64
+    while i < n {
+        if a.view_of()[i] != b.view_of()[i] {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn prefix_tools_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Estimated reusable bytes from canonical request sections. JSON punctuation
+/// is excluded: inserting a message changes the array's closing bytes even
+/// though the preceding system, tools, and messages remain reusable.
+pub fn prefix_view_stable_bytes(prev: view PrefixView, next: view PrefixView) -> u64 {
+    if prev.model != next.model || prev.system != next.system {
+        return 0
+    }
+    let total = prev.system.len()
+    if !prefix_tools_equal(prev.tools, next.tools) {
+        return total
+    }
+    let tool_bytes = 0u64
+    for tool in prev.tools {
+        tool_bytes += tool.len() + 1u64
+    }
+    tool_bytes + prefix_common_content_chars(prev, next)
+}
+
 /// Observe one serialized provider request body. Well-formed bodies are
 /// adopted, appended, or re-anchored as described in the file header; an
 /// unsanctioned departure from the guarded root is reported as `drift` and
@@ -111,6 +180,12 @@ pub fn prefix_common_content_chars(prev: view PrefixView, next: view PrefixView)
 /// consumed only by a well-formed body.
 pub fn PrefixRuntime.observe_request(mut runtime: PrefixRuntime, move body: str) -> PrefixObservation {
     runtime.observations += 1
+    let next_body = body.clone()
+    let previous_body = runtime.previous_body.clone()
+    let stable_prefix_bytes: u64 = 0
+    let semantic_append = false
+    let semantic_identical = false
+    let total_bytes = next_body.len()
     let parsed = prefix_view(body.clone())
     let has_next = parsed.is_some()
     let common_messages: u64 = 0
@@ -120,6 +195,9 @@ pub fn PrefixRuntime.observe_request(mut runtime: PrefixRuntime, move body: str)
             .Some(next) => {
                 common_messages = prefix_common_messages(prev, next)
                 common_chars = prefix_common_content_chars(prev, next)
+                stable_prefix_bytes = prefix_view_stable_bytes(prev, next)
+                semantic_append = prev.model == next.model && prev.system == next.system && prefix_tools_equal(prev.tools, next.tools) && next.messages.len() > prev.messages.len() && common_messages == prev.messages.len()
+                semantic_identical = prev.model == next.model && prev.system == next.system && prefix_tools_equal(prev.tools, next.tools) && next.messages.len() == prev.messages.len() && common_messages == prev.messages.len()
             },
             .None => {},
         },
@@ -132,6 +210,36 @@ pub fn PrefixRuntime.observe_request(mut runtime: PrefixRuntime, move body: str)
         runtime.pending = .None
     }
     let drift = runtime.guard.observe(body, sanctioned)
+    let first_divergence = match drift {
+        .Some(value) => value.kind.clone(),
+        .None => {
+            if previous_body is .None {
+                "none"
+            } else if semantic_append {
+                "appended"
+            } else if semantic_identical {
+                "identical-request"
+            } else if stable_prefix_bytes == 0u64 {
+                "full-prefix-rebuild"
+            } else {
+                "message-or-root"
+            }
+        },
+    }
+    let cause = match drift {
+        .Some(value) => value.kind.clone(),
+        .None => {
+            if sanctioned {
+                "sanctioned-reanchor"
+            } else if previous_body is .None {
+                "first-request"
+            } else if first_divergence == "appended" {
+                "appended"
+            } else {
+                if semantic_identical { "identical-request" } else { "request-change" }
+            }
+        },
+    }
     if drift.is_some() {
         runtime.drift_reports += 1
     } else if !had_previous {
@@ -144,12 +252,25 @@ pub fn PrefixRuntime.observe_request(mut runtime: PrefixRuntime, move body: str)
     } else {
         runtime.appends += 1
     }
+    // Only an accepted, well-formed request advances the measured root. A
+    // drifted or malformed body must not become the baseline for the next one.
+    if drift.is_none() && has_next {
+        runtime.previous_body = .Some(next_body.clone())
+    }
+    runtime.last_stable_prefix_bytes = stable_prefix_bytes
+    runtime.last_total_bytes = total_bytes
+    runtime.last_first_divergence = first_divergence.clone()
+    runtime.last_cause = cause.clone()
     PrefixObservation {
         drift,
         sanctioned,
         common_prefix_messages: common_messages,
         common_prefix_chars: common_chars,
         epoch: runtime.guard.epoch,
+        stable_prefix_bytes,
+        total_bytes,
+        first_divergence,
+        cause,
     }
 }
 
@@ -196,6 +317,10 @@ pub fn PrefixRuntime.report(runtime: PrefixRuntime) -> PrefixRuntimeReport {
         invalidations_fired: runtime.invalidations_fired,
         epoch: runtime.guard.epoch,
         root_messages,
+        last_stable_prefix_bytes: runtime.last_stable_prefix_bytes,
+        last_total_bytes: runtime.last_total_bytes,
+        last_first_divergence: runtime.last_first_divergence.clone(),
+        last_cause: runtime.last_cause.clone(),
     }
 }
 
@@ -352,6 +477,31 @@ test "the last invalidation hook before an observation wins" {
     assert observation.sanctioned
     assert match runtime.last_invalidation { .Some(value) => value.detail == "m2", .None => false }
     assert runtime.report().reanchors == 1
+}
+
+test "prefix observations report byte reuse and preserve the accepted root on drift" {
+    let runtime = PrefixRuntime.new()
+    let first_body = r#"{"model":"m","system":"s","tools":[],"messages":["a"]}"#
+    let first = runtime.observe_request(first_body.clone())
+    assert first.drift.is_none()
+    assert first.total_bytes == first_body.len()
+    assert first.stable_prefix_bytes == 0u64
+    assert first.cause == "first-request"
+    let second_body = r#"{"model":"m","system":"s","tools":[],"messages":["a","b"]}"#
+    let second = runtime.observe_request(second_body.clone())
+    assert second.drift.is_none()
+    assert second.stable_prefix_bytes > 0u64
+    assert second.stable_prefix_bytes < second.total_bytes
+    assert second.first_divergence == "appended"
+    assert second.cause == "appended"
+    let drifted = runtime.observe_request(r#"{"model":"m","system":"changed","tools":[],"messages":["a","b"]}"#)
+    assert drifted.drift is .Some(drift) && drift.kind == "system"
+    assert drifted.stable_prefix_bytes == 0u64
+    assert runtime.report().last_cause == "system"
+    // The drifted body did not replace the accepted baseline.
+    let appended = runtime.observe_request(second_body.clone())
+    assert appended.drift.is_none()
+    assert appended.common_prefix_messages == 2
 }
 
 test "observe_conversation observes serialized turns with a shared prefix" {

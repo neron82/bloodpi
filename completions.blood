@@ -1,0 +1,62 @@
+namespace bloodpi
+
+// Shell completion scripts are generated from the same command and flag
+// inventories used by the CLI parser. Keep this module pure: the CLI only
+// chooses a shell and writes the returned script to stdout.
+
+pub const COMPLETION_COMMANDS: str = "agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions"
+
+pub const COMPLETION_FLAGS: str = "--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export"
+
+/// Returns a completion script for bash, zsh, or fish, or `.None` for an
+/// unsupported shell. The scripts deliberately complete commands and flags
+/// only; file/path completion remains the shell's native behavior.
+pub fn completion_script(shell: str) -> Option<str> {
+    if shell == "bash" {
+        return .Some(r#"_bloodpi_completions() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions" -- "$cur") )
+    elif [[ $prev == "--config" || $prev == "--cwd" || $prev == "--model" || $prev == "--provider" || $prev == "--max-turns" || $prev == "--system-prompt" || $prev == "--append-system-prompt" || $prev == "--profile" || $prev == "--output" || $prev == "-o" || $prev == "--resume" || $prev == "-r" || $prev == "--session" || $prev == "--fork" || $prev == "--export" ]]; then
+        COMPREPLY=( $(compgen -f -- "$cur") )
+    else
+        COMPREPLY=( $(compgen -W "--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export" -- "$cur") )
+    fi
+}
+complete -F _bloodpi_completions bloodpi
+"#)
+    }
+    if shell == "zsh" {
+        return .Some(r#"#compdef bloodpi
+_bloodpi_completions() {
+    local -a commands flags
+    commands=(agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions)
+    flags=(--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export)
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+    else
+        _describe 'flag' flags
+    fi
+}
+_bloodpi_completions "$@"
+"#)
+    }
+    if shell == "fish" {
+        return .Some(r#"complete -c bloodpi -f -a 'agent tui tool stream turn bench session config settings settings-tui advisor replace-model providers profile agents prompt migrate-omp completions'
+complete -c bloodpi -f -a '--help -h --version -v --config --cwd --model --provider --max-turns --system-prompt --append-system-prompt --profile --yolo --print -p --output -o --continue -c --resume -r --session --fork --export'
+"#)
+    }
+    .None
+}
+
+test "completion scripts cover commands and launch flags" {
+    let bash = completion_script("bash")
+    assert bash is .Some(script) && script.contains("agent") && script.contains("--config") && script.contains("complete -F")
+    let zsh = completion_script("zsh")
+    assert zsh is .Some(script) && script.contains("#compdef bloodpi") && script.contains("migrate-omp")
+    let fish = completion_script("fish")
+    assert fish is .Some(script) && script.contains("complete -c bloodpi") && script.contains("--resume")
+    assert completion_script("powershell") is .None
+}

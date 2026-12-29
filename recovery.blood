@@ -1,0 +1,353 @@
+namespace bloodpi
+
+// Durable, side-effect-aware recovery for interrupted provider streams.
+// Recovery records are custom journal entries; message history remains the
+// source of truth for settled tool results. A start marker is written before
+// any recovered tool runs. If a process dies after that marker but before the
+// result is journaled, the next process refuses to repeat the call.
+
+pub const RECOVERY_CUSTOM_TYPE: str = "recovery"
+pub const RECOVERY_TOOL_START_CUSTOM_TYPE: str = "recovery-tool-start"
+pub const RECOVERY_COMPLETE_CUSTOM_TYPE: str = "recovery-complete"
+
+@derive(Copy)
+pub enum RecoveryPlan {
+    RetryRequest,
+    ReplayTools,
+    Stop,
+}
+
+@derive(Copy)
+pub enum RecoveryExecution {
+    Execute,
+    Complete,
+    Uncertain,
+}
+
+pub struct RecoveryState {
+    pub message: Message
+    pub attempt: u64
+    pub started: Vec<str>
+    pub invalid: bool
+}
+
+priv fn recovery_invalid_state() -> RecoveryState {
+    RecoveryState {
+        message: Message { role: "", content: "", tool_calls: [], tool_call_id: .None },
+        attempt: 0,
+        started: [],
+        invalid: true,
+    }
+}
+
+priv fn recovery_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+priv fn recovery_string_field(value: std.json.Value, key: str) -> Option<str> {
+    match recovery_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn recovery_custom_type(payload: std.json.Value) -> str {
+    recovery_string_field(payload, "customType") ?? ""
+}
+
+priv fn recovery_data(payload: std.json.Value) -> Option<std.json.Value> {
+    recovery_field(payload, "data")
+}
+
+priv fn recovery_state_from_payload(payload: std.json.Value) -> Option<RecoveryState> {
+    if recovery_custom_type(payload) != RECOVERY_CUSTOM_TYPE {
+        return .None
+    }
+    let .Some(data) = recovery_data(payload) else { return .None }
+    let .Some(message_text) = recovery_string_field(data, "message") else { return .None }
+    let .Some(attempt_text) = recovery_string_field(data, "attempt") else { return .None }
+    let message: Message = try {
+        std.json.decode(message_text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let attempt: u64 = try {
+        std.text.parse_u64(attempt_text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(RecoveryState { message, attempt, started: [], invalid: false })
+}
+
+priv fn recovery_call_id_from_payload(payload: std.json.Value) -> Option<str> {
+    if recovery_custom_type(payload) != RECOVERY_TOOL_START_CUSTOM_TYPE {
+        return .None
+    }
+    let .Some(data) = recovery_data(payload) else { return .None }
+    recovery_string_field(data, "callId")
+}
+
+priv fn recovery_attempt_from_payload(payload: std.json.Value) -> Option<u64> {
+    if recovery_custom_type(payload) != RECOVERY_COMPLETE_CUSTOM_TYPE {
+        return .None
+    }
+    let .Some(data) = recovery_data(payload) else { return .None }
+    let .Some(text) = recovery_string_field(data, "attempt") else { return .None }
+    try { .Some(std.text.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn recovery_payload(custom_type: str, move fields: std.json.ObjectBuilder) -> std.json.Value {
+    let payload = std.json.object()
+    payload.push("customType", .Str { value: custom_type.clone() })
+    payload.push("data", fields.finish())
+    std.json.ObjectBuilder.finish(payload)
+}
+
+priv fn recovery_pending_payload(message: view Message, attempt: u64) -> std.json.Value {
+    let data = std.json.object()
+    data.push("message", .Str { value: std.json.encode(message) })
+    data.push("attempt", .Str { value: std.text.show(attempt) })
+    recovery_payload(RECOVERY_CUSTOM_TYPE, data)
+}
+
+priv fn recovery_start_payload(call_id: view str) -> std.json.Value {
+    let data = std.json.object()
+    data.push("callId", .Str { value: call_id.to_owned() })
+    recovery_payload(RECOVERY_TOOL_START_CUSTOM_TYPE, data)
+}
+
+priv fn recovery_complete_payload(attempt: u64) -> std.json.Value {
+    let data = std.json.object()
+    data.push("attempt", .Str { value: std.text.show(attempt) })
+    recovery_payload(RECOVERY_COMPLETE_CUSTOM_TYPE, data)
+}
+
+priv fn recovery_last_entry_id(entries: [JournalEntry]) -> str {
+    if entries.is_empty() {
+        return CONVERSATION_INIT_ENTRY_ID.clone()
+    }
+    entries[entries.len() - 1u64].id.clone()
+}
+
+priv fn recovery_append(path: str, r#type: str, id: str, payload: std.json.Value, timestamp: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let .Some(journal) = loaded else { return false }
+    if journal.invalid_header || journal.header.is_none() || journal.malformed_lines > 0u64 {
+        return false
+    }
+    let entry = JournalEntry {
+        r#type: r#type.clone(),
+        id: "${id}-${journal.entries.len()}",
+        parent_id: .Some(recovery_last_entry_id(journal.entries.view_of())),
+        timestamp: timestamp.clone(),
+        payload: payload.clone(),
+    }
+    try {
+        append_journal_entry_file(path, entry)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn recovery_append_pending(path: str, message: view Message, attempt: u64, timestamp: str) -> bool needs { std.sys.Fs } {
+    recovery_append(path, CUSTOM_ENTRY_TYPE, "recovery", recovery_pending_payload(message, attempt), timestamp)
+}
+
+pub fn recovery_append_tool_start(path: str, call_id: view str, timestamp: str) -> bool needs { std.sys.Fs } {
+    recovery_append(path, CUSTOM_ENTRY_TYPE, "recovery-start", recovery_start_payload(call_id), timestamp)
+}
+
+pub fn recovery_append_complete(path: str, attempt: u64, timestamp: str) -> bool needs { std.sys.Fs } {
+    recovery_append(path, CUSTOM_ENTRY_TYPE, "recovery-complete", recovery_complete_payload(attempt), timestamp)
+}
+
+/// Loads the newest unresolved recovery record. Unknown custom entries are
+/// ignored, but a malformed recovery record is marked invalid so callers fail
+/// closed instead of guessing whether a tool may run again.
+pub fn recovery_load(path: str) -> Option<RecoveryState> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .None
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Some(recovery_invalid_state()),
+        std.Malformed { .. } => return .Some(recovery_invalid_state()),
+    }
+    let .Some(journal) = loaded else { return .None }
+    let current: Option<RecoveryState> = .None
+    for entry in journal.entries {
+        if entry.r#type != CUSTOM_ENTRY_TYPE {
+            continue()
+        }
+        let custom = recovery_custom_type(entry.payload)
+        if custom == RECOVERY_CUSTOM_TYPE {
+            current = recovery_state_from_payload(entry.payload)
+            if current is .None {
+                current = .Some(recovery_invalid_state())
+            }
+        } else if custom == RECOVERY_TOOL_START_CUSTOM_TYPE {
+            if current is .Some(_) {
+                let state: RecoveryState = current.clone().unwrap_or(recovery_invalid_state())
+                if !state.invalid {
+                    let call_id = recovery_call_id_from_payload(entry.payload)
+                    if call_id is .Some(id) {
+                        if !state.started.contains(id) {
+                            state.started.push(id)
+                        }
+                    }
+                    current = .Some(state)
+                }
+            }
+        } else if custom == RECOVERY_COMPLETE_CUSTOM_TYPE {
+            if recovery_attempt_from_payload(entry.payload) is .Some(_) {
+                current = .None
+            }
+        }
+    }
+    current
+}
+
+priv fn recovery_valid_arguments(raw: view str) -> bool {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw.to_owned())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(value) => value.is_object(),
+        .None => false,
+    }
+}
+
+priv fn recovery_call_seen(conversation: view Conversation, call_id: view str) -> bool {
+    for message in conversation.messages {
+        for call in message.tool_calls {
+            if call.id == call_id {
+                return true
+            }
+        }
+        if message.role == "tool" && message.tool_call_id is .Some(id) && id == call_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn recovery_all_results(conversation: view Conversation, message: view Message) -> bool {
+    for call in message.tool_calls {
+        let found = false
+        for result in conversation.messages {
+            if result.role == "tool" && result.tool_call_id is .Some(id) && id == call.id {
+                found = true
+                break()
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a recovered tool batch is safe to execute, already complete, or
+/// uncertain. Any start marker or result without a complete result set is an
+/// explicit stop condition; it is never silently replayed.
+pub fn recovery_execution(state: view RecoveryState, conversation: view Conversation) -> RecoveryExecution {
+    if state.invalid {
+        return .Uncertain
+    }
+    if recovery_all_results(conversation, state.message) {
+        return .Complete
+    }
+    if !state.started.is_empty() {
+        return .Uncertain
+    }
+    for call in state.message.tool_calls {
+        if recovery_call_seen(conversation, call.id) {
+            return .Uncertain
+        }
+    }
+    .Execute
+}
+
+priv fn recovery_error_recoverable(message: view str) -> bool {
+    is_recoverable_stream_error_text(message.to_owned()) ||
+        message.contains("stream disconnected before completion") ||
+        message.contains("stream closed before") ||
+        message.contains("stream stall")
+}
+
+priv fn recovery_control_tool(name: view str) -> bool {
+    let resolved = resolve_tool_name(name.to_owned())
+    resolved == "checkpoint" || resolved == "rewind" || resolved == "new_context"
+}
+
+/// Decides what may happen after a failed stream. Visible partial output is
+/// not auto-retried because it may already have been shown to the user. Tool
+/// calls must be complete, known, valid, and absent from settled history.
+pub fn recovery_plan_for_error(conversation: view Conversation, message: view Message, error: view str) -> RecoveryPlan {
+    if !(message.stop_reason is .Some("error")) || !message.content.is_empty() || !recovery_error_recoverable(error) {
+        return .Stop
+    }
+    if message.tool_calls.is_empty() {
+        return .RetryRequest
+    }
+    for call in message.tool_calls {
+        if !is_known_tool(call.name) || recovery_control_tool(call.name) || !recovery_valid_arguments(call.arguments) || recovery_call_seen(conversation, call.id) {
+            return .Stop
+        }
+    }
+    .ReplayTools
+}
+
+test "recovery policy retries empty requests and refuses visible or unsafe tool output" {
+    let conversation = Conversation.new("sys", 4)
+    let plain = Message { role: "assistant", content: "", tool_calls: [], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+    assert recovery_plan_for_error(conversation, plain, "stream read error") is .RetryRequest
+    let visible = Message { role: "assistant", content: "partial", tool_calls: [], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+    assert recovery_plan_for_error(conversation, visible, "stream read error") is .Stop
+    let call = Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c1", name: "write", arguments: "{\"path\":\"x\",\"content\":\"y\"}" }], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+    assert recovery_plan_for_error(conversation, call, "stream read error") is .ReplayTools
+    let bad = Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c1", name: "write", arguments: "{" }], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+    assert recovery_plan_for_error(conversation, bad, "stream read error") is .Stop
+}
+
+test "recovery journal round trip preserves pending state and start markers" {
+    provide { std.sys.MemFs } {
+        let conversation = Conversation.new("sys", 4)
+        conversation.append_user("go")
+        save_conversation_journal("/recovery.jsonl", conversation, "s", "t0", "/work")?
+        let message = Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{\"path\":\"a\"}" }], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+        assert recovery_append_pending("/recovery.jsonl", message, 1u64, "t1")
+        assert recovery_append_tool_start("/recovery.jsonl", "c1", "t2")
+        let .Some(state) = recovery_load("/recovery.jsonl") else { assert false; return }
+        assert !state.invalid && state.attempt == 1u64 && state.started == ["c1"]
+        assert recovery_execution(state, conversation) is .Uncertain
+        assert recovery_append_complete("/recovery.jsonl", 1u64, "t3")
+        assert recovery_load("/recovery.jsonl") is .None
+    }
+}
+
+test "recovery execution recognizes settled results without replay" {
+    let conversation = Conversation.new("sys", 4)
+    let message = Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c1", name: "read", arguments: "{}" }], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+    conversation.append_assistant(message.clone())
+    conversation.append_tool_results([ToolResult { call_id: "c1", ok: true, output: "ok", error: "" }])
+    let state = RecoveryState { message, attempt: 1u64, started: ["c1"], invalid: false }
+    assert recovery_execution(state, conversation) is .Complete
+}

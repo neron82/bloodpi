@@ -52,6 +52,8 @@ pub struct Config {
     /// DAP debug tool toggle: gates the `debug` tool spec and dispatch
     /// (default on, matching OMP debug.enabled). See debug_tool.blood.
     pub debug_enabled: bool = true
+    /// Enables the owner-scoped background job registry tool.
+    pub jobs_enabled: bool = false
     /// Ask toggle: gates the `ask` tool spec and dispatch (default on); the tool
     /// questions the user through the interactive broker (interactive_channel.blood).
     pub ask_enabled: bool = true
@@ -102,6 +104,9 @@ pub struct Config {
     pub advisor_enabled: bool = false
     pub advisor_model: str = ""
     pub compaction_model: str = ""
+    /// Reuse the live request prefix for same-model compaction when possible.
+    /// Different compaction models always use the independent summarizer.
+    pub compaction_kv_aligned: bool = false
     pub subagent_model: str = ""
     pub default_profile: str = ""
     pub task_profiles: Vec<TaskProfile> = []
@@ -217,6 +222,7 @@ pub fn Config.compaction_loop_facts(config: Config) -> CompactionLoopFacts {
         template_overhead: config.compaction_template_overhead_tokens,
         policy: config.compaction_policy(),
         keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
+        kv_aligned: config.compaction_kv_aligned && (config.compaction_model.is_empty() || config.compaction_model == config.model),
     }
 }
 
@@ -792,6 +798,7 @@ pub fn Config.run_config(config: Config) -> RunConfig {
         ast_grep_enabled: config.ast_grep_enabled,
         lsp_enabled: config.lsp_enabled,
         debug_enabled: config.debug_enabled,
+        jobs_enabled: config.jobs_enabled,
         ask_enabled: config.ask_enabled,
         memory_enabled: config.memory_enabled,
         ast_edit_enabled: config.ast_edit_enabled,
@@ -919,6 +926,10 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     if debug_enabled is .Some(value) {
         config.debug_enabled = is_truthy_env_flag(value)
     }
+    let jobs_enabled = std.sys.Env.var("HARNESS_JOBS_ENABLED")
+    if jobs_enabled is .Some(value) {
+        config.jobs_enabled = is_truthy_env_flag(value)
+    }
     let ask_enabled = std.sys.Env.var("HARNESS_ASK_ENABLED")
     if ask_enabled is .Some(value) {
         config.ask_enabled = is_truthy_env_flag(value)
@@ -1003,6 +1014,10 @@ pub fn Config.with_env(move config: Config) -> Config needs { std.sys.Env } {
     }
     config.advisor_model = env_string_or("HARNESS_ADVISOR_MODEL", config.advisor_model.clone())
     config.compaction_model = env_string_or("HARNESS_COMPACTION_MODEL", config.compaction_model.clone())
+    let compaction_kv_aligned = std.sys.Env.var("HARNESS_COMPACTION_KV_ALIGNED")
+    if compaction_kv_aligned is .Some(value) {
+        config.compaction_kv_aligned = is_truthy_env_flag(value)
+    }
     config.subagent_model = env_string_or("HARNESS_SUBAGENT_MODEL", config.subagent_model.clone())
     config.default_profile = env_string_or("HARNESS_DEFAULT_PROFILE", config.default_profile.clone())
     config.timeout_ms = env_u64_or("HARNESS_TIMEOUT_MS", config.timeout_ms)
@@ -1079,6 +1094,7 @@ pub fn config_env_overrides() -> Vec<str> {
         "HARNESS_AST_GREP_ENABLED",
         "HARNESS_LSP_ENABLED",
         "HARNESS_DEBUG_ENABLED",
+        "HARNESS_JOBS_ENABLED",
         "HARNESS_ASK_ENABLED",
         "HARNESS_MEMORY_ENABLED",
         "HARNESS_AST_EDIT_ENABLED",
@@ -1101,6 +1117,7 @@ pub fn config_env_overrides() -> Vec<str> {
         "HARNESS_ADVISOR_ENABLED",
         "HARNESS_ADVISOR_MODEL",
         "HARNESS_COMPACTION_MODEL",
+        "HARNESS_COMPACTION_KV_ALIGNED",
         "HARNESS_SUBAGENT_MODEL",
         "HARNESS_DEFAULT_PROFILE",
         "HARNESS_TIMEOUT_MS",

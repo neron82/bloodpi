@@ -1,5 +1,7 @@
 # Outside parity review: Bloodpi vs. Oh My Pi 19.8.12
 
+> **Historical review:** this document records the state of an earlier comparison. For the current checkout’s recovery, cache-alignment, structured-subagent, job-registry, isolation, and completion contracts, see [RELIABILITY.md](RELIABILITY.md). Several findings below have since been implemented or superseded; do not use this file alone as a current todo list.
+
 The existing [behavioral](BEHAVIORAL_PARITY_MATRIX.md) and [configuration](CONFIGURATION_PARITY_MATRIX.md) matrices measure a selected inventory. Their completion counts do not imply that an OMP script, extension, config, or interactive workflow can move to Bloodpi unchanged. The source comparison covered 12 areas in the local OMP fork. OMP source paths below are relative to `packages/coding-agent/src/` unless noted. Findings describe observable contracts rather than matching filenames or counting switches.
 
 ## Fixes in this review

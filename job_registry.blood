@@ -1,0 +1,316 @@
+namespace bloodpi
+
+// Shared owner-scoped registry for background agents, shell jobs, and services.
+// The registry is a persistence adapter, not a second process supervisor:
+// existing tool lifecycles remain responsible for spawning and signalling.
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum JobKind {
+    Agent,
+    Shell,
+    Service,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum JobStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct JobRecord {
+    pub id: str
+    pub owner: str = ""
+    pub kind: JobKind
+    pub status: JobStatus
+    pub pid: u64 = 0
+    pub output_path: str = ""
+    pub status_file: str = ""
+    pub result_delivered: bool = false
+    pub label: str = ""
+    pub parent_session: str = ""
+}
+
+priv fn job_arg_string(args: view std.json.Value, key: str) -> str {
+    let field = args.get_view(key)
+    match field {
+        .Some(.Str { value: text }) => text.clone(),
+        _ => "",
+    }
+}
+
+pub fn job_registry_path(root: view str) -> str {
+    if root.is_empty() {
+        return "jobs.json"
+    }
+    std.path.join(root.to_owned(), "jobs.json")
+}
+
+pub fn load_jobs(root: view str) -> Vec<JobRecord> needs { std.sys.Fs } {
+    let path = job_registry_path(root)
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 4 * 1024 * 1024u64)?
+        .Some(bytes.into_str_lossy())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(text) = text else { return [] }
+    let decoded: Option<Vec<JobRecord>> = try {
+        .Some(std.json.decode(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded ?? []
+}
+
+pub fn save_jobs(root: view str, records: Vec<JobRecord>) -> bool needs { std.sys.Fs } {
+    if !root.is_empty() {
+        let made: Option<()> = try {
+            std.sys.Fs.make_dir_all(root.to_owned())?
+            .None
+        } catch {
+            std.sys.IoError { .. } => .Some(()),
+        }
+        if made is .Some(_) {
+            return false
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(job_registry_path(root), std.json.encode(records))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn job_owner_from_env(env: view std.sys.EnvMap) -> str {
+    let session = env.get("HARNESS_SESSION_PATH") ?? ""
+    if !session.is_empty() {
+        return session
+    }
+    let id = env.get("HARNESS_SESSION_ID") ?? ""
+    if !id.is_empty() {
+        return id
+    }
+    env.get("PWD") ?? ""
+}
+
+pub fn job_record_owner(record: view JobRecord, fallback: view str) -> str {
+    if !record.owner.is_empty() {
+        return record.owner.clone()
+    }
+    if !record.parent_session.is_empty() {
+        return record.parent_session.clone()
+    }
+    fallback.to_owned()
+}
+
+pub fn job_visible(records: [JobRecord], owner: view str, id: view str) -> Vec<JobRecord> {
+    let out: Vec<JobRecord> = []
+    for record in records {
+        if job_record_owner(record, owner) != owner {
+            continue()
+        }
+        if !id.is_empty() && record.id != id {
+            continue()
+        }
+        out.push(record.clone())
+    }
+    out
+}
+
+pub fn upsert_job(root: view str, move record: JobRecord) -> bool needs { std.sys.Fs } {
+    let records = load_jobs(root)
+    let out: Vec<JobRecord> = []
+    let replaced = false
+    for existing in records {
+        if existing.id == record.id && job_record_owner(existing, record.owner) == job_record_owner(record, record.owner) {
+            if !replaced {
+                out.push(record.clone())
+                replaced = true
+            }
+        } else {
+            out.push(existing.clone())
+        }
+    }
+    if !replaced {
+        out.push(record)
+    }
+    save_jobs(root, out)
+}
+
+pub fn job_set_status(root: view str, owner: view str, id: view str, status: JobStatus) -> bool needs { std.sys.Fs } {
+    let records = load_jobs(root)
+    let out: Vec<JobRecord> = []
+    let found = false
+    for record in records {
+        if record.id == id && job_record_owner(record, owner) == owner {
+            let updated = record.clone()
+            updated.status = status
+            out.push(updated)
+            found = true
+        } else {
+            out.push(record.clone())
+        }
+    }
+    found && save_jobs(root, out)
+}
+
+pub fn job_mark_delivered(root: view str, owner: view str, id: view str) -> bool needs { std.sys.Fs } {
+    let records = load_jobs(root)
+    let out: Vec<JobRecord> = []
+    let found = false
+    for record in records {
+        if record.id == id && job_record_owner(record, owner) == owner && !(record.status is .Running) {
+            let updated = record.clone()
+            updated.result_delivered = true
+            out.push(updated)
+            found = true
+        } else {
+            out.push(record.clone())
+        }
+    }
+    found && save_jobs(root, out)
+}
+
+/// Refreshes service status from its status file/process liveness. Agent
+/// records already carry lifecycle updates from their owning tool.
+pub fn refresh_jobs(root: view str, owner: view str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let records = load_jobs(root)
+    let out: Vec<JobRecord> = []
+    for record in records {
+        if job_record_owner(record, owner) != owner {
+            out.push(record.clone())
+            continue()
+        }
+        let updated = record.clone()
+        if !record.status_file.is_empty() {
+            let exists = try { std.sys.Fs.exists(record.status_file.clone())? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                let code: Option<u64> = try {
+                    let bytes = std.sys.Fs.read_regular_bounded(record.status_file.clone(), 128u64)?
+                    .Some(std.text.parse_u64(bytes.into_str_lossy().trim())?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                updated.status = if code is .Some(0u64) { .Completed } else { .Failed }
+            } else {
+                let alive = try {
+                    let _ = std.sys.Process.kill(record.pid, 0)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+                updated.status = if alive { .Running } else { .Unknown }
+            }
+        }
+        out.push(updated)
+    }
+    save_jobs(root, out)
+}
+
+priv fn job_read_output(record: view JobRecord) -> str needs { std.sys.Fs } {
+    if record.output_path.is_empty() {
+        return "(output unavailable)"
+    }
+    let text: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(record.output_path.clone(), 1024 * 1024u64)?
+        .Some(bytes.into_str_lossy())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    text ?? "(output unavailable)"
+}
+
+/// Lists or collects jobs visible to the current owner. `collect` returns each
+/// settled result once and marks it delivered only after the registry update
+/// succeeds. Cancellation is owner-scoped; services retain their process-tree
+/// cancellation path through `o2ctl services stop`.
+pub fn jobs_run(call_id: str, args: view std.json.Value, artifact_dir: view str, env: view std.sys.EnvMap) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let action = job_arg_string(args, "action")
+    let id = job_arg_string(args, "id")
+    if action.is_empty() {
+        action = "list"
+    }
+    let owner = job_owner_from_env(env)
+    let _ = refresh_jobs(artifact_dir, owner)
+    let visible = job_visible(load_jobs(artifact_dir), owner, id)
+    if action == "list" {
+        return ToolResult { call_id: call_id.clone(), ok: true, output: std.json.encode_pretty(visible), error: "", details: .None, useless: .None }
+    }
+    if action == "cancel" {
+        if id.is_empty() {
+            return ToolResult { call_id: call_id.clone(), ok: false, output: "", error: "job id is required for cancel", details: .None, useless: .None }
+        }
+        let .Some(record) = visible.get_view(0u64) else {
+            return ToolResult { call_id: call_id.clone(), ok: false, output: "", error: "job not found or not owned by caller", details: .None, useless: .None }
+        }
+        if record.kind is .Service {
+            return ToolResult { call_id: call_id.clone(), ok: false, output: "", error: "use o2ctl services stop for process-tree cancellation", details: .None, useless: .None }
+        }
+        if !(record.status is .Running) {
+            return ToolResult { call_id: call_id.clone(), ok: true, output: "job is already settled", error: "", details: .None, useless: .None }
+        }
+        let signalled = try {
+            std.sys.Process.kill(record.pid, std.os.SIGTERM)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if !signalled || !job_set_status(artifact_dir, owner, id, .Cancelled) {
+            return ToolResult { call_id: call_id.clone(), ok: false, output: "", error: "could not cancel job", details: .None, useless: .None }
+        }
+        return ToolResult { call_id: call_id.clone(), ok: true, output: "cancelled ${id}", error: "", details: .None, useless: .None }
+    }
+    if action != "collect" {
+        return ToolResult { call_id: call_id.clone(), ok: false, output: "", error: "unknown jobs action", details: .None, useless: .None }
+    }
+    let output: str = ""
+    let delivered: Vec<str> = []
+    for record in visible {
+        if record.status is .Running {
+            output = "${output}${record.id}: still running\n"
+            continue()
+        }
+        if record.result_delivered {
+            continue()
+        }
+        output = "${output}${record.id}:\n${job_read_output(record)}\n"
+        delivered.push(record.id.clone())
+    }
+    for id in delivered {
+        if !job_mark_delivered(artifact_dir, owner, id) {
+            return ToolResult { call_id: call_id.clone(), ok: false, output, error: "could not mark job result delivered", details: .None, useless: .None }
+        }
+    }
+    if output.is_empty() {
+        output = "no undelivered background jobs"
+    }
+    ToolResult { call_id: call_id.clone(), ok: true, output, error: "", details: .None, useless: .None }
+}
+
+test "job visibility and delivery are owner-scoped and exactly once" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test } {
+        let first = JobRecord { id: "a", owner: "session-a", kind: .Agent, status: .Completed, pid: 1, output_path: "a.out" }
+        let second = JobRecord { id: "b", owner: "session-b", kind: .Agent, status: .Completed, pid: 2, output_path: "b.out" }
+        assert upsert_job("art", first)
+        assert upsert_job("art", second)
+        assert job_visible(load_jobs("art"), "session-a", "").len() == 1u64
+        std.sys.Fs.write_atomic("a.out", "result")?
+        let env = std.sys.EnvMap.from([("HARNESS_SESSION_PATH", "session-a")])?
+        let collected = jobs_run("j1", std.json.Value.parse("{\"action\":\"collect\"}")?, "art", env)
+        assert collected.ok && collected.output.contains("result")
+        let again = jobs_run("j2", std.json.Value.parse("{\"action\":\"collect\"}")?, "art", env)
+        assert again.ok && again.output == "no undelivered background jobs"
+        let other = std.sys.EnvMap.from([("HARNESS_SESSION_PATH", "session-b")])?
+        assert jobs_run("j3", std.json.Value.parse("{\"action\":\"list\"}")?, "art", other).output.contains("b")
+    }
+}

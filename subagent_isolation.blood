@@ -1,0 +1,155 @@
+namespace bloodpi
+
+// Opt-in Git worktree isolation for subagents. No overlay filesystem or
+// background daemon is required. A detached worktree is used so merging never
+// depends on branch-name collisions.
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct IsolationContext {
+    pub repo_root: str
+    pub worktree_path: str
+    pub patch_path: str
+}
+
+priv fn isolation_name_part(raw: view str) -> str {
+    let out: str = ""
+    for c in raw.chars() {
+        let okay = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32) ||
+            (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 46u32 || c == 95u32
+        out.push_char(std.text.Char(if okay { c } else { 95u32 }))
+    }
+    if out.is_empty() { "task" } else { out }
+}
+
+priv fn isolation_git(cwd: view str, args: [str]) -> std.Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    std.sys.in_dir(mut cmd, cwd.to_owned())
+    let outcome: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+    let .Some(outcome) = outcome else {
+        return std.Result.Err { error: "git command failed in ${cwd}" }
+    }
+    .Ok(outcome)
+}
+
+priv fn isolation_git_text(cwd: view str, args: [str]) -> std.Result<str, str> needs { std.sys.Process } {
+    let outcome = isolation_git(cwd, args)?
+    .Ok(outcome.stdout)
+}
+
+/// Creates a detached worktree below the session artifact directory. The
+/// caller supplies a unique id and the current workspace.
+pub fn isolation_prepare(cwd: view str, artifact_dir: view str, id: view str) -> std.Result<IsolationContext, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root_text = isolation_git_text(cwd, ["rev-parse", "--show-toplevel"])?
+    let repo_root = std.text.trim(root_text)
+    if repo_root.is_empty() {
+        return std.Result.Err { error: "could not determine the git repository root" }
+    }
+    let root = if artifact_dir.is_empty() { ".blood-isolation" } else { artifact_dir.to_owned() }
+    let name = isolation_name_part(id)
+    let unique = "${name}-${std.sys.Clock.now()}-${std.sys.Process.pid()}"
+    let worktree_path = std.path.join(root, "worktrees/${unique}")
+    let patch_path = std.path.join(root, "${unique}.patch")
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.join(root, "worktrees"))?
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some(()),
+    }
+    if made is .Some(_) {
+        return std.Result.Err { error: "could not create the isolation directory" }
+    }
+    let added = isolation_git(repo_root, ["worktree", "add", "--detach", worktree_path.clone(), "HEAD"])
+    if added is .Err(_) {
+        return std.Result.Err { error: "could not create git worktree: ${worktree_path}" }
+    }
+    .Ok(IsolationContext { repo_root: repo_root.clone(), worktree_path, patch_path })
+}
+
+/// Captures tracked and untracked changes as a binary patch. Intent-to-add is
+/// confined to the detached worktree index and makes untracked files visible
+/// to `git diff` without staging their contents for a commit.
+pub fn isolation_capture(context: view IsolationContext) -> std.Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let added = isolation_git(context.worktree_path, ["add", "-N", "."])
+    if added is .Err(_) {
+        return std.Result.Err { error: "could not index worktree changes for capture" }
+    }
+    let diff = isolation_git_text(context.worktree_path, ["diff", "--binary", "HEAD"])
+    if diff is .Err(_) {
+        return std.Result.Err { error: "could not capture worktree diff" }
+    }
+    let text = diff.unwrap_or("")
+    try {
+        std.sys.Fs.write_atomic(context.patch_path.clone(), std.bytes.of_str(text))?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => std.Result.Err { error: "could not write isolation patch: ${context.patch_path}" },
+    }
+}
+
+/// Captures and, only when `apply` is true, applies the patch to the parent
+/// repository. Failure preserves both the worktree and patch for recovery.
+pub fn isolation_finalize(context: view IsolationContext, apply: bool) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let captured = isolation_capture(context)?
+    let _ = captured
+    if !apply {
+        return .Ok("preserved worktree ${context.worktree_path}; patch ${context.patch_path}")
+    }
+    let applied = isolation_git(context.repo_root, ["apply", context.patch_path.clone()])
+    if applied is .Err(_) {
+        return std.Result.Err { error: "could not apply isolation patch; preserved worktree ${context.worktree_path} and patch ${context.patch_path}" }
+    }
+    let removed = isolation_git(context.repo_root, ["worktree", "remove", "--force", context.worktree_path.clone()])
+    if removed is .Err(_) {
+        return std.Result.Err { error: "patch applied but worktree cleanup failed: ${context.worktree_path}" }
+    }
+    .Ok("applied isolation patch ${context.patch_path}")
+}
+
+priv fn isolation_expect<T>(move result: std.Result<T, str>) -> T fails { std.Malformed } {
+    match result {
+        .Ok(value) => value,
+        .Err(message) => {
+            dbg(message)
+            fail std.Malformed { at: 0 }
+        },
+    }
+}
+
+test "isolation captures and applies a real git worktree patch" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let repo = std.r#test.TempDir.with_prefix("bloodpi-repo")?
+        defer repo.close_quiet()
+        let artifacts = std.r#test.TempDir.with_prefix("bloodpi-artifacts")?
+        defer artifacts.close_quiet()
+        let root = repo.path()
+        let _ = isolation_expect(isolation_git(root, ["init"]))?
+        let _ = isolation_expect(isolation_git(root, ["config", "user.email", "bloodpi@example.invalid"]))?
+        let _ = isolation_expect(isolation_git(root, ["config", "user.name", "Bloodpi Test"]))?
+        std.sys.Fs.write_atomic(std.path.join(root, "tracked.txt"), std.bytes.of_str("base\n"))?
+        let _ = isolation_expect(isolation_git(root, ["add", "."]))?
+        let _ = isolation_expect(isolation_git(root, ["commit", "-m", "base"]))?
+        let context = isolation_expect(isolation_prepare(root, artifacts.path(), "task"))?
+        std.sys.Fs.write_atomic(std.path.join(context.worktree_path, "new.txt"), std.bytes.of_str("new\n"))?
+        let note = isolation_expect(isolation_finalize(context, true))?
+        assert note.contains("applied")
+        assert std.sys.Fs.read_text(std.path.join(root, "new.txt"))? == "new\n"
+        assert !std.sys.Fs.exists(context.worktree_path)?
+    }
+}
+
+test "isolation names are path-safe and contexts round-trip" {
+    assert isolation_name_part("a/b c") == "a_b_c"
+    assert isolation_name_part("") == "task"
+    let context = IsolationContext { repo_root: "/repo", worktree_path: "/repo/wt", patch_path: "/repo/p.patch" }
+    let decoded: IsolationContext = std.json.decode(std.json.encode(context))?
+    assert decoded.repo_root == "/repo" && decoded.worktree_path == "/repo/wt" && decoded.patch_path == "/repo/p.patch"
+}

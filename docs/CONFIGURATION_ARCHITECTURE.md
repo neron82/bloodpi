@@ -22,8 +22,10 @@ Bloodpi keeps OMP's practical configuration flexibility without reproducing OMP'
 ├── projects/<cwd-slug>/config.json     # optional central project override layer
 └── sessions/<ISO-timestamp>/
     ├── session.jsonl                   # append-only conversation journal
-    └── session.jsonl.artifacts/        # spill and interactive artifacts
+    └── session.jsonl.artifacts/        # spill, interactive, job and isolation artifacts
 ```
+
+Recovery markers live inside `session.jsonl` as custom entries. The shared job registry is stored as `jobs.json` in the session artifact directory for agents and in the project service root for services. Git worktrees and their patches live below the session artifact directory; they are preserved on failure for recovery.
 
 The TUI composer cycles global prompt history with Up/Down on an empty/single-line draft and Ctrl+R search; older per-session `history.jsonl` files are read as a one-time seed into `~/.bloodpi/history.jsonl`.
 
@@ -40,9 +42,9 @@ Explicit `--config PATH` / `HARNESS_CONFIG_PATH` targets remain supported for au
 | Models | `models[]` (`id`, `display_name`, `aliases[]`, `provider`, `context_window`, `max_output_tokens`, `local`, `temperature`, `top_p`, `seed`, `reasoning_effort`, `supports_tools`, `supports_vision`, `vision_model`, `request_params`, `disabled`) |
 | Generation | `temperature`, `top_p`, `seed`, `stop[]`, `reasoning_effort`, `request_params` |
 | Prompts/context | `system_prompt_override`, `system_prompt_file`, `system_prompt_append`, `system_prompt_append_file`, `prompt_context_enabled`, `context_files[]`, `context_disabled[]` |
-| Tools/skills | `tools_enabled[]`, `tools_disabled[]`, `skills_dirs[]`, `skills_enabled[]`, `skills_disabled[]`, individual tool gates (`ask_enabled`, `web_search_enabled`, `github_enabled`, `ast_grep_enabled`, `lsp_enabled`, `debug_enabled`, `memory_enabled`), `custom_tools[]` |
+| Tools/skills | `tools_enabled[]`, `tools_disabled[]`, `skills_dirs[]`, `skills_enabled[]`, `skills_disabled[]`, individual tool gates (`ask_enabled`, `web_search_enabled`, `github_enabled`, `ast_grep_enabled`, `lsp_enabled`, `debug_enabled`, `jobs_enabled`, `memory_enabled`), `custom_tools[]` |
 | Runtime | `max_turns` (0 = unlimited, default), `max_output_bytes`, `workers`, staged timeouts (`timeout_ms`, `timeout_connect_ms`, `timeout_headers_ms`, `timeout_first_event_ms`, `timeout_idle_ms`, `timeout_stream_total_ms`, `timeout_tool_ms`), `retry_attempts`, `retry_max_delay_ms`, `edit_mode`, `thinking_display`, `read_*`, `grep_*` |
-| Compaction | `compaction_enabled`, `compaction_threshold_percent`, `compaction_reserve_tokens`, `compaction_output_reserve_tokens`, `compaction_template_overhead_tokens`, `compaction_model` |
+| Compaction | `compaction_enabled`, `compaction_threshold_percent`, `compaction_reserve_tokens`, `compaction_output_reserve_tokens`, `compaction_template_overhead_tokens`, `compaction_model`, `compaction_kv_aligned` |
 | Advisor | `advisor_enabled` (default **false**), `advisor_model` |
 | Security/auth | `api_key_env`, `api_key_file`, `allow_http`, `allow_private_ips`, `tool_approval` |
 

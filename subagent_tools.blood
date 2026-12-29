@@ -82,6 +82,8 @@ pub enum SubagentStatus {
 /// One tracked background subagent, persisted in the artifact directory.
 @derive(std.Json, std.Eq, std.Show)
 pub struct SubagentRecord {
+    pub output_schema: str = ""
+    pub isolation: Option<IsolationContext> = .None
     pub id: str
     pub prompt: str
     pub description: str
@@ -108,6 +110,8 @@ pub struct SubagentRequest {
     pub model: str
     pub profile: str
     pub background: bool
+    pub output_schema: str = ""
+    pub isolated: bool = false
 }
 
 /// Parses the task tool arguments. `prompt` is required, non-empty after
@@ -147,7 +151,26 @@ pub fn parse_subagent_request(args: view std.json.Value) -> std.Result<SubagentR
     }
     let label = if description.is_empty() { parse_optional_trimmed_str(args, "name")? } else { description }
     let background = parse_task_background(args, "")?
-    .Ok(SubagentRequest { prompt: trimmed, description: label, model, profile: if profile.is_empty() { agent } else { profile }, background })
+    let output_schema = match parse_optional_trimmed_str(args, "outputSchema") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let isolated = parse_isolated(args, "")?
+    .Ok(SubagentRequest { prompt: trimmed, description: label, model, profile: if profile.is_empty() { agent } else { profile }, background, output_schema, isolated })
+}
+
+priv fn parse_isolated(args: view std.json.Value, prefix: str) -> Result<bool, str> {
+    let field = args.get_view("isolated")
+    if field is std.Option.None {
+        return std.Result.Ok { value: false }
+    }
+    let .Some(value) = field else {
+        return std.Result.Err { error: "argument '${prefix}isolated' must be a boolean" }
+    }
+    let .Some(boolean) = value.as_bool() else {
+        return std.Result.Err { error: "argument '${prefix}isolated' must be a boolean" }
+    }
+    std.Result.Ok { value: boolean }
 }
 
 priv fn parse_task_background(args: view std.json.Value, prefix: str) -> Result<bool, str> {
@@ -184,6 +207,8 @@ pub struct TaskBatchItem {
     pub model: str
     pub profile: str
     pub background: bool
+    pub output_schema: str = ""
+    pub isolated: bool = false
 }
 
 /// A batch task request: the optional shared context plus the task items.
@@ -277,7 +302,7 @@ priv fn parse_task_batch_item(item: view std.json.Value, index: u64) -> std.Resu
         return std.Result.Err { error: "argument 'tasks[${index}]' must be an object" }
     }
     let at: str = "tasks[${index}]"
-    let unsupported: [str; 5] = ["outputSchema", "schemaMode", "steps", "wake", "isolated"]
+    let unsupported: [str; 3] = ["schemaMode", "steps", "wake"]
     let unsupported_index = 0u64
     while unsupported_index < unsupported.len() {
         let field = unsupported[unsupported_index]
@@ -331,7 +356,12 @@ priv fn parse_task_batch_item(item: view std.json.Value, index: u64) -> std.Resu
         resolved_profile = agent
     }
     let background = parse_task_background(item, "${at}.")?
-    std.Result.Ok { value: TaskBatchItem { prompt: trimmed, name, description, model, profile: resolved_profile, background } }
+    let output_schema = match parse_task_item_str(item, index, "outputSchema") {
+        std.Result.Ok(value) => value,
+        std.Result.Err(message) => return std.Result.Err { error: message },
+    }
+    let isolated = parse_isolated(item, "${at}.")?
+    std.Result.Ok { value: TaskBatchItem { prompt: trimmed, name, description, model, profile: resolved_profile, background, output_schema, isolated } }
 }
 
 /// Parses one optional string field of a batch item, naming the item-indexed
@@ -1097,8 +1127,21 @@ priv fn task_exec(
         child_env.push("${HARNESS_SESSION_PATH_ENV}=${path}")
         .Some(path)
     }
-    let cmd = build_subagent_command(binary, child_config_path.clone(), request.prompt)
+    let child_prompt = "${request.prompt}${subagent_structured_prompt(request.output_schema)}"
+    let cmd = build_subagent_command(binary, child_config_path.clone(), child_prompt)
     cmd.timeout_ns = subagent_budget_ns(config)
+    let isolation: Option<IsolationContext> = if request.isolated {
+        let workspace = env.get("PWD") ?? "."
+        match isolation_prepare(workspace, artifact_dir, call_id) {
+            .Ok(context) => .Some(context),
+            .Err(message) => return subagent_failure(call_id, message),
+        }
+    } else {
+        .None
+    }
+    if isolation is .Some(context) {
+        std.sys.in_dir(mut cmd, context.worktree_path)
+    }
     if request.background {
         // The record carries the profile the task actually resolved to, not
         // only the requested name, mirroring the resolved model.
@@ -1106,7 +1149,7 @@ priv fn task_exec(
             std.Option.Some(name) => name,
             std.Option.None => request.profile.clone(),
         }
-        task_background(call_id, request, mut cmd, move child_env, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid, move journal_path)
+        task_background(call_id, request, mut cmd, move child_env, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid, move journal_path, isolation)
     } else {
         cmd.env = .Some(child_env)
         defer subagent_remove_quiet(child_config_path.clone())
@@ -1121,6 +1164,7 @@ priv fn task_exec(
         let _ = track_subagent_start(artifact_dir, SubagentRecord {
             id: call_id.clone(),
             prompt: request.prompt.clone(),
+            output_schema: request.output_schema.clone(),
             description: request.description.clone(),
             model: resolved.model.clone(),
             profile: resolved_profile,
@@ -1131,12 +1175,31 @@ priv fn task_exec(
             exit_code: -1,
             parent_session: if parent_session.is_empty() { .None } else { .Some(parent_session.clone()) },
             parent_pid: .Some(parent_pid),
+            isolation: isolation.clone(),
         })
         let result = try { run_process_cancellable(cmd, config, call_id.clone(), false)? }
         catch {
             std.sys.IoError { .. } => {
                 settle_subagent_record(artifact_dir, call_id.clone(), false)
                 return subagent_failure(call_id, "foreground subagent could not start")
+            }
+        }
+        if result.ok && !request.output_schema.is_empty() {
+            match subagent_validate_output(result.output, request.output_schema) {
+                .Ok(value) => { result.details = .Some(value) },
+                .Err(message) => {
+                    result.ok = false
+                    result.error = message
+                },
+            }
+        }
+        if isolation is .Some(context) {
+            match isolation_finalize(context, result.ok) {
+                .Ok(note) => { result.output = "${result.output}\n${note}" },
+                .Err(message) => {
+                    result.ok = false
+                    result.error = message
+                },
             }
         }
         settle_subagent_record(artifact_dir, call_id.clone(), result.ok)
@@ -1162,7 +1225,7 @@ pub fn task_batch_item_request(context: view str, item: view TaskBatchItem) -> S
     if description.len() == 0u64 {
         description = item.description.clone()
     }
-    SubagentRequest { prompt: task_batch_item_prompt(context, item.prompt), description, model: item.model.clone(), profile: item.profile.clone(), background: item.background }
+    SubagentRequest { prompt: task_batch_item_prompt(context, item.prompt), description, model: item.model.clone(), profile: item.profile.clone(), background: item.background, output_schema: item.output_schema.clone(), isolated: item.isolated }
 }
 
 /// The aggregation label for one item: `name`, else `description`, else a
@@ -1287,7 +1350,7 @@ priv fn task_batch_run(
 /// Spawns a detached background subagent, records it in the tracker, and
 /// reports the pid. Spawn, detach, or tracker failures report honestly
 /// instead of pretending the task started.
-priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, move child_env: Vec<str>, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64, move journal_path: Option<str>) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, move child_env: Vec<str>, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64, move journal_path: Option<str>, isolation: Option<IsolationContext>) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
     let output_path = subagent_output_path(artifact_dir, call_id)
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -1318,6 +1381,7 @@ priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: st
     let record = SubagentRecord {
         id: call_id.clone(),
         prompt: request.prompt.clone(),
+        output_schema: request.output_schema.clone(),
         description: request.description.clone(),
         model: model.clone(),
         profile: profile.clone(),
@@ -1328,12 +1392,16 @@ priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: st
         exit_code: -1,
         parent_session: if parent_session.len() == 0u64 { std.Option.None } else { std.Option.Some(parent_session.clone()) },
         parent_pid: std.Option.Some(parent_pid),
+        isolation: isolation.clone(),
     }
     let tracker = subagent_tracker_path(artifact_dir)
     let records = load_subagent_records(tracker)
-    records.push(record)
+    records.push(record.clone())
     if !save_subagent_records(tracker, artifact_dir, records) {
         return subagent_failure(call_id, "background subagent started (pid ${pid}) but the subagent tracker could not be updated; wait cannot collect it")
+    }
+    if !sync_subagent_job(artifact_dir, record) {
+        return subagent_failure(call_id, "background subagent started but the shared job registry could not be updated")
     }
     let notice = "started background subagent ${pid} (task ${call_id}); use wait to collect its output"
     subagent_result(call_id, true, notice, "")
@@ -1356,7 +1424,7 @@ pub fn wait_run_with_probe(
     config: RunConfig,
     artifact_dir: view str,
     probe: (u64) -> SubagentPeek from {},
-) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+) -> ToolResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let timeout_ms = match parse_wait_timeout_ms(args) {
         std.Result.Ok(value) => value,
         std.Result.Err(message) => return subagent_failure(call_id, message),
@@ -1390,7 +1458,13 @@ pub fn wait_run_with_probe(
         settled = settle_subagent_pass(settled, probe)
     }
     let lines: Vec<str> = []
-    for record in settled {
+    let validation_failed = 0u64
+    let pending_isolation: Vec<IsolationContext> = []
+    let pending_apply: Vec<bool> = []
+    let record_index = 0u64
+    while record_index < settled.len() {
+        let record = settled[record_index].clone()
+        let record_valid = true
         let output_text = if (record.status is SubagentStatus.Completed || record.status is SubagentStatus.Failed) && !record.output_path.is_empty() {
             match subagent_read_output_text(record.output_path, cap) {
                 std.Option.Some(text) => text,
@@ -1399,18 +1473,36 @@ pub fn wait_run_with_probe(
         } else {
             ""
         }
+        let output_text = if record.status is SubagentStatus.Completed && !record.output_schema.is_empty() {
+            match subagent_validate_output(output_text, record.output_schema) {
+                .Ok(_) => output_text,
+                .Err(message) => {
+                    validation_failed += 1u64
+                    record_valid = false
+                    "${output_text}\nvalidation error: ${message}"
+                },
+            }
+        } else {
+            output_text
+        }
+        if record.isolation is .Some(context) && !(record.status is .Running) {
+            pending_isolation.push(context.clone())
+            pending_apply.push(record.status is .Completed && record_valid)
+        }
         lines.push(subagent_task_line(record, output_text))
+        record_index += 1
     }
     let (completed, failed, running, unknown) = subagent_wait_counts(settled.view_of())
-    let summary = "checked ${settled.len()} background task(s): ${completed} completed, ${failed} failed, ${running} still running, ${unknown} unknown"
+    let failed_total = failed + validation_failed
+    let summary = "checked ${settled.len()} background task(s): ${completed} completed, ${failed_total} failed, ${running} still running, ${unknown} unknown"
     if timed_out && running > 0u64 {
         summary = "${summary} (wait limited to ${timeout_ms} ms)"
     }
-    let ok = failed == 0u64 && unknown == 0u64
+    let ok = failed_total == 0u64 && unknown == 0u64
     let error = if ok {
         ""
     } else {
-        "${failed} background task(s) failed and ${unknown} are unknown; see output"
+        "${failed_total} background task(s) failed and ${unknown} are unknown; see output"
     }
     let remaining: Vec<SubagentRecord> = []
     for record in settled {
@@ -1429,12 +1521,58 @@ pub fn wait_run_with_probe(
                 if !record.output_path.is_empty() {
                     subagent_remove_quiet(subagent_completion_path(record.output_path, record.pid))
                 }
+                let _ = job_mark_delivered(artifact_dir, subagent_owner(record), record.id)
             }
+        }
+        let isolation_index = 0u64
+        while isolation_index < pending_isolation.len() {
+            let context = pending_isolation[isolation_index].clone()
+            match isolation_finalize(context, pending_apply[isolation_index]) {
+                .Ok(note) => { out = "${out}\n${note}" },
+                .Err(message) => {
+                    ok = false
+                    error = message.clone()
+                    out = "${out}\n${message}"
+                },
+            }
+            isolation_index += 1
         }
     } else {
         out = "$out\nwarning: could not update the subagent tracker; later waits may re-report settled tasks"
     }
     subagent_result(call_id, ok, out, error)
+}
+
+priv fn subagent_owner(record: view SubagentRecord) -> str {
+    record.parent_session.clone() ?? ""
+}
+
+priv fn subagent_job_status(status: SubagentStatus) -> JobStatus {
+    match status {
+        .Running => .Running,
+        .Completed => .Completed,
+        .Failed => .Failed,
+        .Unknown => .Unknown,
+    }
+}
+
+priv fn subagent_job_record(record: view SubagentRecord) -> JobRecord {
+    JobRecord {
+        id: record.id.clone(),
+        owner: subagent_owner(record),
+        kind: .Agent,
+        status: subagent_job_status(record.status),
+        pid: record.pid,
+        output_path: record.output_path.clone(),
+        status_file: "",
+        result_delivered: false,
+        label: record.description.clone(),
+        parent_session: subagent_owner(record),
+    }
+}
+
+priv fn sync_subagent_job(artifact_dir: view str, record: view SubagentRecord) -> bool needs { std.sys.Fs } {
+    upsert_job(artifact_dir, subagent_job_record(record))
 }
 
 /// Records a subagent as Running, replacing any existing record with the
@@ -1456,7 +1594,9 @@ pub fn track_subagent_start(artifact_dir: view str, record: SubagentRecord) -> b
     if !replaced {
         records.push(record.clone())
     }
-    save_subagent_records(path, artifact_dir, records)
+    let job_saved = sync_subagent_job(artifact_dir, record)
+    let saved = save_subagent_records(path, artifact_dir, records)
+    saved && job_saved
 }
 
 /// Marks one tracked record Completed (ok) or Failed, preserving every
@@ -1478,7 +1618,15 @@ pub fn settle_subagent_record(artifact_dir: view str, id: view str, ok: bool) ->
     if !found {
         return false
     }
-    save_subagent_records(path, artifact_dir, records)
+    let saved = save_subagent_records(path, artifact_dir, records)
+    if saved {
+        for record in load_subagent_records(path) {
+            if record.id == id {
+                let _ = sync_subagent_job(artifact_dir, record)
+            }
+        }
+    }
+    saved
 }
 
 /// Loads the tracked subagent records for `artifact_dir` from the bounded
@@ -1547,6 +1695,7 @@ pub fn cancel_subagent_with_kill(
     if !save_subagent_records(tracker, artifact_dir, remaining) {
         return false
     }
+    let _ = job_set_status(artifact_dir, subagent_owner(records[target]), id, .Cancelled)
     // The cancelled child will not run again, so its isolated config copy is
     // dead weight; remove it quietly, mirroring the settle-time cleanup.
     subagent_remove_quiet(subagent_child_config_path(artifact_dir, id))
@@ -1835,13 +1984,17 @@ test "parse_task_request caps the batch item count" {
 
 test "parse_task_request rejects unsupported item fields and profile/agent conflicts" {
     let structured: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"outputSchema\":{\"type\":\"object\"}}]}")?
-    assert test_task_request_error(structured) is .Some("argument 'tasks[0].outputSchema' is not supported by this harness")
+    assert test_task_request_error(structured) is .Some("argument 'tasks[0].outputSchema' must be a string")
+    let structured_text: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"outputSchema\":\"{\\\"type\\\":\\\"object\\\"}\"}]}")?
+    assert test_task_request_error(structured_text) is std.Option.None
     let stepped: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"steps\":2}]}")?
     assert test_task_request_error(stepped) is .Some("argument 'tasks[0].steps' is not supported by this harness")
     let woke: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"wake\":true}]}")?
     assert test_task_request_error(woke) is .Some("argument 'tasks[0].wake' is not supported by this harness")
     let isolated: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"isolated\":true}]}")?
-    assert test_task_request_error(isolated) is .Some("argument 'tasks[0].isolated' is not supported by this harness")
+    assert test_task_request_error(isolated) is std.Option.None
+    let isolated_bad: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"isolated\":\"yes\"}]}")?
+    assert test_task_request_error(isolated_bad) is .Some("argument 'tasks[0].isolated' must be a boolean")
     let schema_mode: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"schemaMode\":\"strict\"}]}")?
     assert test_task_request_error(schema_mode) is .Some("argument 'tasks[0].schemaMode' is not supported by this harness")
     let both: std.json.Value = std.json.Value.parse("{\"tasks\":[{\"task\":\"t\",\"profile\":\"p\",\"agent\":\"a\"}]}")?

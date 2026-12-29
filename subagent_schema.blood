@@ -1,0 +1,199 @@
+namespace bloodpi
+
+// A deliberately small JSON Schema validator for structured subagent output.
+// Unsupported keywords are errors, never ignored: a schema that cannot be
+// checked must not produce a false success result.
+
+priv fn schema_field(value: view std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { NotFound {} => .None }
+}
+
+priv fn schema_string_field(value: view std.json.Value, key: str) -> Option<str> {
+    match schema_field(value, key) {
+        .Some(.Str { value: text }) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn schema_has_key(value: view std.json.Value, key: str) -> bool {
+    schema_field(value, key) is .Some(_)
+}
+
+priv fn schema_keyword_allowed(key: str) -> bool {
+    key == "type" || key == "required" || key == "properties" ||
+        key == "additionalProperties" || key == "items" || key == "enum" ||
+        key == "const" || key == "$$schema" || key == "title" || key == "description"
+}
+
+priv fn schema_type_matches(value: view std.json.Value, type_name: view str) -> bool {
+    if type_name == "object" { return value is .Object }
+    if type_name == "array" { return value is .List }
+    if type_name == "string" { return value is .Str }
+    if type_name == "number" { return value is .Number }
+    if type_name == "boolean" { return value is .Bool }
+    if type_name == "null" { return value is .Null }
+    if type_name == "integer" {
+        if !(value is .Number) { return false }
+        let .Number { value: number } = value else { return false }
+        let parsed: Option<i64> = try {
+            .Some(std.text.parse_i64(number.text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        return parsed is .Some(_)
+    }
+    false
+}
+
+priv fn schema_validate(value: view std.json.Value, schema: view std.json.Value, depth: u64) -> std.Result<(), str> {
+    if depth > 16u64 {
+        return std.Result.Err { error: "output schema is nested too deeply" }
+    }
+    match schema {
+        .Bool { value: true } => .Ok(()),
+        .Bool { value: false } => std.Result.Err { error: "output schema rejects every value" },
+        .Object { keys, .. } => {
+            let key_count = keys.len()
+            let key_index = 0u64
+            while key_index < key_count {
+                let key = keys[key_index].clone()
+                if !schema_keyword_allowed(key) {
+                    return std.Result.Err { error: "unsupported output schema keyword: ${key}" }
+                }
+                key_index += 1
+            }
+            let type_name = schema_string_field(schema, "type")
+            if type_name is .Some(name) {
+                if !schema_type_matches(value, name) {
+                    return std.Result.Err { error: "expected JSON type ${name}" }
+                }
+            }
+            let required = schema_field(schema, "required")
+            if required is .Some(required_value) {
+                if !(required_value is .List) { return std.Result.Err { error: "required must be an array" } }
+                let .List { items: required_items } = required_value else { return std.Result.Err { error: "required must be an array" } }
+                let required_count = required_items.len()
+                let required_index = 0u64
+                while required_index < required_count {
+                    let item = required_items[required_index].clone()
+                    if !(item is .Str) { return std.Result.Err { error: "required entries must be strings" } }
+                    let .Str { value: name } = item else { return std.Result.Err { error: "required entries must be strings" } }
+                    if !schema_has_key(value, name) {
+                        return std.Result.Err { error: "missing required property: ${name}" }
+                    }
+                    required_index += 1
+                }
+            }
+            let properties = schema_field(schema, "properties")
+            if properties is .Some(properties_value) {
+                if !(properties_value is .Object) { return std.Result.Err { error: "properties must be an object" } }
+                let .Object { keys: property_keys, values: property_values } = properties_value else { return std.Result.Err { error: "properties must be an object" } }
+                let count = std.num.min(property_keys.len(), property_values.len())
+                let i = 0u64
+                while i < count {
+                    let name = property_keys[i].clone()
+                    if schema_has_key(value, name) {
+                        let .Some(property_value) = schema_field(value, name) else { return std.Result.Err { error: "could not read property: ${name}" } }
+                        let checked = schema_validate(property_value, property_values[i], depth + 1u64)?
+                        let _ = checked
+                    }
+                    i += 1
+                }
+                if schema_field(schema, "additionalProperties") is .Some(.Bool { value: false }) {
+                    let .Object { keys: value_keys, .. } = value else { return std.Result.Err { error: "additionalProperties requires an object" } }
+                    let value_key_count = value_keys.len()
+                    let value_key_index = 0u64
+                    while value_key_index < value_key_count {
+                        let name = value_keys[value_key_index].clone()
+                        if !schema_has_key(properties_value, name) {
+                            return std.Result.Err { error: "unexpected property: ${name}" }
+                        }
+                        value_key_index += 1
+                    }
+                }
+            }
+            let items_schema = schema_field(schema, "items")
+            if items_schema is .Some(items_value) {
+                if value is .List {
+                    let .List { items: values } = value else { return std.Result.Err { error: "expected an array" } }
+                    let value_count = values.len()
+                    let value_index = 0u64
+                    while value_index < value_count {
+                        let checked = schema_validate(values[value_index], items_value, depth + 1u64)?
+                        let _ = checked
+                        value_index += 1
+                    }
+                }
+            }
+            let choices = schema_field(schema, "enum")
+            if choices is .Some(choices_value) {
+                if !(choices_value is .List) { return std.Result.Err { error: "enum must be an array" } }
+                let .List { items: choices } = choices_value else { return std.Result.Err { error: "enum must be an array" } }
+                let encoded = std.json.encode(value)
+                let found = false
+                let choice_count = choices.len()
+                let choice_index = 0u64
+                while choice_index < choice_count {
+                    if std.json.encode(choices[choice_index].clone()) == encoded {
+                        found = true
+                        break()
+                    }
+                    choice_index += 1
+                }
+                if !found { return std.Result.Err { error: "value is not in enum" } }
+            }
+            let expected = schema_field(schema, "const")
+            if expected is .Some(expected_value) {
+                if std.json.encode(expected_value) != std.json.encode(value) {
+                    return std.Result.Err { error: "value does not match const" }
+                }
+            }
+            .Ok(())
+        },
+        _ => std.Result.Err { error: "output schema must be an object or boolean" },
+    }
+}
+
+/// Validates one JSON output against the supported schema subset and returns
+/// the parsed value on success. Errors are model-facing and bounded in size by
+/// the existing tool-output limits.
+pub fn subagent_validate_output(output: view str, schema: view str) -> std.Result<std.json.Value, str> {
+    let value: std.json.Value = try {
+        std.json.Value.parse(output.to_owned())?
+    } catch {
+        std.json.Bad { .. } => return std.Result.Err { error: "subagent output is not valid JSON" },
+    }
+    let schema_value: std.json.Value = try {
+        std.json.Value.parse(schema.to_owned())?
+    } catch {
+        std.json.Bad { .. } => return std.Result.Err { error: "subagent output schema is not valid JSON" },
+    }
+    let checked = schema_validate(value, schema_value, 0u64)?
+    let _ = checked
+    .Ok(value)
+}
+
+pub fn subagent_structured_prompt(schema: view str) -> str {
+    if schema.trim().is_empty() {
+        return ""
+    }
+    "\n\nReturn only one JSON value conforming to this schema; do not add Markdown or prose:\n${schema}"
+}
+
+test "structured output validates required fields and rejects unsupported keywords" {
+    let schema = r#"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"},"count":{"type":"integer"}},"additionalProperties":false}"#
+    let .Ok(value) = subagent_validate_output(r#"{"ok":true,"count":2}"#, schema) else { assert false; return }
+    assert value is .Object
+    assert subagent_validate_output(r#"{"count":2}"#, schema) is .Err(_)
+    assert subagent_validate_output(r#"{"ok":true,"extra":1}"#, schema) is .Err(_)
+    assert subagent_validate_output(r#"{"ok":true}"#, r#"{"type":"object","patternProperties":{}}"#) is .Err(_)
+}
+
+test "structured output validates arrays and enum values" {
+    let schema = r#"{"type":"array","items":{"type":"string"},"enum":[["a","b"]]}"#
+    assert subagent_validate_output(r#"["a","b"]"#, schema) is .Ok(_)
+    assert subagent_validate_output(r#"["a","c"]"#, schema) is .Err(_)
+    assert subagent_structured_prompt(schema).contains("Return only one JSON value")
+    assert subagent_structured_prompt("") == ""
+}

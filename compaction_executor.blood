@@ -53,7 +53,6 @@ pub struct CompactionSummary {
 /// Invariant (maintained by compaction_summary_request): the request
 /// conversation's last message is the boundary instruction, sitting at
 /// `boundary_index`, and `summarized_count` equals `boundary_index`.
-@derive(std.Eq, std.Show)
 pub struct CompactionSummaryRequest {
     pub conversation: Conversation
     /// The first kept index in the source conversation (after safe-boundary
@@ -66,6 +65,11 @@ pub struct CompactionSummaryRequest {
     /// excludes the request frame; add COMPACTION_REQUEST_OVERHEAD_TOKENS
     /// before validating, the way compaction_validate_summary_request does.
     pub tokens_estimate: u64
+    /// Tool definitions replayed by an aligned request. Empty for the
+    /// independent summarizer and for callers without an active roster.
+    pub specs: Vec<ToolSpec> = []
+    /// True when the request uses the live system prompt and verbatim messages.
+    pub aligned: bool = false
 }
 
 /// The window facts a summarization request is validated against. The
@@ -221,6 +225,50 @@ pub fn compaction_safe_boundary(messages: Vec<Message>, desired: u64) -> u64 {
 /// instruction-only request: callers gate on the safe cut (or the trigger
 /// decision) before issuing it. The estimate covers the system prompt, every
 /// rendered message, and the instruction; the request frame is not included.
+/// Builds a cache-aligned summary request from the live conversation. The
+/// summarized head is copied verbatim, the live system prompt is retained,
+/// and the active tool roster is carried alongside the request. The final
+/// boundary instruction is the only new message; no tool is permitted to run
+/// as part of summarization.
+pub fn compaction_aligned_summary_request(conversation: Conversation, boundary: u64, specs: [ToolSpec]) -> CompactionSummaryRequest {
+    let safe = compaction_safe_boundary(conversation.messages, boundary)
+    let head: Vec<Message> = []
+    let estimate = compaction_estimate_tokens(conversation.system_prompt)
+    let index = 0u64
+    while index < safe {
+        let .Some(message) = conversation.messages.get_cloned(index) else { break }
+        estimate += compaction_message_estimate_tokens(message)
+        head.push(message)
+        index += 1
+    }
+    let instruction = Message {
+        role: "user",
+        content: "${COMPACTION_BOUNDARY_MARKER}\n${COMPACTION_SUMMARY_INSTRUCTION}",
+        tool_calls: [],
+        tool_call_id: .None,
+    }
+    estimate += compaction_message_estimate_tokens(instruction)
+    let request_messages = head
+    request_messages.push(instruction)
+    let owned_specs: Vec<ToolSpec> = []
+    for spec in specs {
+        owned_specs.push(spec.clone())
+    }
+    CompactionSummaryRequest {
+        conversation: Conversation {
+            system_prompt: conversation.system_prompt.clone(),
+            messages: request_messages,
+            turns: 0,
+            max_turns: conversation.max_turns,
+        },
+        boundary_index: safe,
+        summarized_count: safe,
+        tokens_estimate: estimate,
+        specs: owned_specs,
+        aligned: true,
+    }
+}
+
 pub fn compaction_summary_request(conversation: Conversation, boundary: u64) -> CompactionSummaryRequest {
     let safe = compaction_safe_boundary(conversation.messages, boundary)
     let head: Vec<Message> = []
@@ -280,7 +328,7 @@ pub fn compaction_trim_summary_request(move request: CompactionSummaryRequest, m
     if request.tokens_estimate <= max_estimate {
         return .Some(request)
     }
-    let CompactionSummaryRequest { conversation, boundary_index, summarized_count, tokens_estimate } = request
+    let CompactionSummaryRequest { conversation, boundary_index, summarized_count, tokens_estimate, specs, aligned } = request
     let Conversation { system_prompt, messages, turns, max_turns } = conversation
     if boundary_index >= messages.len() {
         return .None
@@ -333,6 +381,8 @@ pub fn compaction_trim_summary_request(move request: CompactionSummaryRequest, m
         boundary_index,
         summarized_count: kept_summarized,
         tokens_estimate: total,
+        specs,
+        aligned,
     })
 }
 
@@ -634,6 +684,28 @@ test "summary request carries the head, the boundary marker, and the estimate" {
     assert adjusted.summarized_count == 1
     assert adjusted.conversation.messages.len() == 2
     assert adjusted.conversation.messages[0].content == "q"
+}
+
+test "aligned compaction request retains the live head and tool roster" {
+    let conversation = executor_test_conversation([
+        executor_test_message("user", "first"),
+        executor_test_message("assistant", "second"),
+        executor_test_message("user", "tail"),
+    ])
+    let spec = ToolSpec {
+        name: "read",
+        description: "read a file",
+        parameters: std.json.Value.parse(r#"{"type":"object"}"#)?,
+    }
+    let request = compaction_aligned_summary_request(conversation, 2, [spec])
+    assert request.aligned
+    assert request.conversation.system_prompt == "sys"
+    assert request.specs.len() == 1u64
+    assert request.specs[0].name == "read"
+    assert request.conversation.messages.len() == 3u64
+    assert request.conversation.messages[0].content == "first"
+    assert request.conversation.messages[1].content == "second"
+    assert request.conversation.messages[2].content.contains(COMPACTION_BOUNDARY_MARKER)
 }
 
 test "request validation models the compaction window, overhead, and unknown windows" {

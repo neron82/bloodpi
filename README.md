@@ -32,6 +32,7 @@ The default launch is the interactive TUI. Common one-liners:
 ./bloodpi --session=PATH             # OMP-compatible alias; long value flags accept "="
 ./bloodpi --print -o json "summarize README.md"
 ./bloodpi --print @README.md "summarize the attached file"
+./bloodpi completions bash   # also: zsh, fish
 printf 'list the project files' | ./bloodpi --print
 printf 'raw context' | ./bloodpi --print "summarize the input"  # both reach one turn
 ./bloodpi --config config.json       # use the shipped generic config explicitly
@@ -77,14 +78,14 @@ The benchmark script has a deterministic local stub server and no user config/cr
 
 ## Blood test: verification and parity
 
-Current verification snapshot (2026-12-27):
+Current verification snapshot (current checkout):
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok
-BLOOD_NO_VERDICT_CACHE=1 blood test    # 1750/1750 passed
+BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1875/1875 passed
 BLOOD_NO_VERDICT_CACHE=1 blood build   # ok
-python3 tests/acceptance/cli_acceptance.py      # 39/39 passed
-python3 tests/acceptance/tui_pty_acceptance.py  # 55/55 passed
+python3 tests/acceptance/cli_acceptance.py      # 68/68 passed
+python3 tests/acceptance/tui_pty_acceptance.py  # 62/63 passed; flow-box-edit also fails on unmodified HEAD
 python3 tests/acceptance/check_parity_integrity.py  # ok: 198 capability rows
 ```
 
@@ -117,6 +118,9 @@ Precedence (low → high): built-in defaults < global < project < explicit targe
 - **Local providers first-class**: named providers, custom endpoints, API-key env/file references, Codex OAuth credential files, custom headers, multiple models per provider, aliases, context/output limits, reasoning effort, request params, retries and timeouts all live in the same config. The model selector is a collapsible provider/model tree (Up/Down to move, Left/Right or Tab to collapse/expand, Enter to descend) that live-refreshes rosters when the picker opens: the configured current provider is probed against `/v1/models` and implicit local engines are probed too, while other provider groups stay intact and a failed or empty probe never wipes the list. `/provider refresh` (or `/model refresh`) manually refreshes every configured provider plus implicit local engines. `/provider discover` persists local discovery results.
 - **Bulk model replacement**: `bloodpi replace-model CONFIG_PATH FROM TO [--yes]` rewrites matching model references across profiles, agents, task profiles, compaction/advisor/subagent assignments and defaults, with preview and validation.
 - **Advisor off by default**: global persistent switch; re-enable explicitly with `advisor ... on` or `settings set advisor_enabled true`.
+- **KV-aligned compaction (opt-in)**: set `compaction_kv_aligned` or `HARNESS_COMPACTION_KV_ALIGNED=1` to replay the live prompt/tool prefix for same-model compaction. Different compaction models and unsafe alignments retain the independent summarizer.
+- **Durable recovery**: interrupted empty requests retry within the retry budget. Tool recovery writes pending/start/completion journal records and refuses to repeat a started call without a complete result set.
+- **Structured subagents and jobs**: `outputSchema` validates a bounded JSON Schema subset for foreground and background tasks; `isolated: true` uses a detached Git worktree with explicit patch preservation/apply semantics. Enable the owner-scoped `jobs` tool with `jobs_enabled` or `HARNESS_JOBS_ENABLED=1`.
 - **Interactive settings**: `/settings` opens the OMP-style menu with page tabs, section sidebar, effective values, origin tags (`default`/`config`/`project`/`global`/`profile`/`env`), provenance block, and live search (`/` or start typing). `settings` and `settings-tui` provide the same operations from CLI / standalone TUI.
 - **Effective-config inspection**: `bloodpi config PATH --provenance` prints layers, profile keys and per-setting origin codes with redacted credentials.
 
@@ -147,7 +151,7 @@ Custom Markdown slash commands are available in completion, help, and dispatch. 
 
 ## The circulatory system: tools and runtime
 
-Always-advertised tools: `bash`, `read`, `write`, `search` (legacy alias of `grep` for prompt-prefix stability), `edit`, `glob`, `grep`, `todo`, `task`, `wait`, `eval`. `task` accepts a single prompt or a batch (`context` plus up to 16 `tasks`). Independent foreground tasks run up to the configured `workers` limit, and the report keeps request order. Background tasks can be collected with `wait`. Advertised tool schemas carry per-field documentation, including `bash`'s `timeout` in seconds (1–3600; `0` disables) versus the legacy `timeout_ms` in milliseconds.
+Always-advertised tools: `bash`, `read`, `write`, `search` (legacy alias of `grep` for prompt-prefix stability), `edit`, `glob`, `grep`, `todo`, `task`, `wait`, `eval`. When enabled, `jobs` lists, collects, and cancels owner-visible background work. `task` accepts a single prompt or a batch (`context` plus up to 16 `tasks`). Independent foreground tasks run up to the configured `workers` limit, and the report keeps request order. Background tasks can be collected with `wait` or the owner-scoped `jobs` tool. `outputSchema` provides validated structured results, and `isolated: true` opts into Git worktree isolation with explicit merge/preservation behavior. Advertised tool schemas carry per-field documentation, including `bash`'s `timeout` in seconds (1–3600; `0` disables) versus the legacy `timeout_ms` in milliseconds.
 
 Edit behaviour is controlled by `edit_mode` (or `HARNESS_EDIT_MODE`): `sloppy` (default; uses an `@@:open` script), `hashline` (uses read tags with PUT/CUT), `patch` (takes a `path` plus an `edits` array), `replace` (takes `old_string` / `new_string`), and `apply_patch` (uses a multi-file `*** Begin Patch` envelope).
 
@@ -158,6 +162,10 @@ A project `.mcp.json` is ignored unless `HARNESS_MCP_CONFIG_PATH` explicitly nam
 When enabled, LSP uses its built-in registry unless `HARNESS_LSP_CONFIG_PATH` selects a trusted JSON file, e.g. `{"servers":[{"extensions":["py"],"language":"python","command":"pyright-langserver","args":["--stdio"],"root":"."}]}`; relative `root` and command paths containing `/` are relative to that config, and unmatched extensions still use built-ins.
 
 Bash supports PTY execution, live `notify` patterns, named project-local services with readiness probes/logs/restart/stop/detach, and `o2ctl services` control. Approval policy defaults to auto-run (`yolo`); deny/prompt fail closed without an interactive UI. Large tool outputs spill to `local://<id>.log` artifacts with `:raw` readback. Session journals are bounded append-only JSONL under `~/.bloodpi/sessions/<timestamp>/`. `bloodpi session history PATH` prints the validated raw JSONL (including pre-compaction entries), and `bloodpi session export PATH` produces readable Markdown for the active context.
+
+## Reliability and delegation additions
+
+See [docs/RELIABILITY.md](docs/RELIABILITY.md) for the current recovery, cache-alignment, structured-subagent, job-registry, isolation, and completion contracts. The older parity matrices remain a historical OMP v19.8.12 inventory, not a list of missing features in this checkout.
 
 ## Cold-blooded deviations: local-first scope
 
@@ -171,7 +179,7 @@ Bloodpi deliberately refuses or omits some OMP surfaces rather than faking them:
 - **Services**: project-local `.blood/services` records and util-linux `script` PTY; `restart` reuses command/cwd/PTY but not readiness conditions.
 - **`find`**: not faked with a static search; OMP's model-driven `find` remains out of scope.
 - **Compaction/advisor**: concrete-request validation against effective context limits; advisor defaults off and performs one review per run.
-- **Subagents**: task profiles, agent roles, model routing, and background tracking/cancel are exposed. OMP speculative, steps, and IRC batch modes remain out of scope.
+- **Subagents**: task profiles, agent roles, model routing, parallel foreground batches, background tracking/cancel, structured `outputSchema`, and opt-in Git worktree isolation are implemented. OMP speculative, steps, and IRC batch modes remain out of scope.
 - **External CLI tools**: `github`/`gitlab`/`ast_grep`/`ast_edit` delegate to `gh`/`glab`/`ast-grep` on PATH and report an honest install error when the binary is missing; `grep` resolves `ripgrep` the same way.
 
 Full list with row-level evidence is in `docs/BEHAVIORAL_PARITY_MATRIX.md` and `docs/CONFIGURATION_PARITY_MATRIX.md`.

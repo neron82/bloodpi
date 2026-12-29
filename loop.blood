@@ -136,27 +136,38 @@ priv fn abort_stream_events(
     persist_stopped_message(mut conversation, message, turn_emit)
 }
 
-priv fn recover_transient_tool_message(message: view Message) -> Option<Message> {
-    if message.stop_reason != .Some("error") || message.tool_calls.is_empty() {
-        return .None
-    }
-    for call in message.tool_calls {
-        if !is_known_tool(call.name) {
-            return .None
+priv fn recovery_execute_batch(
+    conversation: Conversation,
+    move message: Message,
+    config: RunConfig,
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    mut artifacts: ArtifactContext,
+    session_path: str,
+    turn_emit: (view Conversation) -> std.Result<(), AgentError> from {},
+    attempt: u64
+) -> Conversation needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let updated = conversation.clone()
+    if !session_path.is_empty() {
+        for call in message.tool_calls {
+            if !recovery_append_tool_start(session_path, call.id, journal_timestamp()) {
+                fail AgentError.Provider { message: "recovery start marker could not be written" }
+            }
         }
     }
-    let recoverable = if message.error_message is .Some(text) {
-        is_recoverable_stream_error_text(text)
-    } else {
-        false
+    let batch = execute_turn_batch_observed_with_artifacts(message, config, emit, mut artifacts)
+    let AgentTurnBatch { turn, error } = batch
+    for result in turn.results.view_of() {
+        emit(Event.ToolResult { result: result.clone() })?
     }
-    if !recoverable {
-        return .None
+    updated.record_turn_result(turn)
+    turn_emit(updated)?
+    if error is .Some(reason) {
+        fail reason
     }
-    let recovered: Message = message.to_owned()
-    recovered.stop_reason = .Some("toolUse")
-    recovered.error_message = .None
-    .Some(recovered)
+    if !session_path.is_empty() && !recovery_append_complete(session_path, attempt, journal_timestamp()) {
+        fail AgentError.Provider { message: "recovery completion marker could not be written" }
+    }
+    updated
 }
 
 priv fn run_agent_core(
@@ -172,10 +183,13 @@ priv fn run_agent_core(
     on_compacted: (move str) -> std.Result<(), AgentError> from {},
     advisor_facts: Option<AdvisorRuntimeConfig>,
     advisor_stream: (view Conversation) -> StreamBatch from {},
-    drain_follow_up: (mut Conversation) -> () from {}
+    drain_follow_up: (mut Conversation) -> () from {},
+    compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {}
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     let compaction_session_id: str = if session_path.is_empty() { "" } else { journal_session_id(session_path) }
     let compaction_cwd: str = if session_path.is_empty() { "." } else { journal_cwd(session_path) }
+    let compaction_specs = run_compaction_specs(config)
+    let recovery_path = if session_path.is_empty() { artifacts.journal_path.clone() } else { session_path.clone() }
     // Compaction bookkeeping: the dead-end record for the current message
     // span, the last provider-reported context tokens (the trigger anchor),
     // and the run-local compaction sequence (the no-journal entry id source).
@@ -212,6 +226,32 @@ priv fn run_agent_core(
     // Record the accepted input even when the first request is rejected or
     // the process is interrupted before any assistant message arrives.
     if !session_path.is_empty() { turn_emit(conversation)? }
+    let pending_recovery: Option<RecoveryState> = recovery_load(recovery_path)
+    let recovery_attempts = 0u64
+    if pending_recovery is .Some(state) {
+        if state.invalid {
+            fail AgentError.Provider { message: "invalid recovery journal record; refusing to replay tools" }
+        }
+        recovery_attempts = state.attempt
+        if !state.message.tool_calls.is_empty() {
+            match recovery_execution(state, conversation) {
+                .Complete => {
+                    if !recovery_path.is_empty() {
+                        let _ = recovery_append_complete(recovery_path, state.attempt, journal_timestamp())
+                    }
+                    pending_recovery = .None
+                },
+                .Uncertain => {
+                    fail AgentError.Provider { message: "recovery has started tool calls without a complete result set; manual inspection required" }
+                },
+                .Execute => {
+                    let recovered_conversation = recovery_execute_batch(conversation, state.message.clone(), config, emit, mut artifacts, recovery_path, turn_emit, state.attempt)?
+                    conversation = recovered_conversation
+                    pending_recovery = .None
+                },
+            }
+        }
+    }
     while run_turn_limit == 0u64 || run_turns < run_turn_limit {
         if std.tasks.scope_cancelled() {
             abort_empty(mut conversation, turn_emit)
@@ -229,7 +269,7 @@ priv fn run_agent_core(
                     let _ = emit(Event.Status { text: "new_context requested, but compaction is disabled; context unchanged" })
                 },
                 .Some(facts) => {
-                    let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, true, .Some(live_from))
+                    let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, true, .Some(live_from), compaction_specs.view_of(), compaction_request_stream)
                     match outcome {
                         .Declined => {
                             let _ = emit(Event.Status { text: "new_context: context already fresh" })
@@ -257,7 +297,7 @@ priv fn run_agent_core(
         match compaction_facts {
             .None => {},
             .Some(facts) => {
-                let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, false, .Some(live_from))
+                let outcome = run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, last_prompt_tokens, dead_end, compaction_seq, false, .Some(live_from), compaction_specs.view_of(), compaction_request_stream)
                 match outcome {
                     .Declined => {},
                     .Blocked { cut_key } => {
@@ -285,7 +325,7 @@ priv fn run_agent_core(
                 fail AgentError.Provider { message: "provider context overflow; enable compaction to recover" }
             }
             let _ = emit(Event.Status { text: "provider context overflow; compacting before retry" })
-            match run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, 0u64, .None, compaction_seq, true, .Some(live_from)) {
+            match run_compaction_pass(conversation, session_path, compaction_session_id, compaction_cwd, facts, compaction_stream, 0u64, .None, compaction_seq, true, .Some(live_from), compaction_specs.view_of(), compaction_request_stream) {
                 .Compacted { conversation: rewritten, entry_id, .. } => {
                     live_from = live_boundary_after_compaction(live_from, conversation.messages.len(), rewritten.messages.len())
                     conversation = rewritten
@@ -329,11 +369,48 @@ priv fn run_agent_core(
                             fail AgentError.Provider { message: provider_message }
                         }
                         let error_message = assembly.into_error_message(provider_message.clone())
-                        if recover_transient_tool_message(error_message) is .Some(recovered) {
-                            recovered
-                        } else {
-                            persist_stopped_message(mut conversation, error_message, turn_emit)
-                            fail AgentError.Provider { message: provider_message }
+                        let recovery_plan = recovery_plan_for_error(conversation, error_message, provider_message)
+                        if (recovery_plan is .RetryRequest || recovery_plan is .ReplayTools) && !recovery_path.is_empty() {
+                            turn_emit(conversation)?
+                        }
+                        match recovery_plan {
+                            .RetryRequest => {
+                                if recovery_attempts >= config.retry_attempts {
+                                    persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                    fail AgentError.Provider { message: provider_message }
+                                }
+                                recovery_attempts += 1u64
+                                if !recovery_path.is_empty() {
+                                    if !recovery_append_pending(recovery_path, error_message.clone(), recovery_attempts, journal_timestamp()) {
+                                        persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                        fail AgentError.Provider { message: "recovery pending marker could not be written" }
+                                    }
+                                    pending_recovery = .Some(RecoveryState { message: error_message.clone(), attempt: recovery_attempts, started: [], invalid: false })
+                                }
+                                continue()
+                            },
+                            .ReplayTools => {
+                                if recovery_attempts >= config.retry_attempts {
+                                    persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                    fail AgentError.Provider { message: provider_message }
+                                }
+                                recovery_attempts += 1u64
+                                let recovered = repair_message_ids(error_message.clone(), conversation, std.sys.Clock.now())
+                            recovered.stop_reason = .Some("toolUse")
+                            recovered.error_message = .None
+                                if !recovery_path.is_empty() && !recovery_append_pending(recovery_path, recovered, recovery_attempts, journal_timestamp()) {
+                                    persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                    fail AgentError.Provider { message: "recovery pending marker could not be written" }
+                                }
+                                let recovered_conversation = recovery_execute_batch(conversation, recovered, config, emit, mut artifacts, recovery_path, turn_emit, recovery_attempts)?
+                                conversation = recovered_conversation
+                                pending_recovery = .None
+                                continue()
+                            },
+                            .Stop => {
+                                persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                fail AgentError.Provider { message: provider_message }
+                            },
                         }
                     },
                     .Cancelled => fail AgentError.Cancelled,
@@ -348,11 +425,48 @@ priv fn run_agent_core(
                 let provider_error: Option<str> = if assembly.errors == 0u64 { assembly.error.clone() } else { .None }
                 if provider_error is .Some(message) {
                     let error_message = assembly.into_error_message(message.clone())
-                    if recover_transient_tool_message(error_message) is .Some(recovered) {
-                        recovered
-                    } else {
-                        persist_stopped_message(mut conversation, error_message, turn_emit)
-                        fail AgentError.Provider { message }
+                    let recovery_plan = recovery_plan_for_error(conversation, error_message, message)
+                    if (recovery_plan is .RetryRequest || recovery_plan is .ReplayTools) && !recovery_path.is_empty() {
+                        turn_emit(conversation)?
+                    }
+                    match recovery_plan {
+                        .RetryRequest => {
+                            if recovery_attempts >= config.retry_attempts {
+                                persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                fail AgentError.Provider { message }
+                            }
+                            recovery_attempts += 1u64
+                            if !recovery_path.is_empty() {
+                                if !recovery_append_pending(recovery_path, error_message.clone(), recovery_attempts, journal_timestamp()) {
+                                    persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                    fail AgentError.Provider { message: "recovery pending marker could not be written" }
+                                }
+                                pending_recovery = .Some(RecoveryState { message: error_message.clone(), attempt: recovery_attempts, started: [], invalid: false })
+                            }
+                            continue()
+                        },
+                        .ReplayTools => {
+                            if recovery_attempts >= config.retry_attempts {
+                                persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                fail AgentError.Provider { message }
+                            }
+                            recovery_attempts += 1u64
+                            let recovered = repair_message_ids(error_message.clone(), conversation, std.sys.Clock.now())
+                            recovered.stop_reason = .Some("toolUse")
+                            recovered.error_message = .None
+                            if !recovery_path.is_empty() && !recovery_append_pending(recovery_path, recovered, recovery_attempts, journal_timestamp()) {
+                                persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                                fail AgentError.Provider { message: "recovery pending marker could not be written" }
+                            }
+                            let recovered_conversation = recovery_execute_batch(conversation, recovered, config, emit, mut artifacts, recovery_path, turn_emit, recovery_attempts)?
+                            conversation = recovered_conversation
+                            pending_recovery = .None
+                            continue()
+                        },
+                        .Stop => {
+                            persist_stopped_message(mut conversation, error_message.clone(), turn_emit)
+                            fail AgentError.Provider { message }
+                        },
                     }
                 } else {
                     // Malformed local stream data remains a fail-fast assembly error.
@@ -499,6 +613,12 @@ priv fn run_agent_core(
             .Ok(()) => {},
             .Err(error) => fail error,
         }
+        if pending_recovery is .Some(state) {
+            if !recovery_path.is_empty() {
+                let _ = recovery_append_complete(recovery_path, state.attempt, journal_timestamp())
+            }
+            pending_recovery = .None
+        }
         if pending_marker_goal is .Some(goal) {
             let boundary = conversation.messages.len()
             let marker_id: Option<str> = if !session_path.is_empty() {
@@ -595,7 +715,7 @@ pub fn run_agent_observed(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, { (c: view Conversation, cfg: RunConfig) -> StreamBatch =>
         stream_batch_from_result(stream(c, cfg))
-    }, emit, { (_: view Conversation) -> std.Result<(), AgentError> => .Ok(()) }, mut ArtifactContext.disabled(), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
+    }, emit, { (_: view Conversation) -> std.Result<(), AgentError> => .Ok(()) }, mut ArtifactContext.disabled(), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} }, empty_compaction_request_stream)?
 }
 
 // Journal persistence for the persistent loop. The reference (oh-my-pi's
@@ -643,8 +763,14 @@ priv fn persist_turn_auto(mut cursor: JournalCursor, session_path: str, c: view 
 /// The facts the loop needs to run a compaction pass: the budget anchors from
 /// the active and compaction models, the policy knobs, and the kept-recent
 /// tail sizing. A zero window means unknown (the trigger never runs).
+pub fn empty_compaction_request_stream(_: view CompactionSummaryRequest) -> StreamBatch {
+    StreamBatch { events: [], error: .None }
+}
+
 @derive(Copy)
 pub struct CompactionLoopFacts {
+    /// Whether the compaction request may replay the live prefix.
+    pub kv_aligned: bool = false
     /// The active model's context window (the threshold trigger anchor).
     pub context_window: u64
     /// The compaction model's window (what the concrete request is validated
@@ -659,6 +785,18 @@ pub struct CompactionLoopFacts {
     pub policy: CompactionPolicy
     /// Desired kept recent tail in tokens (the reference's keepRecentTokens).
     pub keep_recent_tokens: u64
+}
+
+priv fn run_compaction_specs(config: view RunConfig) -> Vec<ToolSpec> {
+    if config.tool_specs_json.is_empty() {
+        return []
+    }
+    let decoded: Option<Vec<ToolSpec>> = try {
+        .Some(std.json.decode(config.tool_specs_json.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    decoded ?? []
 }
 
 /// The outcome of one compaction pass over the live conversation.
@@ -790,6 +928,8 @@ priv fn run_compaction_pass(
     run_seq: u64,
     force: bool,
     preserve_from: Option<u64> = .None,
+    specs: [ToolSpec] = [],
+    compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {},
 ) -> CompactionPassOutcome needs { std.sys.Fs, std.sys.Clock } {
     if !force && (!facts.policy.enabled || facts.context_window == 0u64) {
         return .Declined
@@ -867,7 +1007,14 @@ priv fn run_compaction_pass(
     // compaction entry's firstKeptEntryId.
     let first_kept_entry_id: str = compaction_first_kept_journal_id(loaded, safe)
     // Build the summarization request (the builder repairs the cut pair-safely).
-    let request = compaction_summary_request(conversation, desired)
+    // Aligned mode is selected only by the effective compaction facts; all
+    // other configurations retain the independent summarizer.
+    let aligned = facts.kv_aligned
+    let request = if aligned {
+        compaction_aligned_summary_request(conversation, desired, specs)
+    } else {
+        compaction_summary_request(conversation, desired)
+    }
     // Rebuild the dead-end record: the parameter is a read borrow, and the
     // trigger input owns its fields.
     let dead_end_field: Option<CompactionDeadEnd> = match dead_end {
@@ -910,7 +1057,11 @@ priv fn run_compaction_pass(
     // Send the built request through the caller's compaction stream path. A
     // provider error, abort, cancel, or unusable response blocks the pass with
     // everything unchanged.
-    let batch = compaction_stream(request.conversation)
+    let batch = if aligned {
+        compaction_request_stream(request)
+    } else {
+        compaction_stream(request.conversation)
+    }
     if std.tasks.scope_cancelled() || batch.error.is_some() {
         return .Blocked { cut_key: first_kept_entry_id.clone() }
     }
@@ -1007,11 +1158,13 @@ pub fn compact_conversation_now(
     conversation: Conversation,
     facts: CompactionLoopFacts,
     compaction_stream: (view Conversation) -> StreamBatch from {},
-    session_path: str
+    session_path: str,
+    specs: [ToolSpec] = [],
+    compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {}
 ) -> ManualCompactionOutcome needs { std.sys.Fs, std.sys.Clock } {
     let session_id = if session_path.is_empty() { "" } else { journal_session_id(session_path) }
     let cwd = if session_path.is_empty() { "." } else { journal_cwd(session_path) }
-    let outcome = run_compaction_pass(conversation, session_path, session_id, cwd, facts, compaction_stream, 0u64, .None, 0u64, true)
+    let outcome = run_compaction_pass(conversation, session_path, session_id, cwd, facts, compaction_stream, 0u64, .None, 0u64, true, .None, specs, compaction_request_stream)
     match outcome {
         .Declined => ManualCompactionOutcome.Declined,
         .Blocked { cut_key } => ManualCompactionOutcome.Blocked { reason: "compaction could not run at ${cut_key} (request overflow or summary failure)" },
@@ -1031,7 +1184,7 @@ pub fn run_agent_persistent_observed(
         stream_batch_from_result(stream(c, cfg))
     }, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
+    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} }, empty_compaction_request_stream)?
 }
 
 pub fn run_agent_persistent_batch_observed(
@@ -1044,7 +1197,7 @@ pub fn run_agent_persistent_batch_observed(
     let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
+    }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} }, empty_compaction_request_stream)?
 }
 
 pub fn run_agent_persistent_batch(
@@ -1088,7 +1241,7 @@ pub fn run_agent_persistent_batch_compaction_observed(
     let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} }, empty_compaction_request_stream)?
 }
 
 /// A persistent loop with live compaction and a no-op event observer.
@@ -1126,7 +1279,29 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed(
     let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, { (mut _: Conversation) -> () => {} })?
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, { (mut _: Conversation) -> () => {} }, empty_compaction_request_stream)?
+}
+
+/// Aligned variant used by the CLI. The ordinary compaction callback remains
+/// the fallback; the optional request callback receives the full aligned
+/// request, including its tool roster.
+pub fn run_agent_persistent_batch_compaction_advisor_observed_aligned(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    advisor_facts: Option<AdvisorRuntimeConfig>,
+    advisor_stream: (view Conversation) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {},
+    compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let cursor = JournalCursor.new()
+    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn_auto(mut cursor, session_path, c)
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, { (mut _: Conversation) -> () => {} }, compaction_request_stream)?
 }
 
 /// Same as `run_agent_persistent_batch_compaction_advisor_observed`, plus a
@@ -1149,7 +1324,29 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up)?
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up, empty_compaction_request_stream)?
+}
+
+/// Aligned variant used by the interactive TUI, including mid-turn follow-up
+/// drainage and the caller-owned journal cursor.
+pub fn run_agent_persistent_batch_compaction_advisor_observed_with_follow_up_aligned(
+    mut conversation: Conversation,
+    config: RunConfig,
+    stream: (view Conversation, RunConfig) -> StreamBatch from {},
+    compaction_stream: (view Conversation) -> StreamBatch from {},
+    advisor_facts: Option<AdvisorRuntimeConfig>,
+    advisor_stream: (view Conversation) -> StreamBatch from {},
+    emit: (move Event) -> std.Result<(), AgentError> from {},
+    session_path: str,
+    facts: CompactionLoopFacts,
+    on_compacted: (move str) -> std.Result<(), AgentError> from {},
+    drain_follow_up: (mut Conversation) -> () from {},
+    mut cursor: JournalCursor,
+    compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {}
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
+        persist_turn_auto(mut cursor, session_path, c)
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up, compaction_request_stream)?
 }
 
 /// A persistent compaction loop with an advisor review hook and a no-op event
@@ -1978,6 +2175,62 @@ test "cancellation inside the stream callback persists the abort without Done" {
             assert saved.messages[2].role == "tool"
             assert saved.messages[2].content == "cancelled"
         }
+    }
+}
+
+test "pending empty recovery resumes without duplicating the request" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("sys", 4)
+        conversation.append_user("go")
+        save_conversation_journal("/recovery-empty.jsonl", conversation, "s", "t0", "/work")?
+        let message = Message { role: "assistant", content: "", tool_calls: [], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+        assert recovery_append_pending("/recovery-empty.jsonl", message, 1u64, "t1")
+        let loaded = load_conversation("/recovery-empty.jsonl")?
+        let completed = run_agent_persistent_batch(mut loaded, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+            StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+        }, "/recovery-empty.jsonl")?
+        assert completed
+        assert recovery_load("/recovery-empty.jsonl") is .None
+    }
+}
+
+test "started recovery call without a result is refused instead of replayed" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("sys", 4)
+        conversation.append_user("go")
+        save_conversation_journal("/recovery-uncertain.jsonl", conversation, "s", "t0", "/work")?
+        let message = Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c1", name: "write", arguments: "{\"path\":\"/must-not-exist\",\"content\":\"bad\"}" }], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+        assert recovery_append_pending("/recovery-uncertain.jsonl", message, 1u64, "t1")
+        assert recovery_append_tool_start("/recovery-uncertain.jsonl", "c1", "t2")
+        let loaded = load_conversation("/recovery-uncertain.jsonl")?
+        let outcome = try {
+            let _ = run_agent_persistent_batch(mut loaded, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+                StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+            }, "/recovery-uncertain.jsonl")?
+            "completed".clone()
+        } catch {
+            AgentError.Provider { message } => message,
+            AgentError.Cancelled => "cancelled".clone(),
+        }
+        assert outcome.contains("manual inspection")
+        assert !std.sys.Fs.exists("/must-not-exist")?
+    }
+}
+
+test "unstarted recovery call executes once and completes after restart" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("sys", 4)
+        conversation.append_user("go")
+        save_conversation_journal("/recovery-safe.jsonl", conversation, "s", "t0", "/work")?
+        let message = Message { role: "assistant", content: "", tool_calls: [ToolCall { id: "c1", name: "write", arguments: "{\"path\":\"/recovered.txt\",\"content\":\"ok\"}" }], tool_call_id: .None, stop_reason: .Some("error"), error_message: .Some("stream read error") }
+        assert recovery_append_pending("/recovery-safe.jsonl", message, 1u64, "t1")
+        let loaded = load_conversation("/recovery-safe.jsonl")?
+        let completed = run_agent_persistent_batch(mut loaded, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
+            StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
+        }, "/recovery-safe.jsonl")?
+        assert completed
+        assert std.sys.Fs.read_text("/recovered.txt")? == "ok"
+        assert recovery_load("/recovery-safe.jsonl") is .None
     }
 }
 
