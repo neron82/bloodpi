@@ -1320,11 +1320,12 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(
     facts: CompactionLoopFacts,
     on_compacted: (move str) -> std.Result<(), AgentError> from {},
     drain_follow_up: (mut Conversation) -> () from {},
-    mut cursor: JournalCursor
+    mut cursor: JournalCursor,
+    compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {}
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
         persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up, empty_compaction_request_stream)?
+    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up, compaction_request_stream)?
 }
 
 /// Aligned variant used by the interactive TUI, including mid-turn follow-up
@@ -1344,9 +1345,7 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed_with_follow_up_ali
     mut cursor: JournalCursor,
     compaction_request_stream: (view CompactionSummaryRequest) -> StreamBatch from {}
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
-    run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
-        persist_turn_auto(mut cursor, session_path, c)
-    }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up, compaction_request_stream)?
+    run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(mut conversation, config, stream, compaction_stream, advisor_facts, advisor_stream, emit, session_path, facts, on_compacted, drain_follow_up, mut cursor, compaction_request_stream)?
 }
 
 /// A persistent compaction loop with an advisor review hook and a no-op event
@@ -2207,10 +2206,10 @@ test "started recovery call without a result is refused instead of replayed" {
             let _ = run_agent_persistent_batch(mut loaded, RunConfig {}, { (_: view Conversation, _: RunConfig) -> StreamBatch =>
                 StreamBatch { events: [StreamEvent.Text { delta: "done" }, StreamEvent.Done], error: .None }
             }, "/recovery-uncertain.jsonl")?
-            "completed".clone()
+            "completed"
         } catch {
             AgentError.Provider { message } => message,
-            AgentError.Cancelled => "cancelled".clone(),
+            AgentError.Cancelled => "cancelled",
         }
         assert outcome.contains("manual inspection")
         assert !std.sys.Fs.exists("/must-not-exist")?
@@ -2821,7 +2820,8 @@ test "follow-up drain injects queued prompts after a tool batch and before the n
                 let _ = drain_calls.fetch_add(1u64, .SeqCst)
                 conv.append_user("follow-up one")
             },
-            mut JournalCursor.new()
+            mut JournalCursor.new(),
+            empty_compaction_request_stream
         )?
         assert completed
         // Exactly one drain: after the tool batch, not after the final turn.
