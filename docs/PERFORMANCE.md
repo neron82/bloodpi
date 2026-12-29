@@ -81,3 +81,14 @@ Run `python3 benchmarks/benchmark.py --help` for sample-count and timeout option
 - OMP's TUI composer number is dominated by its startup splash animation (~1.1 s); interactive responsiveness after launch is not separately measured here.
 - RSS is Linux `ru_maxrss` for CLI runs and `/proc/<pid>/status` `VmHWM` for PTY TUI runs.
 - Numbers are machine- and cache-dependent; the reproducible harness and raw `benchmarks/results.json` are included so readers can rerun on their own hardware.
+
+## 6. Incremental journal persistence
+
+Run `blood build --release && ./bloodpi bench --journal` to compare the original full writer with the retained-cursor path. The benchmark creates synthetic files in a temporary directory, warms the cursor once, then times 64 appends (a user message, assistant reply, and counter update each). It asserts that the two writers produce identical bytes. Median of three runs of the per-append means:
+
+| Initial history | Full writer | Warm cursor | One-time cursor seed |
+|---|---:|---:|---:|
+| 20 messages (~22 KB) | 214 µs | 26 µs | 138 µs |
+| 12,000 messages (~13.4 MB) | 39.3 ms | 78 µs | 28.8 ms |
+
+These are persistence timings, not end-to-end turn timings. The warm writer no longer reads or encodes historical messages. A file change (including compaction or clear) requires revalidation, and unsupported layouts use the full writer. Optional checkpoint and context-note reads are separate paths. Provider usage and cache behavior are unchanged by this optimization.

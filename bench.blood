@@ -91,6 +91,54 @@ pub fn bench_cli_run(samples: u64) -> Vec<str> {
     out
 }
 
+// Opt-in `bench --journal`: uses a fresh temp directory, never a session path.
+priv fn bench_journal_appends(dir: str, initial_messages: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { JournalWireError, std.sys.IoError } {
+    let slow = std.path.join(dir, "oracle-${initial_messages}.jsonl")
+    let fast = std.path.join(dir, "cached-${initial_messages}.jsonl")
+    let initial = Conversation.new("synthetic system prompt", 0u64)
+    let text = std.text.repeat("synthetic tool output · ", 40u64)
+    for i in 0u64..initial_messages { initial.append_user("${i}: ${text}") }
+    save_conversation_journal(slow, initial, "bench", "t0", dir)?
+    save_conversation_journal(fast, initial, "bench", "t0", dir)?
+    let bytes = std.sys.Fs.stat(slow)?.len
+    let cursor = JournalCursor.new()
+    let cold_start = std.sys.Clock.now()
+    let _ = append_conversation_journal_cached(mut cursor, fast, initial, "bench", "t1", dir)?
+    let cold = std.sys.Clock.now() - cold_start
+    let c = initial.clone()
+    let rounds = 64u64
+    let old_ns = 0u64
+    let new_ns = 0u64
+    for _ in 0u64..rounds {
+        c.append_user("next user prompt")
+        c.append_assistant(Message { role: "assistant", content: "synthetic reply", tool_calls: [], tool_call_id: .None })
+        c.turns += 1u64
+        let before = std.sys.Clock.now()
+        let a = append_conversation_journal_auto(slow, c, "bench", "t2", dir)?
+        let middle = std.sys.Clock.now()
+        let b = append_conversation_journal_cached(mut cursor, fast, c, "bench", "t2", dir)?
+        let end = std.sys.Clock.now()
+        old_ns += middle - before
+        new_ns += end - middle
+        assert a == b
+    }
+    assert std.sys.Fs.read_regular_bounded(slow, SESSION_STORE_JOURNAL_MAX_BYTES)?.view_of() == std.sys.Fs.read_regular_bounded(fast, SESSION_STORE_JOURNAL_MAX_BYTES)?.view_of()
+    std.sys.Stdio.write_out("${initial_messages} initial messages (${bytes} bytes), ${rounds} appends: full ${old_ns / rounds} ns/op; cached ${new_ns / rounds} ns/op; cold seed ${cold} ns\n")?
+}
+
+pub fn journal_bench() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        std.test.with_temp_dir("bloodpi-journal-bench", { (dir: str) -> () =>
+            bench_journal_appends(dir, 20u64)?
+            bench_journal_appends(dir, 12_000u64)?
+        })?
+        0u8
+    } catch {
+        JournalWireError.PayloadNotObject => 1u8,
+        _ => ?,
+    }
+}
+
 test "bench cli rows render one row per workload" {
     let rows = bench_cli_run(1u64)
     assert rows.len() == 3u64

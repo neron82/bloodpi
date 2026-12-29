@@ -10,7 +10,7 @@ priv fn print_command_help(command: CliCommand) needs { std.sys.Stdio } fails { 
         .Tool => "usage: bloodpi tool NAME JSON\n\nRuns one tool call and prints the ToolResult as JSON.",
         .Stream => "usage: bloodpi stream\n\nReads SSE frames from stdin and prints the rendered stream text.",
         .Turn => "usage: bloodpi turn\n\nReads one Message as JSON from stdin, executes its tool turn, and prints\nthe AgentTurn as JSON.",
-        .Bench => "usage: bloodpi bench [--samples N]\n\nRuns the built-in local microbench workloads (SSE parsing, transcript window,\nprefix guard) and prints one plain-text row per workload: median ns/op, total\niterations, total milliseconds, and a deterministic checksum.\n\n--samples N sets the timed batches per workload (default 1000, bounded\n1..100000). This is a local microbench of harness-internal code paths, not a\nmodel/provider throughput benchmark — an intentional deviation from OMP's\nbench command, which measures a live provider.",
+        .Bench => "usage: bloodpi bench [--samples N | --journal]\n\nRuns the built-in local microbench workloads (SSE parsing, transcript window,\nprefix guard) and prints one plain-text row per workload: median ns/op, total\niterations, total milliseconds, and a deterministic checksum.\n\n--samples N sets the timed batches per workload (default 1000, bounded\n1..100000). This is a local microbench of harness-internal code paths, not a\nmodel/provider throughput benchmark — an intentional deviation from OMP's\nbench command, which measures a live provider.\n\n--journal compares full and cached appends on short and long synthetic\njournals in a temporary directory.",
         .Session => "usage: bloodpi session <subcommand> ...\n\n  session list [DIR]                 list saved sessions, newest first\n  session resume DIR [ID]            print a saved session conversation\n  session new DIR [TITLE]            create a new session journal\n  session fork SRC DEST              fork a session journal\n  session rename PATH TITLE          rename a session title\n  session delete PATH                delete a session journal\n  session history PATH               print complete JSONL records without filtering, validated before output\n  session export PATH                export a session to Markdown\n  session pack PATH OUT              pack a session into a portable bundle\n  session unpack BUNDLE [DIR]        unpack a bundle into DIR (default cwd)\n  session move SRC DIR               copy a session journal into DIR\n  session moved PATH LABEL           mark a session as moved to LABEL\n  session import-claude JSONL [DIR]  import a Claude transcript into DIR\n  session PATH [MESSAGE]             print or append to one session file",
         .Config => "usage: bloodpi config PATH\n\nPrints the effective config (global/project/target layers plus env) as JSON.",
         .Settings => "usage: bloodpi settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]\n\n  list [--advanced]                  list settings (origin: default/config/project/global/profile/env)\n  get ID                             print one setting value\n  set ID VALUE                       write one setting value\n  reset ID                           restore the default value",
@@ -2910,6 +2910,13 @@ priv fn dispatch_cli(parsed: CliLaunch) -> u8 needs { std.sys.Env, std.sys.Stdio
         }
     }
     if parsed.command is .Bench {
+        if parsed.command_args.len() == 1u64 && parsed.command_args[0u64] == "--journal" {
+            try {
+                return journal_bench()?
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("harness: journal benchmark I/O error"); return 1 },
+            }
+        }
         let samples: u64 = match parse_bench_command_args(parsed.command_args.clone()) {
             .Ok(value) => value,
             .Err(message) => {
@@ -4141,7 +4148,7 @@ test "bench command help prints usage" {
     provide { std.sys.Stdio.Capture } {
         print_command_help(CliCommand.Bench)?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("usage: bloodpi bench [--samples N]")
+        assert output.contains("usage: bloodpi bench [--samples N | --journal]")
         assert output.contains("local microbench")
     }
 }

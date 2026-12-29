@@ -623,7 +623,7 @@ priv fn journal_timestamp() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
 }
 
-priv fn persist_turn(session_path: str, c: view Conversation) -> std.Result<(), AgentError> needs { std.sys.Fs, std.sys.Clock } {
+priv fn persist_turn_auto(mut cursor: JournalCursor, session_path: str, c: view Conversation) -> std.Result<(), AgentError> needs { std.sys.Fs, std.sys.Clock } {
     if session_path.is_empty() {
         .Ok(())
     } else {
@@ -631,24 +631,7 @@ priv fn persist_turn(session_path: str, c: view Conversation) -> std.Result<(), 
             // Append-only journal persistence: message entries append
             // incrementally, with prompt snapshots and progress records,
             // so a turn no longer rewrites the whole pretty-JSON conversation.
-            append_conversation_journal(session_path, c, journal_session_id(session_path), journal_timestamp(), journal_cwd(session_path))?
-            .Ok(())
-        } catch {
-            JournalWireError.PayloadNotObject => .Err(AgentError.Provider { message: "session write failed" }),
-            std.sys.IoError { .. } => .Err(AgentError.Provider { message: "session write failed" }),
-        }
-    }
-}
-
-/// The compaction-aware turn persistence: dispatches on the journal's
-/// compaction state via `append_conversation_journal_auto`, so post-compaction
-/// turns append under compaction entry ids instead of positional ones.
-priv fn persist_turn_auto(session_path: str, c: view Conversation) -> std.Result<(), AgentError> needs { std.sys.Fs, std.sys.Clock } {
-    if session_path.is_empty() {
-        .Ok(())
-    } else {
-        try {
-            append_conversation_journal_auto(session_path, c, journal_session_id(session_path), journal_timestamp(), journal_cwd(session_path))?
+            let _ = append_conversation_journal_cached(mut cursor, session_path, c, journal_session_id(session_path), journal_timestamp(), journal_cwd(session_path))?
             .Ok(())
         } catch {
             JournalWireError.PayloadNotObject => .Err(AgentError.Provider { message: "session write failed" }),
@@ -808,6 +791,9 @@ priv fn run_compaction_pass(
     force: bool,
     preserve_from: Option<u64> = .None,
 ) -> CompactionPassOutcome needs { std.sys.Fs, std.sys.Clock } {
+    if !force && (!facts.policy.enabled || facts.context_window == 0u64) {
+        return .Declined
+    }
     let messages = conversation.messages
     let total: u64 = messages.len()
     if total == 0 {
@@ -821,6 +807,12 @@ priv fn run_compaction_pass(
         let .Some(message) = messages.get_view(index) else { break }
         stored_estimate += compaction_message_estimate_tokens(message)
         index += 1
+    }
+    // An ordinary below-threshold check cannot run compaction regardless of
+    // the boundary id or request fit. Check before reading the journal to
+    // resolve that id; forced recovery still takes the full preparation path.
+    if !force && !should_compact(compaction_context_tokens(provider_context_tokens, stored_estimate), facts.context_window, facts.policy) {
+        return .Declined
     }
     // Desired cut: keep the most recent tail within the kept-tail budget,
     // repaired to a tool-pair boundary. The in-flight turn -- the prompt that
@@ -1034,10 +1026,11 @@ pub fn run_agent_persistent_observed(
     emit: (move Event) -> std.Result<(), AgentError> from {},
     session_path: str
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, { (c: view Conversation, cfg: RunConfig) -> StreamBatch =>
         stream_batch_from_result(stream(c, cfg))
     }, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
-        persist_turn(session_path, c)
+        persist_turn_auto(mut cursor, session_path, c)
     }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
@@ -1048,8 +1041,9 @@ pub fn run_agent_persistent_batch_observed(
     emit: (move Event) -> std.Result<(), AgentError> from {},
     session_path: str
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
-        persist_turn(session_path, c)
+        persist_turn_auto(mut cursor, session_path, c)
     }, mut ArtifactContext.for_session(session_path), "", .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .Some(AgentError.Provider { message: "compaction disabled" }) } }, { (move _: str) -> std.Result<(), AgentError> => .Ok(()) }, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
@@ -1091,8 +1085,9 @@ pub fn run_agent_persistent_batch_compaction_observed(
     facts: CompactionLoopFacts,
     on_compacted: (move str) -> std.Result<(), AgentError> from {}
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
-        persist_turn_auto(session_path, c)
+        persist_turn_auto(mut cursor, session_path, c)
     }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, .None, { (_: view Conversation) -> StreamBatch => StreamBatch { events: [], error: .None } }, { (mut _: Conversation) -> () => {} })?
 }
 
@@ -1128,8 +1123,9 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed(
     facts: CompactionLoopFacts,
     on_compacted: (move str) -> std.Result<(), AgentError> from {}
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
+    let cursor = JournalCursor.new()
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
-        persist_turn_auto(session_path, c)
+        persist_turn_auto(mut cursor, session_path, c)
     }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, { (mut _: Conversation) -> () => {} })?
 }
 
@@ -1148,10 +1144,11 @@ pub fn run_agent_persistent_batch_compaction_advisor_observed_with_follow_up(
     session_path: str,
     facts: CompactionLoopFacts,
     on_compacted: (move str) -> std.Result<(), AgentError> from {},
-    drain_follow_up: (mut Conversation) -> () from {}
+    drain_follow_up: (mut Conversation) -> () from {},
+    mut cursor: JournalCursor
 ) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, http.Client } fails { AgentError } {
     run_agent_core(mut conversation, config, stream, emit, { (c: view Conversation) -> std.Result<(), AgentError> =>
-        persist_turn_auto(session_path, c)
+        persist_turn_auto(mut cursor, session_path, c)
     }, mut ArtifactContext.for_session(session_path), session_path, .Some(facts), compaction_stream, on_compacted, advisor_facts, advisor_stream, drain_follow_up)?
 }
 
@@ -2570,7 +2567,8 @@ test "follow-up drain injects queued prompts after a tool batch and before the n
             { (mut conv: Conversation) -> () =>
                 let _ = drain_calls.fetch_add(1u64, .SeqCst)
                 conv.append_user("follow-up one")
-            }
+            },
+            mut JournalCursor.new()
         )?
         assert completed
         // Exactly one drain: after the tool batch, not after the final turn.

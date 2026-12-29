@@ -1,0 +1,289 @@
+namespace bloodpi
+
+// A process-local hint owned by one journal writer. Never infer the active
+// namespace or metadata from a tail line: seed from a checked whole journal.
+// Re-read a changed file; unusual id layouts and prompt changes defer to the
+// full writer. Like the original writer, this assumes a session has one
+// owner; the descriptor lock coordinates appends, not path replacements.
+pub struct JournalCursor {
+    path: str = ""
+    stamp: Option<std.sys.Stat> = .None
+    state: Option<JournalCursorState> = .None
+}
+
+priv struct JournalCursorState {
+    segment: bool
+    kept: u64
+    prefix: str
+    next: u64
+    count: u64
+    tail: Option<str>
+    prompt: str
+    turns: u64
+    limit: u64
+}
+
+pub fn JournalCursor.new() -> JournalCursor { JournalCursor {} }
+
+priv fn journal_cursor_same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind is .File && b.kind is .File && a.inode == b.inode && a.inode_hi == b.inode_hi && a.dev == b.dev &&
+        a.len == b.len && a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns
+}
+
+priv fn journal_cursor_seed(loaded: JournalLoadResult) -> Option<JournalCursorState> {
+    if loaded.invalid_header || loaded.header.is_none() || loaded.malformed_lines != 0u64 { return .None }
+    let .Some(metadata) = conversation_journal_last_metadata(loaded.entries) else { return .None }
+    let (prompt, turns, limit) = metadata
+    let start = conversation_journal_active_start(loaded.entries.view_of())
+    let segment = false
+    let kept = 0u64
+    let prefix = "msg-"
+    if conversation_journal_latest_compaction(loaded.entries) is .Some(compaction) {
+        segment = true
+        kept = compaction.tail_entry_ids.len() + 1u64
+        prefix = "${compaction.entry.id}-msg-"
+    } else if start != 0u64 {
+        segment = true
+        prefix = "${loaded.entries[start - 1u64].id}-msg-"
+    }
+    let next = 0u64
+    let tail: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    for i in 0u64..loaded.entries.len() {
+        let entry = loaded.entries[i]
+        if seen.contains(entry.id) { return .None }
+        seen.insert(entry.id.clone())
+        if entry.id.starts_with(prefix) {
+            if entry.r#type != MESSAGE_ENTRY_TYPE || entry.id != "${prefix}${next}" { return .None }
+            next += 1u64
+        }
+        // Rewind can shift valid progress records. Only a suffix the fast
+        // writer could generate in the future can cause a collision.
+        let progress_prefix = "conv-progress-"
+        if entry.id.starts_with(progress_prefix) {
+            let suffix = entry.id[progress_prefix.len()..entry.id.len()]
+            let number: Option<u64> = try { .Some(std.text.parse_u64(suffix)?) } catch { _ => .None }
+            if number is .Some(n) && n >= loaded.entries.len() && entry.id == "${progress_prefix}${n}" { return .None }
+        }
+        tail = .Some(entry.id.clone())
+    }
+    .Some(JournalCursorState { segment, kept, prefix, next, count: loaded.entries.len(), tail, prompt, turns, limit })
+}
+
+/// The outer option distinguishes a proven append (even with no new records)
+/// from a pre-write refusal. Once writing starts, errors propagate instead of
+/// invoking the oracle on a stale view; the next call must revalidate disk.
+priv fn journal_cursor_try(mut cursor: JournalCursor, path: str, conversation: view Conversation, timestamp: str) -> Option<Option<str>> needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
+    let path_stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(path_stat) = path_stat else { return .None }
+    if !(path_stat.kind is .File) { return .None }
+    let fd: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadWriteNoFollow)?)
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let before = std.sys.Fs.stat_fd(fd)?
+    if !(before.kind is .File) || before.file_id().is_none() || before.len == 0u64 || before.len > SESSION_STORE_JOURNAL_MAX_BYTES { return .None }
+    // Compare the path after taking the lock, not the pre-open stat: a
+    // cooperating writer may have finished appending while we waited.
+    if !journal_cursor_same_file(before, std.sys.Fs.stat(path)?) { return .None }
+    let cached = cursor.path == path && cursor.stamp is .Some(stamp) && journal_cursor_same_file(before, stamp)
+    let state: Option<JournalCursorState> = .None
+    std.mem.swap(mut state, mut cursor.state)
+    cursor.stamp = .None
+    if !cached || state.is_none() {
+        let bytes = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, 0u64, before.len, mut bytes)? != before.len { return .None }
+        if !journal_cursor_same_file(before, std.sys.Fs.stat_fd(fd)?) { return .None }
+        let text: Option<str> = try {
+            .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        } catch { std.Malformed { .. } => .None }
+        let .Some(text) = text else { return .None }
+        state = journal_cursor_seed(journal_parse_lenient(text))
+    }
+    let .Some(current) = state else { return .None }
+    if current.prompt != conversation.system_prompt || conversation.messages.len() < current.kept + current.next {
+        return .None
+    }
+    if !cached && !journal_cursor_same_file(before, std.sys.Fs.stat(path)?) { return .None }
+    let len = before.len
+    if current.turns != conversation.turns || current.limit != conversation.max_turns {
+        let id = "conv-progress-${current.count}"
+        let entry = conversation_journal_progress_entry(id.clone(), current.tail.clone(), timestamp, conversation.turns, conversation.max_turns)
+        len = append_journal_line_locked(path, fd, len, journal_encode_entry(entry)?)?
+        current.count += 1u64
+        current.tail = .Some(id)
+        current.turns = conversation.turns
+        current.limit = conversation.max_turns
+    }
+    while current.kept + current.next < conversation.messages.len() {
+        let .Some(message) = conversation.messages.get_view(current.kept + current.next) else { fail std.sys.io(.Invalid, path) }
+        let id = "${current.prefix}${current.next}"
+        let parent: Option<str> = if current.segment { current.tail.clone() }
+            else if current.next == 0u64 { .Some(CONVERSATION_INIT_ENTRY_ID.clone()) }
+            else { .Some("msg-${current.next - 1u64}") }
+        let entry = conversation_journal_message_entry(message, id.clone(), parent, timestamp)
+        len = append_journal_line_locked(path, fd, len, journal_encode_entry(entry)?)?
+        current.next += 1u64
+        current.count += 1u64
+        current.tail = .Some(id)
+    }
+    let last = current.tail.clone()
+    let after = std.sys.Fs.stat_fd(fd)?
+    if after.len != len || !journal_cursor_same_file(after, std.sys.Fs.stat(path)?) {
+        fail std.sys.io(.Invalid, path)
+    }
+    cursor.path = path.clone()
+    cursor.stamp = .Some(after)
+    cursor.state = .Some(current)
+    .Some(last)
+}
+
+/// Same append contract as the full writer, with a retained cursor for the
+/// common case. The live conversation still follows the writer's positional
+/// identity contract: messages at already-persisted positions are not edited
+/// in place. The cursor is not a cache of message content.
+pub fn append_conversation_journal_cached(mut cursor: JournalCursor, path: str, conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> Option<str> needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {
+    if journal_cursor_try(mut cursor, path, conversation, timestamp)? is .Some(last) { return last }
+    cursor.stamp = .None
+    cursor.state = .None
+    append_conversation_journal_auto(path, conversation, session_id, timestamp, cwd)?
+}
+
+priv fn journal_cursor_compare(mut cursor: JournalCursor, baseline: str, fast: str, c: view Conversation, stamp: str) needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let want = append_conversation_journal_auto(baseline, c, "s", stamp, ".")?
+    let got = append_conversation_journal_cached(mut cursor, fast, c, "s", stamp, ".")?
+    assert got == want
+    let baseline_text = std.sys.Fs.read_text(baseline)?
+    let fast_text = std.sys.Fs.read_text(fast)?
+    assert fast_text == baseline_text
+    assert load_conversation(fast)? == load_conversation(baseline)?
+    assert load_conversation(fast)? == c
+}
+
+test "journal cursor matches full append across resume progress compaction and clear" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let fast = "/fast.jsonl"
+        let baseline = "/baseline.jsonl"
+        let cursor = JournalCursor.new()
+        let c = Conversation.new("initial", 5u64)
+        c.append_user("older")
+        c.append_user("keep me")
+        journal_cursor_compare(mut cursor, baseline, fast, c, "t0")?
+        let resumed = load_conversation(fast)?
+        resumed.append_user("next")
+        journal_cursor_compare(mut cursor, baseline, fast, resumed, "t1")?
+        assert cursor.state.is_some()
+        resumed.turns = 2u64
+        resumed.append_user("more")
+        journal_cursor_compare(mut cursor, baseline, fast, resumed, "t2")?
+        resumed.max_turns = 3u64
+        journal_cursor_compare(mut cursor, baseline, fast, resumed, "t3")?
+        resumed.system_prompt = "changed"
+        journal_cursor_compare(mut cursor, baseline, fast, resumed, "t4")?
+        assert cursor.state.is_none()
+        journal_cursor_compare(mut cursor, baseline, fast, resumed, "t5")?
+        let summary = CompactionSummary { summary: "older", short_summary: .None }
+        let boundary = compaction_entry_from_summary(summary, "compaction-0", .Some("msg-3"), "t6", "msg-1", 100u64, .Some(20u64), .Some(CompactionMethod.Remote))
+        let entry = conversation_journal_compaction_entry(boundary, .Some("msg-3"))?
+        for path in [baseline.clone(), fast.clone()] { append_journal_entry_file(path, entry)? }
+        let compacted = load_conversation(fast)?
+        compacted.append_user("after compaction")
+        compacted.turns += 1u64
+        journal_cursor_compare(mut cursor, baseline, fast, compacted, "t7")?
+        assert cursor.state.is_some()
+        // Copy the same externally written clear record onto both journals.
+        append_conversation_clear(fast)?
+        let cleared = std.sys.Fs.read_text(fast)?
+        let original = std.sys.Fs.read_text(baseline)?
+        assert cleared.starts_with(original)
+        let parsed = journal_parse_lenient(cleared)
+        append_journal_entry_file(baseline, parsed.entries[parsed.entries.len() - 1u64])?
+        let fresh = Conversation.new("changed", 3u64)
+        fresh.append_user("after clear")
+        journal_cursor_compare(mut cursor, baseline, fast, fresh, "t8")?
+        fresh.append_user("second after clear")
+        fresh.turns += 1u64
+        journal_cursor_compare(mut cursor, baseline, fast, fresh, "t9")?
+        assert cursor.state.is_some()
+    }
+}
+
+test "journal cursor retries a completed prefix and refuses a torn record" {
+    provide { std.sys.MemFs } {
+        let fast = "/retry-fast.jsonl"
+        let baseline = "/retry-baseline.jsonl"
+        let cursor = JournalCursor.new()
+        let c = Conversation.new("system", 0u64)
+        c.append_user("initial")
+        journal_cursor_compare(mut cursor, baseline, fast, c, "t0")?
+        journal_cursor_compare(mut cursor, baseline, fast, c, "t0")?
+        c.turns = 3u64
+        c.append_user("first")
+        c.append_user("second")
+        // Simulate interruption after metadata and the first complete line.
+        append_journal_entry_file(fast, conversation_journal_progress_entry("conv-progress-2", .Some("msg-0"), "t1", 3u64, 0u64))?
+        append_journal_entry_file(fast, conversation_journal_message_entry(c.messages[1u64], "msg-1", .Some("msg-0"), "t1"))?
+        journal_cursor_compare(mut cursor, baseline, fast, c, "t1")?
+        let intact = std.sys.Fs.read_text(fast)?
+        let torn = "${intact}{\"type\":\"message\""
+        for path in [baseline.clone(), fast.clone()] { std.sys.Fs.write_atomic(path, torn)? }
+        let slow_refused = try {
+            let _ = append_conversation_journal_auto(baseline, c, "s", "t2", ".")?
+            false
+        } catch { std.sys.IoError { kind: .Invalid, .. } => true, _ => ? }
+        let fast_refused = try {
+            let _ = append_conversation_journal_cached(mut cursor, fast, c, "s", "t2", ".")?
+            false
+        } catch { std.sys.IoError { kind: .Invalid, .. } => true, _ => ? }
+        assert slow_refused && fast_refused
+        assert std.sys.Fs.read_text(fast)? == torn
+    }
+}
+
+test "journal cursor revalidates a same size replacement with new prompt metadata" {
+    provide { std.sys.MemFs } {
+        let fast = "/replaced-fast.jsonl"
+        let baseline = "/replaced-baseline.jsonl"
+        let cursor = JournalCursor.new()
+        let old = Conversation.new("before", 0u64)
+        old.append_user("initial")
+        journal_cursor_compare(mut cursor, baseline, fast, old, "t0")?
+        journal_cursor_compare(mut cursor, baseline, fast, old, "t0")?
+        assert cursor.state.is_some()
+        let original_len = std.sys.Fs.stat(fast)?.len
+        let replacement = Conversation.new("rather", 0u64)
+        replacement.append_user("initial")
+        for path in [baseline.clone(), fast.clone()] {
+            save_conversation_journal(path, replacement, "s", "t0", ".")?
+            assert std.sys.Fs.stat(path)?.len == original_len
+        }
+        old.append_user("next message")
+        journal_cursor_compare(mut cursor, baseline, fast, old, "t1")?
+        assert cursor.state.is_none()
+    }
+}
+
+test "journal cursor falls back for a sparse positional namespace" {
+    provide { std.sys.MemFs } {
+        let fast = "/sparse-fast.jsonl"
+        let baseline = "/sparse-baseline.jsonl"
+        let cursor = JournalCursor.new()
+        let c = Conversation.new("system", 0u64)
+        c.append_user("first")
+        journal_cursor_compare(mut cursor, baseline, fast, c, "t0")?
+        journal_cursor_compare(mut cursor, baseline, fast, c, "t0")?
+        c.append_user("missing middle")
+        c.append_user("already on disk")
+        for path in [baseline.clone(), fast.clone()] {
+            append_journal_entry_file(path, conversation_journal_message_entry(c.messages[2u64], "msg-2", .Some("msg-1"), "t1"))?
+        }
+        let want = append_conversation_journal_auto(baseline, c, "s", "t2", ".")?
+        let got = append_conversation_journal_cached(mut cursor, fast, c, "s", "t2", ".")?
+        assert want == got && got == .Some("msg-1")
+        assert cursor.state.is_none()
+        assert std.sys.Fs.read_text(fast)? == std.sys.Fs.read_text(baseline)?
+        assert load_conversation(fast)? == load_conversation(baseline)?
+    }
+}

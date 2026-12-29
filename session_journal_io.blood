@@ -125,7 +125,12 @@ pub fn append_journal_entry_file(path: str, entry: JournalEntry) needs { std.sys
     let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .Exclusive)?
-    let len = std.sys.Fs.size(fd)?
+    let _ = append_journal_line_locked(path, fd, std.sys.Fs.size(fd)?, line)?
+}
+
+/// Shared record writer. The caller holds the exclusive lock and supplies
+/// the verified end offset; the returned offset advances only on success.
+pub fn append_journal_line_locked(path: str, fd: std.os.Fd, len: u64, line: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if line.len() + 1u64 > SESSION_STORE_JOURNAL_MAX_BYTES.saturating_sub(len) {
         fail std.sys.io(.Invalid, path)
     }
@@ -140,11 +145,21 @@ pub fn append_journal_entry_file(path: str, entry: JournalEntry) needs { std.sys
     if record.len() > SESSION_STORE_JOURNAL_MAX_BYTES.saturating_sub(len) {
         fail std.sys.io(.Invalid, path)
     }
-    let written = std.sys.Fs.write_at(fd, len, std.bytes.of_str(record).view_of())?
+    let written = try {
+        std.sys.Fs.write_at(fd, len, std.bytes.of_str(record).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // Some filesystems report an error after writing a partial record.
+            // Only roll back this record, never the successful earlier ones.
+            if std.sys.Fs.size(fd)? > len { std.sys.Fs.truncate(fd, len)? }
+            fail std.sys.io(kind, path)
+        },
+    }
     if written != record.len() {
         std.sys.Fs.truncate(fd, len)?
         fail std.sys.io(.Invalid, path)
     }
+    len + written
 }
 
 priv fn journal_io_test_header() -> JournalSessionHeader {

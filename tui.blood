@@ -1011,6 +1011,7 @@ priv fn producer_turn(
     api_key: str,
     session_path: str,
     mut prefix_monitor: PrefixRuntime,
+    mut journal_cursor: JournalCursor,
     compaction_entries: std.sync.Channel<str>,
     compaction_sink: std.sync.Sink<str>,
     producer_sink: std.sync.Sink<TuiMsg>,
@@ -1088,7 +1089,7 @@ priv fn producer_turn(
             // tool batch, so the next provider request includes them. The
             // UI echoes each accepted draft on the injection event.
             tui_drain_follow_up(mut conv, prompt_ch, deferred_ch, hook_env, magic_tools.clone(), producer_sink, waker)
-        })?
+        }, mut journal_cursor)?
     } catch {
         AgentError.Provider { message } => {
             turn_failed = true
@@ -6069,6 +6070,7 @@ priv fn producer_turn_scoped(
     api_key: str,
     session_path: str,
     mut prefix_monitor: PrefixRuntime,
+    mut journal_cursor: JournalCursor,
     compaction_entries: std.sync.Channel<str>,
     compaction_sink: std.sync.Sink<str>,
     producer_sink: std.sync.Sink<TuiMsg>,
@@ -6099,7 +6101,7 @@ priv fn producer_turn_scoped(
                 }
             }
         }
-        let result = producer_turn(mut conversation, run, config, specs, api_key, session_path, mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        let result = producer_turn(mut conversation, run, config, specs, api_key, session_path, mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
         // Stop the watchdog before the scope exits so its join is bounded
         // and no fork outlives the turn.
         let _ = done.store(1u64, .SeqCst)
@@ -6243,6 +6245,7 @@ pub fn run_agent_tui(
                 // context/session reset, plan-mode filter). The seen model
                 // and provider track the effective request identity.
                 let prefix_monitor = PrefixRuntime.new()
+                let journal_cursor = JournalCursor.new()
                 let seen_model = config.model.clone()
                 let seen_provider = provider_label(config.clone())
                 // Lifecycle hooks: SessionStart runs once per producer session
@@ -6286,7 +6289,7 @@ pub fn run_agent_tui(
                 }
                 if initial_prompt_ready {
                     let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                     let _ = publish_event(producer_sink, waker, Event.Done)
                 }
                 // Automatic local-provider poll: expose the models the local
@@ -6357,7 +6360,7 @@ pub fn run_agent_tui(
                                 last_prompt = text.clone()
                                 let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptInjected { text })
                                 let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                                producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                                producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                                 let _ = publish_event(producer_sink, waker, Event.Done)
                             }
                         },
@@ -6706,7 +6709,7 @@ pub fn run_agent_tui(
                                         append_user_with_magic_notices(mut conversation, last_prompt.clone(), magic_keyword_tools_from_specs(specs.view_of()))
                                     }
                                     let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
                                 }
                             }
                             let _ = publish_event(producer_sink, waker, Event.Done)
@@ -10043,7 +10046,7 @@ test "turn cancel watchdog ends the turn gracefully and the next turn runs clean
                 }
                 let _ = cancel_flag.store(1u64, .SeqCst)
             }
-            producer_turn_scoped(mut conversation, run, config.clone(), specs.clone(), "", session_path.clone(), mut PrefixRuntime.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+            producer_turn_scoped(mut conversation, run, config.clone(), specs.clone(), "", session_path.clone(), mut PrefixRuntime.new(), mut JournalCursor.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
             let _ = std.tasks.Task.join(move setter)
         }
         // The first turn always terminates; whether it aborted or completed
@@ -10057,7 +10060,7 @@ test "turn cancel watchdog ends the turn gracefully and the next turn runs clean
         let next_run = next_config.run_config()
         let next_conversation = Conversation.new("system", 4)
         next_conversation.append_user("again")
-        producer_turn_scoped(mut next_conversation, next_run, next_config.clone(), specs.clone(), "", next_path.clone(), mut PrefixRuntime.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        producer_turn_scoped(mut next_conversation, next_run, next_config.clone(), specs.clone(), "", next_path.clone(), mut PrefixRuntime.new(), mut JournalCursor.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
         assert cancel_flag.load(.SeqCst) == 0u64
         let final_saved = load_conversation(next_path) ?? Conversation.new("system", 1)
         let last = final_saved.messages[final_saved.messages.len() - 1u64]
