@@ -25,7 +25,7 @@ priv fn flow_marker_row(part: str, value: str) -> str {
 /// containing control bytes can never inject a new flow directive.
 priv fn flow_clean_field(text: str) -> str {
     let clean = sanitize_text(text.clone())
-    std.text.replace(clean, "\u{1e}", "")
+    std.text.replace(std.text.replace(clean, "\u{1e}", ""), "\n", " ")
 }
 
 /// Clips one line to `max_bytes` on a UTF-8 boundary, appending an ellipsis.
@@ -257,16 +257,13 @@ priv fn flow_render_block(
     let edit = flow_kind_is_edit(kind.clone())
     let pending = ok_state == 2u8
     let ok = ok_state != 0u8
-    // Card tone: edit boxes keep their own (raised) language via the glyphs,
-    // while the surface tone records success/error for the palette. Pending
-    // blocks take the success surface because they carry no error yet.
-    let tone: u8 = if edit {
+    let tone: u8 = if pending { 5u8 } else if edit {
         if ok { 3u8 } else { 4u8 }
     } else {
         if ok { 1u8 } else { 2u8 }
     }
-    let box_w = if width < 12u64 { 12u64 } else { width }
-    if width < 8u64 {
+    let box_w = width
+    if width < 12u64 {
         // Tiny terminal fallback: one compact titled line per block.
         flow_push_toned_row(mut out, row_id, line_no, "⚙ ${title}", tone)
         line_no += 1u64
@@ -294,6 +291,13 @@ priv fn flow_render_block(
     let inner = box_w - 4u64
     flow_push_toned_row(mut out, row_id, line_no, flow_border_line(tl.clone(), tr.clone(), htop.clone(), title, box_w), tone)
     line_no += 1u64
+    // Paths normally live in the header. Keep them readable when it clips.
+    if flow_cells(title) + 7u64 > box_w {
+        for piece in flow_wrap_content(title, inner) {
+            flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
+            line_no += 1u64
+        }
+    }
     for line in body {
         for piece in flow_wrap_content(line, inner) {
             flow_push_toned_row(mut out, row_id, line_no, "${vert} ${flow_pad(piece, inner)} ${vert}", tone)
@@ -504,33 +508,21 @@ pub fn flow_tool_body(name: str, arguments: str) -> Vec<str> {
         return lines
     }
     if name == "edit" || name == "ast_edit" || name == "apply_patch" || name == "patch" || name == "hashline_edit" {
-        let path = flow_json_arg(value.clone(), "path")
-        if !path.is_empty() {
-            lines.push(path)
-        }
         let old = flow_json_arg(value.clone(), "old_string")
         let old = if old.is_empty() { flow_json_arg(value.clone(), "old_text") } else { old }
         let new = flow_json_arg(value.clone(), "new_string")
         let new = if new.is_empty() { flow_json_arg(value.clone(), "new_text") } else { new }
         flow_push_preview(mut lines, old, "- ", 3u64)
         flow_push_preview(mut lines, new, "+ ", 3u64)
-        if lines.len() == 0u64 {
+        if lines.len() == 0u64 && name != "edit" {
             lines.push(tool_call_summary(name, arguments.clone()))
         }
         return lines
     }
     if name == "write" {
-        let path = flow_json_arg(value.clone(), "path")
-        if !path.is_empty() {
-            lines.push(path)
-        }
         let content = flow_json_arg(value.clone(), "content")
         flow_push_preview(mut lines, content, "+ ", 2u64)
         return lines
-    }
-    let summary = tool_call_summary(name, arguments.clone())
-    if !summary.is_empty() {
-        lines.push(summary)
     }
     if name == "read" {
         let offset = flow_json_arg(value.clone(), "offset")
@@ -538,12 +530,15 @@ pub fn flow_tool_body(name: str, arguments: str) -> Vec<str> {
         if !offset.is_empty() || !limit.is_empty() {
             lines.push("offset ${offset} · limit ${limit}")
         }
+    } else {
+        let summary = tool_call_summary(name, arguments.clone())
+        if !summary.is_empty() {
+            lines.push(summary)
+        }
     }
     lines
 }
 
-/// Small pure helper used by tests and the TUI: builds the marker body for a
-/// tool call summary line split across newlines.
 /// Small pure helper used by tests and the TUI: builds the marker body for a
 /// tool call summary line split across newlines.
 pub fn flow_input_lines(summary: str) -> Vec<str> {

@@ -337,8 +337,27 @@ def workspace(cfg: Path, cwd: Path, state: StubState) -> None:
     assert invalid.returncode != 0, invalid.stdout
     with state.lock:
         assert all(m.get("content") != "must not dispatch" for r in state.requests for m in r["messages"])
-    mismatch = command(cfg, cwd, "tui", str(target))
-    assert mismatch.returncode == 1 and "session belongs to" in mismatch.stderr, mismatch.stderr
+    before = journal.read_bytes()
+    s = launch(target, cwd, home=cwd)
+    try:
+        assert s.wait_for("Type a prompt below", 3), s.normalized()
+        submit(s, "local workspace marker")
+        assert s.wait_for_loose("workflow finished", 4), s.normalized()
+    finally:
+        s.quit()
+    assert journal.read_bytes() == before
+    s = launch(target, cwd, home=cwd)
+    try:
+        assert s.wait_for_loose("local workspace marker", 3), s.normalized()
+        assert "continue selected workspace" not in s.normalized()
+    finally:
+        s.quit()
+    s = launch(target, chosen, home=cwd)
+    try:
+        assert s.wait_for_loose("continue selected workspace", 3), s.normalized()
+        assert "local workspace marker" not in s.normalized()
+    finally:
+        s.quit()
     mismatch = command(cfg, cwd, "--config", str(target), "--print", "must not dispatch")
     assert mismatch.returncode == 1 and "session belongs to" in mismatch.stderr, mismatch.stderr
 

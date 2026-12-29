@@ -881,6 +881,38 @@ pub fn diff_row_class(row_text: str, in_diff: bool) -> DiffRowResult {
     DiffRowResult { kind: .None, in_diff: false, context: false }
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct MarkdownContext {
+    pub marker: u8 = 0u8
+    pub length: u64 = 0u64
+    pub diff: bool = false
+}
+
+priv fn markdown_fence_role(mut ctx: MarkdownContext, text: str) -> u8 {
+    let trimmed = text.trim()
+    if ctx.length > 0u64 {
+        if md_fence_close(trimmed, ctx.marker, ctx.length) {
+            ctx = MarkdownContext {}
+            return MD_ROLE_FENCE_CLOSE
+        }
+        return MD_ROLE_CODE
+    }
+    if md_fence_open(trimmed) is .Some(pair) {
+        ctx = MarkdownContext { marker: pair.0, length: pair.1 }
+        return MD_ROLE_FENCE_OPEN
+    }
+    MD_ROLE_PLAIN
+}
+
+pub fn markdown_after(before: MarkdownContext, text: str) -> MarkdownContext {
+    let ctx = before
+    let role = markdown_fence_role(mut ctx, text)
+    if role != MD_ROLE_FENCE_OPEN && role != MD_ROLE_FENCE_CLOSE {
+        ctx.diff = diff_row_class(text, before.diff).in_diff
+    }
+    ctx
+}
+
 /// Analyze raw transcript rows into per-row Markdown styling spans.
 /// Tracks fenced code blocks (``` / ~~~) across rows: an opener makes
 /// every following row CodeBlock until a matching closer. Fenced code rows
@@ -890,45 +922,32 @@ pub fn diff_row_class(row_text: str, in_diff: bool) -> DiffRowResult {
 /// rows are neutral to it. Outside fences the pass detects headings,
 /// blockquotes, bullets and ordered lists, horizontal rules, and table rows
 /// (each `|` of a table row is a Muted span); remaining rows get inline
-/// formatting spans. Every input row yields one MdRow in input order. Spans
+/// formatting spans. Each requested row yields one MdRow in input order. Spans
 /// are byte ranges into the raw row text; nothing is rewritten or dropped.
-pub fn markdown_analyze_rows(rows: Vec<RawRow>) -> Vec<MdRow> {
+pub fn markdown_analyze_rows(rows: Vec<RawRow>, initial: MarkdownContext = MarkdownContext {}, first: u64 = 0u64, end: u64 = std.u64.MAX) -> Vec<MdRow> {
     let out: Vec<MdRow> = []
-    let n = rows.len()
+    let limit = std.num.min(rows.len(), end)
+    let n = if limit < rows.len() { limit + 1u64 } else { limit }
 
-    // Pass 1: fence roles per row. This is the only cross-row state.
+    // One row of lookahead keeps pipe table detection stable at the bottom.
     let roles: Vec<u8> = []
-    let in_fence = false
-    let fence_marker = 0u8
-    let fence_len = 0u64
+    let ctx = initial
     for ri in 0u64..n {
-        let t = rows[ri].text.clone()
-        let trimmed = t.trim()
-        let role = MD_ROLE_PLAIN
-        if in_fence {
-            if md_fence_close(trimmed, fence_marker, fence_len) {
-                role = MD_ROLE_FENCE_CLOSE
-                in_fence = false
-            } else {
-                role = MD_ROLE_CODE
-            }
-        } else {
-            match md_fence_open(trimmed) {
-                .Some((m, mlen)) => {
-                    role = MD_ROLE_FENCE_OPEN
-                    in_fence = true
-                    fence_marker = m
-                    fence_len = mlen
-                },
-                .None => (),
-            }
-        }
-        roles.push(role)
+        roles.push(markdown_fence_role(mut ctx, rows[ri].text))
     }
 
     // Pass 2: classify each row and emit spans.
-    let in_diff = false
-    for ri in 0u64..n {
+    let in_diff = initial.diff
+    // Only the visible range needs syntax highlighting and inline spans.
+    for ri in 0u64..limit {
+        if ri < first {
+            if roles[ri] == MD_ROLE_FENCE_OPEN || roles[ri] == MD_ROLE_FENCE_CLOSE {
+                in_diff = false
+            } else {
+                in_diff = diff_row_class(rows[ri].text, in_diff).in_diff
+            }
+            continue
+        }
         let row_id = rows[ri].row_id
         let text = rows[ri].text.clone()
         let len = text.len()

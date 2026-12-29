@@ -1,5 +1,7 @@
 namespace bloodpi
 
+pub const BLOODPI_VERSION: str = "0.2.0"
+
 priv fn print_global_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("usage: bloodpi [PROMPT...]\n       bloodpi [FLAGS] [PROMPT...]\n       bloodpi <command> [ARGS...]\n\nLaunch flags (before the prompt or command):\n  --help, -h               show this help; <command> --help shows command help\n  --version, -v            print the version\n  --config PATH            target config file for the launch (print/agent/TUI)\n  --cwd DIR                select the workspace for a new or resumed agent session\n  --model ID               model override for headless runs (--print/agent)\n  --provider ID            provider kind override for headless runs\n  --max-turns N            override max_turns for this launch (0 = unlimited)\n  --system-prompt TEXT     override the base system prompt for this launch\n  --append-system-prompt TEXT  append to the system prompt for this launch\n  --profile NAME           override the default task profile for this launch\n  --yolo                   bypass approval prompts for this launch\n  --print, -p              headless one-shot run; prompt from PROMPT or stdin\n  --output text|json|ndjson\n                           headless output format (default text)\n  --continue, -c           resume the newest saved session\n  --resume, -r [SESSION]   resume a session path or listing id (newest if omitted)\n  --fork SESSION           fork a session, then launch on the fork\n  --export SESSION         export saved session Markdown and exit\n  --                       end of options; remaining tokens are prompt text\n\nCommands:\n  tui [CONFIG_PATH] [PROMPT]          interactive TUI\n  agent CONFIG_PATH [PROMPT]          one-shot agent run (PROMPT from stdin when omitted)\n  tool NAME JSON                      execute one tool call\n  stream                              render SSE frames read from stdin\n  turn                                execute one tool turn from a Message on stdin\n  bench [--samples N]                 local microbench of harness hot paths (default 1000 samples)\n  session list [DIR]                  list saved sessions\n  session resume DIR [ID]             print a saved session\n  session new DIR [TITLE]             create a session\n  session fork SRC DEST               fork a session journal\n  session rename PATH TITLE           rename a session title\n  session delete PATH                 delete a session journal\n  session history PATH                print complete JSONL records without filtering, validated before output\n  session export PATH                 export a session to Markdown\n  session pack PATH OUT               pack a session into a portable bundle\n  session unpack BUNDLE [DIR]         unpack a bundle into DIR\n  session move SRC DIR                copy a session journal into DIR\n  session moved PATH LABEL            mark a session as moved to LABEL\n  session import-claude JSONL [DIR]   import a Claude transcript into DIR\n  config PATH                         print the effective config as JSON\n  settings CONFIG_PATH <list|get|set|reset> [ID] [VALUE]\n                                      inspect and edit settings\n  settings-tui CONFIG_PATH            interactive settings editor\n  advisor CONFIG_PATH <on|off|status> advisor switch and status\n  replace-model CONFIG_PATH FROM TO [--yes]\n                                      preview or apply a model migration\n  providers CONFIG_PATH discover [--save]\n                                      discover local models\n  profile [CONFIG_PATH] <list|show|use|create|set|delete|duplicate|validate>\n                                      manage user configuration profiles\n  agents [CONFIG_PATH] <list|show|create|set|delete|duplicate|validate>\n                                      manage agent role profiles\n  prompt [CONFIG_PATH] [--sections] [--json]\n                                      print the assembled system prompt\n  migrate-omp [--from DIR] [--to CONFIG_PATH] [--apply] [--force]\n                                      translate OMP config into Bloodpi config\n\nConfig discovery (defaults < global < project < launch target < active profile/agent chain < HARNESS_* env < launch flags; scalars replace, objects deep-merge, named collections merge by id/name, other arrays replace):\n  built-in defaults < global file ($$HOME/.bloodpi/config.json) < project\n  layer ($$HOME/.bloodpi/projects/<cwd-slug>/config.json, slug from $$PWD) <\n  the launch target (--config, HARNESS_CONFIG_PATH, or a command CONFIG_PATH\n  argument) < HARNESS_* environment variables.\n  Missing global/project files are inert; a malformed layer fails closed.\n  XDG variables are never consulted.\n\nInside the TUI, type /help for slash commands, /model for the model picker,\n/provider for providers and local presets, /settings for settings, /sessions\nfor session browsing, /tasks for background subagents, /roles for model-role\nrouting, /profiles for configuration profiles, and /profile for task-profile\nmodel assignment.\n\nExit codes: 0 success, 1 runtime/I/O error, 2 usage error.")?
 }
@@ -1086,7 +1088,7 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
         }
     }
     if !config.session_path.is_empty() && session_workspace_mismatch(config.session_path) is .Some(workspace) {
-        return report_headless_error(format, "session belongs to ${workspace}; launch with --cwd there")?
+        return report_headless_error(format, "session belongs to ${workspace}; restart with --cwd \"${workspace}\" to work in that directory")?
     }
     let lease = try { acquire_session_lease(config.session_path)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -1964,7 +1966,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.
         return 0
     }
     if args[0] == "--version" || args[0] == "-v" {
-        std.sys.Stdio.write_out("bloodpi 0.1.0\n")?
+        std.sys.Stdio.write_out("bloodpi ${BLOODPI_VERSION}\n")?
         return 0
     }
     if args[0] == "tool" {
@@ -2578,7 +2580,7 @@ priv fn resolve_launch_session(move launch: CliLaunch) -> Result<str, u8> needs 
             .None => selector.clone(),
         }
         if session_workspace_mismatch(source.clone()) is .Some(workspace) {
-            std.sys.Stdio.eprintln("harness: session belongs to ${workspace}; launch with --cwd there")
+            std.sys.Stdio.eprintln("harness: session belongs to ${workspace}; restart with --cwd \"${workspace}\" to work in that directory")
             return .Err(1)
         }
         let raw_stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
@@ -2680,7 +2682,7 @@ priv fn resolve_launch_session(move launch: CliLaunch) -> Result<str, u8> needs 
         return .Err(1)
     }
     if session_workspace_mismatch(target_path.clone()) is .Some(workspace) {
-        std.sys.Stdio.eprintln("harness: session belongs to ${workspace}; launch with --cwd there")
+        std.sys.Stdio.eprintln("harness: session belongs to ${workspace}; restart with --cwd \"${workspace}\" to work in that directory")
         return .Err(1)
     }
     let updated = Config { session_path: target_path, ..config }
@@ -2777,7 +2779,7 @@ priv fn append_cli_attachments(mut prompt: str, paths: [str]) -> Result<(), str>
 priv fn dispatch_cli(parsed: CliLaunch) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, http.Client, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     if parsed.version {
         try {
-            std.sys.Stdio.write_out("bloodpi 0.1.0\n")?
+            std.sys.Stdio.write_out("bloodpi ${BLOODPI_VERSION}\n")?
         } catch {
             std.sys.IoError { .. } => return 1,
         }

@@ -89,6 +89,7 @@ pub struct SubagentRecord {
     pub profile: str
     pub pid: u64
     pub output_path: str
+    @std.Json(omit_empty: true) pub journal_path: Option<str> = .None
     pub status: SubagentStatus
     pub exit_code: i64
     /// Session journal path of the spawning parent process, when known.
@@ -1089,6 +1090,13 @@ priv fn task_exec(
         std.Result.Err(message) => return subagent_failure(call_id, message),
         std.Result.Ok(value) => value,
     }
+    // Call ids can recur across turns. Never resume an earlier child's journal.
+    let journal_path: Option<str> = if artifact_dir.is_empty() { .None } else {
+        let path = "${artifact_dir}/agents/${subagent_output_file_name(call_id)}-${parent_pid}-${std.sys.Clock.now()}.jsonl"
+        bloodpi_ensure_parent_dir(path)?
+        child_env.push("${HARNESS_SESSION_PATH_ENV}=${path}")
+        .Some(path)
+    }
     let cmd = build_subagent_command(binary, child_config_path.clone(), request.prompt)
     cmd.timeout_ns = subagent_budget_ns(config)
     if request.background {
@@ -1098,7 +1106,7 @@ priv fn task_exec(
             std.Option.Some(name) => name,
             std.Option.None => request.profile.clone(),
         }
-        task_background(call_id, request, mut cmd, move child_env, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid)
+        task_background(call_id, request, mut cmd, move child_env, artifact_dir, resolved.model, resolved_profile, parent_session, parent_pid, move journal_path)
     } else {
         cmd.env = .Some(child_env)
         defer subagent_remove_quiet(child_config_path.clone())
@@ -1117,6 +1125,7 @@ priv fn task_exec(
             model: resolved.model.clone(),
             profile: resolved_profile,
             pid: 0u64,
+            journal_path: journal_path,
             output_path: subagent_output_path(artifact_dir, call_id.clone()),
             status: SubagentStatus.Running,
             exit_code: -1,
@@ -1278,7 +1287,7 @@ priv fn task_batch_run(
 /// Spawns a detached background subagent, records it in the tracker, and
 /// reports the pid. Spawn, detach, or tracker failures report honestly
 /// instead of pretending the task started.
-priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, move child_env: Vec<str>, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: std.sys.Command, move child_env: Vec<str>, artifact_dir: view str, model: str, profile: str, parent_session: str, parent_pid: u64, move journal_path: Option<str>) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
     let output_path = subagent_output_path(artifact_dir, call_id)
     let options = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -1313,6 +1322,7 @@ priv fn task_background(move call_id: str, request: SubagentRequest, mut cmd: st
         model: model.clone(),
         profile: profile.clone(),
         pid,
+        journal_path: journal_path,
         output_path: output_path.clone(),
         status: SubagentStatus.Running,
         exit_code: -1,

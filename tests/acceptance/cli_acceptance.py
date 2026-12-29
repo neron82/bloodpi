@@ -58,7 +58,7 @@ def main() -> int:
 
     try:
         r = run(["--version"], env)
-        check("cli-version", r.returncode == 0 and "bloodpi 0.1.0" in r.stdout, "prints version")
+        check("cli-version", r.returncode == 0 and "bloodpi 0.2.0" in r.stdout, "prints version")
         r = run(["--help"], env)
         check(
             "cli-help",

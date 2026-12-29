@@ -115,6 +115,7 @@ pub struct OverlayState {
     /// (built-in commands plus the discovered custom-command section), so it
     /// scrolls line-by-line instead of clipping; see `help_scroll_window`.
     pub help_scroll: u64,
+    pub task_journal: str = "",
     pub settings_menu: SettingsMenuState,
     /// Tree picker: collapsed provider group ids (model picker).
     pub collapsed_groups: Vec<str>,
@@ -573,6 +574,8 @@ priv struct TuiViewCache {
     pub content_width: u64
     pub content_height: u64
     pub visible_rows: Vec<DisplayRow>
+    pub draft_row: u64 = 0u64
+    pub draft_lines: Vec<DisplayRow> = []
     pub raw_rows: Vec<RawRow>
     pub valid: bool
 }
@@ -840,9 +843,7 @@ priv fn ComposerState.with_config(move config: Config, move config_path: str) ->
         state.file_config = config.clone()
         state.config = config
     }
-    // A fresh timestamped session path assigned by run_agent_tui for a launch
-    // whose config has no session_path must survive the layered reload above.
-    if state.config.session_path.is_empty() && !provided_session_path.is_empty() {
+    if !provided_session_path.is_empty() {
         state.config.session_path = provided_session_path.clone()
         state.session_path = provided_session_path.clone()
     }
@@ -1163,6 +1164,9 @@ priv fn row_style(raw: str, th: tui.Theme) -> tui.Style {
 /// their own surface (`toolSuccessBg`/`toolErrorBg`), so the card ground and
 /// border ink come from the palette instead of re-parsing the glyphs.
 priv fn row_style_toned(raw: str, tone: u8, th: tui.Theme, pal: OutputPalette) -> tui.Style {
+    if tone == 5u8 {
+        return tui.Style { foreground: role_color(pal, OutputRole.ToolPending), background: pal.tool_pending_bg, attributes: th.text.attributes }
+    }
     if tone == 1u8 || tone == 2u8 || tone == 3u8 || tone == 4u8 {
         let ok = tone == 1u8 || tone == 3u8
         let edit = tone == 3u8 || tone == 4u8
@@ -1299,7 +1303,7 @@ priv fn emit_display_line(
     th: tui.Theme
 ) {
     let pal = output_palette(th.mode)
-    let base = if raw_text.starts_with("  ∴ ") {
+    let base = if display.row_id == std.u64.MAX { tui.Style { foreground: th.text.foreground, background: th.sunken, attributes: th.text.attributes } } else if raw_text.starts_with("  ∴ ") {
         tui.Style { foreground: thinking_ink_for_effort(pal, effort), background: th.base, attributes: th.faint.attributes, dim: true }
     } else {
         row_style_toned(raw_text.clone(), tone, th, pal)
@@ -1391,8 +1395,6 @@ priv fn emit_display_line(
 priv fn draw_header(state: ComposerState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let provider = if state.metrics.provider.is_empty() { "provider ?" } else { state.metrics.provider.clone() }
-    let status_pen = if state.busy { th.warn } else { th.ok }
-    let status_text = if state.busy { "● working" } else { "● ready" }
     v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .x(1), gap: 1, background: th.sunken, align: .Center }) { mut v =>
         v.badge("BLOOD", tui.Style { foreground: th.base, background: th.accent.foreground, attributes: th.accent.attributes, bold: true })
         v.text(format_model_segment(state.metrics), foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
@@ -1406,7 +1408,6 @@ priv fn draw_header(state: ComposerState, mut v: tui.View<TuiMsg>) {
         }
         v.spacer(.Fill, .fixed(1))
         v.text("turn ${state.metrics.turns}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
-        v.text(status_text, foreground: status_pen.foreground, attributes: status_pen.attributes, bold: true)
     }
 }
 
@@ -1437,26 +1438,42 @@ priv fn draw_gauge(state: ComposerState, mut v: tui.View<TuiMsg>) {
 
 priv fn draw_welcome(state: ComposerState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
-    let provider = if state.metrics.provider.is_empty() { "local harness" } else { state.metrics.provider.clone() }
-    v.col(tui.Box { width: .Fill, height: .Fill, align: .Center, justify: .Center, gap: 1, background: th.base }) { mut v =>
-        v.text("⬢ Blood harness", foreground: th.title.foreground, attributes: th.title.attributes, bold: true, align: .Center)
-        v.text("${format_model_segment(state.metrics)}  ·  ${provider}  ·  ctx ${format_token_count(state.metrics.context_window)}", foreground: th.quiet.foreground, attributes: th.quiet.attributes, align: .Center)
-        v.text("Type a prompt below. PgUp/PgDn scrolls · drag to select and copy · Ctrl+Shift+C re-copies · Ctrl+C stops/quits", foreground: th.faint.foreground, attributes: th.faint.attributes, width: .Fill, wrap: true, align: .Center)
+    let wide = state.view.content_width >= 44u64 && state.view.content_height >= 11u64
+    v.col(tui.Box { width: .Fill, height: .Fill, align: .Center, justify: .Center, background: th.base }) { mut v =>
+        if wide {
+            let bag = [
+                r#"    _[]_                            "#,
+                r#"  .'--+-'.   b l o o d p i         "#,
+                r#"  |  O-  |                          "#,
+                r#"  |~~~~~~|          /\              "#,
+                r#"  |######|      /\ /  \    /\       "#,
+                r#"  '---.--'     /  V    \  /  \      "#,
+                r#"      '-------'         \/    '---- "#,
+            ]
+            for line in bag {
+                v.text(line, foreground: th.accent.foreground, bold: true, height: .fixed(1), width: .fixed(36), cut: .Right)
+            }
+            v.spacer(.fixed(1), .fixed(1))
+        } else {
+            v.text("bloodpi", foreground: th.accent.foreground, bold: true, align: .Center)
+        }
+        if state.view.content_height >= 4u64 && state.view.content_width >= 35u64 {
+            v.text("Cold start. Still a pulse.", foreground: th.title.foreground, bold: true, align: .Center)
+            v.spacer(.fixed(1), .fixed(1))
+        }
+        if state.view.content_height >= 2u64 {
+            let hint = if state.view.content_width >= 56u64 { "Type a prompt below  ·  /help  ·  /tasks  ·  /sessions" } else { "Type a prompt below" }
+            v.text(hint, foreground: th.quiet.foreground, align: .Center, height: .fixed(1), cut: .Right)
+        }
     }
 }
 
-priv fn transcript_source_rows(window: TranscriptWindow, viewport_h: u64, scrolled: bool) -> Vec<RawRow> {
+priv fn transcript_source_rows(window: TranscriptWindow, viewport_h: u64, scrolled: bool) -> (Vec<RawRow>, MarkdownContext) {
     // At the tail, keep streaming redraws bounded to a few screens. While
     // browsing, use the whole retained window so wrapping and flow cards
     // cannot make older rows unreachable.
     let fetch = if scrolled { transcript_total_height(window) } else { viewport_h * 3u64 + 40u64 }
-    let snap = transcript_snapshot(window, fetch, 2u64, .None, true)
-    let rows: Vec<RawRow> = []
-    if snap.range.first_row == 0u64 && !snap.head_marker.is_empty() {
-        rows.push(RawRow { row_id: 0u64, text: snap.head_marker })
-    }
-    snap.rows.drain_with { move row => rows.push(RawRow { row_id: row.row_id, text: row.text }) }
-    rows
+    transcript_render_slice(window, fetch)
 }
 
 priv fn transcript_view_start(rows: [DisplayRow], viewport_h: u64, offset: u64, anchor: Option<SelectionPoint>) -> u64 {
@@ -1477,10 +1494,9 @@ priv fn transcript_view_start(rows: [DisplayRow], viewport_h: u64, offset: u64, 
 
 priv fn draw_transcript(mut state: ComposerState, mut v: tui.View<TuiMsg>, content_width: u64, viewport_h: u64) {
     let th = v.theme()
-    let source_rows = transcript_source_rows(state.frame.window, viewport_h, state.scroll_from_bottom > 0u64)
+    let (source_rows, initial) = transcript_source_rows(state.frame.window, viewport_h, state.scroll_from_bottom > 0u64)
     let raw_rows = expand_flow_boxes(source_rows, content_width)
     let display_rows = wrap_rows(raw_rows, content_width)
-    let md_rows = markdown_analyze_rows(raw_rows)
     let total = display_rows.len()
     let start = transcript_view_start(display_rows.view_of(), viewport_h, state.scroll_from_bottom, state.scroll_anchor)
     let end = std.num.min(start + viewport_h, total)
@@ -1498,23 +1514,42 @@ priv fn draw_transcript(mut state: ComposerState, mut v: tui.View<TuiMsg>, conte
     state.view.content_row = 3u64
     state.view.content_width = content_width
     state.view.content_height = viewport_h
-    state.view.visible_rows = visible.clone()
-    state.view.raw_rows = raw_rows.clone()
     state.view.valid = true
     if visible.len() == 0u64 {
+        state.view.visible_rows = []
+        state.view.raw_rows = []
         draw_welcome(state, mut v)
         return
     }
+    let first = visible[0u64].raw_pos
+    let md_rows = markdown_analyze_rows(raw_rows, initial, first, visible[visible.len() - 1u64].raw_pos + 1u64)
     // Reasoning rows take the thinking ladder's ink for the configured effort
     // (OMP `thinkingOff`..`thinkingXhigh`), so deeper efforts read brighter.
     let effort = state.config.resolved_reasoning_effort()
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
         for display in visible {
-            let raw_text = if display.raw_pos < raw_rows.len() { raw_rows[display.raw_pos].text.clone() } else { display.text.clone() }
-            let md_spans = if display.raw_pos < md_rows.len() { md_rows[display.raw_pos].spans.clone() } else { [] }
-            let tone = if display.raw_pos < raw_rows.len() { raw_rows[display.raw_pos].tone } else { 0u8 }
-            emit_display_line(mut v, display, raw_text, md_spans, tone, effort, state.selection, th)
+            let pos = display.raw_pos
+            emit_display_line(mut v, display, raw_rows[pos].text, md_rows[pos - first].spans, raw_rows[pos].tone, effort, state.selection, th)
         }
+    }
+    state.view.visible_rows = visible
+    state.view.raw_rows = raw_rows
+}
+
+test "scrolling across a fence outside the tail preserves code and prose colors" {
+    let window = transcript_window_new(400u64, 80u64)
+    let _ = transcript_append_stream(mut window, "```rust\n")
+    for i in 0u64..160u64 {
+        let _ = transcript_append_stream(mut window, "let x = ${i};\n")
+    }
+    let _ = transcript_append_stream(mut window, "```\n# Heading\n")
+    let (tail, ctx) = transcript_source_rows(window, 8u64, false)
+    let (all, origin) = transcript_source_rows(window, 8u64, true)
+    assert tail.len() < all.len()
+    let short = markdown_analyze_rows(tail, ctx)
+    let full = markdown_analyze_rows(all, origin)
+    for i in 0u64..short.len() {
+        assert short[i] == full[full.len() - short.len() + i]
     }
 }
 
@@ -1523,16 +1558,16 @@ test "scrolled transcript reaches retained history and anchors across appends" {
     for i in 0u64..200u64 {
         let _ = transcript_append_stream(mut window, "line ${i}\n")
     }
-    let tail = transcript_source_rows(window, 10u64, false)
+    let tail = transcript_source_rows(window, 10u64, false).0
     assert tail[0u64].text != "line 0"
-    let before = wrap_rows(transcript_source_rows(window, 10u64, true), 80u64)
+    let before = wrap_rows(transcript_source_rows(window, 10u64, true).0, 80u64)
     assert before[transcript_view_start(before.view_of(), 10u64, std.u64.MAX, .None)].text == "line 0"
     let old = before[150u64]
     let anchor = SelectionPoint { row_id: old.row_id, byte_off: old.start_byte }
     for i in 200u64..300u64 {
         let _ = transcript_append_stream(mut window, "line ${i}\n")
     }
-    let after = wrap_rows(transcript_source_rows(window, 10u64, true), 80u64)
+    let after = wrap_rows(transcript_source_rows(window, 10u64, true).0, 80u64)
     let start = transcript_view_start(after.view_of(), 10u64, 50u64, .Some(anchor))
     assert after[start].text == "line 150"
 }
@@ -1596,7 +1631,9 @@ priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
         if state.queued_prompts > 0u64 {
             v.text("${state.queued_prompts} queued", foreground: th.warn.foreground)
         }
-        v.text("tools ${state.metrics.tools_done}/${state.metrics.tools_started}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        if state.metrics.tools_started > 0u64 {
+            v.text("tools ${state.metrics.tools_done}/${state.metrics.tools_started}", foreground: th.quiet.foreground, attributes: th.quiet.attributes)
+        }
         if !state.todo_status.is_empty() {
             v.text(state.todo_status.clone(), foreground: th.accent.foreground, attributes: th.accent.attributes)
         }
@@ -1608,12 +1645,12 @@ priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
             v.text("⟳ ${running_subagents} subagent(s) running", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
         }
         v.spacer(.Fill, .fixed(1))
-        if state.selection.is_active() {
+        if state.dragging {
             v.text("selection · Ctrl+Shift+C copy", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
         } else if !state.status_note.is_empty() {
             v.text(state.status_note.clone(), foreground: th.ok.foreground, attributes: th.ok.attributes, bold: true)
         } else if state.scroll_from_bottom > 0u64 {
-            v.text("scrolled ↑${state.scroll_from_bottom} · End follows tail", foreground: th.warn.foreground, attributes: th.warn.attributes)
+            v.text("scrolled ↑${state.scroll_from_bottom} · Ctrl+End follows tail", foreground: th.warn.foreground, attributes: th.warn.attributes)
         } else {
             // Latest in/out/cache plus the session cost estimate once every
             // ledger model is priced (see UsageLedger.total_cost).
@@ -1642,7 +1679,7 @@ priv fn composer_max_lines(total_rows: u64) -> u64 {
 }
 
 priv struct ComposerViewport {
-    pub lines: Vec<str>,
+    pub lines: Vec<DisplayRow>,
     pub caret_line: u64,
     pub caret_col: u64,
 }
@@ -1656,7 +1693,7 @@ priv fn saturate_u32(v: u64) -> u32 {
 /// follows wrapped input).
 priv fn composer_viewport(state: ComposerState, text_width: u64, max_lines: u64) -> ComposerViewport {
     let raw_rows: Vec<RawRow> = []
-    raw_rows.push(RawRow { row_id: 1u64, text: state.composer.text() })
+    raw_rows.push(RawRow { row_id: std.u64.MAX, text: state.composer.text() })
     let display = wrap_rows(raw_rows, if text_width == 0u64 { 1u64 } else { text_width })
     let total = display.len()
     let caret = state.composer.caret()
@@ -1679,12 +1716,9 @@ priv fn composer_viewport(state: ComposerState, text_width: u64, max_lines: u64)
         0u64
     }
     let end = if start + maxv < total { start + maxv } else { total }
-    let lines: Vec<str> = []
+    let lines: Vec<DisplayRow> = []
     for i in start..end {
-        lines.push(display[i].text.clone())
-    }
-    if lines.len() == 0u64 {
-        lines.push("")
+        lines.push(display[i].clone())
     }
     let seg = if caret_row < total { display[caret_row].clone() } else { display[0u64].clone() }
     let raw_local = if caret > seg.start_byte { caret - seg.start_byte } else { 0u64 }
@@ -1696,7 +1730,7 @@ priv fn composer_viewport(state: ComposerState, text_width: u64, max_lines: u64)
 }
 
 priv fn composer_visible_lines(state: ComposerState, text_width: u64, max_lines: u64) -> Vec<str> {
-    composer_viewport(state, text_width, max_lines).lines
+    composer_viewport(state, text_width, max_lines).lines.map(|row: DisplayRow| -> str { row.text.clone() })
 }
 
 priv fn draw_composer(state: ComposerState, mut v: tui.View<TuiMsg>, viewport: ComposerViewport) {
@@ -1711,7 +1745,7 @@ priv fn draw_composer(state: ComposerState, mut v: tui.View<TuiMsg>, viewport: C
     v.col_keyed("composer", tui.Box { width: .Fill, height: .fixed(box_height), border: .Rounded, border_color: border_color, padding: .xy(1, 0), background: th.sunken }) { mut v =>
         for i in 0u64..line_count {
             let is_first = i == 0u64
-            let raw_line = lines[i].clone()
+            let raw_line = lines[i].text.clone()
             let shown = if empty && is_first {
                 "Message the harness..."
             } else if raw_line.is_empty() {
@@ -1724,7 +1758,9 @@ priv fn draw_composer(state: ComposerState, mut v: tui.View<TuiMsg>, viewport: C
             let is_caret_line = i == viewport.caret_line
             v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, align: .Center }) { mut v =>
                 v.text(if is_first { "❯" } else { " " }, foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
-                if is_caret_line {
+                if state.selection.row_range(std.u64.MAX, draft.len()) is .Some(range) && range.0 < lines[i].end_byte && range.1 > lines[i].start_byte {
+                    emit_display_line(mut v, lines[i], draft, [], 0u8, "", state.selection, th)
+                } else if is_caret_line {
                     // A focused Input node gives the TUI runtime a hardware
                     // cursor slot; the runtime places the blinking bar at
                     // (caret_col, 0) within this row.
@@ -1890,6 +1926,7 @@ priv fn apply_composer_config(
         },
     }
     state.config = resolved.with_env()
+    state.config.session_path = state.session_path.clone()
     sync_composer_config_view(mut state)
     let saved = persist_composer_config(mut state)
     if saved {
@@ -2675,7 +2712,9 @@ pub fn draw_sidebar(mut state: ComposerState, mut v: tui.View<TuiMsg>, width: u6
 priv fn overlay_open_tasks(mut state: ComposerState) needs { std.sys.Fs } {
     let artifact_dir = if state.session_path.is_empty() { "" } else { "${state.session_path}.artifacts" }
     let items: Vec<PickerItem> = []
+    let tracked: Set<str> = Set.new()
     for record in subagent_records_for(artifact_dir) {
+        if record.journal_path is .Some(path) { tracked.insert(path.clone()) }
         let status = match record.status {
             .Running => "running",
             .Completed => "completed",
@@ -2686,11 +2725,55 @@ priv fn overlay_open_tasks(mut state: ComposerState) needs { std.sys.Fs } {
             id: record.id.clone(),
             label: record.id.clone(),
             detail: "${status} · ${record.model} · ${clip_one_line(record.prompt.clone(), 80u64)}",
-            value: record.id.clone(),
+            value: record.journal_path.clone() ?? "",
             current: record.status is SubagentStatus.Running,
         })
     }
-        overlay_open_items(mut state, PickerTarget.Tasks, "Background subagents — Enter cancels selected", items)
+    // wait removes delivered records. Their journals remain read-only history.
+    if !artifact_dir.is_empty() {
+        let saved = try { list_sessions("${artifact_dir}/agents")? } catch { std.sys.IoError { .. } => [] }
+        for row in saved {
+            if tracked.contains(row.path) { continue }
+            items.push(PickerItem {
+                id: row.relative_path.clone(), label: row.display_title.clone(),
+                detail: "saved · ${row.timestamp} · ${row.relative_path}",
+                value: row.path.clone(), current: false,
+            })
+        }
+    }
+    overlay_open_items(mut state, PickerTarget.Tasks, "Subagents · Enter inspect · /tasks cancel ID to stop", items)
+}
+
+priv fn inspect_task(mut state: ComposerState, id: str, journal_path: str) needs { std.sys.Fs } {
+    if !journal_path.is_empty() {
+        let journal = try { export_session_markdown(journal_path, SESSION_STORE_JOURNAL_MAX_BYTES)? } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if journal is .Some(text) {
+            overlay_open_help_text(mut state, sanitize_text(text))
+            state.overlay.target = PickerTarget.Tasks
+            state.overlay.title = sanitize_text("Subagent ${id}")
+            state.overlay.note = id.clone()
+            state.overlay.task_journal = journal_path.clone()
+            return
+        }
+    }
+    let dir = if state.session_path.is_empty() { "" } else { "${state.session_path}.artifacts" }
+    for record in subagent_records_for(dir) {
+        if record.id != id { continue }
+        let output = read_prompt_text(record.output_path) ?? ""
+        let note = if !output.is_empty() { output } else if record.status is .Running { "Waiting for the first saved turn…" } else { "No recorded transcript." }
+        let body = "Prompt\n${record.prompt}\n\n${note}"
+        overlay_open_help_text(mut state, sanitize_text(body))
+        state.overlay.task_journal = journal_path.clone()
+        state.overlay.target = PickerTarget.Tasks
+        state.overlay.title = sanitize_text("Subagent ${id} · ${record.model}")
+        state.overlay.note = id.clone()
+        return
+    }
+    overlay_open_tasks(mut state)
+    state.overlay.note = "Task no longer available"
 }
 
 priv fn record_prompt_history(mut state: ComposerState, text: str) needs { std.sys.Fs } {
@@ -2926,9 +3009,7 @@ priv fn overlay_activate_item(
         state.status_note = "recalled prompt from history"
         overlay_close(mut state)
     } else if target is PickerTarget.Tasks {
-        let _ = prompt_sink.try_send(TuiInput.CancelTask { id: item.id.clone() })
-        state.status_note = "cancel requested for task ${item.id}".clone()
-        overlay_close(mut state)
+        inspect_task(mut state, item.id, item.value.clone())
     } else {
         state.status_note = "${item.label}".clone()
         overlay_close(mut state)
@@ -3046,6 +3127,20 @@ priv fn overlay_on_event(
                 return .None
             }
             if state.overlay.kind is OverlayKind.Help {
+                if state.overlay.target is PickerTarget.Tasks {
+                    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+                        overlay_open_tasks(mut state)
+                        return .Redraw
+                    }
+                    if mods == 0u8 && code == 'r' {
+                        let id = state.overlay.note.clone()
+                        let journal = state.overlay.task_journal.clone()
+                        let scroll = state.overlay.help_scroll
+                        inspect_task(mut state, id, journal)
+                        state.overlay.help_scroll = scroll
+                        return .Redraw
+                    }
+                }
                 if code == terminal.KEY_ESCAPE || (mods == 0u8 && (code == 'q' || code == terminal.KEY_ENTER)) {
                     overlay_close(mut state)
                     return .Redraw
@@ -3225,7 +3320,7 @@ priv fn process_slash_command(
                     state.metrics.note_user_input(expanded.len())
                     finalize_turn_output(mut state)
                     state.queued_prompts += 1u64
-                    push_ui_status(mut state, "queued: ${clip_one_line(expanded, 90u64)}")
+                    state.status_note = "queued: ${clip_one_line(expanded, 90u64)}"
                 },
                 .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
             }
@@ -3750,7 +3845,7 @@ priv fn process_slash_command(
                     state.metrics.note_user_input(prompt_text.len())
                     finalize_turn_output(mut state)
                     state.queued_prompts += 1u64
-                    push_ui_status(mut state, "queued: ${clip_one_line(prompt_text, 90u64)}")
+                    state.status_note = "queued: ${clip_one_line(prompt_text, 90u64)}"
                 },
                 .Err(_) => push_line(mut state.frame, "error: prompt queue is full\n"),
             }
@@ -3792,7 +3887,7 @@ priv fn process_slash_command(
                         state.metrics.note_user_input(prompt_text.len())
                         finalize_turn_output(mut state)
                         state.queued_prompts += 1u64
-                        push_ui_status(mut state, "queued: ${clip_one_line(prompt_text, 90u64)}")
+                        state.status_note = "queued: ${clip_one_line(prompt_text, 90u64)}"
                     },
                     .Err(_) => push_ui_status(mut state, "prompt queue is full; try again"),
                 }
@@ -4011,6 +4106,23 @@ priv fn draw_overlay(state: ComposerState, mut v: tui.View<TuiMsg>) {
 }
 
 priv fn draw_overlay_hints(state: ComposerState, mut v: tui.View<TuiMsg>) {
+    if state.overlay.kind is OverlayKind.Help {
+        if state.overlay.target is PickerTarget.Tasks {
+            tui.kit.key_hints(mut v, "task-hints", [
+                tui.kit.KeyHint { key: "↑/↓", label: "scroll" },
+                tui.kit.KeyHint { key: "r", label: "refresh" },
+                tui.kit.KeyHint { key: "Esc", label: "tasks" },
+                tui.kit.KeyHint { key: "q", label: "close" },
+            ])
+        } else {
+            tui.kit.key_hints(mut v, "help-hints", [
+                tui.kit.KeyHint { key: "↑/↓", label: "scroll" },
+                tui.kit.KeyHint { key: "PgUp/PgDn", label: "page" },
+                tui.kit.KeyHint { key: "Esc", label: "close" },
+            ])
+        }
+        return
+    }
     tui.kit.key_hints(mut v, "tui-overlay-hints", [
         tui.kit.KeyHint { key: "↑/↓", label: "select" },
         tui.kit.KeyHint { key: "Enter", label: "choose" },
@@ -4098,12 +4210,15 @@ priv fn draw_key_hints(mut v: tui.View<TuiMsg>, busy: bool) {
     if busy {
         hints.push(tui.kit.KeyHint { key: "Esc", label: "abort" })
     }
-    hints.push(tui.kit.KeyHint { key: "Shift+Enter", label: "newline" })
-    hints.push(tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" })
-    hints.push(tui.kit.KeyHint { key: "/", label: "commands" })
-    hints.push(tui.kit.KeyHint { key: "Ctrl+B", label: "sessions" })
-    hints.push(tui.kit.KeyHint { key: "Ctrl+R", label: "history" })
-    hints.push(tui.kit.KeyHint { key: "Ctrl+C", label: "quit" })
+    // Leave room for complete key/label pairs, including the busy-only Esc.
+    let width = v.width().to_u64()
+    let room = if busy && width > 12u64 { width - 12u64 } else { width }
+    if room >= 50u64 { hints.push(tui.kit.KeyHint { key: "Shift+Enter", label: "newline" }) }
+    if room >= 118u64 { hints.push(tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" }) }
+    if room >= 28u64 { hints.push(tui.kit.KeyHint { key: "/", label: "commands" }) }
+    if room >= 100u64 { hints.push(tui.kit.KeyHint { key: "Ctrl+B", label: "sessions" }) }
+    if room >= 82u64 { hints.push(tui.kit.KeyHint { key: "Ctrl+R", label: "history" }) }
+    if room >= 64u64 { hints.push(tui.kit.KeyHint { key: "Ctrl+C", label: "quit" }) }
     tui.kit.key_hints(mut v, "tui-hints", hints)
 }
 
@@ -4146,7 +4261,8 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
     } else {
         suggestions.len()
     }
-    let chrome = 5u64 + box_rows + popup_rows
+    let gap = if total_rows >= 11u64 { 1u64 } else { 0u64 }
+    let chrome = 5u64 + gap + box_rows + popup_rows
     // Reserve the HUD band (todo under 18 rows is folded into the status
     // bar) so the transcript keeps the remaining rows.
     let chat_cols_pre = if state.sidebar.open { (if total_cols > sidebar_width_for(total_cols) + 1u64 { total_cols - sidebar_width_for(total_cols) - 1u64 } else { 0u64 }) } else { total_cols }
@@ -4189,12 +4305,18 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         if popup_rows > 0u64 {
             draw_slash_popup(state, suggestions.view_of(), mut v)
         }
+        if gap > 0u64 {
+            v.spacer(.Fill, .fixed(1))
+        }
         draw_composer(state, mut v, composer_view)
         draw_key_hints(mut v, state.busy)
         if state.overlay.kind is OverlayKind.Stats {
             draw_stats_overlay(state, mut v)
         }
     }
+    state.view.draft_row = 3u64 + transcript_h + hud_rows + 1u64 + popup_rows + gap + 1u64
+    state.view.draft_lines = composer_view.lines
+    state.view.content_col = if sidebar_w > 0u64 { sidebar_w + 2u64 } else { 1u64 }
 }
 
 /// Effective thinking display for a composer: a session `/thinking` override
@@ -4471,6 +4593,17 @@ priv fn pending_tool_take(mut state: ComposerState, call_id: str) -> Option<Pend
     found
 }
 
+priv fn completed_tool_card(name: str, arguments: str, ok: bool, output: str, error: str, duration: u64, phases: Vec<TodoPhase>) -> str {
+    let checklist = name == "todo" && ok && !phases.is_empty()
+    let body = if checklist {
+        let touched = todo_touched_phases(arguments, phases.clone())
+        todo_card_lines(phases, touched)
+    } else {
+        flow_tool_body(name, arguments)
+    }
+    encode_flow_box(flow_tool_kind(name), flow_tool_title(name, arguments), body, ok, if checklist { "" } else { output }, error, duration)
+}
+
 priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolView, ok: bool, output: str, error: str) needs { std.sys.Fs } {
     // Minimal mode: single compact line instead of full bordered card
     if tool_display_minimal(state) {
@@ -4488,39 +4621,9 @@ priv fn render_pending_tool_box(mut state: ComposerState, pending: PendingToolVi
         push_line(mut state.frame, "\n")
         return
     }
-    let kind = flow_tool_kind(pending.name.clone())
-    let title = flow_tool_title(pending.name.clone(), pending.arguments.clone())
-    // A todo result renders as the OMP-style static checklist card
-    // (phases, branch rows, walking window) built from the persisted
-    // session state, instead of the raw summary text. The body carries
-    // the card lines; output stays the summary so failures still show.
-    // Task tool results show subagent status cards.
-    let (body, card_ok) = if pending.name == "todo" {
-        let phases = load_session_todos(state.session_path)
-        let touched = todo_touched_phases(pending.arguments.clone(), phases.clone())
-        (todo_card_lines(phases, touched), ok)
-    } else if pending.name == "task" {
-        // Settle tracked background subagents against their completion files
-        // so finished agents render as finished (✓/✗ glyph, correct running
-        // count), reading the session artifact dir where the tracker actually
-        // lives. A foreground batch carries no tracker records, so fall back
-        // to the tool's own output instead of an empty "No subagents" card.
-        let artifact_dir = if state.session_path.is_empty() { "" } else { "${state.session_path}.artifacts" }
-        let records = subagent_records_for(artifact_dir)
-        // A foreground batch carries no tracker records: show the tool's own
-        // output instead of an empty "No subagents" card.
-        let body_lines: Vec<str> = if records.len() == 0u64 {
-            if output.is_empty() { ["No subagents active"] } else { output.split("\n") }
-        } else {
-            subagent_card_lines(records, 80u64)
-        }
-        (body_lines, ok)
-    } else {
-        (flow_tool_body(pending.name.clone(), pending.arguments.clone()), ok)
-    }
-    // Todo and task cards show their content in the body, not as separate output
-    let output_for_box = if pending.name == "todo" || pending.name == "task" { "" } else { output }
-    let encoded = encode_flow_box(kind, title, body, card_ok, output_for_box, error, pending.duration_ms)
+    // Show this call's result, not a snapshot of every agent in the HUD.
+    let phases = if pending.name == "todo" && ok { load_session_todos(state.session_path) } else { [] }
+    let encoded = completed_tool_card(pending.name, pending.arguments, ok, output, error, pending.duration_ms, phases)
     match pending.entry_id {
         .Some(id) => {
             if !pending.rendered.is_empty() {
@@ -4571,10 +4674,9 @@ priv fn composer_update(
         state.busy = true
         state.status_note = "injected · waiting for model"
         finalize_turn_output(mut state)
-        push_line(mut state.frame, "\n")
+        if !state.frame.text.is_empty() && !state.frame.text.ends_with("\n\n") { push_line(mut state.frame, "\n") }
         push_line(mut state.frame, "> ${sanitize_text(text.clone())}\n")
         push_line(mut state.frame, "\n")
-        push_ui_status(mut state, "instruction injected")
         return .Redraw
     }
     if msg is .PromptRejected { reason } {
@@ -4586,7 +4688,7 @@ priv fn composer_update(
         state.busy = true
         state.status_note = "processing"
         if state.injected_prompts > 0u64 {
-            push_ui_status(mut state, "processing ${state.injected_prompts} injected instruction(s)")
+            state.status_note = "processing ${state.injected_prompts} injected instruction(s)"
             state.injected_prompts = 0u64
         }
         return .Redraw
@@ -4720,6 +4822,7 @@ priv fn composer_update(
     if msg is .ConfigUpdated { config } {
         state.file_config = config.clone()
         state.config = config.clone().with_env()
+        state.config.session_path = state.session_path.clone()
         sync_composer_config_view(mut state)
         refresh_overlay_for_config(mut state)
         return .Redraw
@@ -5375,7 +5478,7 @@ priv fn composer_on_key(
     if key.kind == terminal.KEY_PRESS && key.mods == 0u8 && (key.code == terminal.KEY_UP || key.code == terminal.KEY_DOWN) {
         // The slash popup owns ↑/↓ while it is visible; history recall only
         // runs when no popup is showing.
-        if popup_visible {
+        if popup_visible && state.history.index < 0i64 {
             let count = if suggestions.len() > TUI_POPUP_MAX_ROWS { TUI_POPUP_MAX_ROWS } else { suggestions.len() }
             if key.code == terminal.KEY_UP {
                 state.popup_selected = if state.popup_selected > 0u64 { state.popup_selected - 1u64 } else { count - 1u64 }
@@ -5384,17 +5487,11 @@ priv fn composer_on_key(
             }
             return tui.Action.Redraw
         }
-        // A live nonempty draft is never replaced by plain-arrow recall: the
-        // caret moves instead (OMP `#historyUp` starts recall only from an
-        // empty composer). Browsing continues while an entry is shown; the
-        // line gate keeps caret movement inside multiline recalls. Explicit
-        // Ctrl+P/N recall ignores the draft entirely.
+        // Recalled text is a history entry until edited, regardless of height.
         if state.history.index >= 0i64 || state.composer.text().is_empty() {
-            if state.composer.line_count() <= 1u64 {
-                let direction = if key.code == terminal.KEY_UP { -1i64 } else { 1i64 }
-                if history_step_composer(mut state, direction) {
-                    return tui.Action.Redraw
-                }
+            let direction = if key.code == terminal.KEY_UP { -1i64 } else { 1i64 }
+            if history_step_composer(mut state, direction) {
+                return tui.Action.Redraw
             }
         }
     }
@@ -5469,7 +5566,7 @@ priv fn composer_on_key(
                     state.metrics.note_user_input(text.len())
                     finalize_turn_output(mut state)
                     state.queued_prompts += 1u64
-                    push_ui_status(mut state, "queued: ${clip_one_line(text, 90u64)}")
+                    state.status_note = "queued: ${clip_one_line(text, 90u64)}"
                 },
                 .Err(_) => {
                     push_line(mut state.frame, "error: prompt queue is full")
@@ -5511,6 +5608,15 @@ priv fn composer_on_key(
 }
 
 priv fn selection_point_at(state: ComposerState, col: u64, row: u64) -> Option<SelectionPoint> {
+    let draft = row >= state.view.draft_row && row - state.view.draft_row < state.view.draft_lines.len()
+    if state.dragging && state.selection.anchor is .Some(anchor) && (anchor.row_id == std.u64.MAX) != draft {
+        return .None
+    }
+    if draft {
+        let line = state.view.draft_lines[row - state.view.draft_row]
+        let x = if col > 4u64 { col - 4u64 } else { 0u64 }
+        return .Some(SelectionPoint { row_id: std.u64.MAX, byte_off: line.start_byte + byte_offset_at_cell(line.text, x) })
+    }
     if !state.view.valid || state.view.content_height == 0u64 {
         return .None
     }
@@ -5533,7 +5639,12 @@ priv fn copy_selection_to_clipboard(state: ComposerState) -> u64 needs { std.sys
     if !state.selection.is_active() {
         return 0u64
     }
-    let text = state.selection.copy_text(state.view.raw_rows.clone())
+    let text = if state.selection.anchor is .Some(anchor) && anchor.row_id == std.u64.MAX {
+        let selected = state.selection.copy_text([RawRow { row_id: std.u64.MAX, text: state.composer.text() }])
+        paste_expand_chips(selected, state.pastes)
+    } else {
+        state.selection.copy_text(state.view.raw_rows)
+    }
     if text.len() == 0u64 {
         return 0u64
     }
@@ -5751,6 +5862,11 @@ priv fn composer_on_event(
     }
     match ev {
         .Paste { span } => {
+            if state.selection.anchor is .Some(anchor) && anchor.row_id == std.u64.MAX {
+                state.selection.clear()
+                state.dragging = false
+                state.status_note = ""
+            }
             let off: u64 = span.off.to_u64()
             let slen: u64 = span.len.to_u64()
             if off <= rx.len() && slen <= rx.len() - off {
@@ -5830,13 +5946,13 @@ priv fn composer_on_event(
                 }
             }
             if kind == terminal.MOUSE_RELEASE && state.dragging {
-                state.dragging = false
                 match selection_point_at(state, c, r) {
                     .Some(point) => state.selection.extend(point),
                     .None => {},
                 }
+                state.dragging = false
                 let copied = copy_selection_to_clipboard(state)
-                state.status_note = if copied > 0u64 { "copied ${copied} chars" } else { "nothing selected" }
+                state.status_note = if copied > 0u64 { "copied ${copied} bytes" } else { "nothing selected" }
                 return .Redraw
             }
             .None
@@ -5847,8 +5963,13 @@ priv fn composer_on_event(
             }
             if code == 'c' && (mods & terminal.MOD_CTRL) != 0u8 && (mods & terminal.MOD_SHIFT) != 0u8 {
                 let copied = copy_selection_to_clipboard(state)
-                state.status_note = if copied > 0u64 { "copied ${copied} chars" } else { "nothing selected" }
+                state.status_note = if copied > 0u64 { "copied ${copied} bytes" } else { "nothing selected" }
                 return .Redraw
+            }
+            if state.selection.anchor is .Some(anchor) && anchor.row_id == std.u64.MAX {
+                state.selection.clear()
+                state.dragging = false
+                state.status_note = ""
             }
             if mods == 0u8 && code == terminal.KEY_PAGE_UP {
                 state.scroll_anchor = .None
@@ -5987,21 +6108,14 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
     let out = std.text.with_capacity(1024u64)
     // Pair each assistant tool call with its role=tool result so resumed
     // transcripts show the same combined call+output boxes as live turns.
-    let results: Map<str, Message> = Map.new()
+    let phases: Vec<TodoPhase> = []
+    let results: Map<str, u64> = Map.new()
+    let next = 0u64
     for message in conversation.messages {
-        if message.role == "tool" {
-            match message.tool_call_id {
-                .Some(id) => {
-                    results.insert(id.clone(), message.clone())
-                },
-                .None => {},
-            }
-        }
-    }
-    for message in conversation.messages {
+        next += 1u64
         if message.role == "user" {
             if !message.content.is_empty() {
-                if !out.is_empty() {
+                if !out.is_empty() && !out.ends_with("\n\n") {
                     out.push("\n")
                 }
                 out.push("> ${sanitize_text(message.content.clone())}\n")
@@ -6027,14 +6141,31 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
             if message.error_message is .Some(err_msg) {
                 out.push("✘ Error: ${sanitize_text(err_msg.clone())}\n")
             }
+            // Providers may reuse call ids on the next assistant turn.
+            results = Map.new()
+            if !message.tool_calls.is_empty() {
+                for j in next..conversation.messages.len() {
+                    let result = conversation.messages[j]
+                    if result.role == "assistant" { break }
+                    if result.role == "tool" && result.tool_call_id is .Some(id) {
+                        for candidate in message.tool_calls {
+                            if candidate.id == id {
+                                results.insert(id.clone(), j)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
             for call in message.tool_calls {
-                let result_opt: Option<Message> = results.lookup(call.id.clone())
+                let result_opt: Option<u64> = results.lookup(call.id.clone())
                 let ok = false
                 let output = ""
                 let error = ""
                 let duration_ms = 0u64
                 match result_opt {
-                    .Some(result_message) => {
+                    .Some(result_pos) => {
+                        let result_message = conversation.messages[result_pos]
                         let failed = result_message.error_message is .Some(_)
                         ok = !failed
                         output = result_message.content.clone()
@@ -6059,10 +6190,8 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
                     out.push("${status} ${call.name}: ${summary}\n")
                     out.push("\n")
                 } else {
-                    let kind = flow_tool_kind(call.name.clone())
-                    let title = flow_tool_title(call.name.clone(), call.arguments.clone())
-                    let body = flow_tool_body(call.name.clone(), call.arguments.clone())
-                    let encoded = encode_flow_box(kind, title, body, ok, output, error, duration_ms)
+                    let checklist = ok && call.name == "todo" && replay_todo(mut phases, call.arguments)
+                    let encoded = completed_tool_card(call.name, call.arguments, ok, output, error, duration_ms, if checklist { phases.clone() } else { [] })
                     if !out.is_empty() && !out.ends_with("\n\n") {
                         out.push("\n")
                     }
@@ -6074,8 +6203,8 @@ pub fn render_conversation_history(conversation: Conversation, thinking_full: bo
             // Paired through the assistant call above. A bare orphan tool
             // message still renders instead of disappearing.
             match message.tool_call_id {
-                .Some(_) => {},
-                .None => {
+                .Some(id) if results.lookup(id.clone()) is .Some(_) => {},
+                _ => {
                     let ok = message.error_message is .None
                     let err = match message.error_message {
                         .Some(value) => value.clone(),
@@ -6214,14 +6343,8 @@ pub fn run_agent_tui(
     overrides: LaunchOverrides = LaunchOverrides.empty()
 ) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let env = std.sys.Env.snapshot()
-    if !config.session_path.is_empty() && session_workspace_mismatch(config.session_path) is .Some(workspace) {
-        std.sys.Stdio.eprintln("session belongs to ${workspace}; launch with --cwd there")
-        return 1u8
-    }
-    // Default TUI launches always start a fresh timestamped session under
-    // ~/.bloodpi/sessions/<timestamp>/session.jsonl when no explicit
-    // session_path was configured. The allocation happens once here, so the
-    // path reflects the beginning of the session and every component sees it.
+    let bookmark = workspace_bookmark()
+    config.session_path = workspace_session(config.session_path.clone(), bookmark)
     if config.session_path.is_empty() {
         let fresh = bloodpi_fresh_session_path()
         if !fresh.is_empty() {
@@ -6329,6 +6452,7 @@ pub fn run_agent_tui(
                     Conversation.new("", run.max_turns)
                 }
                 let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
+                remember_workspace_session(bookmark, active_session_path)
                 let specs = tui_agent_specs(config, std.sys.Env.snapshot(), producer_sink, waker)?
                 let plan_mode = false
                 // Session thinking-display override from `/thinking on|off`;
@@ -6554,6 +6678,7 @@ pub fn run_agent_tui(
                             }
                             release_session_lease(std.mem.replace(mut lease, move next))
                             active_session_path = path.clone()
+                            remember_workspace_session(bookmark, active_session_path)
                             // Keep the config session path (which feeds both the
                             // context-notes prompt injection and the gated
                             // context tools' RunConfig) on the new journal.
@@ -6576,7 +6701,7 @@ pub fn run_agent_tui(
                         },
                         .ResumeSession { path } => {
                             if session_workspace_mismatch(path) is .Some(workspace) {
-                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionSwitchFailed { message: "session belongs to ${workspace}; launch with --cwd there" })
+                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionSwitchFailed { message: "session belongs to ${workspace}; restart with --cwd \"${workspace}\" to work in that directory" })
                                 continue()
                             }
                             let same_path = (std.sys.Fs.resolve(path) ?? path) == (std.sys.Fs.resolve(active_session_path) ?? active_session_path)
@@ -6603,6 +6728,7 @@ pub fn run_agent_tui(
                                 release_session_lease(std.mem.replace(mut lease, move next))
                             }
                             active_session_path = path.clone()
+                            remember_workspace_session(bookmark, active_session_path)
                             // The prompt and context tools must use the same journal.
                             config.session_path = path.clone()
                             run.session_path = path.clone()
@@ -7208,10 +7334,11 @@ test "composer types printable text and Enter submits it" {
         // proper is written when the producer confirms injection, so the
         // "> hi" echo matches what actually reached the conversation.
         assert state.queued_prompts == 1u64
-        assert state.frame.text.contains("queued: hi")
+        assert state.status_note.contains("queued: hi")
+        assert !state.frame.text.contains("hi")
         let quit = std.sync.Atomic.new<u64>(0)
         let _ = composer_update(mut state, TuiMsg.PromptInjected { text: "hi" }, quit)
-        assert state.frame.text.contains("> hi")
+        assert state.frame.text == "> hi\n\n"
         assert state.queued_prompts == 0u64
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
@@ -8710,6 +8837,16 @@ test "plain arrows guard the live draft and reset browsing on submit and paste" 
         let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
         let ctrl_p = terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'p', us_key: Option<u32>.None }
         let ctrl_n = terminal.Event.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'n', us_key: Option<u32>.None }
+        state.history = tui_history_add(state.history, "line one\nline two")
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "line one\nline two"
+        let _ = composer_on_key(mut state, up, sink)
+        assert state.composer.text() == "newer"
+        let _ = composer_on_key(mut state, down, sink)
+        assert state.composer.text() == "line one\nline two"
+        let _ = composer_on_key(mut state, down, sink)
+        assert state.composer.is_empty()
+        state.history.entries.drop_front(1u64)
         // A live nonempty draft is never replaced by plain-arrow recall.
         state.composer.set_text("draft")
         let _ = composer_on_key(mut state, up, sink)
@@ -9578,7 +9715,7 @@ test "retry re-arms a busy turn and the producer drops failed assistant tails" {
     assert conversation.turns == 0u64
 }
 
-test "tasks overlay lists tracker records and Enter or /tasks cancel sends CancelTask" {
+test "tasks overlay inspects without cancelling and explicit cancel sends CancelTask" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
         let records: Vec<SubagentRecord> = [
             SubagentRecord { id: "t1", prompt: "inspect repo", description: "", model: "m1", profile: "", pid: 101u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 },
@@ -9599,13 +9736,12 @@ test "tasks overlay lists tracker records and Enter or /tasks cancel sends Cance
         assert state.overlay.items[0].current
         assert !state.overlay.items[1].current
 
-        // Enter cancels the selected task through the producer channel only;
-        // no real signal is involved on this side.
         let _ = composer_on_key(mut state, enter, sink)
-        assert state.overlay.kind is .None
-        assert state.status_note == "cancel requested for task t1"
-        let first = match prompt_ch.try_recv() { .Ok(TuiInput.CancelTask { id }) => id, .Ok(_) => "", .Err(_) => "" }
-        assert first == "t1"
+        assert state.overlay.kind is OverlayKind.Help
+        assert state.overlay.help_text.contains("inspect repo")
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.overlay.kind is OverlayKind.Picker
+        overlay_close(mut state)
 
         // The explicit form dispatches the same input for any id.
         state.composer.set_text("/tasks cancel t2")

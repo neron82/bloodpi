@@ -8,6 +8,7 @@ No repository files are modified outside a temporary directory.
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import http.server
 import json
@@ -843,6 +844,49 @@ def launch(config: Path, cwd: Path, extra: list[str] | None = None, *, home: Pat
     return PtySession(argv, cwd, env)
 
 
+def check_history_selection_and_child(tmp: Path, config: Path) -> list[tuple[str, bool, str]]:
+    home = tmp / "composer-home"
+    state_dir = home / ".bloodpi"
+    state_dir.mkdir(parents=True)
+    (state_dir / "history.jsonl").write_text(
+        "".join(json.dumps({"text": text}) + "\n" for text in ("older", "alpha\nbeta")),
+        encoding="utf-8",
+    )
+    cfg = derived_config(tmp, config, "composer-child")
+    s = launch(cfg, home, home=home)
+    try:
+        assert s.wait_for("Type a prompt below", 3)
+        for key, expected in [(b"A", "beta"), (b"A", "older"), (b"B", "beta")]:
+            s.raw.clear()
+            s.send_raw(b"\x1b[" + key)
+            assert s.wait_for(expected, 2), s.normalized()
+        # At 30 rows, the two draft lines are rows 27 and 28 (SGR is 1-based).
+        copied = True
+        for start, end in [(b"5;27", b"9;28"), (b"9;28", b"5;27")]:
+            s.raw.clear()
+            s.send_raw(b"\x1b[<0;" + start + b"M\x1b[<32;" + end + b"M\x1b[<0;" + end + b"m", 0.15)
+            copied &= b"]52;c;" + base64.b64encode(b"alpha\nbeta") in s.raw
+        s.send_raw(b"\x1b[B")
+        s.send_raw(b"batch wait fixture\r")
+        assert s.wait_for_loose("same-response child answer", 6), s.normalized()
+    finally:
+        s.quit()
+    s = launch(cfg, home, home=home)
+    try:
+        assert s.wait_for("BLOOD", 3)
+        s.send_raw(b"/tasks\r")
+        assert s.wait_for("Enter inspect", 3)
+        s.raw.clear()
+        s.send_raw(b"\r")
+        inspected = s.wait_for_loose("same-response child answer", 3)
+    finally:
+        s.quit()
+    return [
+        ("multiline-recall-copy", copied, "reverse and forward drag copy the original newline"),
+        ("child-inspect", inspected, "child transcript survives wait and parent restart"),
+    ]
+
+
 def check_todos_and_failed_resume(tmp: Path, config: Path) -> list[tuple[str, bool, str]]:
     cfg = derived_config(tmp, config, "todos-and-resume", session_path=str(tmp / "todo-sessions" / "active.jsonl"))
     journal = Path(json.loads(cfg.read_text(encoding="utf-8"))["session_path"])
@@ -1124,6 +1168,7 @@ def main() -> int:
         checks.append(("continue-flag", ok, "--continue loads newest saved transcript"))
         s.quit()
 
+        checks.extend(check_history_selection_and_child(tmp, config))
         checks.extend(check_todos_and_failed_resume(tmp, config))
         checks.append(("retained-transcript-scroll", check_retained_transcript(tmp, cwd, config), "Ctrl+Home reaches beyond the default tail window"))
 
@@ -1271,7 +1316,7 @@ def main() -> int:
         bg_pid = int(records[0].get("pid", 0)) if records else 0
         s.send_text("/tasks")
         s.send_raw(b"\r", 0.1)
-        ok_overlay = s.wait_for("Background subagents", 5.0) and s.wait_for("slow child", 2.0)
+        ok_overlay = s.wait_for("Enter inspect", 5.0) and s.wait_for("slow child", 2.0)
         s.send_raw(b"\x1b", 0.15)
         s.send_text("/tasks cancel call_bg_1")
         s.send_raw(b"\r", 0.1)

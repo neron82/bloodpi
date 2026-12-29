@@ -209,6 +209,33 @@ priv fn session_listing_row(path: str, relative: str) -> Option<SessionListingRo
     })
 }
 
+pub fn workspace_bookmark() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = bloodpi_home_dir()
+    if home.is_empty() { return "" }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return "" }
+    "${home}/projects/${session_id_from_path(cwd)}/last-session"
+}
+
+pub fn workspace_session(configured: str, bookmark: str) -> str needs { std.sys.Fs } {
+    if !configured.is_empty() && session_workspace_mismatch(configured) is .None {
+        return configured.clone()
+    }
+    if bookmark.is_empty() { return "" }
+    let .Some(path) = read_prompt_text(bookmark) else { return "" }
+    if !path.starts_with("/") { return "" }
+    let .Some(row) = session_listing_row(path, path) else { return "" }
+    if session_listed_workspace_mismatch(row) is .None { path } else { "" }
+}
+
+pub fn remember_workspace_session(bookmark: str, path: str) needs { std.sys.Fs } {
+    if bookmark.is_empty() || path.is_empty() { return }
+    try {
+        bloodpi_ensure_parent_dir(bookmark)?
+        let full = if path.starts_with("/") { path.clone() } else { std.path.join(std.sys.Fs.resolve(".")?, path) }
+        std.sys.Fs.write_atomic(bookmark, full)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
 /// Resolves a listed row for `path` and defers to
 /// `session_listed_workspace_mismatch`.
 pub fn session_workspace_mismatch(path: str) -> Option<str> needs { std.sys.Fs } {

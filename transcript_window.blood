@@ -44,6 +44,7 @@ pub struct TranscriptRow {
     pub row_id: u64
     pub text: str
     pub height: u64
+    pub markdown: MarkdownContext
 }
 
 /// Half-open visible row window `[first_row, end_row)` plus the effective
@@ -158,11 +159,17 @@ priv fn transcript_row_for_y(prefix: Vec<u64>, y: u64) -> u64 {
     lo
 }
 
+priv fn next_markdown(w: TranscriptWindow) -> MarkdownContext {
+    if w.rows.is_empty() { return MarkdownContext {} }
+    let i = w.rows.len() - 1u64
+    markdown_after(w.rows[i].markdown, w.rows[i].text)
+}
+
 /// Appends one row with its cached height and prefix entry, returning the
 /// height assigned. Touches only the tail of `rows`/`prefix`.
 priv fn transcript_push_line(mut w: TranscriptWindow, line: str) -> u64 {
     let height = transcript_wrap_height(line, w.column_width)
-    let row = TranscriptRow { row_id: w.next_row_id, text: line.clone(), height: height }
+    let row = TranscriptRow { row_id: w.next_row_id, text: line.clone(), height: height, markdown: next_markdown(w) }
     w.next_row_id += 1u64
     w.rows.push(row)
     w.total_height += height
@@ -465,6 +472,7 @@ pub fn transcript_replace_entry(mut w: TranscriptWindow, entry_id: u64, chunk: s
     while t < tail_rows.len() {
         match tail_rows.get_cloned(t) {
             .Some(row) => {
+                row.markdown = next_markdown(w)
                 let h = row.height
                 w.rows.push(row)
                 w.total_height += h
@@ -592,6 +600,24 @@ pub fn transcript_snapshot(w: TranscriptWindow, viewport_h: u64, overscan: u64, 
         trimmed_rows: w.trimmed_rows,
         head_marker: transcript_head_marker(w),
     }
+}
+
+pub fn transcript_render_slice(w: TranscriptWindow, fetch: u64) -> (Vec<RawRow>, MarkdownContext) {
+    let range = transcript_visible_range(w, fetch, 2u64, .None, true)
+    let first = range.first_row
+    // A long output row may put the cutoff inside an encoded card.
+    while first > 0u64 && first < w.rows.len() && flow_is_marker(w.rows[first].text) && !w.rows[first].text.starts_with("${FLOW_MARKER}open|") {
+        first -= 1u64
+    }
+    let rows: Vec<RawRow> = []
+    if first == 0u64 && w.trimmed_rows > 0u64 {
+        rows.push(RawRow { row_id: 0u64, text: transcript_head_marker(w) })
+    }
+    for i in first..range.end_row {
+        rows.push(RawRow { row_id: w.rows[i].row_id, text: w.rows[i].text.clone() })
+    }
+    let initial = if first < w.rows.len() { w.rows[first].markdown } else { MarkdownContext {} }
+    (rows, initial)
 }
 
 /// Retained row count (after retention trimming).
