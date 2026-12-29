@@ -374,6 +374,21 @@ pub fn subagent_binary(env: view std.sys.EnvMap) -> std.Option<str> {
     trimmed_env_value(env, HARNESS_BIN_ENV)
 }
 
+/// Strips the kernel's ` (deleted)` suffix from a `/proc/self/exe` readlink
+/// when the executable was replaced (e.g. `blood build`) while this process
+/// was still running. Without this the resolved path names a nonexistent
+/// file and every subagent spawn fails with ENOENT, even though
+/// `HARNESS_BIN` is unset and the new binary is on disk.
+pub fn strip_deleted_exe_suffix(path: view str) -> str {
+    let owned = path.to_owned()
+    let suffix = " (deleted)"
+    if owned.len() >= suffix.len() && owned.ends_with(suffix) {
+        owned[0..owned.len() - suffix.len()].clone()
+    } else {
+        owned
+    }
+}
+
 /// The subagent binary: `HARNESS_BIN` when set, otherwise this process's own
 /// executable path. `.None` when neither yields a non-blank path; an
 /// unreadable self path (for example under `std.sys.Process.Test`) counts as
@@ -392,7 +407,7 @@ pub fn subagent_binary_with_self(env: view std.sys.EnvMap) -> std.Option<str> ne
         if trimmed.len() == 0u64 {
             return .None
         }
-        return .Some(trimmed)
+        return .Some(strip_deleted_exe_suffix(trimmed))
     }
     .Some(binary)
 }
@@ -1087,7 +1102,36 @@ priv fn task_exec(
     } else {
         cmd.env = .Some(child_env)
         defer subagent_remove_quiet(child_config_path.clone())
-        run_process_cancellable(cmd, config, call_id, false)?
+        // Track foreground runs too: without a tracker record the HUD has
+        // nothing to show while the child runs (background runs get one
+        // in task_background). pid 0: the child is spawned inside
+        // run_process_cancellable, so no pid is known here.
+        let resolved_profile = match resolved.profile {
+            std.Option.Some(name) => name,
+            std.Option.None => request.profile.clone(),
+        }
+        let _ = track_subagent_start(artifact_dir, SubagentRecord {
+            id: call_id.clone(),
+            prompt: request.prompt.clone(),
+            description: request.description.clone(),
+            model: resolved.model.clone(),
+            profile: resolved_profile,
+            pid: 0u64,
+            output_path: subagent_output_path(artifact_dir, call_id.clone()),
+            status: SubagentStatus.Running,
+            exit_code: -1,
+            parent_session: if parent_session.is_empty() { .None } else { .Some(parent_session.clone()) },
+            parent_pid: .Some(parent_pid),
+        })
+        let result = try { run_process_cancellable(cmd, config, call_id.clone(), false)? }
+        catch {
+            std.sys.IoError { .. } => {
+                settle_subagent_record(artifact_dir, call_id.clone(), false)
+                return subagent_failure(call_id, "foreground subagent could not start")
+            }
+        }
+        settle_subagent_record(artifact_dir, call_id.clone(), result.ok)
+        result
     }
 }
 
@@ -1383,6 +1427,50 @@ pub fn wait_run_with_probe(
     subagent_result(call_id, ok, out, error)
 }
 
+/// Records a subagent as Running, replacing any existing record with the
+/// same id (a retried call reuses the id). Foreground runs go through this
+/// too: without a tracker record the HUD has nothing to show while the
+/// child runs. Best-effort: false when the tracker cannot be saved.
+pub fn track_subagent_start(artifact_dir: view str, record: SubagentRecord) -> bool needs { std.sys.Fs } {
+    let path = subagent_tracker_path(artifact_dir)
+    let records = load_subagent_records(path)
+    let replaced = false
+    let i = 0u64
+    while i < records.len() {
+        if records[i].id == record.id {
+            records[i] = record.clone()
+            replaced = true
+        }
+        i = i + 1u64
+    }
+    if !replaced {
+        records.push(record.clone())
+    }
+    save_subagent_records(path, artifact_dir, records)
+}
+
+/// Marks one tracked record Completed (ok) or Failed, preserving every
+/// other field. Best-effort: false when the record is absent or the tracker
+/// cannot be saved.
+pub fn settle_subagent_record(artifact_dir: view str, id: view str, ok: bool) -> bool needs { std.sys.Fs } {
+    let path = subagent_tracker_path(artifact_dir)
+    let records = load_subagent_records(path)
+    let found = false
+    let i = 0u64
+    while i < records.len() {
+        if records[i].id == id {
+            records[i].status = if ok { SubagentStatus.Completed } else { SubagentStatus.Failed }
+            records[i].exit_code = if ok { 0 } else { -1 }
+            found = true
+        }
+        i = i + 1u64
+    }
+    if !found {
+        return false
+    }
+    save_subagent_records(path, artifact_dir, records)
+}
+
 /// Loads the tracked subagent records for `artifact_dir` from the bounded
 /// tracker file. The read is capped at `SUBAGENT_TRACKER_MAX_BYTES`, and a
 /// missing, unreadable, oversized, or malformed tracker reads as no records,
@@ -1532,6 +1620,18 @@ pub fn subagent_status_lines(artifact_dir: view str) -> Vec<str> needs { std.sys
         lines.push(subagent_status_line(record))
     }
     lines
+}
+
+/// How many of `records` are still Running — the count the status bar
+/// shows while subagents run.
+pub fn subagent_running_count(records: Vec<SubagentRecord>) -> u64 {
+    let n = 0u64
+    for record in records {
+        if record.status is .Running {
+            n = n + 1u64
+        }
+    }
+    n
 }
 
 /// Status counts for the tracker in `artifact_dir`, as
@@ -1857,6 +1957,15 @@ test "subagent binary and config path come from env only when non-blank" {
     assert subagent_binary(set) is std.Option.Some { value: "/bin/true" }
     assert subagent_config_path(set) is std.Option.Some { value: "cfg.json" }
     assert subagent_config_path(env) is std.Option.None
+}
+
+test "deleted-exe suffix is stripped from a self path" {
+    // Linux appends ` (deleted)` to /proc/self/exe after the executable is
+    // replaced under a running process; spawning that literal path fails.
+    assert strip_deleted_exe_suffix("/home/neron/projects/harness-ultimate/bloodpi/bloodpi (deleted)") == "/home/neron/projects/harness-ultimate/bloodpi/bloodpi"
+    assert strip_deleted_exe_suffix("/bin/true") == "/bin/true"
+    assert strip_deleted_exe_suffix(" (deleted)") == ""
+    assert strip_deleted_exe_suffix("x (deleted) ") == "x (deleted) "
 }
 
 test "subagent env set replaces blank and duplicate session ids" {
@@ -2428,6 +2537,33 @@ test "subagent_counts_for summarizes the tracker without settling it" {
         assert loaded.len() == 4u64 && loaded[2].status is SubagentStatus.Running
         std.sys.Fs.write_atomic(subagent_tracker_path(""), "{ not json")?
         assert counts_eq(subagent_counts_for(""), (0u64, 0u64, 0u64, 0u64))
+    }
+}
+
+test "foreground runs are tracked as Running, then settle to Completed or Failed" {
+    provide { std.sys.MemFs } {
+        let record = SubagentRecord { id: "fg1", prompt: "do the thing", description: "Foreground", model: "m1", profile: "", pid: 0u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 }
+        assert track_subagent_start("", record)
+        let loaded = load_subagent_records(subagent_tracker_path(""))
+        assert loaded.len() == 1u64
+        assert loaded[0].status is SubagentStatus.Running
+        assert subagent_running_count(loaded.clone()) == 1u64
+        // A retried call with the same id replaces, never duplicates.
+        assert track_subagent_start("", record)
+        assert load_subagent_records(subagent_tracker_path("")).len() == 1u64
+        assert settle_subagent_record("", "fg1", true)
+        let done = load_subagent_records(subagent_tracker_path(""))
+        assert done[0].status is SubagentStatus.Completed
+        assert done[0].exit_code == 0
+        assert subagent_running_count(done.clone()) == 0u64
+        // Unknown ids settle to nothing.
+        assert !settle_subagent_record("", "missing", false)
+        // A failed foreground run settles Failed.
+        assert track_subagent_start("", SubagentRecord { id: "fg2", prompt: "p", description: "", model: "m", profile: "", pid: 0u64, output_path: "o", status: SubagentStatus.Running, exit_code: -1 })
+        assert settle_subagent_record("", "fg2", false)
+        let failed = load_subagent_records(subagent_tracker_path(""))
+        assert failed[1].status is SubagentStatus.Failed
+        assert failed[1].exit_code == -1
     }
 }
 

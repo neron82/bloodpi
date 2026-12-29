@@ -1173,6 +1173,11 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     // Compaction and advisor calls are separate provider streams and stay out
     // of it (the TUI session ledger only sees the main stream either way).
     let usage_ledger = UsageLedger.new()
+    // Lifetime token accounting for /stats: restored from disk and
+    // rewritten after every completed main-model call, same as the TUI.
+    // Compaction and advisor streams stay out of it, as above.
+    let token_stats_path = bloodpi_token_stats_path()
+    let token_stats = load_token_stats(token_stats_path.clone())
     if stream_events {
         std.sys.Stdio.write_out(cli_event_ndjson_line(cli_event_start(config.model.clone(), config.provider.clone())))?
     }
@@ -1196,6 +1201,13 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
                     match event {
                         .Usage { usage } => {
                             usage_ledger = UsageLedger.record(usage_ledger.clone(), config.model.clone(), usage)
+                            let local = usage_is_local(config.clone(), config.model.clone())
+                            token_stats = TokenStats.record(token_stats.clone(), usage, local)
+                            try {
+                                save_token_stats(token_stats_path.clone(), token_stats.clone())?
+                            } catch {
+                                std.sys.IoError { .. } => {},
+                            }
                         },
                         _ => {},
                     }

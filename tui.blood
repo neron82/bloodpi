@@ -76,6 +76,7 @@ pub enum OverlayKind {
     Help,
     Picker,
     Settings,
+    Stats,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -609,6 +610,11 @@ priv struct ComposerState {
     /// /usage. In-session only: the journal does not persist usage, so a new
     /// session, a resume, or /clear starts from a clean ledger.
     pub usage_ledger: UsageLedger,
+    /// Lifetime and current-session token accounting for the /stats overlay.
+    /// Lifetime is persisted to `token_stats_path` after every completed
+    /// provider call; the session scope resets on session change and /clear.
+    pub token_stats: TokenStats,
+    pub token_stats_path: str,
     pub selection: TextSelection,
     pub dragging: bool,
     pub scroll_from_bottom: u64,
@@ -629,6 +635,10 @@ priv struct ComposerState {
     pub thinking_indicator_live: bool,
     /// Index into TUI_SPINNER_FRAMES for the next spinner tick.
     pub spinner_frame: u64,
+    /// Spinner ticks since the last HUD reload while a turn runs; the HUD
+    /// is re-read from disk every 10 ticks (~1 s) so a running subagent
+    /// appears in the dock without waiting for its tool call to return.
+    pub hud_tick: u64,
     /// Answer text received but not rendered yet: buffered so a line appears
     /// whole and a long newline-free run still flows at word boundaries.
     pub pending_text: str,
@@ -732,6 +742,8 @@ priv fn ComposerState.new() -> ComposerState {
         injected_prompts: 0u64,
         metrics: TuiMetrics.new("", "", 0u64),
         usage_ledger: UsageLedger.new(),
+        token_stats: TokenStats.new(),
+        token_stats_path: "",
         selection: TextSelection.new(),
         dragging: false,
         scroll_from_bottom: 0u64,
@@ -747,6 +759,7 @@ priv fn ComposerState.new() -> ComposerState {
         thinking_override: .None,
         thinking_indicator_live: false,
         spinner_frame: 0u64,
+        hud_tick: 0u64,
         pending_text: "",
         last_prompt: "",
         session_title: "",
@@ -837,6 +850,10 @@ priv fn ComposerState.with_config(move config: Config, move config_path: str) ->
     state.custom_commands = discover_composer_commands()
     state.metrics = TuiMetrics.new(provider_label(state.config.clone()), state.config.model.clone(), state.config.resolved_context_window())
     state.config_path = config_path
+    // Lifetime token ledger for /stats: restored from disk (missing or
+    // corrupt means zero); the session scope always starts empty.
+    state.token_stats_path = bloodpi_token_stats_path()
+    state.token_stats = load_token_stats(state.token_stats_path.clone())
     // Prompt history is global (`~/.bloodpi/history.jsonl`) so Up/Down recall
     // carries across fresh timestamped sessions, like OMP/bash history. When
     // HOME is unavailable (tests/embedded), fall back to the session directory.
@@ -1586,6 +1603,10 @@ priv fn draw_status_bar(state: ComposerState, mut v: tui.View<TuiMsg>) {
         if state.metrics.errors > 0u64 {
             v.text("errors ${state.metrics.errors}", foreground: th.danger.foreground, attributes: th.danger.attributes, bold: true)
         }
+        let running_subagents = subagent_running_count(state.hud_subagents.clone())
+        if running_subagents > 0u64 {
+            v.text("⟳ ${running_subagents} subagent(s) running", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
+        }
         v.spacer(.Fill, .fixed(1))
         if state.selection.is_active() {
             v.text("selection · Ctrl+Shift+C copy", foreground: th.accent.foreground, attributes: th.accent.attributes, bold: true)
@@ -2187,6 +2208,22 @@ priv fn overlay_open_help_text(mut state: ComposerState, move text: str) {
 
 priv fn overlay_open_help(mut state: ComposerState) {
     overlay_open_help_text(mut state, slash_help_text())
+}
+
+priv fn overlay_open_stats(mut state: ComposerState) {
+    state.overlay = OverlayState.new()
+    state.overlay.kind = OverlayKind.Stats
+    state.overlay.title = "Token stats"
+}
+
+/// Write the lifetime token ledger back to disk, best-effort: a failed
+/// write must never break a turn, so IO errors are swallowed here.
+priv fn persist_token_stats(mut state: ComposerState) needs { std.sys.Fs } {
+    try {
+        save_token_stats(state.token_stats_path.clone(), state.token_stats.clone())?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
 }
 
 priv fn custom_commands_help_section(commands: [CustomCommand]) -> str {
@@ -2995,6 +3032,19 @@ priv fn overlay_on_event(
                 return .None
             }
             let key = tui.KeyEvent { code, mods, kind }
+            if state.overlay.kind is OverlayKind.Stats {
+                if code == terminal.KEY_ESCAPE || (mods == 0u8 && (code == 'q' || code == terminal.KEY_ENTER)) {
+                    overlay_close(mut state)
+                    return .Redraw
+                }
+                if mods == 0u8 && (code == 'r' || code == 'R') {
+                    state.token_stats = TokenStats.reset_all(state.token_stats.clone())
+                    persist_token_stats(mut state)
+                    state.status_note = "token stats reset to 0"
+                    return .Redraw
+                }
+                return .None
+            }
             if state.overlay.kind is OverlayKind.Help {
                 if code == terminal.KEY_ESCAPE || (mods == 0u8 && (code == 'q' || code == terminal.KEY_ENTER)) {
                     overlay_close(mut state)
@@ -3409,6 +3459,10 @@ priv fn process_slash_command(
             let effort_part = if effort.is_empty() { "" } else { " · effort=${effort}" }
             let line = "model=${state.config.model} · provider=${provider_label(state.config.clone())} (${url}) · profile=${if state.config.active_profile.is_empty() { "(none)" } else { state.config.active_profile.clone() }} · agent=${if state.config.default_agent.is_empty() { "(none)" } else { state.config.default_agent.clone()}}${effort_part} · ctx=${state.config.resolved_context_window()} · session=${session} · mode=${if state.plan_mode { "plan (read-only)" } else { "act" }} · thinking=${if thinking_full(state) { "full" } else { "minimal" }}"
             push_ui_status(mut state, line)
+            .Some(.Redraw)
+        },
+        .Stats => {
+            overlay_open_stats(mut state)
             .Some(.Redraw)
         },
         .Usage => {
@@ -3852,6 +3906,23 @@ priv fn process_slash_command(
     }
 }
 
+/// Small centered stats window over the normal layout (the transcript and
+/// composer stay visible behind it). Esc/q/Enter close, R resets -- handled
+/// in overlay_on_event, which routes every key here while it is open.
+priv fn draw_stats_overlay(state: ComposerState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    tui.kit.modal(mut v, "stats", "Token stats", tui.Overlay {
+        width: .Hug,
+        min_width: 56u16,
+        max_width: 72u16,
+        padding: .xy(1, 1),
+    }, { mut v =>
+        for line in stats_overlay_lines(state.token_stats.clone()) {
+            v.text(line.clone(), foreground: th.text.foreground, attributes: th.text.attributes, width: .Fill, height: .fixed(1), cut: .Right)
+        }
+    })
+}
+
 priv fn draw_overlay(state: ComposerState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
     let ov = state.overlay
@@ -3939,7 +4010,7 @@ priv fn draw_overlay(state: ComposerState, mut v: tui.View<TuiMsg>) {
     }
 }
 
-priv fn draw_overlay_hints(mut v: tui.View<TuiMsg>) {
+priv fn draw_overlay_hints(state: ComposerState, mut v: tui.View<TuiMsg>) {
     tui.kit.key_hints(mut v, "tui-overlay-hints", [
         tui.kit.KeyHint { key: "↑/↓", label: "select" },
         tui.kit.KeyHint { key: "Enter", label: "choose" },
@@ -4052,7 +4123,7 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         }
         return
     }
-    if state.overlay.kind != OverlayKind.None {
+    if state.overlay.kind != OverlayKind.None && state.overlay.kind != OverlayKind.Stats {
         v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
             draw_header(state, mut v)
             draw_gauge(state, mut v)
@@ -4060,7 +4131,7 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
             v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), background: th.base }) { mut v =>
                 draw_overlay(state, mut v)
             }
-            draw_overlay_hints(mut v)
+            draw_overlay_hints(state, mut v)
         }
         return
     }
@@ -4120,6 +4191,9 @@ priv fn composer_draw(mut state: ComposerState, mut v: tui.View<TuiMsg>) {
         }
         draw_composer(state, mut v, composer_view)
         draw_key_hints(mut v, state.busy)
+        if state.overlay.kind is OverlayKind.Stats {
+            draw_stats_overlay(state, mut v)
+        }
     }
 }
 
@@ -4483,6 +4557,12 @@ priv fn composer_update(
         // /usage reports. The metrics snapshot and the ledger accumulate
         // separately; neither double-counts the other.
         state.usage_ledger = UsageLedger.record(state.usage_ledger.clone(), model, usage)
+        // Token stats: fold the same call into the lifetime/session scopes
+        // shown by /stats, then persist the lifetime total so a crash loses
+        // at most nothing (usage reports arrive per completed call).
+        let local = usage_is_local(state.config.clone(), model.clone())
+        state.token_stats = TokenStats.record(state.token_stats.clone(), usage, local)
+        persist_token_stats(mut state)
         return .Redraw
     }
     if msg is .PromptInjected { text } {
@@ -4597,6 +4677,7 @@ priv fn composer_update(
             // session ledger resets with it. Compaction resets to a rewritten
             // transcript, which is never this empty signal.
             state.usage_ledger = UsageLedger.new()
+            state.token_stats = TokenStats.reset_session(state.token_stats.clone())
             // The KV gauge and header read the last prompt's token counts;
             // they belong to the discarded conversation, not the fresh one.
             reset_turn_metrics(mut state)
@@ -4624,6 +4705,7 @@ priv fn composer_update(
         // A new or resumed session starts with a clean ledger: the journal
         // does not persist usage, so there is nothing to restore.
         state.usage_ledger = UsageLedger.new()
+        state.token_stats = TokenStats.reset_session(state.token_stats.clone())
         // A session switch resets the per-turn accounting the header and KV
         // gauge read: the previous session's prompt/cache counts and window
         // must not carry into a conversation that has not sent a request yet.
@@ -4701,6 +4783,17 @@ priv fn composer_update(
         return .Redraw
     }
     if msg is .SpinnerTick {
+        if !state.thinking_indicator_live && state.busy {
+            // No thinking indicator on screen, but a turn (or a tool) is
+            // running: poll the subagent tracker so running agents show in
+            // the HUD band instead of a bare "working...".
+            state.hud_tick = state.hud_tick + 1u64
+            if state.hud_tick % 10u64 == 0u64 {
+                refresh_huds(mut state)
+                return .Redraw
+            }
+            return .None
+        }
         if !state.thinking_indicator_live || thinking_full(state) {
             return .None
         }
@@ -6806,19 +6899,30 @@ pub fn run_agent_tui(
                 return .Redraw
             }
             let task_done = msg is .ToolCallEnded { name, ok, .. } && ok && resolve_tool_name(name) == "task"
+            // Task and wait calls change the tracker (a Running record at
+            // start, a settled one at end); reload the HUD on any of them,
+            // not just on a successful task return.
+            let subagent_event = match msg {
+                .ToolCall { name, .. } => resolve_tool_name(name.clone()) == "task" || resolve_tool_name(name) == "wait",
+                .ToolCallStarted { name, .. } => resolve_tool_name(name.clone()) == "task" || resolve_tool_name(name) == "wait",
+                .ToolCallEnded { name, .. } => resolve_tool_name(name.clone()) == "task" || resolve_tool_name(name) == "wait",
+                _ => false,
+            }
             let action = composer_update(mut s, move msg, quit_requested)
             if refresh_todos { refresh_todo_status(mut s) }
             // Subagent records change on task tool calls too; reload cheaply
             // alongside the todo refresh cadence and on session changes.
-            if refresh_todos || task_done {
+            if refresh_todos || task_done || subagent_event {
                 refresh_huds(mut s)
             }
             if resumed && !persist_composer_config(mut s) {
                 push_ui_status(mut s, "session opened, but could not save the selected path")
             }
-            // Gate the spinner ticker on the live indicator: ticks only while
-            // a minimal-mode thinking block is streaming on screen.
-            let _ = ticker_active.store(if s.thinking_indicator_live && !thinking_full(s) { 1u64 } else { 0u64 }, .SeqCst)
+            // Gate the spinner ticker on the live indicator and on busy
+            // turns: ticks animate the thinking spinner, and while a tool
+            // runs they let the HUD poll the subagent tracker (see the
+            // SpinnerTick branch in composer_update).
+            let _ = ticker_active.store(if (s.thinking_indicator_live && !thinking_full(s)) || s.busy { 1u64 } else { 0u64 }, .SeqCst)
             // Keep the window title in sync with model/session changes (deduped).
             let _ = note_terminal_title(mut s)
             let body = tui_turn_notification_body(was_busy, if errored { true } else { turn_errored }, done)
@@ -7573,9 +7677,9 @@ test "session usage ledger accumulates and /usage reports it" {
         assert sum.calls == 3u64
         assert sum.prompt_tokens == 300u64
         assert sum.completion_tokens == 150u64
-        // /stats (an alias) prints per-model lines plus the grand total; the
-        // total stays tokens-only because "m2" has no price entry.
-        state.composer.set_text("/stats")
+        // /usage prints per-model lines plus the grand total; the total
+        // stays tokens-only because "m2" has no price entry.
+        state.composer.set_text("/usage")
         assert composer_on_key(mut state, enter, sink) is .Redraw
         assert state.frame.text.contains("m1: 2 calls, in=200 out=100 cached=20 (~$")
         assert state.frame.text.contains("m2: 1 calls, in=100 out=50 cached=10")
@@ -7591,6 +7695,66 @@ test "session usage ledger accumulates and /usage reports it" {
         assert !UsageLedger.is_empty(state.usage_ledger)
         let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/other.jsonl", title: "t", resumed: false }, quit)
         assert UsageLedger.is_empty(state.usage_ledger)
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "/stats overlay shows lifetime and session scopes, R resets, Esc closes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let prompt_ch = std.sync.Channel.new<TuiInput>(16)
+        let sink = prompt_ch.sink()
+        let cloud_provider = ProviderProfile { id: "cloud", kind: ProviderKind.OpenAi, base_url: "https://api.openai.com/v1", api_key_env: .Some("OPENAI_API_KEY") }
+        let local_provider = ProviderProfile { id: "local", kind: ProviderKind.Ollama, base_url: "http://127.0.0.1:11434/v1", api_key_env: .None }
+        let config = Config {
+            providers: [cloud_provider, local_provider],
+            models: [
+                ModelProfile { id: "cloud-model", context_window: 8192u64, max_output_tokens: 1024u64, local: false, provider: .Some("cloud") },
+                ModelProfile { id: "local-model", context_window: 8192u64, max_output_tokens: 1024u64, local: true, provider: .Some("local") },
+            ],
+            ..Config.default()
+        }
+        let state = ComposerState.with_config(config, "")
+        let quit = std.sync.Atomic.new<u64>(0)
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        let r_key = terminal.Event.Key { code: 'r', mods: 0u8, kind: terminal.KEY_PRESS, key: 'r', us_key: Option<u32>.None }
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS, key: '\x1b', us_key: Option<u32>.None }
+        let cloud_usage = StreamUsage { prompt_tokens: 100u64, completion_tokens: 40u64, total_tokens: .None, cached_tokens: 30u64 }
+        let local_usage = StreamUsage { prompt_tokens: 200u64, completion_tokens: 10u64, total_tokens: .None, cached_tokens: 0u64 }
+        let _ = composer_update(mut state, TuiMsg.Usage { usage: cloud_usage, model: "cloud-model" }, quit)
+        let _ = composer_update(mut state, TuiMsg.Usage { usage: local_usage, model: "local-model" }, quit)
+        assert state.token_stats.lifetime.cloud.calls == 1u64
+        assert state.token_stats.lifetime.cloud.input_uncached == 70u64
+        assert state.token_stats.lifetime.cloud.input_cached == 30u64
+        assert state.token_stats.lifetime.local.calls == 1u64
+        assert state.token_stats.lifetime.local.input_uncached == 200u64
+        assert state.token_stats.session.cloud.calls == 1u64
+        assert state.token_stats.session.local.calls == 1u64
+        // /stats opens the overlay instead of printing to the transcript.
+        state.composer.set_text("/stats")
+        assert composer_on_key(mut state, enter, sink) is .Redraw
+        assert state.overlay.kind is OverlayKind.Stats
+        let app = tui.TestApp.new<TuiMsg>(80, 24)
+        app.draw { mut v => composer_draw(mut state, mut v) }
+        assert app.contains("LIFETIME")
+        assert app.contains("THIS SESSION")
+        assert app.contains("in uncached 70")
+        assert app.contains("R reset to 0")
+        // R zeroes both scopes and stays open.
+        assert composer_on_key(mut state, r_key, sink) is .Redraw
+        assert state.overlay.kind is OverlayKind.Stats
+        assert state.token_stats.lifetime.cloud.calls == 0u64
+        assert state.token_stats.lifetime.local.calls == 0u64
+        assert state.token_stats.session.cloud.calls == 0u64
+        // Esc dismisses.
+        assert composer_on_key(mut state, esc, sink) is .Redraw
+        assert state.overlay.kind is OverlayKind.None
+        // A session switch resets only the session scope.
+        let _ = composer_update(mut state, TuiMsg.Usage { usage: cloud_usage, model: "cloud-model" }, quit)
+        let _ = composer_update(mut state, TuiMsg.SessionChanged { path: "/other.jsonl", title: "t", resumed: false }, quit)
+        assert state.token_stats.session.cloud.calls == 0u64
+        assert state.token_stats.lifetime.cloud.calls == 1u64
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)

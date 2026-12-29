@@ -7,8 +7,12 @@ namespace bloodpi
 // to the config file (which may be the project file itself). Without that
 // explicit opt-in, an existing project `.mcp.json` is ignored with one
 // actionable warning — it is never read, parsed, spawned, or contacted — and
-// a project without one stays silent. Load and dispatch resolve through the
-// same {@link mcp_bridge_resolve} gate, so the two can never disagree.
+// a project without one stays silent. The user-owned global fallback
+// `$HOME/.bloodpi/mcp.json` is not project-controlled, so it is read without
+// the env opt-in when no explicit path and no project file are present; a
+// malformed or unsafe global file still fails closed with a warning.
+// Load and dispatch resolve through the same {@link mcp_bridge_resolve} gate,
+// so the two can never disagree.
 //
 // The opted-in config spawns each enabled server once per catalog refresh to
 // list its tools; each tool appears as `mcp__<server>_<tool>` with the
@@ -66,12 +70,28 @@ priv fn mcp_project_ignored_note(path: view str) -> str {
     "ignoring project MCP config ${path}: set ${MCP_CONFIG_PATH_ENV}=${path} to opt in (no server was started or contacted)"
 }
 
+/// User-owned global MCP config: `$HOME/.bloodpi/mcp.json`, or `""` when
+/// HOME is unset/empty. Mirrors `bloodpi_config_path` in state_paths.blood
+/// but reads HOME from the caller's EnvMap so tests can point it at MemFs.
+pub fn mcp_bridge_home_config_path(env: view std.sys.EnvMap) -> str {
+    let home: str = match env.get("HOME") {
+        .Some(value) => std.text.trim(value),
+        .None => "",
+    }
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(std.path.join(home.clone(), ".bloodpi"), "mcp.json")
+}
+
 /// Resolve the MCP config through the one trust gate shared by load and
-/// dispatch. An explicit nonblank `HARNESS_MCP_CONFIG_PATH` is the opt-in:
-/// its file is read (bounded, nofollow) and parsed, and a missing file stays
-/// inert. Without opt-in the project `.mcp.json` is never read or parsed:
-/// when it exists it resolves to `.Ignore`; when absent the load is empty
-/// and silent.
+/// dispatch. Precedence: an explicit nonblank `HARNESS_MCP_CONFIG_PATH` is
+/// the opt-in — its file is read (bounded, nofollow) and parsed, and a
+/// missing file stays inert. Without opt-in the project `.mcp.json` is
+/// never read or parsed: when it exists it resolves to `.Ignore`. When
+/// no project file exists, the user-owned `$HOME/.bloodpi/mcp.json`
+/// fallback is read through the same bounded nofollow parser; a missing
+/// global file stays empty and silent.
 priv fn mcp_bridge_resolve(env: view std.sys.EnvMap) -> McpBridgeResolved needs { std.sys.Fs } {
     let explicit: str = match env.get(MCP_CONFIG_PATH_ENV) {
         .Some(value) => std.text.trim(value),
@@ -88,6 +108,17 @@ priv fn mcp_bridge_resolve(env: view std.sys.EnvMap) -> McpBridgeResolved needs 
     }
     if exists {
         return .Ignore { path }
+    }
+    let home_path: str = mcp_bridge_home_config_path(env)
+    if !home_path.is_empty() {
+        let home_exists: bool = try {
+            std.sys.Fs.exists(home_path.clone())?
+        } catch {
+            std.sys.IoError { .. } => return .Fail { message: "MCP config could not be checked: ${home_path}" },
+        }
+        if home_exists {
+            return mcp_bridge_read_opt_in(home_path)
+        }
     }
     let empty: Vec<McpServerConfig> = []
     .Load { servers: empty }
@@ -278,6 +309,37 @@ test "mcp bridge path honors env override and PWD fallback" {
     assert mcp_bridge_path(blank) == "/work/.mcp.json"
 }
 
+test "mcp bridge home fallback reads ~/.bloodpi/mcp.json when no project file exists" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/mcp.json", r#"{"mcpServers":{"off":{"command":"definitely-not-spawned","enabled":false}}}"#)?
+        let env = std.sys.EnvMap.from([("HOME", "/home/u"), ("PWD", "/work")])?
+        assert mcp_bridge_home_config_path(env) == "/home/u/.bloodpi/mcp.json"
+        let loaded = mcp_bridge_load(env)
+        assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 0u64
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/mcp.json", "{bad")?
+        let env = std.sys.EnvMap.from([("HOME", "/home/u"), ("PWD", "/work")])?
+        let loaded = mcp_bridge_load(env)
+        assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 1u64
+        assert loaded.warnings[0u64].contains("MCP config invalid")
+    }
+}
+
+test "mcp bridge project file shadows the home fallback" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Process.Test, std.sys.MemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/home/u/.bloodpi")?
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write_atomic("/home/u/.bloodpi/mcp.json", r#"{"mcpServers":{"home":{"command":"definitely-not-spawned","enabled":false}}}"#)?
+        std.sys.Fs.write_atomic("/work/.mcp.json", r#"{"mcpServers":{"project":{"command":"definitely-not-spawned"}}}"#)?
+        let env = std.sys.EnvMap.from([("HOME", "/home/u"), ("PWD", "/work")])?
+        let loaded = mcp_bridge_load(env)
+        assert loaded.specs.len() == 0u64 && loaded.warnings.len() == 1u64
+        assert loaded.warnings[0u64].contains("ignoring project MCP config")
+    }
+}
 test "mcp bridge lists and dispatches tools against a real stdio server" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, http.Client.Stub(.empty()) } {
         let env0 = std.sys.Env.snapshot()
