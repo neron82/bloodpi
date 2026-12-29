@@ -44,15 +44,10 @@ namespace bloodpi
 //   that `session_id` matches an id already on disk.
 //
 // Append-with-metadata contract (`append_conversation_journal`):
-// - Same append-only rules as `append_conversation_message_journal`, plus one
-//   refreshed `conversation-init` entry whenever the conversation's
-//   `(system_prompt, turns, max_turns)` differ from the last well-formed init
-//   on disk, so a reload restores exact conversation state after each turn.
-// - The refreshed entry is chained after the last entry on disk and gets a
-//   unique id (`conv-init` when the file holds no init entry, else
-//   `conv-init-<k>` counting the init entries already on disk, well-formed or
-//   not). Reconstruction is order-insensitive — the last well-formed init wins
-//   — so the entry may sit after message entries.
+// - Same append-only rules as `append_conversation_message_journal`, plus a
+//   `conversation-init` for a new or changed prompt in the active context, or
+//   a prompt-free `conversation-progress` if only the counters differ.
+//   Metadata records chain after the disk tail; replay applies them in order.
 //
 // Boundedness: `load_conversation_journal` caps the read at the caller's
 // `max_bytes` before any allocation; `append_conversation_message_journal`
@@ -82,7 +77,7 @@ pub fn save_conversation_journal(path: str, conversation: Conversation, session_
 /// file, a directory, a permission error, or invalid UTF-8 propagates honestly.
 /// Unknown entry types and malformed message payloads are skipped exactly as
 /// `conversation_from_journal` documents, and the last well-formed
-/// `conversation-init` entry wins.
+/// `conversation-init` plus subsequent `conversation-progress` wins.
 pub fn load_conversation_journal(path: str, max_bytes: u64) -> Option<Conversation> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let loaded: Option<JournalLoadResult> = load_journal_file(path, max_bytes)?
     let .Some(result) = loaded else {
@@ -128,10 +123,8 @@ pub fn append_conversation_message_journal(path: str, conversation: Conversation
 }
 
 /// Appends to the journal at `path` the message entries it does not hold yet
-/// plus one refreshed `conversation-init` metadata entry when the
-/// conversation's `(system_prompt, turns, max_turns)` differ from the last
-/// well-formed init on disk (see the module header for the full contract), so
-/// a reload restores exact conversation state. Existing lines are never
+/// plus an init snapshot or progress record when the effective metadata
+/// changes, so a reload restores exact conversation state. Existing lines are never
 /// rewritten. A missing file is created atomically, and valid legacy JSON is
 /// converted. Invalid UTF-8 and malformed journals are refused.
 pub fn append_conversation_journal(path: str, conversation: view Conversation, session_id: str, timestamp: str, cwd: str) -> () needs { std.sys.Fs } fails { JournalWireError, std.sys.IoError } {

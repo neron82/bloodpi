@@ -29,6 +29,10 @@ namespace bloodpi
 //   they ride in one `custom` entry with `customType: "conversation-init"` and
 //   `data: {"systemPrompt":..., "turns":..., "maxTurns":...}` (the reference's
 //   `committed-head` custom entry is the precedent for typed custom payloads).
+// - When the system prompt is unchanged, metadata-only updates use
+//   `conversation-progress` with `data: {"turns":..., "maxTurns":...}`.
+//   This record never contains the prompt and requires a valid init in the
+//   same context. Old journals without progress records need no migration.
 // - Session titles ride two slots: the header's optional `title` (initial
 //   metadata, never rewritten) and appended `session-title` custom entries
 //   (`customType: "session-title"`, `data: {"title": ...}`) for append-only
@@ -40,16 +44,16 @@ namespace bloodpi
 //   Every entry shares the caller-supplied timestamp.
 //
 // Reconstruction rules (`conversation_from_journal`):
-// - Entries whose type is neither `message` nor `custom` are ignored, as are
-//   `custom` entries with any other `customType`.
+// - Unknown entry types and unrelated `customType` values are ignored.
 // - A `message` entry is skipped when its payload lacks a `message` object,
 //   when `role`/`content` are not strings, when `toolCalls` is present but is
 //   not a list of `{id,name,arguments}` string objects, or when `toolCallId`,
 //   `stopReason`, or `errorMessage` is present but not a string. Message order
 //   is preserved.
-// - The last well-formed `conversation-init` entry wins; when none is
-//   well-formed the rebuilt conversation falls back to the defaults (empty
-//   system prompt, 0 turns, 0 max turns).
+// - The last well-formed `conversation-init` entry in the active context
+//   provides the prompt and counters, which any later well-formed
+//   `conversation-progress` entry can supersede without changing the prompt.
+//   Without a valid init the metadata defaults to an empty prompt and zeros.
 //
 // Boundedness: decoding goes through `std.json.Value` helpers, which respect
 // the std JSON nesting ceiling; there is no separate size cap in this layer.
@@ -67,6 +71,9 @@ pub const COMPACTION_ENTRY_TYPE: str = "compaction"
 
 /// `customType` of the entry carrying conversation metadata.
 pub const CONVERSATION_INIT_CUSTOM_TYPE: str = "conversation-init"
+
+/// `customType` of a prompt-free conversation counter update.
+pub const CONVERSATION_PROGRESS_CUSTOM_TYPE: str = "conversation-progress"
 
 /// `customType` of the entry recording one append-only session title rename.
 pub const SESSION_TITLE_CUSTOM_TYPE: str = "session-title"
@@ -140,7 +147,8 @@ pub fn conversation_journal_active_start(entries: [JournalEntry]) -> u64 {
 /// Rebuilds a `Conversation` from parsed journal entries after the last clear.
 /// Unknown entry types and malformed message payloads are skipped; message
 /// order is preserved. Conversation metadata comes from the last well-formed
-/// `conversation-init` entry, or the documented defaults when there is none.
+/// `conversation-init` entry and any subsequent `conversation-progress`,
+/// or the documented defaults when there is no valid init.
 ///
 /// Compaction entries replay as history boundaries: a decodable `compaction`
 /// entry whose `firstKeptEntryId` matches a collected message entry truncates
@@ -154,6 +162,7 @@ pub fn conversation_from_journal(entries: Vec<JournalEntry>) -> Conversation {
     let system_prompt: str = ""
     let turns: u64 = 0
     let max_turns: u64 = 0
+    let has_init = false
     let messages: Vec<Message> = []
     // Parallel to `messages`: the journal entry id that produced each message
     // ("" for a summary message, which has no entry of its own), plus the
@@ -170,8 +179,15 @@ pub fn conversation_from_journal(entries: Vec<JournalEntry>) -> Conversation {
                     system_prompt = prompt
                     turns = recorded_turns
                     max_turns = limit
+                    has_init = true
                 },
-                .None => (),
+                .None => {
+                    if has_init && conversation_journal_progress_from_payload(entry.payload) is .Some(progress) {
+                        let (recorded_turns, limit) = progress
+                        turns = recorded_turns
+                        max_turns = limit
+                    }
+                },
             }
         } else if entry.r#type == MESSAGE_ENTRY_TYPE {
             match conversation_journal_message_from_payload(entry.payload) {
@@ -339,19 +355,27 @@ pub fn conversation_journal_message_entry(message: Message, move id: str, move p
     }
 }
 
-/// The last well-formed `conversation-init` metadata `(systemPrompt, turns,
-/// maxTurns)` among `entries`, or `.None` when no entry carries well-formed
-/// init data. Mirrors `conversation_from_journal`'s metadata rule (the last
-/// well-formed init wins), so callers can compare a rebuilt conversation's
-/// metadata against what is on disk.
+/// Effective `(systemPrompt, turns, maxTurns)` after the last clear, or
+/// `.None` without a valid init in that context. As with replay, snapshots
+/// replace all metadata, while progress only replaces the counters.
 pub fn conversation_journal_last_metadata(entries: Vec<JournalEntry>) -> Option<(str, u64, u64)> {
     let start = conversation_journal_active_start(entries.view_of())
     let i = entries.len()
+    let progress: Option<(u64, u64)> = .None
     while i > start {
         i -= 1u64
         let entry = entries[i]
-        if entry.r#type == CUSTOM_ENTRY_TYPE && conversation_journal_init_from_payload(entry.payload) is .Some(init) {
+        if entry.r#type != CUSTOM_ENTRY_TYPE { continue() }
+        if conversation_journal_init_from_payload(entry.payload) is .Some(init) {
+            if progress is .Some(counters) {
+                let (prompt, _, _) = init
+                let (turns, max_turns) = counters
+                return .Some((prompt, turns, max_turns))
+            }
             return .Some(init)
+        }
+        if progress.is_none() {
+            progress = conversation_journal_progress_from_payload(entry.payload)
         }
     }
     .None
@@ -389,6 +413,23 @@ pub fn conversation_journal_init_entry(move id: str, move parent: Option<str>, t
         parent_id: parent,
         timestamp: timestamp.clone(),
         payload: conversation_journal_init_payload(system_prompt, turns, max_turns),
+    }
+}
+
+/// Records absolute counters so retry/replay never double-counts a turn.
+pub fn conversation_journal_progress_entry(move id: str, move parent: Option<str>, timestamp: str, turns: u64, max_turns: u64) -> JournalEntry {
+    let data: std.json.ObjectBuilder = std.json.object()
+    data.push("turns", .Number { value: std.json.Number { text: "${turns}" } })
+    data.push("maxTurns", .Number { value: std.json.Number { text: "${max_turns}" } })
+    let payload: std.json.ObjectBuilder = std.json.object()
+    payload.push("customType", .Str { value: CONVERSATION_PROGRESS_CUSTOM_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id,
+        parent_id: parent,
+        timestamp: timestamp.clone(),
+        payload: std.json.ObjectBuilder.finish(payload),
     }
 }
 
@@ -854,6 +895,15 @@ priv fn conversation_journal_init_from_payload(payload: std.json.Value) -> Optio
         return .None
     }
     .Some((system_prompt, turns, max_turns))
+}
+
+priv fn conversation_journal_progress_from_payload(payload: std.json.Value) -> Option<(u64, u64)> {
+    let .Some(custom_type) = conversation_journal_str_at(payload, "customType") else { return .None }
+    if custom_type != CONVERSATION_PROGRESS_CUSTOM_TYPE { return .None }
+    let .Some(data) = conversation_journal_field(payload, "data") else { return .None }
+    let .Some(turns) = conversation_journal_u64_at(data, "turns") else { return .None }
+    let .Some(max_turns) = conversation_journal_u64_at(data, "maxTurns") else { return .None }
+    .Some((turns, max_turns))
 }
 
 /// Decodes one `message` entry payload into a harness `Message`, or `.None`

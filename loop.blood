@@ -629,7 +629,7 @@ priv fn persist_turn(session_path: str, c: view Conversation) -> std.Result<(), 
     } else {
         try {
             // Append-only journal persistence: message entries append
-            // incrementally and metadata rides in `conversation-init` entries,
+            // incrementally, with prompt snapshots and progress records,
             // so a turn no longer rewrites the whole pretty-JSON conversation.
             append_conversation_journal(session_path, c, journal_session_id(session_path), journal_timestamp(), journal_cwd(session_path))?
             .Ok(())
@@ -1301,10 +1301,11 @@ test "persistent loop appends journal entries instead of rewriting pretty JSON" 
         let text: str = std.sys.Fs.read_text("/journal-loop.json")?
         // JSONL journal, not the legacy pretty-JSON conversation.
         assert text.starts_with("{\"type\":\"session\"")
-        // Two persist calls: the first wrote the full journal, the second
-        // appended; each metadata state gets its own init entry.
+        // Both settled turns are durable, but only the initial snapshot
+        // contains the system prompt.
         let inits: Vec<str> = text.split(CONVERSATION_INIT_CUSTOM_TYPE)
-        assert inits.len() == 3
+        assert inits.len() == 2
+        assert text.split(CONVERSATION_PROGRESS_CUSTOM_TYPE).len() == 2
         let saved = load_conversation("/journal-loop.json")?
         assert saved.turns == 2
         assert saved.messages.len() == 4
