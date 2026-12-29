@@ -1282,6 +1282,7 @@ priv const GITLAB_DISABLED_MESSAGE: str = "gitlab is disabled in this run; enabl
 priv const LSP_DISABLED_MESSAGE: str = "lsp is disabled in this run; enable lsp_enabled (or HARNESS_LSP_ENABLED=1) to use it"
 priv const AST_GREP_DISABLED_MESSAGE: str = "ast_grep is disabled in this run; enable ast_grep_enabled (or HARNESS_AST_GREP_ENABLED=1) to use it"
 priv const JOBS_DISABLED_MESSAGE: str = "jobs is disabled in this run; enable jobs_enabled (or HARNESS_JOBS_ENABLED=1) to use it"
+priv const GOAL_DISABLED_MESSAGE: str = "goal is disabled in this run; enable goal_enabled (or HARNESS_GOAL_ENABLED=1) to use it"
 // `ask`'s disabled message lives in ask_tool.blood (ASK_DISABLED_MESSAGE).
 // The five memory tools (retain/recall/memory_edit/reflect/learn) share one
 // knob, so they share one disabled message.
@@ -1792,7 +1793,13 @@ priv fn approval_gate_outcome_for_call(config: RunConfig, tool_name: str, argume
     }
     match parse_approval_settings(config.tool_approval) {
         .Ok(settings) => {
-            let tier = if tool_name == "debug" { debug_action_tier_from_json(arguments.clone()) } else { tool_tier(tool_name) }
+            let tier = if tool_name == "debug" {
+                debug_action_tier_from_json(arguments.clone())
+            } else if tool_name == "goal" {
+                goal_action_tier_from_json(arguments.clone())
+            } else {
+                tool_tier(tool_name)
+            }
             let resolution = resolve_approval(settings.mode, tier, tool_name, settings.policies)
             if resolution.decision is .Prompt {
                 .PromptRequired
@@ -1954,6 +1961,9 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
     if name == "jobs" && !config.jobs_enabled {
         return failure(call.id.clone(), JOBS_DISABLED_MESSAGE.clone())
     }
+    if name == "goal" && !config.goal_enabled {
+        return failure(call.id.clone(), GOAL_DISABLED_MESSAGE.clone())
+    }
     if (name == "retain" || name == "recall" || name == "memory_edit" || name == "reflect" || name == "learn") && !config.memory_enabled {
         return failure(call.id.clone(), MEMORY_DISABLED_MESSAGE.clone())
     }
@@ -2069,6 +2079,8 @@ priv fn dispatch_with_artifact_dir_env(call: view ToolCall, config: RunConfig, a
         // The disabled gate above already returned; the tool acknowledges the
         // request. The forced reset itself is loop-side.
         new_context_run(call.id.clone())
+    } else if name == "goal" {
+        goal_run(call.id.clone(), parsed, config.session_path.clone())
     } else if name == "checkpoint" {
         // The disabled gate above already returned; the tool acks the
         // checkpoint. The loop-side state machine records it from this
@@ -2217,6 +2229,8 @@ priv fn execute_tool_internal(call: ToolCall, config: RunConfig, artifact_dir: v
         let canonical = resolve_tool_name(tool_name.clone())
         let call_tier = if canonical == "debug" {
             debug_action_tier_from_json(tool_arguments.clone())
+        } else if canonical == "goal" {
+            goal_action_tier_from_json(tool_arguments.clone())
         } else {
             tool_tier(canonical)
         }

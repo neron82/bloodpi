@@ -7,7 +7,7 @@ Current repository verification snapshot (current checkout), run against the fre
 ```sh
 cd /path/to/bloodpi
 BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok: check
-BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1875 executed, 1875 passed, 0 failed, 0 skipped, 0 refused
+BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1886 executed, 1886 passed, 0 failed, 0 skipped, 0 refused
 BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood build   # ok: built bloodpi.main -> bloodpi
 ```
 
@@ -19,17 +19,17 @@ From the repository root, using the built binary at `./bloodpi` (or set `BLOODPI
 
 ```sh
 python3 tests/acceptance/cli_acceptance.py       # 68/68 passed
-python3 tests/acceptance/tui_pty_acceptance.py   # 62/63 passed; flow-box-edit also fails on unmodified HEAD
+python3 tests/acceptance/tui_pty_acceptance.py   # 63/64 passed; flow-box-edit also fails on unmodified HEAD
 python3 tests/acceptance/check_parity_integrity.py  # ok: 198 capability rows
 ```
 
 - **CLI acceptance** drives the real binary against a deterministic local SSE stub: version/help/command help, exit codes, `--print` text/JSON/NDJSON, request/journal creation, `--model` wire override without persistence, piped stdin, `agent`, session verbs, settings persistence and rejection, web-search round trip, approval deny before HTTP, resume and fork.
-- **PTY acceptance** spawns the binary in a real pseudo-terminal and sends actual keystrokes: launch/header, `/status`, `/help`, clean Ctrl+C, `/model` picker, resize reflow, multiline prompt, session persistence/reload/resume/continue, `/settings`, `/provider discover`, custom command help/expansion, session picker, busy cancellation/recovery, flow-box edit rendering, turn-limit stop, compaction, hooks, background task cancellation, `/effort` picker/direct-set/status/header/wire/persistence, the `Ctrl+B` session sidebar (open, current-session marker, close), Tab path completion, and multi-role output coloring. The current run is 62/63; `flow-box-edit` is also failing on unmodified `HEAD`, so it is tracked as a pre-existing issue.
+- **PTY acceptance** spawns the binary in a real pseudo-terminal and sends actual keystrokes: launch/header, `/status`, `/help`, clean Ctrl+C, `/model` picker, resize reflow, multiline prompt, session persistence/reload/resume/continue, `/settings`, `/provider discover`, custom command help/expansion, session picker, busy cancellation/recovery, flow-box edit rendering, turn-limit stop, compaction, hooks, background task cancellation, `/effort` picker/direct-set/status/header/wire/persistence, the `Ctrl+B` session sidebar (open, current-session marker, close), Tab path completion, and multi-role output coloring. The current run is 63/64, including the `goal-mode-pty` command/tool/completion check; `flow-box-edit` is also failing on unmodified `HEAD`, so it is tracked as a pre-existing issue.
 - **Parity integrity** validates the JSON inventory: required fields, unique IDs, domains/status vocabulary, dependency references, metadata counts, and Markdown summary/row agreement.
 
 ## 3. Current reliability additions
 
-`docs/RELIABILITY.md` documents the current KV-aligned compaction, durable recovery, structured subagent output, Git worktree isolation, owner-scoped jobs, and shell completion contracts. The historical parity inventory remains in the next section.
+`docs/RELIABILITY.md` documents the current KV-aligned compaction, durable recovery, structured subagent output, Git worktree isolation, owner-scoped jobs, interactive goal mode, and shell completion contracts. The historical parity inventory remains in the next section.
 
 ## 4. Parity inventory snapshot
 

@@ -2,7 +2,7 @@
 
 Reference: Oh My Pi (OMP) v19.8.12. Bloodpi is an independent rewrite in Blood, preserving OMP's practical user-facing workflows while keeping a local-first posture and a much smaller codebase.
 
-This page summarizes the two historical parity inventories shipped in `docs/`. They describe the OMP v19.8.12 comparison, not the complete feature set of the current checkout. Current reliability and delegation additions are documented in [RELIABILITY.md](RELIABILITY.md).
+This page summarizes the two historical parity inventories shipped in `docs/`. They describe the OMP v19.8.12 comparison, not the complete feature set of the current checkout. Current reliability, goal-mode, and delegation additions are documented in [RELIABILITY.md](RELIABILITY.md).
 
 - `docs/BEHAVIORAL_PARITY_MATRIX.md` / `.json` — 198 independently observable user-facing capabilities across CLI, TUI, slash commands, sessions, models/providers, configuration, agent runtime, tools, subagents, extensibility, and operational quality-of-life.
 - `docs/CONFIGURATION_PARITY_MATRIX.md` / `.json` — 46 independently configurable capabilities across schema, scopes/precedence, profiles, providers/models, prompts/context, tools/skills, runtime, persistence, validation, CLI/TUI inspection, and OMP migration.

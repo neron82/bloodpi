@@ -483,6 +483,9 @@ pub fn setting_value_text(config: Config, id: str) -> Option<str> {
     if id == "jobs_enabled" {
         return .Some(if config.jobs_enabled { "true" } else { "false" })
     }
+    if id == "goal_enabled" {
+        return .Some(if config.goal_enabled { "true" } else { "false" })
+    }
     if id == "subagent_model" {
         return .Some(config.subagent_model.clone())
     }
@@ -682,6 +685,7 @@ pub fn apply_setting(move config: Config, id: str, text: str) -> Option<Config> 
     if id == "compaction_model" { config.compaction_model = text.clone(); return .Some(config) }
     if id == "compaction_kv_aligned" { let value = parse_setting_bool(text)?; config.compaction_kv_aligned = value; return .Some(config) }
     if id == "jobs_enabled" { let value = parse_setting_bool(text)?; config.jobs_enabled = value; return .Some(config) }
+    if id == "goal_enabled" { let value = parse_setting_bool(text)?; config.goal_enabled = value; return .Some(config) }
     if id == "subagent_model" { config.subagent_model = text.clone(); return .Some(config) }
     if id == "task_profiles.default_profile" || id == "default_profile" { config.default_profile = text.clone(); return .Some(config) }
     if id == "read_default_limit" { let value = parse_setting_u64(text)?; config.read_default_limit = value; return .Some(config) }
@@ -1130,8 +1134,13 @@ priv fn run_agent_headless_with(move config_path: str, prompt_text: str, model_o
     } else {
         Conversation.new("", config.max_turns)
     }
+    let goal: Option<Goal> = if config.goal_enabled { goal_read(config.session_path.clone()) } else { .None }
+    conversation.goal_context = goal_context_for(goal.clone())
     let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
     let specs = default_tool_specs_for(config)?
+    if goal_visible_for(goal.clone()) && config.goal_enabled && tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), "goal") {
+        specs.push(goal_tool_spec())
+    }
     let mcp_loaded = mcp_bridge_load(hook_env)
     for warning in mcp_loaded.warnings.view_of() {
         std.sys.Stdio.eprintln("harness: MCP: ${warning}")

@@ -380,7 +380,7 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 if item.get("role") == "tool":
                     last_tool = str(item.get("content", ""))
                     break
-            if last_tool is not None:
+            if last_tool is not None and last_user != "goal pty objective":
                 cleaned = re.sub(r"\s+", " ", last_tool)[:300]
                 if "ask me" in last_user:
                     text = "ask complete: " + cleaned
@@ -388,6 +388,8 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                     text = "approval complete: " + cleaned
                 elif "start bg" in last_user:
                     text = "bg started: " + cleaned
+                elif "goal pty objective" in last_user:
+                    text = "goal pty complete"
                 else:
                     text = "search complete: " + cleaned
                 for piece in [text]:
@@ -547,6 +549,44 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                     }
                 )
                 self._sse({"id": "stub", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if last_user == "goal pty objective":
+                has_goal_result = any(
+                    isinstance(m, dict)
+                    and m.get("role") == "tool"
+                    and (m.get("tool_call_id") == "goal-complete" or m.get("toolCallId") == "goal-complete")
+                    for m in messages
+                )
+                if not has_goal_result:
+                    args = json.dumps({"op": "complete"})
+                    self._sse(
+                        {
+                            "id": "stub-goal",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "goal-complete",
+                                                "type": "function",
+                                                "function": {"name": "goal", "arguments": args},
+                                            }
+                                        ]
+                                    },
+                                }
+                            ],
+                        }
+                    )
+                    self._sse({"id": "stub-goal", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self._sse({"id": "stub-goal", "choices": [{"index": 0, "delta": {"content": "goal pty complete"}}]})
+                self._sse({"id": "stub-goal", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
@@ -1149,6 +1189,31 @@ def main() -> int:
         session_file = tmp / "sessions" / "current.jsonl"
         ok = session_file.exists() and session_file.stat().st_size > 0
         checks.append(("journal-written", ok, "session JSONL created"))
+        s.quit()
+
+        goal_tmp = tmp / "goal-isolated"
+        goal_tmp.mkdir()
+        goal_cfg = derived_config(goal_tmp, config, "goal-mode")
+        goal_session = Path(json.loads(goal_cfg.read_text(encoding="utf-8"))["session_path"])
+        before_goal_requests = state.count()
+        s = launch(goal_cfg, cwd)
+        s.wait_for("BLOOD", 8.0)
+        s.send_text("/goal goal pty objective")
+        s.send_raw(b"\r", 0.1)
+        ok_goal = s.wait_for("goal pty complete", 15.0)
+        with state.lock:
+            goal_requests = state.requests[before_goal_requests:]
+        ok_goal_tool = any(
+            any(
+                isinstance(tool, dict) and tool.get("function", {}).get("name") == "goal"
+                for tool in request.get("tools", [])
+                if isinstance(request, dict)
+            )
+            for request in goal_requests
+        )
+        goal_text = goal_session.read_text(encoding="utf-8") if goal_session.exists() else ""
+        ok_goal_journal = "session-goal" in goal_text and '"status":"complete"' in goal_text and "Continue active goal." not in goal_text
+        checks.append(("goal-mode-pty", ok_goal and ok_goal_tool and ok_goal_journal, "goal command, hidden tool, completion, and journal persistence"))
         s.quit()
 
         s = launch(config, cwd)

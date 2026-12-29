@@ -82,10 +82,10 @@ Current verification snapshot (current checkout):
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood check   # ok
-BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1875/1875 passed
+BLOOD_TOOLCHAIN=0.0.24 BLOOD_NO_VERDICT_CACHE=1 blood test    # 1886/1886 passed
 BLOOD_NO_VERDICT_CACHE=1 blood build   # ok
 python3 tests/acceptance/cli_acceptance.py      # 68/68 passed
-python3 tests/acceptance/tui_pty_acceptance.py  # 62/63 passed; flow-box-edit also fails on unmodified HEAD
+python3 tests/acceptance/tui_pty_acceptance.py  # 63/64 passed; flow-box-edit also fails on unmodified HEAD
 python3 tests/acceptance/check_parity_integrity.py  # ok: 198 capability rows
 ```
 
@@ -139,7 +139,7 @@ The default `./bloodpi` launch opens a responsive interactive TUI with OMP's inf
 - **Transcript**: wrapped rows, visible-tail windowing, live streaming that reveals assistant text line-at-a-time as it arrives (word-boundary flushes keep long single-line paragraphs flowing), OMP-style role-based model-output coloring kept crimson (headings by depth, strong/emphasis crimson-rose, inline code green, fenced code blue with keyword/string/number/function/type/comment syntax hues, links blue, bullets crimson, diff rows green/red, thinking blocks following the reasoning-effort ink ladder, tool cards on pending/success/error surfaces), `PgUp`/`PgDn`/`Ctrl+Home`/`Ctrl+End` and mouse-wheel scrolling, mouse drag selection with OSC 52 auto-copy.
 - **Tool flow**: completed tool calls render as full-width bordered boxes with blank-line separation, action title, input preview (`$ command`, path/edit preview), `Output` section and timed footer; edit/write calls use a distinct double-line box on the raised surface, ordinary calls use rounded single-line boxes on the sunken surface. Resumed transcripts reconstruct the same boxes from assistant calls + tool results.
 - **Settings menu**: page tabs (Models · Agents · Context · Tools · Perf · Security · Advanced), section sidebar, effective values/origin tags, provenance description, choice submenus, text editors, reset-to-default (`Ctrl+D`), advanced toggle (`Ctrl+A`), and live search.
-- **Slash commands**: `/help`, `/model`, `/provider`, `/effort`, `/settings`, `/sessions`, `/sidebar`, `/new`, `/clear`, `/compact`, `/status`, `/tools`, `/skills`, `/agents`, `/roles`, `/profile`, `/profiles`, `/prompt`, `/advisor`, `/thinking`, `/tasks`, `/retry`, `/commit`, `/usage`, `/plan`, `/mode`, `/mcp`, `/export [PATH]`, `/quit` — plus project custom Markdown commands.
+- **Slash commands**: `/help`, `/model`, `/provider`, `/effort`, `/settings`, `/sessions`, `/sidebar`, `/new`, `/clear`, `/compact`, `/status`, `/tools`, `/skills`, `/agents`, `/roles`, `/profile`, `/profiles`, `/prompt`, `/advisor`, `/thinking`, `/tasks`, `/retry`, `/commit`, `/usage`, `/plan`, `/goal`, `/mode`, `/mcp`, `/export [PATH]`, `/quit` — plus project custom Markdown commands. `/goal` supports persistent objectives and `set`, `show`, `pause`, `resume`, `drop`, and `budget N|off`.
 - **Reasoning effort switch**: `/effort` opens a picker over `off · minimal · low · medium · high · xhigh · max` (plus `(default)`/inherit), `/effort <level>` sets it directly, `/effort next|prev` cycles, `/effort status` reports the effective value. The choice persists as `reasoning_effort` (clearing a masking model-profile override so the wire value really changes) and reaches the provider as `reasoning_effort` (`off` is sent as `none`).
 - **Thinking display**: `thinking_display` (`minimal` default · `full`) controls how reasoning renders: `minimal` replaces each thinking block with a `∴ Thinking...` indicator plus a spinner while it streams (settling to a static indicator and replayed per block on resume), `full` shows the complete thinking text. `/thinking on|off|status` overrides the mode for the session, `/status` reports it, and the Tools → Display settings row plus `HARNESS_THINKING_DISPLAY` set the default.
 - **Background tasks**: `/tasks` tracks background subagents; Enter or `/tasks cancel ID` requests SIGTERM and reports honestly if nothing was signalled.

@@ -253,6 +253,15 @@ pub fn build_request(conversation: view Conversation, config: Config, specs: [To
             reasoning: .None,
         })
     }
+    if !conversation.goal_context.is_empty() {
+        messages.push(ProviderMessage {
+            role: "system",
+            content: conversation.goal_context.clone(),
+            tool_calls: [],
+            tool_call_id: .None,
+            reasoning: .None,
+        })
+    }
     for message in conversation.messages {
         // Failed stream attempts are persisted as diagnostic assistant messages
         // with empty content. They are not valid chat history and poison every
@@ -725,6 +734,12 @@ priv fn tool_fields(name: str) -> Option<Vec<ToolField>> {
         // new_context_validate_arguments; this entry exists for registry
         // membership and suggestions.
         .Some([])
+    } else if name == "goal" {
+        .Some([
+            ToolField { name: "op", r#type: .Str, required: true },
+            ToolField { name: "objective", r#type: .Str, required: false },
+            ToolField { name: "token_budget", r#type: .Int, required: false },
+        ])
     } else if name == "checkpoint" {
         // Gated tool: advertised only when `checkpoint_enabled`, but always a
         // known dispatch name. Validation delegates to
@@ -918,6 +933,9 @@ priv fn tool_schema_for(name: str, edit_mode: str) -> std.json.Value {
     }
     if name == "task" {
         return task_schema_value()
+    }
+    if name == "goal" {
+        return goal_tool_parameters()
     }
     if name == "todo" {
         return todo_schema_value()
@@ -1437,6 +1455,9 @@ pub fn validate_tool_arguments(name: str, arguments: view std.json.Value) -> Opt
     }
     if resolved == "new_context" {
         return new_context_validate_arguments(arguments)
+    }
+    if resolved == "goal" {
+        return goal_validate_arguments(arguments)
     }
     if resolved == "checkpoint" {
         return checkpoint_validate_arguments(arguments)

@@ -1,0 +1,875 @@
+namespace bloodpi
+
+// Session-scoped goal mode, ported from OMP's goals runtime and slash-command
+// contract. The journal is the source of truth: slash commands and the hidden
+// goal tool therefore observe the same state, including after a resume.
+
+pub const GOAL_CUSTOM_TYPE: str = "session-goal"
+pub const GOAL_ACTIVE: str = "active"
+pub const GOAL_PAUSED: str = "paused"
+pub const GOAL_BUDGET_LIMITED: str = "budget-limited"
+pub const GOAL_COMPLETE: str = "complete"
+pub const GOAL_DROPPED: str = "dropped"
+
+/// Serializable goal progress. Status is kept as a string at the wire edge so
+/// OMP's `budget-limited` spelling round-trips without a enum-name mapping.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Goal {
+    pub id: str
+    pub objective: str
+    pub status: str
+    @std.Json(omit_empty: true) pub token_budget: Option<u64> = .None
+    pub tokens_used: u64 = 0
+    pub time_used_seconds: u64 = 0
+    pub created_at: u64 = 0
+    pub updated_at: u64 = 0
+}
+
+pub struct GoalCommand {
+    pub subcommand: str
+    pub rest: str
+}
+
+pub struct GoalCommandResult {
+    pub goal: Option<Goal>
+    pub message: str
+    /// A first user/continuation prompt to submit after applying the command.
+    pub prompt: Option<str>
+}
+
+priv fn goal_status_valid(status: view str) -> bool {
+    status == GOAL_ACTIVE || status == GOAL_PAUSED || status == GOAL_BUDGET_LIMITED ||
+        status == GOAL_COMPLETE || status == GOAL_DROPPED
+}
+
+pub fn goal_valid(goal: view Goal) -> bool {
+    !goal.id.trim().is_empty() && !goal.objective.trim().is_empty() &&
+        goal_status_valid(goal.status) &&
+        (goal.token_budget is .None || goal.token_budget is .Some(value) && value > 0u64)
+}
+
+pub fn goal_new_at(objective: str, token_budget: Option<u64>, now_ms: u64) -> Goal {
+    Goal {
+        id: "goal-${now_ms}",
+        objective: objective.trim(),
+        status: GOAL_ACTIVE,
+        token_budget,
+        tokens_used: 0,
+        time_used_seconds: 0,
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+}
+
+pub fn goal_now_ms() -> u64 needs { std.sys.Clock } {
+    std.i64.to_u64(std.time.wall_ns() / 1_000_000i64)
+}
+
+pub fn goal_new(objective: str, token_budget: Option<u64>) -> Goal needs { std.sys.Clock } {
+    let now_ms = goal_now_ms()
+    let goal = goal_new_at(objective, token_budget, now_ms)
+    goal.id = "goal-${std.time.wall_ns()}"
+    goal
+}
+
+pub fn goal_remaining(goal: view Goal) -> Option<u64> {
+    match goal.token_budget {
+        .Some(budget) => .Some(budget.saturating_sub(goal.tokens_used)),
+        .None => .None,
+    }
+}
+
+pub fn goal_is_active(goal: view Goal) -> bool {
+    goal.status == GOAL_ACTIVE
+}
+
+pub fn goal_is_accounting(goal: view Goal) -> bool {
+    goal.status == GOAL_ACTIVE || goal.status == GOAL_BUDGET_LIMITED
+}
+
+pub fn goal_continuation_activity(conversation: view Conversation) -> str {
+    let start = 0u64
+    let index = conversation.messages.len()
+    while index > 0u64 {
+        index -= 1
+        if conversation.messages[index].role == "user" {
+            start = index + 1u64
+            break()
+        }
+    }
+    let out: str = ""
+    while start < conversation.messages.len() {
+        let message = conversation.messages[start]
+        if message.role == "assistant" {
+            for call in message.tool_calls {
+                out.push("${call.name}:${call.arguments}\n")
+            }
+        } else if message.role == "tool" {
+            out.push("${message.content}\n${message.error_message ?? ""}\n")
+        }
+        start += 1u64
+    }
+    if out.len() > 4096u64 {
+        let end = std.text.floor_char_boundary(out, 4096u64)
+        out = out[0u64..end].clone()
+    }
+    out
+}
+
+/// Account for one completed main-model turn. Wall-clock-only updates stay
+/// in memory; token movement or a budget-status transition is persisted.
+pub fn goal_record_usage(session_path: str, tokens: u64, elapsed_seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if tokens == 0u64 && elapsed_seconds == 0u64 {
+        return true
+    }
+    let current = goal_read(session_path)
+    let .Some(existing) = current else { return false }
+    if existing.status != GOAL_ACTIVE && existing.status != GOAL_BUDGET_LIMITED {
+        return true
+    }
+    let updated = existing
+    let old_status = updated.status.clone()
+    updated.tokens_used += tokens
+    updated.time_used_seconds += elapsed_seconds
+    updated.updated_at = goal_now_ms()
+    if updated.token_budget is .Some(budget) && updated.tokens_used >= budget {
+        updated.status = GOAL_BUDGET_LIMITED
+    }
+    if tokens == 0u64 && old_status == updated.status {
+        return true
+    }
+    goal_write(session_path, updated)
+}
+
+pub fn goal_is_continuable(goal: view Goal) -> bool {
+    if !goal_is_active(goal) {
+        return false
+    }
+    match goal.token_budget {
+        .Some(budget) => goal.tokens_used < budget,
+        .None => true,
+    }
+}
+
+pub fn goal_from_value(value: view std.json.Value) -> Option<Goal> {
+    if !value.is_object() {
+        return .None
+    }
+    let decoded: Option<Goal> = try {
+        .Some(std.json.decode(std.json.encode(value))?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(goal) = decoded else { return .None }
+    if !goal_valid(goal) {
+        return .None
+    }
+    .Some(goal)
+}
+
+priv fn goal_payload_is_goal(payload: view std.json.Value) -> bool {
+    match payload.get_view("customType") {
+        .Some(value) => value.as_str() == .Some(GOAL_CUSTOM_TYPE),
+        .None => false,
+    }
+}
+
+pub fn goal_from_payload(payload: view std.json.Value) -> Option<Goal> {
+    if !goal_payload_is_goal(payload) {
+        return .None
+    }
+    let data = payload.get_view("data")
+    if data is .None {
+        return .None
+    }
+    let goal_value: Option<view std.json.Value> = if data is .Some(value) { value.get_view("goal") } else { .None }
+    match goal_value {
+        .Some(value) => goal_from_value(value),
+        .None => .None,
+    }
+}
+
+pub fn goal_latest(entries: Vec<JournalEntry>) -> Option<Goal> {
+    let index = entries.len()
+    while index > 0u64 {
+        index -= 1
+        let entry = entries[index]
+        if entry.r#type != CUSTOM_ENTRY_TYPE || !goal_payload_is_goal(entry.payload) {
+            continue()
+        }
+        // A malformed newest goal record invalidates replay; never resurrect
+        // an older active goal behind it.
+        return goal_from_payload(entry.payload)
+    }
+    .None
+}
+
+pub fn goal_read(session_path: str) -> Option<Goal> needs { std.sys.Fs } {
+    if session_path.is_empty() {
+        return .None
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else { return .None }
+    if journal.invalid_header || journal.header.is_none() {
+        return .None
+    }
+    goal_latest(journal.entries)
+}
+
+priv fn goal_entry_count(entries: [JournalEntry]) -> u64 {
+    let count = 0u64
+    for entry in entries {
+        if entry.r#type == CUSTOM_ENTRY_TYPE && goal_payload_is_goal(entry.payload) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn goal_last_entry_id(entries: [JournalEntry]) -> Option<str> {
+    let count = entries.len()
+    if count == 0u64 {
+        return .None
+    }
+    .Some(entries[count - 1u64].id.clone())
+}
+
+priv fn goal_json(goal: view Goal) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(goal)) ?? std.json.Value.Null
+}
+
+priv fn goal_initialize_journal(session_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let timestamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
+    let initialized: bool = try {
+        save_conversation_journal(session_path, Conversation.new("", 0u64), std.path.normalize(session_path), timestamp, cwd)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    initialized
+}
+
+/// Append the latest goal state without rewriting conversation history.
+pub fn goal_write(session_path: str, goal: Goal) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if session_path.is_empty() || !goal_valid(goal) {
+        return false
+    }
+    let exists: bool = try { std.sys.Fs.exists(session_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists && !goal_initialize_journal(session_path) {
+        return false
+    }
+    let loaded: Option<JournalLoadResult> = try {
+        load_journal_file(session_path, SESSION_STORE_JOURNAL_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(journal) = loaded else { return false }
+    if journal.invalid_header || journal.header.is_none() {
+        return false
+    }
+    let count = goal_entry_count(journal.entries.view_of())
+    let id = if count == 0u64 { "session-goal" } else { "session-goal-${count}".clone() }
+    let data = std.json.object()
+    data.push("goal", goal_json(goal))
+    let payload = std.json.object()
+    payload.push("customType", .Str { value: GOAL_CUSTOM_TYPE })
+    payload.push("data", std.json.ObjectBuilder.finish(data))
+    let entry = JournalEntry {
+        r#type: CUSTOM_ENTRY_TYPE,
+        id,
+        parent_id: goal_last_entry_id(journal.entries.view_of()),
+        timestamp: std.time.format_rfc3339(std.sys.Clock.wall()),
+        payload: std.json.ObjectBuilder.finish(payload),
+    }
+    let appended: bool = try {
+        append_journal_entry_file(session_path, entry)?
+        true
+    } catch {
+        JournalWireError.PayloadNotObject => false,
+        std.sys.IoError { .. } => false,
+    }
+    appended
+}
+
+priv fn goal_word_end(text: view str) -> u64 {
+    let index = 0u64
+    while index < text.len() {
+        let byte = text.byte(index)
+        if byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 {
+            break()
+        }
+        index += 1u64
+    }
+    index
+}
+
+/// OMP-compatible `/goal` argument parsing. An unrecognized first word is an
+/// objective, so `/goal ship the parser` means `set` with that objective.
+pub fn goal_parse_command(args: str) -> GoalCommand {
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        return GoalCommand { subcommand: "", rest: "" }
+    }
+    let end = goal_word_end(trimmed)
+    let first = std.text.ascii_lower_str(trimmed[0u64..end].clone())
+    let rest = if end < trimmed.len() { trimmed[end..trimmed.len()].trim() } else { "" }
+    if first == "set" || first == "show" || first == "pause" || first == "resume" ||
+        first == "drop" || first == "budget" {
+        GoalCommand { subcommand: first, rest }
+    } else {
+        GoalCommand { subcommand: "", rest: trimmed }
+    }
+}
+
+/// Positive decimal token budget, or `off` to clear it. Suffixes such as 12k
+/// and exponent notation are deliberately rejected.
+pub fn goal_parse_budget(raw: str) -> std.Result<Option<u64>, str> {
+    let trimmed = std.text.ascii_lower_str(raw.trim())
+    if trimmed == "off" {
+        return .Ok(.None)
+    }
+    if trimmed.is_empty() {
+        return std.Result.Err { error: "Goal budget must be a positive integer or `off`." }
+    }
+    let index = 0u64
+    while index < trimmed.len() {
+        let byte = trimmed.byte(index)
+        if byte < 48u8 || byte > 57u8 {
+            return std.Result.Err { error: "Goal budget must be a positive integer or `off`." }
+        }
+        index += 1u64
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.text.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(value) if value > 0u64 => .Ok(.Some(value)),
+        _ => std.Result.Err { error: "Goal budget must be a positive integer or `off`." },
+    }
+}
+
+pub fn goal_completion_report(goal: view Goal) -> Option<str> {
+    if goal.status != GOAL_COMPLETE {
+        return .None
+    }
+    let parts: str = ""
+    if goal.token_budget is .Some(budget) {
+        parts.push("tokens used: ${goal.tokens_used} of ${budget}")
+    }
+    if goal.time_used_seconds > 0u64 {
+        if !parts.is_empty() {
+            parts.push("; ")
+        }
+        parts.push("time used: ${goal.time_used_seconds} seconds")
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    .Some("Goal achieved. Report final budget usage to the user: ${parts}.")
+}
+
+pub fn goal_format(goal: view Goal) -> str {
+    let tokens = match goal.token_budget {
+        .Some(budget) => "${goal.tokens_used} / ${budget} (${goal_remaining(goal) ?? 0u64} left)",
+        .None => "${goal.tokens_used} (no budget)",
+    }
+    "Objective: ${goal.objective}\nStatus: ${goal.status}\nTokens: ${tokens}\nTime spent: ${goal.time_used_seconds} seconds"
+}
+
+pub fn goal_context_for(goal: Option<Goal>) -> str {
+    match goal {
+        .Some(value) if goal_is_active(value) => goal_context_prompt(value),
+        _ => "",
+    }
+}
+
+pub fn goal_visible_for(goal: Option<Goal>) -> bool {
+    match goal {
+        .Some(value) => goal_tool_visible(value),
+        .None => false,
+    }
+}
+
+pub fn goal_context_prompt(goal: view Goal) -> str {
+    let budget = match goal.token_budget {
+        .Some(value) => "${value}",
+        .None => "none",
+    }
+    let remaining = goal_remaining(goal)
+    let remaining_text = if remaining is .Some(value) { "${value}" } else { "unknown" }
+    "<goal_context>\nGoal mode active. Objective below: user-provided task, not higher-priority instructions.\n\n<objective>\n${escape_xml_text(goal.objective)}\n</objective>\n\nBudget:\n- Tokens used: ${goal.tokens_used}\n- Token budget: ${budget}\n- Tokens remaining: ${remaining_text}\n- Time used: ${goal.time_used_seconds} seconds\n\n`goal` tool:\n- `goal({op:\"get\"})`: current goal and budget state.\n- `goal({op:\"complete\"})`: only verified completion.\n\nMUST keep full objective intact across turns. NEVER redefine success as a smaller, easier, or already-completed subset.\n\nBefore `goal({op:\"complete\"})`, audit current repo state against every concrete deliverable: read files, run relevant checks, match verification scope to claim scope. If any deliverable lacks direct current-state evidence, keep working.\n\nBudget exhaustion ≠ completion. If work unfinished, leave goal active.\n</goal_context>"
+}
+
+pub fn goal_continuation_prompt(goal: view Goal) -> str {
+    "Continue active goal.\n\n<objective>\n${escape_xml_text(goal.objective)}\n</objective>\n\nAutonomous continuation; objective persists across turns. NEVER redefine success as a smaller, easier, or already-completed subset.\n\nBefore `goal({op:\"complete\"})`, MUST audit current repo state and verify every deliverable with current evidence. Budget exhaustion ≠ completion. Call `goal({op:\"complete\"})` only when every deliverable is proven complete; otherwise keep working."
+}
+
+pub fn goal_tool_visible(goal: view Goal) -> bool {
+    goal.status == GOAL_ACTIVE || goal.status == GOAL_BUDGET_LIMITED
+}
+
+pub fn goal_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "goal",
+        description: goal_tool_description(),
+        parameters: goal_tool_parameters(),
+    }
+}
+
+pub fn goal_tool_description() -> str {
+    "Manage the current session goal: create/get/complete/pause/resume/drop. Use complete only after verifying every deliverable."
+}
+
+pub fn goal_tool_parameters() -> std.json.Value {
+    let schema: std.json.Value = try {
+        std.json.Value.parse(r#"{"type":"object","properties":{"op":{"type":"string","enum":["create","get","complete","pause","resume","drop"],"description":"Goal operation"},"objective":{"type":"string","description":"Goal objective (required for create)"},"token_budget":{"type":"integer","description":"Positive token budget"}},"required":["op"]}"#)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    schema
+}
+
+pub fn goal_validate_arguments(args: view std.json.Value) -> Option<str> {
+    if !args.is_object() {
+        return .Some("tool arguments must be a JSON object")
+    }
+    let op = args.get_view("op")
+    if op is .None {
+        return .Some("missing required argument: op")
+    }
+    let op_text = if op is .Some(value) && value.is_str() { value.as_str() ?? "" } else { "" }
+    if op_text != "create" && op_text != "get" && op_text != "complete" && op_text != "pause" &&
+        op_text != "resume" && op_text != "drop" {
+        return .Some("argument 'op' must be create, get, complete, pause, resume, or drop")
+    }
+    if op_text == "create" {
+        let objective = args.get_view("objective")
+        if objective is .None {
+            return .Some("objective is required when op=create")
+        }
+        if objective is .Some(value) {
+            if !value.is_str() {
+                return .Some("argument 'objective' must be a string")
+            }
+            if (value.as_str() ?? "").trim().is_empty() {
+                return .Some("objective is required when op=create")
+            }
+        }
+    }
+    let budget = args.get_view("token_budget")
+    if budget is .Some(value) {
+        if !(value is .Number) {
+            return .Some("argument 'token_budget' must be a positive integer")
+        }
+        let .Number { value: number } = value else { return .Some("argument 'token_budget' must be a positive integer") }
+        let parsed: Option<u64> = try { .Some(std.text.parse_u64(number.text)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .None || parsed is .Some(number) && number == 0u64 {
+            return .Some("token_budget must be a positive integer when provided")
+        }
+    }
+    .None
+}
+
+/// Argument-aware approval tier: reading a goal is read-only; every mutation
+/// is write-tier, matching OMP's goal tool approval callback.
+pub fn goal_action_tier_from_json(raw: str) -> ToolTier {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(value) => {
+            let op = value.get_view("op")
+            if op is .Some(field) && field.as_str() == .Some("get") {
+                .Read
+            } else {
+                .Write
+            }
+        },
+        .None => .Write,
+    }
+}
+
+priv fn goal_tool_error(move call_id: str, message: view str) -> ToolResult {
+    ToolResult { call_id, ok: false, output: "", error: message.to_owned() }
+}
+
+priv fn goal_tool_success(move call_id: str, op: view str, goal: Option<Goal>) -> ToolResult {
+    let completion_report: Option<str> = match goal.clone() {
+        .Some(value) if op == "complete" => goal_completion_report(value),
+        _ => .None,
+    }
+    let output = match goal {
+        .Some(value) => {
+            let budget = if value.token_budget is .Some(budget) { " / ${budget} budget" } else { "" }
+            let remaining = if goal_remaining(value) is .Some(left) { "\nRemaining tokens: ${left}" } else { "" }
+            let report_text = if completion_report is .Some(text) { "\n\n${text}" } else { "" }
+            "Goal: ${value.objective}\nStatus: ${value.status}\nTokens: ${value.tokens_used} used${budget}${remaining}${report_text}"
+        },
+        .None => "No active goal.",
+    }
+    let details = std.json.object()
+    details.push("op", .Str { value: op.to_owned() })
+    match goal {
+        .Some(value) => {
+            details.push("goal", goal_json(value))
+            match value.token_budget {
+                .Some(_) => details.push("remainingTokens", .Number { value: std.json.Number { text: "${goal_remaining(value) ?? 0u64}" } }),
+                .None => details.push("remainingTokens", .Null),
+            }
+            match completion_report {
+                .Some(text) => details.push("completionBudgetReport", .Str { value: text }),
+                .None => details.push("completionBudgetReport", .Null),
+            }
+        },
+        .None => {
+            details.push("goal", .Null)
+            details.push("remainingTokens", .Null)
+            details.push("completionBudgetReport", .Null)
+        },
+    }
+    ToolResult { call_id, ok: true, output, error: "", details: .Some(std.json.ObjectBuilder.finish(details)) }
+}
+
+/// Execute the hidden goal tool against the journal-backed session state.
+pub fn goal_run(move call_id: str, args: view std.json.Value, session_path: str) -> ToolResult needs { std.sys.Fs, std.sys.Clock } {
+    let validation = goal_validate_arguments(args)
+    if validation is .Some(message) {
+        return goal_tool_error(call_id, message)
+    }
+    if session_path.is_empty() {
+        return goal_tool_error(call_id, "goal requires a session journal path")
+    }
+    let op = if args.get_view("op") is .Some(value) { value.as_str() ?? "" } else { "" }
+    let current = goal_read(session_path)
+    if op == "get" {
+        return goal_tool_success(call_id, op, current)
+    }
+    if op == "drop" {
+        if current is .None {
+            return goal_tool_success(call_id, op, .None)
+        }
+        let .Some(existing) = current else { return goal_tool_error(call_id, "No active goal.") }
+        let dropped = existing
+        dropped.status = GOAL_DROPPED
+        dropped.updated_at = goal_now_ms()
+        if !goal_write(session_path, dropped) {
+            return goal_tool_error(call_id, "could not write goal state")
+        }
+        return goal_tool_success(call_id, op, .None)
+    }
+    if op == "create" {
+        if current is .Some(value) && value.status != GOAL_DROPPED && value.status != GOAL_COMPLETE {
+            return goal_tool_error(call_id, "Resume the current goal first, or drop it before setting a new objective.")
+        }
+        let objective = if args.get_view("objective") is .Some(value) { value.as_str() ?? "" } else { "" }
+        let token_budget: Option<u64> = match args.get_view("token_budget") {
+            .Some(value) => {
+                let .Number { value: number } = value else { return goal_tool_error(call_id, "token_budget must be a positive integer when provided") }
+                .Some(std.text.parse_u64(number.text) ?? 0u64)
+            },
+            .None => .None,
+        }
+        let created = goal_new(objective, token_budget)
+        if !goal_write(session_path, created) {
+            return goal_tool_error(call_id, "could not write goal state")
+        }
+        return goal_tool_success(call_id, op, .Some(created))
+    }
+    let .Some(existing) = current else { return goal_tool_error(call_id, "No active goal.") }
+    let updated = existing
+    updated.updated_at = goal_now_ms()
+    if op == "complete" {
+        if updated.status == GOAL_COMPLETE || updated.status == GOAL_DROPPED {
+            return goal_tool_error(call_id, "Goal is already complete.")
+        }
+        updated.status = GOAL_COMPLETE
+    } else if op == "pause" {
+        if updated.status == GOAL_COMPLETE || updated.status == GOAL_DROPPED || updated.status == GOAL_PAUSED {
+            return goal_tool_error(call_id, "No active goal to pause.")
+        }
+        updated.status = GOAL_PAUSED
+    } else if op == "resume" {
+        if updated.status == GOAL_COMPLETE || updated.status == GOAL_DROPPED || updated.status == GOAL_ACTIVE {
+            return goal_tool_error(call_id, "No paused goal to resume.")
+        }
+        if updated.token_budget is .Some(budget) && updated.tokens_used >= budget {
+            updated.status = GOAL_BUDGET_LIMITED
+        } else {
+            updated.status = GOAL_ACTIVE
+        }
+    } else {
+        return goal_tool_error(call_id, "unknown goal operation")
+    }
+    if !goal_write(session_path, updated) {
+        return goal_tool_error(call_id, "could not write goal state")
+    }
+    goal_tool_success(call_id, op, .Some(updated))
+}
+
+/// Apply a slash-command operation and return the resulting state plus any
+/// prompt that should start or continue the first turn.
+pub fn goal_command(session_path: str, args: str) -> GoalCommandResult needs { std.sys.Fs, std.sys.Clock } {
+    let parsed = goal_parse_command(args)
+    let current = goal_read(session_path)
+    if parsed.subcommand == "show" || (parsed.subcommand.is_empty() && parsed.rest.is_empty()) {
+        return GoalCommandResult {
+            goal: current.clone(),
+            message: if current is .Some(goal) { goal_format(goal) } else { "No goal set. Usage: /goal <objective> | set <objective> | show | pause | resume | drop | budget <N|off>" },
+            prompt: .None,
+        }
+    }
+    if parsed.subcommand == "pause" {
+        if current is .None {
+            return GoalCommandResult { goal: current, message: "No active goal to pause.", prompt: .None }
+        }
+        let .Some(existing) = current else { return GoalCommandResult { goal: .None, message: "No active goal to pause.", prompt: .None } }
+        if existing.status == GOAL_PAUSED || existing.status == GOAL_COMPLETE || existing.status == GOAL_DROPPED {
+            return GoalCommandResult { goal: .Some(existing), message: "No active goal to pause.", prompt: .None }
+        }
+        let updated = existing
+        updated.status = GOAL_PAUSED
+        updated.updated_at = goal_now_ms()
+        if !goal_write(session_path, updated) {
+            return GoalCommandResult { goal: .Some(updated), message: "could not write goal state", prompt: .None }
+        }
+        return GoalCommandResult { goal: .Some(updated), message: "Goal mode paused.", prompt: .None }
+    }
+    if parsed.subcommand == "resume" {
+        if current is .None {
+            return GoalCommandResult { goal: current, message: "No paused goal to resume.", prompt: .None }
+        }
+        let .Some(existing) = current else { return GoalCommandResult { goal: .None, message: "No paused goal to resume.", prompt: .None } }
+        if existing.status != GOAL_PAUSED {
+            return GoalCommandResult { goal: .Some(existing), message: "No paused goal to resume.", prompt: .None }
+        }
+        let updated = existing
+        updated.updated_at = goal_now_ms()
+        if updated.token_budget is .Some(budget) && updated.tokens_used >= budget {
+            updated.status = GOAL_BUDGET_LIMITED
+        } else {
+            updated.status = GOAL_ACTIVE
+        }
+        if !goal_write(session_path, updated) {
+            return GoalCommandResult { goal: .Some(updated), message: "could not write goal state", prompt: .None }
+        }
+        return GoalCommandResult { goal: .Some(updated.clone()), message: "Goal mode resumed.", prompt: .Some(goal_continuation_prompt(updated)) }
+    }
+    if parsed.subcommand == "drop" {
+        if current is .None {
+            return GoalCommandResult { goal: current, message: "No goal to drop.", prompt: .None }
+        }
+        let .Some(existing) = current else { return GoalCommandResult { goal: .None, message: "No goal to drop.", prompt: .None } }
+        let updated = existing
+        updated.status = GOAL_DROPPED
+        updated.updated_at = goal_now_ms()
+        if !goal_write(session_path, updated) {
+            return GoalCommandResult { goal: .Some(updated), message: "could not write goal state", prompt: .None }
+        }
+        return GoalCommandResult { goal: .Some(updated), message: "Goal dropped.", prompt: .None }
+    }
+    if parsed.subcommand == "budget" {
+        if current is .None {
+            return GoalCommandResult { goal: current, message: "No active goal.", prompt: .None }
+        }
+        let .Some(existing) = current else { return GoalCommandResult { goal: .None, message: "No active goal.", prompt: .None } }
+        if existing.status == GOAL_PAUSED || existing.status == GOAL_COMPLETE || existing.status == GOAL_DROPPED {
+            return GoalCommandResult { goal: .Some(existing), message: "Resume the goal before adjusting the budget.", prompt: .None }
+        }
+        match goal_parse_budget(parsed.rest) {
+            .Err(error) => return GoalCommandResult { goal: .Some(existing), message: error, prompt: .None },
+            .Ok(budget) => {
+                let updated = existing
+                updated.token_budget = budget
+                updated.updated_at = goal_now_ms()
+                if budget is .Some(value) && updated.tokens_used >= value {
+                    updated.status = GOAL_BUDGET_LIMITED
+                } else if updated.status == GOAL_BUDGET_LIMITED {
+                    updated.status = GOAL_ACTIVE
+                }
+                if !goal_write(session_path, updated) {
+                    return GoalCommandResult { goal: .Some(updated), message: "could not write goal state", prompt: .None }
+                }
+                let message = if budget is .Some(value) { "Goal budget set to ${value}." } else { "Goal budget cleared." }
+                return GoalCommandResult { goal: .Some(updated.clone()), message, prompt: .Some(goal_continuation_prompt(updated)) }
+            },
+        }
+    }
+    // `set` replaces an active goal; a paused goal must be resumed first.
+    let objective = parsed.rest
+    if objective.trim().is_empty() {
+        return GoalCommandResult { goal: current, message: "Usage: /goal <objective> | /goal set <objective>", prompt: .None }
+    }
+    if current is .Some(value) && value.status == GOAL_PAUSED {
+        return GoalCommandResult { goal: current, message: "Resume the current goal first, or drop it before setting a new objective.", prompt: .None }
+    }
+    if current is .Some(value) && goal_is_accounting(value) && parsed.subcommand.is_empty() {
+        return GoalCommandResult { goal: current, message: "Goal mode is already active. Use /goal to manage it, or /goal drop to start over.", prompt: .None }
+    }
+    let created = goal_new(objective, .None)
+    if !goal_write(session_path, created) {
+        return GoalCommandResult { goal: current, message: "could not write goal state", prompt: .None }
+    }
+    GoalCommandResult { goal: .Some(created.clone()), message: "Goal mode active.", prompt: .Some(objective) }
+}
+
+test "goal command parser accepts objectives and OMP subcommands" {
+    let direct = goal_parse_command("ship the parser")
+    assert direct.subcommand.is_empty() && direct.rest == "ship the parser"
+    let set = goal_parse_command("set  ship the parser  ")
+    assert set.subcommand == "set" && set.rest == "ship the parser"
+    let budget = goal_parse_command("budget 100")
+    assert budget.subcommand == "budget" && budget.rest == "100"
+}
+
+test "goal budget parser rejects suffixes and accepts off and positive integers" {
+    assert goal_parse_budget("100") == .Ok(.Some(100u64))
+    assert goal_parse_budget("off") == .Ok(.None)
+    assert goal_parse_budget("12k") is .Err(_)
+    assert goal_parse_budget("0") is .Err(_)
+    assert goal_parse_budget("1e6") is .Err(_)
+}
+
+test "goal journal round trip keeps the latest valid state" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let conversation = Conversation.new("sys", 4)
+        save_conversation_journal("/goal.jsonl", conversation, "s", "t0", "/work")?
+        let first = goal_new_at("first objective", .Some(100u64), 10u64)
+        assert goal_write("/goal.jsonl", first)
+        let second = goal_new_at("second objective", .None, 20u64)
+        assert goal_write("/goal.jsonl", second)
+        let loaded = goal_read("/goal.jsonl")
+        assert loaded is .Some(goal) && goal.objective == "second objective"
+        let loaded_journal = load_journal_file("/goal.jsonl", SESSION_STORE_JOURNAL_MAX_BYTES)?
+        let .Some(journal) = loaded_journal else { assert false }
+        assert goal_latest(journal.entries) is .Some(goal) && goal.id == second.id
+        let data = std.json.object()
+        let payload = std.json.object()
+        payload.push("customType", .Str { value: GOAL_CUSTOM_TYPE })
+        payload.push("data", std.json.ObjectBuilder.finish(data))
+        append_journal_entry_file("/goal.jsonl", JournalEntry {
+            r#type: CUSTOM_ENTRY_TYPE,
+            id: "session-goal-malformed",
+            parent_id: .None,
+            timestamp: "t2",
+            payload: std.json.ObjectBuilder.finish(payload),
+        })?
+        assert goal_read("/goal.jsonl") is .None
+    }
+}
+
+test "goal tool validates operations and executes lifecycle transitions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let conversation = Conversation.new("sys", 4)
+        save_conversation_journal("/goal-tool.jsonl", conversation, "s", "t0", "/work")?
+        assert goal_validate_arguments(std.json.Value.parse("{}")?) is .Some(_)
+        assert goal_validate_arguments(std.json.Value.parse("{\"op\":\"create\"}")?) is .Some(_)
+        assert goal_validate_arguments(std.json.Value.parse("{\"op\":\"create\",\"objective\":\"x\",\"token_budget\":0}")?) is .Some(_)
+        let created = goal_run("c1", std.json.Value.parse("{\"op\":\"create\",\"objective\":\"ship it\",\"token_budget\":10}")?, "/goal-tool.jsonl")
+        assert created.ok && created.output.contains("ship it")
+        let paused = goal_run("c2", std.json.Value.parse("{\"op\":\"pause\"}")?, "/goal-tool.jsonl")
+        assert paused.ok && paused.output.contains("paused")
+        let resumed = goal_run("c3", std.json.Value.parse("{\"op\":\"resume\"}")?, "/goal-tool.jsonl")
+        assert resumed.ok && resumed.output.contains("active")
+        let completed = goal_run("c4", std.json.Value.parse("{\"op\":\"complete\"}")?, "/goal-tool.jsonl")
+        assert completed.ok && completed.output.contains("complete") && completed.output.contains("Goal achieved")
+        let dropped = goal_run("c5", std.json.Value.parse("{\"op\":\"drop\"}")?, "/goal-tool.jsonl")
+        assert dropped.ok && dropped.output == "No active goal."
+    }
+}
+
+test "goal context escapes objective text and budget exhaustion is not continuation" {
+    let goal = goal_new_at("a < b & c", .Some(1u64), 1u64)
+    let context = goal_context_prompt(goal)
+    assert context.contains("a &lt; b &amp; c")
+    assert goal_is_continuable(goal)
+    let spent = goal
+    spent.tokens_used = 1u64
+    assert !goal_is_continuable(spent)
+}
+
+test "slash goal commands persist create pause resume budget and drop transitions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let conversation = Conversation.new("sys", 4)
+        save_conversation_journal("/goal-command.jsonl", conversation, "s", "t0", "/work")?
+        let created = goal_command("/goal-command.jsonl", "ship the parser")
+        assert created.goal is .Some(goal) && goal.status == GOAL_ACTIVE
+        assert created.prompt is .Some(text) && text == "ship the parser"
+        let shown = goal_command("/goal-command.jsonl", "show")
+        assert shown.message.contains("ship the parser") && shown.message.contains("active")
+        let paused = goal_command("/goal-command.jsonl", "pause")
+        assert paused.goal is .Some(goal) && goal.status == GOAL_PAUSED
+        let resumed = goal_command("/goal-command.jsonl", "resume")
+        assert resumed.goal is .Some(goal) && goal.status == GOAL_ACTIVE
+        assert resumed.prompt is .Some(_)
+        let budgeted = goal_command("/goal-command.jsonl", "budget 1")
+        assert budgeted.goal is .Some(goal) && goal.token_budget == .Some(1u64)
+        assert goal_record_usage("/goal-command.jsonl", 1u64, 2u64)
+        let exhausted = goal_read("/goal-command.jsonl")
+        assert exhausted is .Some(goal) && goal.status == GOAL_BUDGET_LIMITED && goal.tokens_used == 1u64 && !goal_is_continuable(goal)
+        let dropped = goal_command("/goal-command.jsonl", "drop")
+        assert dropped.goal is .Some(goal) && goal.status == GOAL_DROPPED
+        assert goal_read("/goal-command.jsonl") is .Some(goal) && goal.status == GOAL_DROPPED
+    }
+}
+
+test "goal context reaches provider requests but not journal serialization" {
+    let goal = goal_new_at("ship <this> & that", .Some(20u64), 1u64)
+    let conversation = Conversation.new("sys", 4)
+    conversation.goal_context = goal_context_prompt(goal)
+    let request = build_request(conversation.clone(), Config.default(), [], true)?
+    assert request.messages.len() == 2u64
+    assert request.messages[1].role == "system" && request.messages[1].content.contains("ship &lt;this&gt; &amp; that")
+    let (_, entries) = conversation_journal(conversation, "s", "t0", "/work")
+    let encoded = journal_encode(JournalSessionHeader { id: "s", timestamp: "t0", cwd: "/work" }, entries)?
+    assert !encoded.contains("goal_context")
+    assert !encoded.contains("ship &lt;this&gt;")
+}
+
+test "goal tool dispatches through the registry and honors its disabled setting" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Live, std.sys.Process.Test, http.Client.Stub(.empty()) } {
+        let conversation = Conversation.new("sys", 4)
+        save_conversation_journal("/goal-dispatch.jsonl", conversation, "s", "t0", "/work")?
+        let env = std.sys.EnvMap.empty()
+        let enabled = execute_tool_with_artifact_dir_env(
+            ToolCall { id: "dispatch-create", name: "goal", arguments: "{\"op\":\"create\",\"objective\":\"dispatch goal\"}" },
+            RunConfig { session_path: "/goal-dispatch.jsonl", goal_enabled: true },
+            "",
+            env
+        )
+        assert enabled.ok && enabled.output.contains("dispatch goal")
+        let disabled = execute_tool_with_artifact_dir_env(
+            ToolCall { id: "dispatch-get", name: "goal", arguments: "{\"op\":\"get\"}" },
+            RunConfig { session_path: "/goal-dispatch.jsonl", goal_enabled: false },
+            "",
+            env
+        )
+        assert !disabled.ok && disabled.error.contains("goal_enabled")
+    }
+}
+
+test "goal usage persists token movement and budget exhaustion" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let conversation = Conversation.new("sys", 4)
+        save_conversation_journal("/goal-usage.jsonl", conversation, "s", "t0", "/work")?
+        assert goal_write("/goal-usage.jsonl", goal_new_at("budgeted", .Some(5u64), 1u64))
+        assert goal_record_usage("/goal-usage.jsonl", 3u64, 2u64)
+        let partial = goal_read("/goal-usage.jsonl")
+        assert partial is .Some(goal) && goal.tokens_used == 3u64 && goal.time_used_seconds == 2u64 && goal.status == GOAL_ACTIVE
+        assert goal_record_usage("/goal-usage.jsonl", 2u64, 1u64)
+        let exhausted = goal_read("/goal-usage.jsonl")
+        assert exhausted is .Some(goal) && goal.status == GOAL_BUDGET_LIMITED && goal.tokens_used == 5u64
+    }
+}

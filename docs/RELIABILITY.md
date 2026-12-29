@@ -53,6 +53,19 @@ bloodpi tool jobs '{"action":"cancel","id":"job-id"}'
 
 `collect` marks a result delivered only after the registry update succeeds. Service cancellation deliberately remains with `o2ctl services stop`, which owns process-tree cleanup. Existing subagent cancellation paths also update the shared registry.
 
+## Goal mode
+
+`/goal` is the interactive counterpart of OMP's persistent goal mode. It supports:
+
+- `/goal <objective>` and `/goal set <objective>` to create or replace a goal and start its first turn.
+- `/goal show`, `pause`, `resume`, `drop`, and `budget <N|off>` for lifecycle and budget management.
+- A hidden `goal` tool with `create`, `get`, `complete`, `pause`, `resume`, and `drop` operations. `get` is read-tier; mutations are write-tier.
+- Journal-backed `session-goal` records, restored on session resume. Goal context is transient provider-request metadata, not persisted conversation text.
+- Automatic continuation while a goal is active, with cancellation, pending-user-input, completion, budget-exhaustion, and no-progress guards. Token accounting uses prompt plus completion tokens and excludes cache-read tokens.
+- `goal_enabled` (default `true`) and `HARNESS_GOAL_ENABLED` control the command and tool.
+
+The port covers the interactive core. OMP's guided-goal interview, RPC-specific controller, `--goal` launch flag, and separate goal renderer/status-line presentation are not part of this port.
+
 ## Shell completions
 
 ```sh
@@ -68,8 +81,8 @@ Scripts are generated from the current command and launch-flag inventories. Unsu
 The current checkout passes:
 
 - `blood check` (full package)
-- `blood test`: **1875/1875**
+- `blood test`: **1886/1886**
 - `python3 tests/acceptance/cli_acceptance.py`: **68/68**
 - Real Git worktree integration test in `subagent_isolation.blood`
 
-`python3 tests/acceptance/tui_pty_acceptance.py` reports **62/63**. The remaining `flow-box-edit` assertion also fails against an unmodified `HEAD` build in a separate temporary checkout, so it is a pre-existing UI issue rather than a regression from these changes. It is documented here rather than hidden or “fixed” as part of this work.
+`python3 tests/acceptance/tui_pty_acceptance.py` reports **63/64**, including the goal-mode PTY check. The remaining `flow-box-edit` assertion also fails against an unmodified `HEAD` build in a separate temporary checkout, so it is a pre-existing UI issue rather than a regression from these changes. It is documented here rather than hidden or “fixed” as part of this work.

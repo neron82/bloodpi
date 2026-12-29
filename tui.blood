@@ -64,6 +64,10 @@ pub enum TuiInput {
     RefreshModelRoster { provider: str },
     RetryLast,
     PlanMode { enabled: bool },
+    GoalMode { goal: Option<Goal> },
+    /// Synthetic autonomous continuation; deliberately distinct from a user
+    /// prompt so UserPromptSubmit hooks and visible prompt history are bypassed.
+    GoalContinuation { text: str },
     /// Session thinking-display override from `/thinking on|off`: `full`
     /// selects raw reasoning text, anything else the minimal indicator. The
     /// producer replays history with it on resume, compact, and new session.
@@ -677,7 +681,8 @@ priv struct ComposerState {
     /// Last OSC 2 window title written to the terminal; empty until the first
     /// emit. Dedupes re-emits on every redraw.
     pub last_emitted_title: str,
-    pub plan_mode: bool,
+    pub plan_mode: bool
+    pub goal: Option<Goal>,
     /// Tool calls announced by the producer but whose ToolResult has not
     /// arrived yet. Result rendering combines this metadata into one box
     /// instead of printing separate call and result fragments.
@@ -778,6 +783,7 @@ priv fn ComposerState.new() -> ComposerState {
         kill_ring: KillRing.new(),
         last_emitted_title: "",
         plan_mode: false,
+        goal: .None,
         pending_tools: [],
         todo_status: "",
         hud_todos: [],
@@ -848,6 +854,7 @@ priv fn ComposerState.with_config(move config: Config, move config_path: str) ->
         state.session_path = provided_session_path.clone()
     }
     state.session_path = state.config.session_path.clone()
+    state.goal = goal_read(state.session_path.clone())
     state.custom_commands = discover_composer_commands()
     state.metrics = TuiMetrics.new(provider_label(state.config.clone()), state.config.model.clone(), state.config.resolved_context_window())
     state.config_path = config_path
@@ -910,6 +917,23 @@ priv fn tui_agent_specs(config: Config, env: view std.sys.EnvMap, sink: std.sync
     }
     loaded.specs.drain_with { move spec => specs.push(spec) }
     specs
+}
+
+priv fn active_goal_context(goal: Option<Goal>) -> str {
+    goal_context_for(goal)
+}
+
+priv fn goal_mode_specs(move specs: Vec<ToolSpec>, goal: Option<Goal>, config: view Config) -> Vec<ToolSpec> {
+    let visible = match goal {
+        .Some(value) => goal_tool_visible(value),
+        .None => false,
+    }
+    if !visible || !config.goal_enabled || !tool_lists_allow(config.tools_enabled.clone(), config.tools_disabled.clone(), "goal") {
+        return specs
+    }
+    let out = specs
+    out.push(goal_tool_spec())
+    out
 }
 
 priv fn plan_mode_specs(move specs: Vec<ToolSpec>, enabled: bool) -> Vec<ToolSpec> {
@@ -1055,6 +1079,8 @@ priv fn producer_turn(
     let advisor_api_key = runtime_api_key(advisor_config.clone())
     let magic_tools = magic_keyword_tools_from_specs(specs.view_of())
     let turn_failed = false
+    let goal_tokens = 0u64
+    let goal_started_ns = std.time.wall_ns()
     let completed: bool = try {
         run_agent_persistent_batch_compaction_advisor_observed_with_follow_up_aligned(mut conversation, run, { (c: view Conversation, _: RunConfig) -> StreamBatch =>
             // Prefix guard: drain the compaction entries the loop reported
@@ -1082,7 +1108,12 @@ priv fn producer_turn(
                 match stream_event {
                     .Text { delta } => publish_event(producer_sink, waker, Event.Text { delta: delta.clone() }),
                     .Reasoning { delta } => publish_ui(producer_sink, waker, TuiMsg.Reasoning { delta: delta.clone() }),
-                    .Usage { usage } => publish_ui(producer_sink, waker, TuiMsg.Usage { usage: usage, model: config.model.clone() }),
+                    .Usage { usage } => {
+                        // Cache-read tokens are excluded from goal spend, as
+                        // in OMP; prompt and completion tokens are the delta.
+                        goal_tokens += usage.prompt_tokens + usage.completion_tokens
+                        publish_ui(producer_sink, waker, TuiMsg.Usage { usage: usage, model: config.model.clone() })
+                    },
                     .Error { message } => if provider_context_overflow(message) { .Ok(()) } else {
                         publish_event(producer_sink, waker, Event.Error { message: message.clone() })
                     },
@@ -1120,6 +1151,8 @@ priv fn producer_turn(
         AgentError.Cancelled => false,
     }
     let cancelled = cancel_flag.load(.SeqCst) == TUI_TURN_CANCELLED
+    let goal_elapsed_seconds = std.i64.to_u64((std.time.wall_ns() - goal_started_ns) / 1_000_000_000i64)
+    let _ = goal_record_usage(session_path.clone(), goal_tokens, goal_elapsed_seconds)
     if producer_turn_limit_notice(completed, turn_failed, cancelled, run.max_turns) is .Some(notice) {
         let _ = publish_event(producer_sink, waker, Event.Error { message: notice })
     }
@@ -3295,6 +3328,54 @@ priv fn push_ui_status(mut state: ComposerState, move text: str) {
     push_line(mut state.frame, "  · ${sanitize_text(text)}\n")
 }
 
+priv fn queue_goal_prompt(
+    mut state: ComposerState,
+    prompt_sink: std.sync.Sink<TuiInput>,
+    text: str
+) needs { std.sys.Fs } {
+    match prompt_sink.try_send(TuiInput.Prompt { text: text.clone() }) {
+        .Ok(()) => {
+            record_prompt_history(mut state, text.clone())
+            state.last_prompt = text.clone()
+            state.busy = true
+            state.frame.done = false
+            state.selection.clear()
+            state.dragging = false
+            state.scroll_from_bottom = 0u64
+            state.status_note = ""
+            state.metrics.note_user_input(text.len())
+            finalize_turn_output(mut state)
+            state.queued_prompts += 1u64
+            state.status_note = "queued: ${clip_one_line(text.clone(), 90u64)}"
+        },
+        .Err(_) => push_ui_status(mut state, "prompt queue is full; try again"),
+    }
+}
+
+priv fn process_goal_slash_command(
+    mut state: ComposerState,
+    args: str,
+    prompt_sink: std.sync.Sink<TuiInput>
+) -> Option<tui.Action> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if state.plan_mode {
+        push_ui_status(mut state, "Exit plan mode first.")
+        return .Some(.Redraw)
+    }
+    if !state.config.goal_enabled {
+        push_ui_status(mut state, "Goal mode is disabled. Enable goal_enabled in settings.")
+        return .Some(.Redraw)
+    }
+    let result = goal_command(state.session_path.clone(), args)
+    let saved_goal = if result.message == "could not write goal state" { goal_read(state.session_path.clone()) } else { result.goal.clone() }
+    state.goal = saved_goal.clone()
+    let _ = prompt_sink.try_send(TuiInput.GoalMode { goal: saved_goal })
+    push_ui_status(mut state, result.message.clone())
+    if result.prompt is .Some(text) {
+        queue_goal_prompt(mut state, prompt_sink, text)
+    }
+    .Some(.Redraw)
+}
+
 priv fn process_slash_command(
     mut state: ComposerState,
     parsed: ParsedSlash,
@@ -3854,6 +3935,7 @@ priv fn process_slash_command(
             }
             .Some(.Redraw)
         },
+        .Goal => process_goal_slash_command(mut state, args.clone(), prompt_sink),
         .Plan => {
             let raw = args.trim().clone()
             let lower = std.text.ascii_lower_str(raw.clone())
@@ -4807,6 +4889,7 @@ priv fn composer_update(
             state.plan_mode = false
             state.file_config.session_path = path.clone()
         }
+        state.goal = goal_read(path.clone())
         // A new or resumed session starts with a clean ledger: the journal
         // does not persist usage, so there is nothing to restore.
         state.usage_ledger = UsageLedger.new()
@@ -5236,7 +5319,7 @@ priv fn destructive_slash_command(parsed: view ParsedSlash) -> bool {
         .Some(cmd) => cmd,
         .None => return false,
     }
-    if command.action is .ClearContext || command.action is .NewSession {
+    if command.action is .ClearContext || command.action is .NewSession || command.action is .Goal {
         return true
     }
     if command.action is .Sessions {
@@ -6304,9 +6387,9 @@ priv fn producer_turn_scoped(
     prompt_ch: std.sync.Channel<TuiInput>,
     deferred_ch: std.sync.Channel<TuiInput>,
     hook_env: std.sys.EnvMap
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client, std.sys.Env, terminal.TermWakeSys } {
     let _ = cancel_flag.store(TUI_TURN_ACTIVE, .SeqCst)
-    let _ = scope {
+    let continue_goal = scope {
         let tok = std.tasks.scope_token()
         let done = std.sync.Atomic.new<u64>(0)
         let watchdog = fork {
@@ -6326,16 +6409,37 @@ priv fn producer_turn_scoped(
                 }
             }
         }
-        let result = producer_turn(mut conversation, mut run.clone(), config, specs, api_key, session_path, mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        let goal: Option<Goal> = if config.goal_enabled { goal_read(session_path.clone()) } else { .None }
+        conversation.goal_context = active_goal_context(goal.clone())
+        let active_specs = goal_mode_specs(specs.clone(), goal.clone(), config.clone())
+        let result = producer_turn(mut conversation, mut run.clone(), config.clone(), active_specs, api_key, session_path, mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
         // Stop the watchdog before the scope exits so its join is bounded
         // and no fork outlives the turn.
         let _ = done.store(1u64, .SeqCst)
         let _ = std.tasks.Task.join(move watchdog)
-        result
+        let queued = false
+        if result && cancel_flag.load(.SeqCst) != TUI_TURN_CANCELLED && prompt_ch.len() == 0u64 && deferred_ch.len() == 0u64 {
+            let latest = goal_read(session_path.clone())
+            if latest is .Some(value) && value.status == GOAL_BUDGET_LIMITED && goal is .Some(before) && before.status == GOAL_ACTIVE {
+                let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "Goal budget exhausted; use /goal budget <N|off> to continue or /goal show for details" })
+            }
+            if latest is .Some(value) && goal_is_continuable(value) {
+                let activity = goal_continuation_activity(conversation.clone())
+                if conversation.goal_continuations < 8u64 &&
+                    (conversation.goal_continuations == 0u64 || activity != conversation.goal_last_activity) {
+                    let _ = deferred_ch.try_send(TuiInput.GoalContinuation { text: goal_continuation_prompt(value) })
+                    conversation.goal_last_activity = activity
+                    conversation.goal_continuations += 1u64
+                    queued = true
+                }
+            }
+        }
+        queued
     }
     if cancel_flag.swap(TUI_TURN_IDLE, .SeqCst) == TUI_TURN_CANCELLED {
         let _ = publish_required_ui(producer_sink, waker, TuiMsg.TurnCancelled)
     }
+    continue_goal
 }
 
 pub fn run_agent_tui(
@@ -6454,6 +6558,8 @@ pub fn run_agent_tui(
                 } else {
                     Conversation.new("", run.max_turns)
                 }
+                let goal: Option<Goal> = if config.goal_enabled { goal_read(active_session_path.clone()) } else { .None }
+                conversation.goal_context = active_goal_context(goal.clone())
                 let _ = sync_conversation_prompt(mut conversation, config.clone(), config_path.clone(), false)
                 remember_workspace_session(bookmark, active_session_path)
                 let specs = tui_agent_specs(config, std.sys.Env.snapshot(), producer_sink, waker)?
@@ -6513,8 +6619,10 @@ pub fn run_agent_tui(
                 }
                 if initial_prompt_ready {
                     let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
-                    let _ = publish_event(producer_sink, waker, Event.Done)
+                    let continued = producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                    if !continued {
+                        let _ = publish_event(producer_sink, waker, Event.Done)
+                    }
                 }
                 // Automatic local-provider poll: expose the models the local
                 // backends currently serve in the picker without rewriting the
@@ -6542,7 +6650,29 @@ pub fn run_agent_tui(
                         break()
                     }
                     match input {
+                        .GoalContinuation { text } => {
+                            if prompt_ch.len() > 0u64 {
+                                let _ = publish_event(producer_sink, waker, Event.Done)
+                                continue()
+                            }
+                            let latest = goal_read(active_session_path.clone())
+                            if latest is .Some(value) && goal_is_continuable(value) {
+                                conversation.goal_context = active_goal_context(latest.clone())
+                                conversation.append_user(text.clone())
+                                let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptProcessing)
+                                let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
+                                let continued = producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                                if !continued {
+                                    let _ = publish_event(producer_sink, waker, Event.Done)
+                                }
+                            } else {
+                                conversation.goal_context = ""
+                                let _ = publish_event(producer_sink, waker, Event.Done)
+                            }
+                        },
                         .Prompt { text } => {
+                            conversation.goal_continuations = 0u64
+                            conversation.goal_last_activity = ""
                             let refreshed = reload_producer_config(config_path.clone(), config.clone())
                             config = refreshed
                             apply_launch_overrides(mut config, launch_overrides)
@@ -6581,8 +6711,10 @@ pub fn run_agent_tui(
                                 last_prompt = text.clone()
                                 let _ = publish_required_ui(producer_sink, waker, TuiMsg.PromptInjected { text })
                                 let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                                producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
-                                let _ = publish_event(producer_sink, waker, Event.Done)
+                                let continued = producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                                if !continued {
+                                    let _ = publish_event(producer_sink, waker, Event.Done)
+                                }
                             }
                         },
                         .ReloadConfig => {
@@ -6601,6 +6733,13 @@ pub fn run_agent_tui(
                         },
                         .ThinkingOverride { full } => {
                             thinking_override = .Some(full)
+                        },
+                        .GoalMode { goal: next_goal } => {
+                            goal = if config.goal_enabled { next_goal } else { .None }
+                            conversation.goal_context = active_goal_context(goal.clone())
+                            conversation.goal_continuations = 0u64
+                            conversation.goal_last_activity = ""
+                            let _ = prefix_monitor.invalidate_for_request_change("goal-mode", if conversation.goal_context.is_empty() { "inactive" } else { "active" })
                         },
                         .PlanMode { enabled } => {
                             plan_mode = enabled
@@ -6700,6 +6839,10 @@ pub fn run_agent_tui(
                             let _ = prefix_monitor.invalidate_for_request_change("context-reset", "new-session")
                             plan_mode = false
                             run.plan_mode = false
+                            goal = .None
+                            conversation.goal_context = ""
+                            conversation.goal_continuations = 0u64
+                            conversation.goal_last_activity = ""
                             last_prompt = ""
                             let _ = publish_required_ui(producer_sink, waker, TuiMsg.TranscriptReset { text: "" })
                             let _ = publish_required_ui(producer_sink, waker, TuiMsg.SessionChanged { path, title, resumed: true })
@@ -6743,6 +6886,10 @@ pub fn run_agent_tui(
                             replacement.max_turns = run.max_turns
                             let _ = sync_conversation_prompt(mut replacement, config.clone(), config_path.clone(), false)
                             conversation = replacement
+                            goal = if config.goal_enabled { goal_read(path.clone()) } else { .None }
+                            conversation.goal_context = active_goal_context(goal.clone())
+                            conversation.goal_continuations = 0u64
+                            conversation.goal_last_activity = ""
                             // The resumed session replaces the guarded message
                             // list (and resets plan mode): sanction the next
                             // observation as a re-anchor.
@@ -6915,6 +7062,7 @@ pub fn run_agent_tui(
                         .RetryLast => {
                             if last_prompt.is_empty() {
                                 let _ = publish_ui(producer_sink, waker, TuiMsg.Status { text: "nothing to retry" })
+                                let _ = publish_event(producer_sink, waker, Event.Done)
                             } else {
                                 // Retry re-submits the last prompt, so it is
                                 // gated by UserPromptSubmit like a fresh one.
@@ -6923,6 +7071,7 @@ pub fn run_agent_tui(
                                 let prompt_hooks = hooks_user_prompt_submit(last_prompt, hook_env)
                                 if prompt_hooks.block is .Some(reason) {
                                     let _ = publish_event(producer_sink, waker, Event.Error { message: reason })
+                                    let _ = publish_event(producer_sink, waker, Event.Done)
                                 } else {
                                     drop_failed_assistant_tail(mut conversation)
                                     let last_is_user = conversation.messages.len() > 0u64 && {
@@ -6933,10 +7082,12 @@ pub fn run_agent_tui(
                                         append_user_with_magic_notices(mut conversation, last_prompt.clone(), magic_keyword_tools_from_specs(specs.view_of()))
                                     }
                                     let active_specs = plan_mode_specs(move specs.clone(), plan_mode)
-                                    producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                                    let continued = producer_turn_scoped(mut conversation, run, config.clone(), active_specs, key.clone(), active_session_path.clone(), mut prefix_monitor, mut journal_cursor, compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+                                    if !continued {
+                                        let _ = publish_event(producer_sink, waker, Event.Done)
+                                    }
                                 }
                             }
-                            let _ = publish_event(producer_sink, waker, Event.Done)
                         },
                     }
                 }
@@ -8270,6 +8421,41 @@ test "plan mode slash commands toggle state and filter advertised specs" {
         }
         assert has_read && !has_write
         assert plan_mode_specs(move specs, false).len() > plan_specs.len()
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+test "goal slash command persists state and queues the first objective" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Live } {
+        let conversation = Conversation.new("sys", 4)
+        save_conversation_journal("/goal-ui.json", conversation, "s", "t0", "/work")?
+        let state = ComposerState.with_config(Config { session_path: "/goal-ui.json", ..Config.default() }, "")
+        let prompt_ch = std.sync.Channel.new<TuiInput>(8)
+        let sink = prompt_ch.sink()
+        let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS, key: '\n', us_key: Option<u32>.None }
+        state.composer.set_text("/goal ship it")
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.goal is .Some(goal) && goal.status == GOAL_ACTIVE && state.busy
+        let mode = match prompt_ch.try_recv() {
+            .Ok(TuiInput.GoalMode { goal }) => goal is .Some(value) && value.objective == "ship it",
+            _ => false,
+        }
+        let prompt = match prompt_ch.try_recv() {
+            .Ok(TuiInput.Prompt { text }) => text == "ship it",
+            _ => false,
+        }
+        assert mode && prompt
+        state.busy = false
+        state.composer.set_text("/goal pause")
+        let _ = composer_on_key(mut state, enter, sink)
+        assert state.goal is .Some(goal) && goal.status == GOAL_PAUSED
+        let paused = match prompt_ch.try_recv() {
+            .Ok(TuiInput.GoalMode { goal }) => goal is .Some(value) && value.status == GOAL_PAUSED,
+            _ => false,
+        }
+        assert paused
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.release(move prompt_ch)
         std.sync.Sink.release(move sink)
@@ -10371,6 +10557,51 @@ test "turn cancel watchdog ends the turn gracefully and the next turn runs clean
         let last = final_saved.messages[final_saved.messages.len() - 1u64]
         assert last.role == "assistant"
         assert last.content == "done"
+        std.sync.Channel.close(prompt_ch)
+        std.sync.Channel.close(deferred_ch)
+        std.sync.Channel.close(compaction_entries)
+        std.sync.Channel.close(inbox)
+        std.sync.Channel.release(move prompt_ch)
+        std.sync.Channel.release(move deferred_ch)
+        std.sync.Channel.release(move compaction_entries)
+        std.sync.Channel.release(move inbox)
+        std.sync.Sink.release(move producer_sink)
+        std.sync.Sink.release(move compaction_sink)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "active goal queues one continuation and stops when no progress is made" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, http.Client.Stub(.empty()), terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let hook_env = std.sys.EnvMap.from([("PWD", "/nonexistent-dir")])?
+        let config = Config { provider_url: "http://local/v1/goal", model: "test-model", ..Config.default() }
+        let run = config.run_config()
+        let session_path = "/goal-continuation.json"
+        let conversation = Conversation.new("system", 4)
+        conversation.append_user("go")
+        save_conversation_journal(session_path.clone(), conversation.clone(), "s", "t0", "/work")?
+        assert goal_write(session_path.clone(), goal_new_at("finish the feature", .None, 1u64))
+        http.ClientStubCtrl.on_post("/v1/goal/chat/completions", 200, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n")
+        let inbox = std.sync.Channel.new<TuiMsg>(512)
+        let producer_sink = inbox.sink()
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let cancel_flag = std.sync.Atomic.new<u64>(0)
+        let prompt_ch = std.sync.Channel.new<TuiInput>(4)
+        let deferred_ch = std.sync.Channel.new<TuiInput>(4)
+        let compaction_entries = std.sync.Channel.new<str>(4)
+        let compaction_sink = compaction_entries.sink()
+        let first = producer_turn_scoped(mut conversation, run, config.clone(), [], "", session_path.clone(), mut PrefixRuntime.new(), mut JournalCursor.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        assert first
+        let queued = match deferred_ch.try_recv() {
+            .Ok(TuiInput.GoalContinuation { text }) => text.contains("finish the feature"),
+            _ => false,
+        }
+        assert queued
+        conversation.append_user("Continue active goal.")
+        let second = producer_turn_scoped(mut conversation, run, config.clone(), [], "", session_path.clone(), mut PrefixRuntime.new(), mut JournalCursor.new(), compaction_entries, compaction_sink, producer_sink, waker, cancel_flag, prompt_ch, deferred_ch, hook_env)
+        assert !second
+        assert deferred_ch.len() == 0u64
         std.sync.Channel.close(prompt_ch)
         std.sync.Channel.close(deferred_ch)
         std.sync.Channel.close(compaction_entries)
